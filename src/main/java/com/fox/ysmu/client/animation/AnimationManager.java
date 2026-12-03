@@ -406,6 +406,11 @@ public final class AnimationManager {
             // locomotion states from the animatable's own entity instead.
             return predicateEntityLocomotion(event);
         }
+        // The vehicle controller owns the riding pose, including the clip's leg and skirt bones.
+        if (player.ridingEntity != null && player.ridingEntity.isEntityAlive()) {
+            rememberMainState(player, "");
+            return PlayState.STOP;
+        }
         PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
         if (controllerState != null) {
             rememberMainState(player, "");

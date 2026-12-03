@@ -11,6 +11,7 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.animation.AnimationRegister;
+import com.fox.ysmu.client.animation.EntityQueryBindings;
 import com.fox.ysmu.client.animation.RemotePlayerAnimationQueries;
 import com.fox.ysmu.client.animation.store.AnimationStore;
 import com.fox.ysmu.client.ClientModelManager;
@@ -251,6 +252,10 @@ public class CustomPlayerModel extends AnimatedGeoModel {
             }
         } else {
             try {
+                if (animatable instanceof CustomPlayerEntity customPlayer && customPlayer.getPlayer() == null
+                    && customPlayer.getEntity() != null) {
+                    EntityQueryBindings.apply(parser, customPlayer.getEntity(), animationEvent.getPartialTick());
+                }
                 super.setLivingAnimations(animatable, instanceId, animationEvent);
             } finally {
                 MolangPhysicsRuntime.end();
