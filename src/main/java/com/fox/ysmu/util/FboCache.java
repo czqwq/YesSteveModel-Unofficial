@@ -6,6 +6,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.shader.Framebuffer;
 
+import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 
 /**
@@ -52,13 +53,14 @@ import org.lwjgl.opengl.GL11;
  */
 public class FboCache {
 
+    // Shared on the render thread. LWJGL 2 requires a direct buffer with room for 16 floats, even for RGBA.
+    private static final FloatBuffer CLEAR_COLOR_READBACK = BufferUtils.createFloatBuffer(16);
+
     private Framebuffer fbo;
     private boolean dirty = true;
     private int framesUntilRefresh = 0;
     private int lastRefreshInterval = -1;
-    /** Readback target for the clear colour {@link #bind()} saves; heap, so no off-heap allocation per cache. */
-    private final FloatBuffer clearColorReadback = FloatBuffer.allocate(4);
-    /** True between {@link #bind()} and {@link #unbind(Minecraft)}: only then is {@link #clearColorReadback} valid. */
+    /** True between {@link #bind()} and {@link #unbind(Minecraft)} when there is a saved clear colour to restore. */
     private boolean clearColorSaved;
     private final float[] savedClearColor = new float[4];
     /** Clear colour a {@link Framebuffer} creation clobbers; separate from the {@link #bind()} bracket's copy. */
@@ -111,10 +113,10 @@ public class FboCache {
 
     /** Current {@code GL_COLOR_CLEAR_VALUE} into {@code out}. One state read; the caller decides when it is worth it. */
     private void readClearColor(float[] out) {
-        clearColorReadback.clear();
-        GL11.glGetFloat(GL11.GL_COLOR_CLEAR_VALUE, clearColorReadback);
+        CLEAR_COLOR_READBACK.clear();
+        GL11.glGetFloat(GL11.GL_COLOR_CLEAR_VALUE, CLEAR_COLOR_READBACK);
         for (int i = 0; i < 4; i++) {
-            out[i] = clearColorReadback.get(i);
+            out[i] = CLEAR_COLOR_READBACK.get(i);
         }
     }
 
