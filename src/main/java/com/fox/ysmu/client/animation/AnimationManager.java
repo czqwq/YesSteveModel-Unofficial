@@ -406,6 +406,11 @@ public final class AnimationManager {
             // locomotion states from the animatable's own entity instead.
             return predicateEntityLocomotion(event);
         }
+        // The vehicle controller owns the riding pose, including the clip's leg and skirt bones.
+        if (player.ridingEntity != null && player.ridingEntity.isEntityAlive()) {
+            rememberMainState(player, "");
+            return PlayState.STOP;
+        }
         PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
         if (controllerState != null) {
             rememberMainState(player, "");
@@ -963,34 +968,34 @@ public final class AnimationManager {
         PackUserFunctions.begin(event.getAnimatable() == null ? null : event.getAnimatable().getMainModel());
         // Already resolved by whoever owns the animation logic for this entity; replay it verbatim.
         EntityClips.Clip pushed = EntityClips.get(entity);
+        String animationName;
+        ILoopType loopType = ILoopType.EDefaultLoopTypes.LOOP;
         if (pushed != null && hasAnimation(event, pushed.getName())) {
-            return playAnimation(event, pushed.getName(), pushed.getLoopType());
-        }
-        // What she is holding, before what she is doing. The condition names are the ones the player path asks
-        // through ConditionalHold (hold_mainhand$<registry name>), and both paths now build them with the shared
-        // InnerClassify#holdConditionName helper (D-A3) - before that, a maid holding a sword fell back to walk or
-        // idle instead of playing the model's own held-item animation.
-        String heldAnimation = findEntityHoldAnimation(event, entity);
-        if (heldAnimation != null) {
-            return playLoopAnimation(event, heldAnimation);
-        }
-        // A sitting tameable - a vanilla cat or wolf, or a companion another mod hands us - is neither walking nor
-        // idle, so it plays the model's own seat animation while the flag is set. The ending holds the last frame
-        // rather than looping, because a seat animation is usually a transition into a pose and looping that
-        // transition stands the entity up and sits it back down again every cycle. The flag is read through vanilla's
-        // EntityTameable API, so this stays a general rule rather than knowledge of one mod's entity.
-        if (entity instanceof EntityTameable && ((EntityTameable) entity).isSitting() && hasAnimation(event, "sit")) {
-            return playAnimation(event, "sit", ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME);
-        }
-        if (entity.onGround) {
-            if (entity.isSprinting() && hasAnimation(event, "run")) {
-                return playLoopAnimation(event, "run");
+            animationName = pushed.getName();
+            loopType = pushed.getLoopType();
+        } else {
+            String heldAnimation = findEntityHoldAnimation(event, entity);
+            if (heldAnimation != null) {
+                return playLoopAnimation(event, heldAnimation);
             }
-            if (Math.abs(event.getLimbSwingAmount()) > 0.05F && hasAnimation(event, "walk")) {
-                return playLoopAnimation(event, "walk");
+            if (entity instanceof EntityTameable && ((EntityTameable) entity).isSitting()
+                && hasAnimation(event, "sit")) {
+                animationName = "sit";
+                loopType = ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME;
+            } else if (entity.onGround && entity.isSprinting() && hasAnimation(event, "run")) {
+                animationName = "run";
+            } else if (entity.onGround && Math.abs(event.getLimbSwingAmount()) > 0.05F
+                && hasAnimation(event, "walk")) {
+                animationName = "walk";
+            } else if (hasAnimation(event, "idle")) {
+                animationName = "idle";
+            } else {
+                return PlayState.STOP;
             }
         }
-        return hasAnimation(event, "idle") ? playLoopAnimation(event, "idle") : PlayState.STOP;
+        // Upstream YsmMaidMainPredicate lets the held gun override the selected main clip.
+        PlayState gunMainAnimation = TACZCompat.playGunMainAnimation(event, animationName, loopType);
+        return gunMainAnimation == null ? playAnimation(event, animationName, loopType) : gunMainAnimation;
     }
 
     public PlayState predicateOffhandHold(AnimationEvent<CustomPlayerEntity> event) {
@@ -1035,7 +1040,15 @@ public final class AnimationManager {
         EntityPlayer player = event.getAnimatable()
             .getPlayer();
         if (player == null) {
-            return PlayState.STOP;
+            EntityLivingBase entity = event.getAnimatable().getEntity();
+            if (entity == null || !TACZCompat.isMainhandHoldingGun(entity)) {
+                return PlayState.STOP;
+            }
+            if (entity.isSwingInProgress) {
+                return PlayState.PAUSE;
+            }
+            PlayState gunHoldAnimation = TACZCompat.playGunHoldAnimation(entity.getHeldItem(), event);
+            return gunHoldAnimation == null ? PlayState.STOP : gunHoldAnimation;
         }
         PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
         if (controllerState != null) {
@@ -1086,13 +1099,13 @@ public final class AnimationManager {
      */
     @NotNull
     public PlayState predicateGunFire(AnimationEvent<CustomPlayerEntity> event) {
-        EntityPlayer player = event.getAnimatable()
-            .getPlayer();
-        if (player == null) {
+        EntityLivingBase entity = event.getAnimatable()
+            .getEntity();
+        if (entity == null) {
             return PlayState.STOP;
         }
-        if (!player.isSwingInProgress && !player.isUsingItem()) {
-            PlayState result = TACZCompat.playGunOnceAnimation(player.getHeldItem(), event);
+        if (!entity.isSwingInProgress && !(entity instanceof EntityPlayer && ((EntityPlayer) entity).isUsingItem())) {
+            PlayState result = TACZCompat.playGunOnceAnimation(entity.getHeldItem(), event);
             return result == null ? PlayState.STOP : result;
         }
         return PlayState.STOP;
