@@ -1,5 +1,7 @@
 package com.fox.ysmu.model.format;
 
+import com.fox.ysmu.model.resource.LegacyArrow;
+
 import static com.fox.ysmu.model.ServerModelManager.*;
 
 import java.io.File;
@@ -192,8 +194,6 @@ public final class FolderFormat {
                 // 平铺模型根下这个 png 是**箭的**贴图，不是玩家皮肤：上游的 legacy 清单把根目录每个 png 都收成
                 // 玩家贴图，唯独把这个名字单独拿去建 arrow 替换目标
                 // （format/parser/LegacyManifestBuilder.java:22,49-66）。
-                // 本仓的平铺模型没有 arrow 替换目标（差异记在 .agent/phase66-texture-list-and-avatar-split.md），
-                // 所以这里只做上游那条"它不是玩家皮肤"的判定；把它当皮肤会让玩家能把自己画成一根箭。
                 continue;
             }
             texture.put(fileName, getBytes(modelPath, fileName));
@@ -204,7 +204,16 @@ public final class FolderFormat {
         animation.put("arm", getBytes(modelPath, ARM_ANIMATION_FILE_NAME));
         animation.put("extra", getBytes(modelPath, EXTRA_ANIMATION_FILE_NAME));
 
+        LegacyArrow.append(model, texture, animation,
+            readOptional(modelPath, LegacyArrow.MODEL_FILE), readOptional(modelPath, LegacyArrow.TEXTURE_FILE),
+            readOptional(modelPath, LegacyArrow.ANIMATION_FILE));
+
         return new ModelData(modelId, Type.FOLDER, model, texture, animation);
+    }
+
+    private static byte[] readOptional(Path root, String fileName) throws IOException {
+        Path file = root.resolve(fileName);
+        return Files.isRegularFile(file) ? Files.readAllBytes(file) : null;
     }
 
     private static byte[] getBytes(Path root, String fileName) throws IOException {

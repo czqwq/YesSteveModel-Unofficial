@@ -1,0 +1,56 @@
+import org.gradle.api.tasks.JavaExec
+import org.gradle.api.tasks.SourceSetContainer
+import org.gradle.api.tasks.compile.JavaCompile
+
+def mainSources = extensions.getByType(SourceSetContainer).getByName('main')
+def checkClasses = layout.buildDirectory.dir('port-review-classes')
+def compileReview = tasks.register('compilePortReview', JavaCompile) {
+    source = fileTree('tools/port-review') { include '**/*.java' }
+    classpath = files(mainSources.output, mainSources.runtimeClasspath)
+    destinationDirectory.set(checkClasses)
+    options.encoding = 'UTF-8'
+}
+tasks.register('portReviewCheck', JavaExec) {
+    minHeapSize = '64m'
+    maxHeapSize = '768m'
+    group = 'verification'
+    description = 'Checks flat-arrow, 7z and MXC fixtures against the production readers.'
+    dependsOn compileReview, 'processResources'
+    // The normal client receives fastutil from GTNHLib; a plain JavaExec also needs compileOnly dependencies.
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.mxc.PortReviewCheck')
+    workingDir = projectDir
+}
+
+tasks.register('opusCheck', JavaExec) {
+    minHeapSize = '64m'
+    maxHeapSize = '768m'
+    group = 'verification'
+    description = 'Checks Opus PCM against an independent libopus reference and tests codec routing/lifecycle.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.audio.OpusCheck')
+    workingDir = projectDir
+}
+
+// Separate from the broad attack/audio suites; source-version transport is the feature under test.
+tasks.register('handLoopCheck', JavaExec) {
+    minHeapSize = '64m'
+    maxHeapSize = '768m'
+    group = 'verification'
+    dependsOn compileReview, 'processResources', 'portReviewCheck'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.HandLoopCheck')
+    workingDir = projectDir
+}
+
+tasks.register('modelInspect', JavaExec) {
+    minHeapSize = '64m'
+    maxHeapSize = '768m'
+    group = 'verification'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.ModelInspect')
+    doFirst { args providers.gradleProperty('modelInspectPath').get(), 'tmp/dragon-investigation' }
+    workingDir = projectDir
+}

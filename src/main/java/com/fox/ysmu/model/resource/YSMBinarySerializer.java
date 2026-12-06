@@ -30,13 +30,10 @@ public class YSMBinarySerializer {
     private static void writeFooter(YSMByteBuf buf, RawYsmModel model) {
         // 如果没有footer数据（比如纯本地json加载的散件模型）
         if (model.footer == null || model.footer.version == 65535) {
-            buf.writeVarInt(65535); // 默认未加密标识版本号
             buf.writeVarInt(0);
             buf.writeVarLong(0L);
             return;
         }
-
-        buf.writeVarInt(model.footer.version != 0 ? model.footer.version : 65535);
 
         buf.writeVarInt(model.footer.unkInt1);
 
@@ -599,6 +596,8 @@ public class YSMBinarySerializer {
                 buf.writeVarInt(bg.unknownFlag);
             }
         }
+        // Same historical field as upstream legacy decoder.cc:1205-1207. Sync must preserve source semantics.
+        if (format >= 27) buf.writeVarInt(ModelOriginVersion.fromModVersion(props.originVer));
     }
 
     private static byte[] convertRgbaToPng(byte[] rgbaData, int width, int height) {

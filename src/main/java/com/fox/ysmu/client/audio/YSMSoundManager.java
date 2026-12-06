@@ -3,6 +3,13 @@ package com.fox.ysmu.client.audio;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.net.URL;
+import java.lang.reflect.Field;
+import paulscode.sound.Library;
+import paulscode.sound.Source;
+import paulscode.sound.SoundSystemConfig;
+import paulscode.sound.SoundSystem;
+import net.minecraft.entity.Entity;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -28,8 +35,27 @@ import com.fox.ysmu.ysmu;
  * 支持音源追踪和自动清理。
  */
 public final class YSMSoundManager {
+    private static Field soundLibraryField;
+    private static Field sourceCodecField;
 
-    private static final Path SOUND_CACHE = ServerModelManager.CACHE.resolve("sounds");
+    /** Host Source/StreamThread lifecycle: a looping stream can underrun while waiting to preload its next pass. */
+    static boolean directSourceAlive(SoundSystem system, String name) throws ReflectiveOperationException {
+        if (soundLibraryField == null) {
+            soundLibraryField = SoundSystem.class.getDeclaredField("soundLibrary");
+            soundLibraryField.setAccessible(true);
+            sourceCodecField = Source.class.getDeclaredField("codec");
+            sourceCodecField.setAccessible(true);
+        }
+        synchronized (SoundSystemConfig.THREAD_SYNC) {
+            Library library = (Library) soundLibraryField.get(system);
+            Source source = library == null ? null : library.getSources().get(name);
+            if (source != null && sourceCodecField.get(source) instanceof CodecOpus opus
+                && opus.endOfStream() && !opus.initialized()) return false;
+            return source != null && (source.toLoop && source.active() && !source.stopped()
+                || system.playing(name));
+        }
+    }
+
     /** 模型自定义音效注册表：modelKey::name → 主模型 id（按需解密的来源）。 */
     private static final Map<String, ResourceLocation> SOUND_SOURCES = new ConcurrentHashMap<>();
     /** 已按需解密的模型音效字节：modelKey::name → OGG bytes（内存驻留，不落盘明文）。 */
@@ -891,7 +917,7 @@ public final class YSMSoundManager {
                 String state = "?";
                 try {
                     state = String.valueOf(
-                        ss.getClass().getMethod("playing", String.class).invoke(ss, e.getValue()));
+                        ((SoundSystem) ss).playing(e.getValue()));
                 } catch (Exception ignored) {}
                 sb.append(owner.getKey())
                     .append('/')
@@ -908,194 +934,40 @@ public final class YSMSoundManager {
     }
     // ---- end DebugSound diagnostics -----------------------------------------
 
-    /** Check that the file is an OGG container with Vorbis audio.
-     *  Reads the OGG page header + segment table, then looks for "vorbis"
-     *  at the start of the first packet. Files that pass OggS check but lack
-     *  Vorbis data (e.g. OGG FLAC/Opus) will crash CodecJOrbis. */
-    private static boolean isValidOgg(Path path) {
-        try (java.io.InputStream is = java.nio.file.Files.newInputStream(path)) {
-            return isValidOggStream(is);
-        } catch (IOException e) {
-            return false;
-        }
+    /** Local assets and in-memory model audio share the same explicit codec routing. */
+    private static void playOggDirect(String ownerSlot, Path path, String soundName, float volume, float pitch) {
+        try { playAudioDirect(ownerSlot, ModelAudio.source(path), soundName, volume, pitch); }
+        catch (IOException failure) { ysmu.LOG.warn("[YSMU-SOUND] rejected local audio {}: {}", path, failure.getMessage()); }
     }
 
-    static boolean isValidOgg(byte[] data) {
-        try (java.io.InputStream is = new java.io.ByteArrayInputStream(data)) {
-            return isValidOggStream(is);
-        } catch (IOException e) {
-            return false;
-        }
-    }
-
-    /** Check that the stream is an OGG container with Vorbis audio.
-     *  Reads the OGG page header + segment table, then looks for "vorbis"
-     *  at the start of the first packet. Files that pass OggS check but lack
-     *  Vorbis data (e.g. OGG FLAC/Opus) will crash CodecJOrbis. */
-    private static boolean isValidOggStream(java.io.InputStream is) throws IOException {
-        byte[] hdr = new byte[4];
-        if (is.read(hdr) != 4 || hdr[0] != 'O' || hdr[1] != 'g' || hdr[2] != 'g' || hdr[3] != 'S')
-            return false;
-        // Skip stream_structure_version (1), header_type_flag (1), granule_position (8),
-        // bitstream_serial_number (4), page_sequence_number (4), page_checksum (4) = 22 bytes
-        long skipped = is.skip(22);
-        if (skipped < 22) return false;
-        int pageSegments = is.read();
-        if (pageSegments < 0) return false;
-        // Skip segment table (pageSegments bytes)
-        skipped = is.skip(pageSegments);
-        if (skipped < pageSegments) return false;
-        // First packet should be Vorbis identification header: packet_type=1, "vorbis"
-        int packetType = is.read();
-        if (packetType != 1) return false;
-        byte[] vorbis = new byte[6];
-        return is.read(vorbis) == 6
-            && vorbis[0] == 'v' && vorbis[1] == 'o' && vorbis[2] == 'r'
-            && vorbis[3] == 'b' && vorbis[4] == 'i' && vorbis[5] == 's';
-    }
-
-    /** 通过 SoundSystem 直接播放 OGG（本地高版本游戏资产路径）。
-     *  与内存字节版（playOggDirect(byte[],...)）一致：播放前停止旧同名源，
-     *  播放后把 soundName→srcName 记入 ACTIVE_SOURCES，使 stopSound/
-     *  stopController/stopAll 能追踪并停止这些音效，避免每次播放泄漏音源。 */
-    private static void playOggDirect(String ownerSlot, Path oggPath, String soundName, float volume, float pitch) {
-        Object ss = resolveSndSystem();
-        if (ss == null) return;
-        // Skip invalid OGG files – passing them to CodecJOrbis can freeze the
-        // SoundSystem background thread.
-        if (!java.nio.file.Files.exists(oggPath) || !isValidOgg(oggPath)) {
-            ysmu.LOG.warn("[YSMU-SOUND] skipping invalid OGG: {}", oggPath);
-            return;
-        }
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc.thePlayer == null) return; // world not fully loaded yet
-        // 停止旧同名源（对齐内存字节路径：同名音效重播前先停旧的）。
-        if (soundName != null) stopSound(ownerSlot, soundName);
-        try {
-            String srcName = "ysm_" + sourceCounter.incrementAndGet();
-            net.minecraft.entity.Entity owner = sourceOwner(ownerSlot);
-            if (owner == null || owner.isDead) return;
-            float px = (float) owner.posX;
-            float py = (float) owner.posY;
-            float pz = (float) owner.posZ;
-            java.net.URL url = oggPath.toUri().toURL();
-
-            // paulscode SoundSystem selects the codec based on file extension.
-            // Assets from a game directory have no extension (SHA-1 hash names),
-            // so we need a .ogg filename for CodecJOrbis to detect the Vorbis
-            // codec.  Create a zero-copy hard link in the cache dir instead of
-            // duplicating the bytes – same disk blocks, just an extra name.
-            Path playPath = oggPath;
-            String fileName = oggPath.getFileName().toString();
-            if (!fileName.endsWith(".ogg") && !fileName.endsWith(".OGG")) {
-                Path cached = SOUND_CACHE.resolve(fileName + ".ogg");
-                if (!java.nio.file.Files.exists(cached)) {
-                    try {
-                        java.nio.file.Files.createDirectories(SOUND_CACHE);
-                        // Try hard link first (zero-copy, same inode/blocks)
-                        try {
-                            java.nio.file.Files.createLink(cached, oggPath);
-                        } catch (java.io.IOException | UnsupportedOperationException e) {
-                            // Hard link not available (e.g. different volume, FAT32) –
-                            // fall back to copy.
-                            java.nio.file.Files.copy(oggPath, cached,
-                                java.nio.file.StandardCopyOption.COPY_ATTRIBUTES);
-                        }
-                    } catch (java.io.IOException e) {
-                        ysmu.LOG.warn("[YSMU-SOUND] failed to prepare {}: {}", cached, e.getMessage());
-                    }
-                }
-                if (java.nio.file.Files.exists(cached)) {
-                    playPath = cached;
-                }
-            }
-
-            // Use the URL overload with streaming=true to bypass
-            // LibraryLWJGLOpenAL.loadSound() (which uses Java AudioSystem and
-            // doesn't support OGG).  Streaming sources go through CodecJOrbis
-            // directly, which understands Vorbis.
-            java.net.URL absUrl = playPath.toAbsolutePath().toUri().toURL();
-            try {
-                // boolean参数: priority=false, toLoop=false → 不循环播放
-                ss.getClass().getMethod("newStreamingSource", boolean.class, String.class,
-                    java.net.URL.class, String.class, boolean.class, float.class,
-                    float.class, float.class, int.class, float.class)
-                    .invoke(ss, false, srcName, absUrl, absUrl.toString(),
-                        false, px, py, pz, 2, 16f);
-            } catch (NoSuchMethodException e) {
-                ysmu.LOG.warn("[YSMU-SOUND] newSource(URL) not available");
-                return;
-            }
-            // Set pitch/volume before play (Minecraft's order)
-            try { ss.getClass().getMethod("setPitch", String.class, float.class).invoke(ss, srcName, pitch); } catch (NoSuchMethodException ignored) {}
-            try { ss.getClass().getMethod("setVolume", String.class, float.class).invoke(ss, srcName, volume * volumeScale()); } catch (NoSuchMethodException ignored) {}
-            ss.getClass().getMethod("play", String.class).invoke(ss, srcName);
-            // 追踪音源（对齐内存字节版），使停止路径能覆盖本地资产音效。
-            if (soundName != null) activeSourcesOf(ownerSlot).put(soundName, srcName);
-            if (Config.DEBUG_SOUND) ysmu.LOG.info("[YSMU-SOUND] playing '{}' as {}", oggPath.getFileName(), srcName);
-        } catch (Exception e) {
-            ysmu.LOG.warn("[YSMU-SOUND] Failed to play: {}", e.getMessage());
-        }
-    }
-
-    /**
-     * 通过 SoundSystem 播放内存中的 OGG 字节（模型音效专用，不落盘明文）。
-     * 用自定义 URLStreamHandler 构造一个带 ".ogg" 路径的 "file:" URL，
-     * openStream() 返回内存字节流——下游（CodecJOrbis 按扩展名选择、OGG 头校验）
-     * 与文件播放路径完全一致。
-     */
     private static void playOggDirect(String ownerSlot, byte[] data, String soundName, float volume, float pitch) {
-        if (data == null || data.length == 0) return;
-        Object ss = resolveSndSystem();
-        if (ss == null) return;
-        // Skip invalid OGG data – passing them to CodecJOrbis can freeze the
-        // SoundSystem background thread.
-        if (!isValidOgg(data)) {
-            ysmu.LOG.warn("[YSMU-SOUND] skipping invalid in-memory OGG '{}' ({} bytes)", soundName, data.length);
-            return;
-        }
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc.thePlayer == null) return; // world not fully loaded yet
+        try { playAudioDirect(ownerSlot, ModelAudio.source(data), soundName, volume, pitch); }
+        catch (IOException failure) { ysmu.LOG.warn("[YSMU-SOUND] rejected model audio '{}': {}", soundName, failure.getMessage()); }
+    }
+
+    /** Upstream CustomSoundInstance uses the selected decoder stream; ICodec is the 1.7.10 host equivalent. */
+    private static void playAudioDirect(String ownerSlot, ModelAudio.Source audio, String soundName,
+        float volume, float pitch) {
+        Object system = resolveSndSystem();
+        Entity owner = sourceOwner(ownerSlot);
+        if (system == null || owner == null || owner.isDead) return;
+        if (soundName != null) stopSound(ownerSlot, soundName);
+        String source = "ysm_" + sourceCounter.incrementAndGet();
         try {
-            String srcName = "ysm_" + sourceCounter.incrementAndGet();
-            net.minecraft.entity.Entity owner = sourceOwner(ownerSlot);
-            if (owner == null || owner.isDead) return;
-            float px = (float) owner.posX;
-            float py = (float) owner.posY;
-            float pz = (float) owner.posZ;
-            final byte[] payload = data;
-            java.net.URL url = new java.net.URL("file", "", -1,
-                "/ysmu_sounds/" + sanitize(soundName) + "_" + Integer.toHexString(data.length) + ".ogg",
-                new java.net.URLStreamHandler() {
-                    @Override
-                    protected java.net.URLConnection openConnection(java.net.URL u) {
-                        return new java.net.URLConnection(u) {
-                            @Override public void connect() {}
-                            @Override public int getContentLength() { return payload.length; }
-                            @Override public java.io.InputStream getInputStream() {
-                                return new java.io.ByteArrayInputStream(payload);
-                            }
-                        };
-                    }
-                });
-            try {
-                // boolean参数: priority=false, toLoop=false → 不循环播放
-                ss.getClass().getMethod("newStreamingSource", boolean.class, String.class,
-                    java.net.URL.class, String.class, boolean.class, float.class,
-                    float.class, float.class, int.class, float.class)
-                    .invoke(ss, false, srcName, url, url.toString(), false, px, py, pz, 2, 16f);
-            } catch (NoSuchMethodException e) {
-                ysmu.LOG.warn("[YSMU-SOUND] newSource(URL) not available");
-                return;
-            }
-            // Set pitch/volume before play (Minecraft's order)
-            try { ss.getClass().getMethod("setPitch", String.class, float.class).invoke(ss, srcName, pitch); } catch (NoSuchMethodException ignored) {}
-            try { ss.getClass().getMethod("setVolume", String.class, float.class).invoke(ss, srcName, volume * volumeScale()); } catch (NoSuchMethodException ignored) {}
-            ss.getClass().getMethod("play", String.class).invoke(ss, srcName);
-            activeSourcesOf(ownerSlot).put(soundName, srcName);
-            if (Config.DEBUG_SOUND) ysmu.LOG.info("[YSMU-SOUND] playing in-memory '{}' as {}", soundName, srcName);
-        } catch (Exception e) {
-            ysmu.LOG.warn("[YSMU-SOUND] Failed to play: {}", e.getMessage());
+            system.getClass().getMethod("newStreamingSource", boolean.class, String.class, URL.class, String.class,
+                boolean.class, float.class, float.class, float.class, int.class, float.class)
+                .invoke(system, false, source, audio.url(), audio.filename(), false,
+                    (float) owner.posX, (float) owner.posY, (float) owner.posZ, 2, 16f);
+            system.getClass().getMethod("setPitch", String.class, float.class).invoke(system, source, pitch);
+            system.getClass().getMethod("setVolume", String.class, float.class)
+                .invoke(system, source, volume * volumeScale());
+            system.getClass().getMethod("play", String.class).invoke(system, source);
+            if (soundName != null) activeSourcesOf(ownerSlot).put(soundName, source);
+            if (Config.DEBUG_SOUND) ysmu.LOG.info("[YSMU-SOUND] playing '{}' as {} codec={}", soundName, source, audio.filename());
+        } catch (Exception failure) {
+            try { system.getClass().getMethod("removeSource", String.class).invoke(system, source); }
+            catch (Exception ignored) {}
+            ysmu.LOG.warn("[YSMU-SOUND] Failed to play '{}': {}", soundName, failure.getMessage());
         }
     }
 }

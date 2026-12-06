@@ -399,9 +399,18 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
      * ({@code ClientEventHandler#onRenderLiving}).
      */
     public boolean canDrawFor(EntityLivingBase entityObj) {
+        return canDrawFor(entityObj, true);
+    }
+
+    /** Pure counterpart of doRenderModel's external entry: an applied model is allowed, intrinsic fallback is not. */
+    public boolean canDrawModelFor(EntityLivingBase entityObj) {
+        return entityObj != null && canDrawFor(entityObj, false);
+    }
+
+    private boolean canDrawFor(EntityLivingBase entityObj, boolean fallBackToDefault) {
         ResourceLocation requested = requestedModel(entityObj);
         AppliedModelRegistry.Applied applied = AppliedModelRegistry.applied(entityObj);
-        switch (selectDrawn(requested, applied, true)) {
+        switch (selectDrawn(requested, applied, fallBackToDefault)) {
             case REQUESTED:
                 return hasGeometry(requested);
             case APPLIED:

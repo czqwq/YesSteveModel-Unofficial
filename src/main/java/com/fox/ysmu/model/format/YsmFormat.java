@@ -1,5 +1,7 @@
 package com.fox.ysmu.model.format;
 
+import com.fox.ysmu.model.resource.LegacyArrow;
+
 import static com.fox.ysmu.model.ServerModelManager.*;
 
 import java.io.IOException;
@@ -131,6 +133,9 @@ public final class YsmFormat {
         animation.put("main", getBytes(data, MAIN_ANIMATION_FILE_NAME));
         animation.put("arm", getBytes(data, ARM_ANIMATION_FILE_NAME));
         animation.put("extra", getBytes(data, EXTRA_ANIMATION_FILE_NAME));
+
+        LegacyArrow.append(model, texture, animation, data.get(LegacyArrow.MODEL_FILE),
+            data.get(LegacyArrow.TEXTURE_FILE), data.get(LegacyArrow.ANIMATION_FILE));
 
         return new ModelData(modelId, Type.YSM, model, texture, animation);
     }

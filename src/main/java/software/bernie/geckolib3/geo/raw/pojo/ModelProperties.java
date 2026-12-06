@@ -5,6 +5,13 @@ import java.io.Serializable;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 public class ModelProperties implements Serializable {
+    /** Source behavior level carried by the host along with the geometry, not its container format. */
+    @JsonProperty("ysm_origin_version")
+    private Integer originVersion;
+
+    public Integer getOriginVersion() { return originVersion; }
+
+    public void setOriginVersion(Integer originVersion) { this.originVersion = originVersion; }
 
     private static final long serialVersionUID = 42L;
     private Boolean animationArmsDown;

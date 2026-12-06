@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -72,6 +73,7 @@ import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.FolderFormat;
 import com.fox.ysmu.model.format.ServerModelInfo;
+import com.fox.ysmu.model.resource.ModelOriginVersion;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.YsmControllerResources;
@@ -90,6 +92,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.stream.JsonReader;
 
 import it.unimi.dsi.fastutil.Pair;
 import software.bernie.geckolib3.core.builder.Animation;
@@ -2398,6 +2401,9 @@ public class ClientModelManager {
                 NativeGeometry.release(handle);
                 return null;
             }
+            // The v1 native blob predates this host metadata. Read only its description, without building
+            // another geometry tree or changing the native ABI; the POJO/Java bake already retains the field.
+            model.properties.setOriginVersion(readOriginVersion(data));
             model.nativeHandle = handle;
             return new BuiltGeo(id, model);
         } catch (Exception e) {
@@ -2406,6 +2412,39 @@ public class ClientModelManager {
             ysmu.LOG.warn("Failed to materialise native geometry " + id + "; using the Java bake", e);
             return null;
         }
+    }
+
+    private static Integer readOriginVersion(byte[] data) throws IOException {
+        try (JsonReader reader = new JsonReader(new InputStreamReader(new ByteArrayInputStream(data), StandardCharsets.UTF_8))) {
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String name = reader.nextName();
+                if ("minecraft:geometry".equals(name)) {
+                    reader.beginArray();
+                    if (reader.hasNext()) return readGeometryOrigin(reader);
+                    reader.endArray();
+                } else if (name.startsWith("geometry.")) {
+                    return readGeometryOrigin(reader);
+                } else reader.skipValue();
+            }
+        }
+        return ModelOriginVersion.CURRENT;
+    }
+
+    private static Integer readGeometryOrigin(JsonReader reader) throws IOException {
+        reader.beginObject();
+        while (reader.hasNext()) {
+            if ("description".equals(reader.nextName())) {
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    if ("ysm_origin_version".equals(reader.nextName())) return reader.nextInt();
+                    reader.skipValue();
+                }
+                reader.endObject();
+            } else reader.skipValue();
+        }
+        reader.endObject();
+        return ModelOriginVersion.CURRENT;
     }
 
     /**

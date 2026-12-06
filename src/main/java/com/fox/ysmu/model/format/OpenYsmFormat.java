@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Locale;
 
 import org.jetbrains.annotations.NotNull;
 
@@ -21,6 +22,8 @@ import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.resource.mxc.MxcContainer;
+import com.fox.ysmu.model.resource.mxc.MxcModelReader;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
@@ -61,8 +64,10 @@ public final class OpenYsmFormat {
                 @Override
                 public FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attrs) {
                     File diskFile = file.toFile();
-                    if (diskFile.isFile() && diskFile.getName().endsWith(".ysm")) {
-                        cacheBinaryModel(rootPath, file);
+                    if (diskFile.isFile()) {
+                        String name = diskFile.getName().toLowerCase(Locale.ROOT);
+                        if (name.endsWith(".mxc")) cacheMxcModel(rootPath, file);
+                        else if (name.endsWith(".ysm")) cacheBinaryModel(rootPath, file);
                     }
                     return FileVisitResult.CONTINUE;
                 }
@@ -144,7 +149,12 @@ public final class OpenYsmFormat {
 
     private static void cacheBinaryModel(Path rootPath, Path file) {
         try {
+            if (Files.size(file) > 128L * 1024 * 1024) throw new IOException("Model source exceeds 128 MiB");
             byte[] encrypted = Files.readAllBytes(file);
+            if (MxcContainer.matches(encrypted)) {
+                cacheMxcModel(rootPath, file);
+                return;
+            }
             if (!isOpenYsmBinary(encrypted)) {
                 return;
             }
@@ -219,6 +229,25 @@ public final class OpenYsmFormat {
             if (Config.DEBUG_MODEL_LOAD && (Config.DEBUG_MODEL_SCAN || ysmu.LOG.isDebugEnabled())) {
                 ysmu.LOG.warn("[YSMU-MODEL] OpenYSM binary model {} load failure detail", file, e);
             }
+        }
+    }
+
+    private static void cacheMxcModel(Path root, Path file) {
+        String id = ModelIdUtil.getInternalModelId(removeExtension(toModelName(root, file)));
+        ModelIndexCache.Source source = ModelIndexCache.Source.of(ModelIndexCache.Scanner.OPEN_YSM, root, file);
+        if (ModelIndexCache.restoreIfHit(source, id)) return;
+        try {
+            if (Files.size(file) > 128L * 1024 * 1024) throw new IOException("MXC source exceeds 128 MiB");
+            RawYsmModel raw = MxcModelReader.read(Files.readAllBytes(file));
+            raw.modelId = id;
+            ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, id);
+            ServerModelInfo info = ModelCacheWriter.write(data);
+            ConfigDeclarations declarations = ConfigDeclarations.from(WheelDeclarations.from(raw.properties).values());
+            OpenYsmSyncInfo sync = ModelCacheWriter.writeOpenYsm(raw, id);
+            ServerModelManager.registerModel(id, info, sync, file, root, declarations);
+            ModelIndexCache.remember(source, id, info, sync, declarations);
+        } catch (Exception | LinkageError failure) {
+            ysmu.LOG.warn("Rejected MXC model {}", file, failure);
         }
     }
 

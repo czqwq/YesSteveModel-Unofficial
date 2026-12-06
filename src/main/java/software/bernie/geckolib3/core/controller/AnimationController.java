@@ -412,10 +412,10 @@ public class AnimationController<T extends IAnimatable> {
     // reused by both the transition and running branches to avoid a second
     // HashMap build and to enable lazy BoneAnimationQueue creation.
     private Map<String, IBone> boneNameToBone = new HashMap<>();
-    // YSMU: wiki「并行动画」——`parallel` 族是"特殊的混合动画"，旋转与低优先级层**相加**
+    // YSMU: legacy coded `parallel` 片段的旋转与低优先级层相加；作者 Bedrock 状态机仍覆盖。
     // （"这个混合仅会混合旋转，不会混合位移和缩放"；OpenYSM 对 parallel 注册 deprecatedMode=true，
     // 走 `vector3f.add(value)`）。由 CustomPlayerEntity 在注册 parallel 族控制器时打开，
-    // AnimationProcessor 据此决定写回 rotation 时是累加还是覆盖。
+    // AnimationProcessor 通过 isAdditiveRotation 查询当前活动分支，决定累加还是覆盖。
     // 注意 pre_parallel 族**不是**叠加语义（它优先级最低、被主动画覆盖），不要一起打开。
     private boolean additiveRotation;
     // YSMU: tickOffset for animation frame time tracking
@@ -514,7 +514,9 @@ public class AnimationController<T extends IAnimatable> {
                 // animation.  During an in-flight Transitioning the transition branch
                 // will dequeue the queued animation itself; re-arming here would make
                 // every same-builder setAnimation call restart the transition forever.
-                if (animationState == AnimationState.Stopped
+                // Upstream AnimationPlayer.java:139-153: unchanged stable requests preserve even finished playback.
+                // Explicit indicateReload/markNeedsReload still restarts a same-name swing or use request.
+                if (animationState == AnimationState.Stopped && !currentAnimationFinished
                     || (animationState != AnimationState.Transitioning
                         && builder.getRawAnimationList()
                             .get(builder.getRawAnimationList().size() - 1).loopType
@@ -794,9 +796,14 @@ public class AnimationController<T extends IAnimatable> {
         return this;
     }
 
-    /** YSMU: 该控制器的 rotation 是否与低优先级层相加（`parallel` 族）。 */
+    /**
+     * Upstream HybridAnimationController.java:30-36,112-113 delegates this to its active controller:
+     * Bedrock uses IAnimationController.java:86-87 (false), while CodedAnimationController.java:221-223
+     * enables the legacy parallel rotation addition only during RUNNING. The port's concurrent mode
+     * is that Bedrock branch; adding its full pose to the coded main pose doubles authored leg rotations.
+     */
     public boolean isAdditiveRotation() {
-        return this.additiveRotation;
+        return this.additiveRotation && !this.concurrentMode && this.animationState == AnimationState.Running;
     }
 
     /**
@@ -1081,8 +1088,20 @@ public class AnimationController<T extends IAnimatable> {
             processConcurrent(actualTick, event, boneByName, boneSnapshotCollection, parser, crashWhenCantFindBone);
             return;
         }
+        // Upstream AnimationPlayer.java:190-205 keeps an ended player idle until a new request/reload.
+        // CONTINUE from SwingPredicate lets the tail finish; it must not revive that finished clip and
+        // dispatch its already-drained timeline again (e.g. swing:sword's t=0 combo trigger).
+        if (animationState == AnimationState.Stopped && currentAnimationFinished
+            && animationQueue.isEmpty() && !needsAnimationReload) {
+            discardPendingPoints();
+            return;
+        }
         if (playState == PlayState.STOP || (currentAnimation == null && animationQueue.size() == 0)) {
-            if (animationState != AnimationState.Stopped) stopPlaybackScope();
+            if (animationState != AnimationState.Stopped) {
+                stopPlaybackScope();
+                // Upstream CodedAnimationController.java:80-85 rearms an interrupted, active request.
+                needsAnimationReload = true;
+            }
             // The animation should transition to the model's initial state
             animationState = AnimationState.Stopped;
             justStopped = true;
@@ -1666,6 +1685,7 @@ public class AnimationController<T extends IAnimatable> {
                 if (peek == null) {
                     // No more animations left, stop the animation controller
                     this.animationState = AnimationState.Stopped;
+                    this.currentAnimationFinished = true;
                     stopPlaybackScope();
                     this.lastSyncActualTick = -1.0d;
                     return;

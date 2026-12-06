@@ -223,6 +223,8 @@ public class RawYsmModel {
     }
 
     public static class RawProperties {
+        // RawModelAssembler.java:82-85,119-125: source folders default to the current release.
+        public String originVer = "3.0.0";
         public String sha256 = "";
         public float widthScale = 0.7f;
         public float heightScale = 0.7f;

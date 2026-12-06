@@ -33,6 +33,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         this.format = (int) this.reader.readDword();
         this.model = new RawYsmModel();
         this.model.formatVersion = this.format;
+        this.model.properties.originVer = ModelOriginVersion.toModVersion(ModelOriginVersion.LEGACY);
         this.bakedPayload = false;
     }
 
@@ -41,6 +42,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         this.format = format;
         this.model = new RawYsmModel();
         this.model.formatVersion = this.format;
+        this.model.properties.originVer = ModelOriginVersion.toModVersion(ModelOriginVersion.LEGACY);
         this.bakedPayload = true;
     }
 
@@ -83,10 +85,6 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             if (reader.getRawBuf().readableBytes() == 0) {
                 return;
             }
-            if (format > 26) { // >26 这里有个版本号
-                model.footer.version = reader.readVarInt();
-            }
-
             model.footer.unkInt1 = reader.readVarInt(); // always 1
 
             if (model.footer.unkInt1 != 0) {
@@ -792,6 +790,14 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             bg.format = reader.readVarInt();
             bg.unknownFlag = reader.readVarInt();
             model.properties.backgroundImages.add(bg);
+        }
+        // Native legacy v3/container/decoder.cc:1205-1207; LegacyFormalModelMapper.java:41-43.
+        // Earlier layouts have no origin field and upstream leaves their historical index at zero.
+        if (format >= 27) {
+            int origin = reader.readVarInt();
+            model.properties.originVer = ModelOriginVersion.toModVersion(origin);
+            // Preserve the public legacy alias: this was previously misnamed as a footer version.
+            model.footer.version = origin;
         }
     }
 

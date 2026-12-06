@@ -1,0 +1,17 @@
+// Opt-in init script. Uses the repository runClient25 task and its normal resolved dependencies.
+// Only the working/game directory and client heap change; no Gradle runtime, wrapper or cache is copied.
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    root.tasks.named('runClient25').configure { task ->
+        doFirst {
+            def captureDir = root.file(root.providers.gradleProperty('captureGameDir').getOrElse('tmp/hand-loop-client'))
+            if (!captureDir.isDirectory()) throw new GradleException('Prepare the dedicated capture directory first')
+            task.workingDir = captureDir
+            task.minHeapSize = '256m'
+            task.maxHeapSize = '3g'
+            task.jvmArgs = task.jvmArgs.findAll { !it.startsWith('-Xms') && !it.startsWith('-Xmx') }
+            // RunMinecraftTask.calculateArgs() derives --gameDir from workingDir in its later doFirst action.
+            logger.lifecycle('Dedicated capture game directory: ' + captureDir + '; client heap: 256m-3g')
+        }
+    }
+}

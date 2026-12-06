@@ -7,6 +7,9 @@ import com.fox.ysmu.Config;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.OpenYsmFormat;
 import com.fox.ysmu.model.format.ZipModelFormat;
+import com.fox.ysmu.model.resource.LegacyArrow;
+import com.fox.ysmu.model.resource.mxc.MxcContainer;
+import com.fox.ysmu.model.resource.mxc.MxcModelReader;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
@@ -162,10 +165,19 @@ public final class ModelFileValidator {
         if (isLegacyContainer(data)) {
             return validateLegacy(data);
         }
+        if (MxcContainer.matches(data)) {
+            try {
+                RawYsmModel model = MxcModelReader.read(data);
+                return RawYsmModelAdapter.isBridgeable(model) ? ok()
+                    : reject(Result.Reason.UNBRIDGEABLE, "MXC has no drawable player target");
+            } catch (Exception | LinkageError failure) {
+                return reject(Result.Reason.CORRUPT, "MXC container rejected: " + failure);
+            }
+        }
         if (OpenYsmFormat.isOpenYsmBinary(data)) {
             return validateOpenYsmBinary(data);
         }
-        if (ZipModelFormat.isZipArchive(data)) {
+        if (ZipModelFormat.isZipArchive(data) || ZipModelFormat.isSevenZArchive(data)) {
             return validateZip(data);
         }
         return reject(
@@ -259,6 +271,11 @@ public final class ModelFileValidator {
             } catch (Exception | LinkageError e) {
                 return reject(Result.Reason.INVALID_GEOMETRY, geometryName + " does not parse: " + e);
             }
+        }
+        try {
+            LegacyArrow.validatePair(entries.get(LegacyArrow.MODEL_FILE), entries.get(LegacyArrow.TEXTURE_FILE));
+        } catch (Exception e) {
+            return reject(Result.Reason.INVALID_GEOMETRY, e.toString());
         }
         return ok();
     }

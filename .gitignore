@@ -10,7 +10,8 @@
 /.dsh/
 /bin/
 /tmp/
-/tools/
+/tools/*
+!/tools/port-review/
 /.agent-teams/
 /.agent/
 /config/

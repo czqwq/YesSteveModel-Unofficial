@@ -1,16 +1,9 @@
 package com.fox.ysmu.model.resource;
 
-import static com.fox.ysmu.model.ServerModelManager.ARM_ANIMATION_FILE_NAME;
-import static com.fox.ysmu.model.ServerModelManager.EXTRA_ANIMATION_FILE_NAME;
-import static com.fox.ysmu.model.ServerModelManager.MAIN_ANIMATION_FILE_NAME;
-import static com.fox.ysmu.model.ServerModelManager.defaultAnimationFile;
-
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -280,9 +273,9 @@ public final class RawYsmModelAdapter {
 
         Map<String, byte[]> animations = new LinkedHashMap<>();
         Map<String, RawYsmModel.RawAnimationFile> preParsedAnimations = new LinkedHashMap<>();
-        putAnimation(animations, preParsedAnimations, raw, "main", MAIN_ANIMATION_FILE_NAME, structured);
-        putAnimation(animations, preParsedAnimations, raw, "arm", ARM_ANIMATION_FILE_NAME, structured);
-        putAnimation(animations, preParsedAnimations, raw, "extra", EXTRA_ANIMATION_FILE_NAME, structured);
+        putAnimation(animations, preParsedAnimations, raw, "main", structured);
+        putAnimation(animations, preParsedAnimations, raw, "arm", structured);
+        putAnimation(animations, preParsedAnimations, raw, "extra", structured);
         for (Map.Entry<String, RawYsmModel.RawAnimationFile> entry : raw.mainEntity.animationFiles.entrySet()) {
             if (!animations.containsKey(entry.getKey())
                 && !preParsedAnimations.containsKey(entry.getKey())) {
@@ -759,6 +752,7 @@ public final class RawYsmModelAdapter {
     private static ModelProperties createModelPropertiesPojo(RawYsmModel raw, RawYsmModel.RawGeometry geometry,
         boolean includeModelInfo) {
         ModelProperties properties = new ModelProperties();
+        properties.setOriginVersion(ModelOriginVersion.fromModVersion(raw.properties.originVer));
         properties.setIdentifier(StringUtils.defaultIfBlank(geometry.identifier, "geometry.ysmu.generated"));
         properties.setTextureWidth((double) defaultPositive(geometry.textureWidth, 64f));
         properties.setTextureHeight((double) defaultPositive(geometry.textureHeight, 64f));
@@ -914,6 +908,7 @@ public final class RawYsmModelAdapter {
     }
 
     private static void applyOpenYsmModelInfo(RawYsmModel raw, JsonObject description) {
+        description.addProperty("ysm_origin_version", ModelOriginVersion.fromModVersion(raw.properties.originVer));
         description.addProperty("ysm_height_scale", (double) raw.properties.heightScale);
         description.addProperty("ysm_width_scale", (double) raw.properties.widthScale);
         // The renderer orders its layer pass by this, and the packed payload is the only place the client can read it
@@ -1148,12 +1143,13 @@ public final class RawYsmModelAdapter {
     }
 
     private static void putAnimation(Map<String, byte[]> animations,
-        Map<String, RawYsmModel.RawAnimationFile> preParsed, RawYsmModel raw, String key, String defaultFileName,
-        boolean structuredMode) throws IOException {
+        Map<String, RawYsmModel.RawAnimationFile> preParsed, RawYsmModel raw, String key, boolean structuredMode) throws IOException {
         if (putAnimationFile(animations, preParsed, key, raw.mainEntity.animationFiles.get(key), structuredMode)) {
             return;
         }
-        animations.put(key, readDefaultAnimation(defaultFileName));
+        // Upstream ModelRenderTargetLoader.java:375-379 / AnimationStore.java:223-228 resolves defaults
+        // through the domain's fallback store. Copying them here loses Resolution.fallback and changes old hand loops.
+        animations.put(key, EMPTY_ANIMATION);
     }
 
     private static boolean putAnimationFile(Map<String, byte[]> animations,
@@ -1407,18 +1403,6 @@ public final class RawYsmModelAdapter {
 
     private static boolean isFinite(float value) {
         return !Float.isNaN(value) && !Float.isInfinite(value);
-    }
-
-    private static byte[] readDefaultAnimation(String fileName) throws IOException {
-        // SOURCE 在这里（:1238-1249）加的回退是 BUILT/default/<fileName>，那条路径在本仓永远不命中：内置
-        // default 现在是现代 ysm.json 包，动画在 builtin/default/animations/ 下，根目录只有 ysm.json 与
-        // models|textures|avatar|lang。实际解析见 ServerModelManager.defaultAnimationFile（先 custom/default，
-        // 再 builtin/default/animations）。
-        Path defaultPath = defaultAnimationFile(fileName);
-        if (Files.isRegularFile(defaultPath)) {
-            return Files.readAllBytes(defaultPath);
-        }
-        return EMPTY_ANIMATION;
     }
 
     private static void putAnimationControllers(Map<String, byte[]> animations, RawYsmModel raw) {

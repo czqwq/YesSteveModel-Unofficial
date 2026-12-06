@@ -108,9 +108,11 @@ public final class NetworkHandler {
      * Nothing existing is renumbered or reused.</li>
      * </ul>
      */
-    public static final int NETWORK_PROTOCOL = 13;
+    // 14 preserves source-origin semantics in baked model info; older peers ignore this compatibility level.
+    public static final int NETWORK_PROTOCOL = 14;
 
-    public static final SimpleNetworkWrapper CHANNEL = NetworkRegistry.INSTANCE.newSimpleChannel("ysmu_network");
+    public static final String CHANNEL_NAME = "ysmu_network";
+    public static final SimpleNetworkWrapper CHANNEL = NetworkRegistry.INSTANCE.newSimpleChannel(CHANNEL_NAME);
 
     // Packet ids are part of the wire protocol. Add new ids; do not renumber existing ones.
     //

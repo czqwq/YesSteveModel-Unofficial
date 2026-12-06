@@ -228,6 +228,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private void parseProperties(JsonObject propsObj) throws IOException {
+        String originVer = getStr(propsObj, "originVer", "");
+        if (!originVer.isBlank()) this.model.properties.originVer = originVer;
         this.model.properties.widthScale = (float) getDouble(propsObj, "width_scale", 0.7d);
         this.model.properties.heightScale = (float) getDouble(propsObj, "height_scale", 0.7d);
         this.model.properties.defaultTexture = getStr(propsObj, "default_texture", "default");
@@ -1195,6 +1197,25 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
         this.model.mainEntity.mainModel = parseGeometry(mainData, 1, MAIN_JSON);
         this.model.mainEntity.armModel = parseGeometry(armData, 2, ARM_JSON);
+
+        byte[] arrowModel = readResource(LegacyArrow.MODEL_FILE);
+        byte[] arrowTexture = readResource(LegacyArrow.TEXTURE_FILE);
+        if (LegacyArrow.validatePair(arrowModel, arrowTexture)) {
+            RawYsmModel.RawSubEntity arrow = new RawYsmModel.RawSubEntity();
+            arrow.identifier = "arrow";
+            arrow.matchIds = new String[] { "arrow" };
+            arrow.model = parseGeometry(arrowModel, 0, LegacyArrow.MODEL_FILE);
+            RawYsmModel.RawTexture texture = parseTexture(LegacyArrow.TEXTURE_FILE, arrowTexture);
+            arrow.textures.put(texture.name, texture);
+            byte[] arrowAnimation = readResource(LegacyArrow.ANIMATION_FILE);
+            if (arrowAnimation != null) {
+                RawYsmModel.RawAnimationFile animation = parseAnimations(arrowAnimation);
+                animation.sourceJson = arrowAnimation;
+                animation.fileHash = sha256Hex(arrowAnimation);
+                arrow.animationFiles.put("arrow", animation);
+            }
+            this.model.projectiles.put("arrow", arrow);
+        }
 
         // The flat model's manifest: upstream's LegacyManifestBuilder reads info.json (name/tips/license/author names,
         // the extra_animation_names wheel slots and free) when there is no ysm.json, and it is the only metadata source

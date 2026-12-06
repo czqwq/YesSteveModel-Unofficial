@@ -1,5 +1,7 @@
 package com.fox.ysmu.client.debug;
 
+import com.fox.ysmu.client.audio.OpusDebugProbe;
+
 import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -10,6 +12,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.UUID;
 
 import net.minecraft.client.Minecraft;
@@ -18,6 +21,9 @@ import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.monster.EntityZombie;
+import net.minecraft.entity.projectile.EntityArrow;
+import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.util.MathHelper;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.ScreenShotHelper;
@@ -38,12 +44,15 @@ import com.fox.ysmu.client.gui.ModelConfigScreen;
 import com.fox.ysmu.client.gui.button.ConfigCheckBox;
 import com.fox.ysmu.client.gui.button.FlatSlider;
 import com.fox.ysmu.client.roaming.ConfigActionRuntime;
+import com.fox.ysmu.client.renderer.EntityModelRenderApi;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.SetModelAndTexture;
 import com.fox.ysmu.network.message.SetPlayAnimation;
 import com.fox.ysmu.util.ControllerUtils;
+import com.fox.ysmu.util.DeferredWork;
+import com.fox.ysmu.util.IProjectileModelArrow;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 import com.mojang.authlib.GameProfile;
@@ -92,6 +101,8 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * then play one of its playable root entries through the real {@link AnimationRouletteScreen#activateRootSlot(int)}
  * path (client -> server {@link SetPlayAnimation} -> sync -> cap controller) and check the EEP flag, the animation
  * name and that the pose moves; (3) <b>settings</b> - open the real {@link ConfigScreen} and screenshot it.</li>
+ * <li>{@code YSMU_DEBUG_HAND_LOOP=1} - dedicated source-version hand-loop acceptance; skips the general camera suite.</li>
+ * <li>{@code YSMU_DEBUG_SWORD_POSE=1} - dragon sword-pose diagnostic; compare actual rotations with its authored Bedrock output.</li>
  * <li>{@code YSMU_DEBUG_SETTINGS} - optional; adds the model-settings-panel probe to the feature sweep: open the
  * panel the wheel would open (the real {@code AnimationRouletteScreen#openConfig}), log why the screen would close
  * itself, screenshot it, deliver a real mouse click to its first form widget and screenshot again after the server
@@ -206,6 +217,10 @@ public final class ModelDebugCapture {
     private final Minecraft mc = Minecraft.getMinecraft();
 
     private int state;
+    private OpusDebugProbe opusProbe;
+    private AttackDebugProbe attackProbe;
+    private HandLoopDebugProbe handLoopProbe;
+    private SwordPoseDebugProbe swordPoseProbe;
     private int ticks;
     private int modelIndex;
     private int modelWait;
@@ -340,11 +355,27 @@ public final class ModelDebugCapture {
         if (event.phase != TickEvent.Phase.END) {
             return;
         }
+        // A client frame may run several catch-up ticks before drawing. Advance the capture only after a new
+        // rendered frame; otherwise a screenshot can contain the previous screen and GUI waits finish unseen.
+        if (renderedFrames == observedFrame) {
+            return;
+        }
+        observedFrame = renderedFrames;
         try {
             tick();
         } catch (Throwable failure) {
             ysmu.LOG.error("[YSMU-DEBUG] harness failed, exiting", failure);
             exitGame();
+        }
+    }
+
+    private long renderedFrames;
+    private long observedFrame;
+
+    @SubscribeEvent
+    public void onRenderTick(TickEvent.RenderTickEvent event) {
+        if (event.phase == TickEvent.Phase.END) {
+            renderedFrames++;
         }
     }
 
@@ -401,6 +432,9 @@ public final class ModelDebugCapture {
             case 6:
                 headShots();
                 break;
+            case 7:
+                projectileProbe();
+                break;
             default:
                 break;
         }
@@ -454,6 +488,32 @@ public final class ModelDebugCapture {
             return;
         }
         if (ClientModelManager.isModelReady(modelId) && isDrawnModel()) {
+            if (SwordPoseDebugProbe.enabled() && modelLabel.startsWith("末影龙娘")) {
+                if (swordPoseProbe == null) swordPoseProbe = new SwordPoseDebugProbe(modelId, outputDir);
+                if (!swordPoseProbe.tick()) return;
+                if (!AttackDebugProbe.enabled()) {
+                    advanceModel();
+                    return;
+                }
+            }
+            if (HandLoopDebugProbe.enabled() && modelLabel.startsWith("review_hand_")) {
+                if (handLoopProbe == null) handLoopProbe = new HandLoopDebugProbe(modelId, outputDir, modelIndex);
+                if (!handLoopProbe.tick()) return;
+                advanceModel();
+                return;
+            }
+            if (OpusDebugProbe.enabled()) {
+                if (opusProbe == null) opusProbe = new OpusDebugProbe();
+                if (!opusProbe.tick(mainId)) return;
+            }
+            if (AttackDebugProbe.enabled() && !"review_opus".equals(modelLabel)) {
+                if (attackProbe == null) attackProbe = new AttackDebugProbe(modelId, outputDir, modelIndex);
+                if (!attackProbe.tick()) return;
+                if (HandLoopDebugProbe.enabled()) {
+                    advanceModel();
+                    return;
+                }
+            }
             if (features && !earlyDone) {
                 // The interesting window: the model is drawn but its animation store may still be installing. That is
                 // exactly where the concurrent children used to be created with an unresolvable clip and never
@@ -552,7 +612,8 @@ public final class ModelDebugCapture {
         // Re-asserted per shot, not just once on world entry: F1 toggles hideGUI, and a harness run that happens to
         // catch a stray F1 should still produce HUD-free frames. pauseOnLostFocus likewise, in case the window is not
         // focused while the automation runs.
-        mc.gameSettings.hideGUI = true;
+        // Vanilla gates first-person hands on hideGUI as well as the HUD. Keep it visible for that shot.
+        mc.gameSettings.hideGUI = shot[0] != 0;
         mc.gameSettings.pauseOnLostFocus = false;
         mc.gameSettings.thirdPersonView = shot[0];
         mc.gameSettings.fovSetting = shot[2];
@@ -692,6 +753,7 @@ public final class ModelDebugCapture {
         featureResult = "";
         screenHoldTicks = 0;
         headDone = false;
+        projectileDone = false;
         headIndex = 0;
         headPhase = 0;
         headBones = null;
@@ -712,6 +774,9 @@ public final class ModelDebugCapture {
             return;
         }
         modelLabel = models[modelIndex];
+        attackProbe = null;
+        handLoopProbe = null;
+        swordPoseProbe = null;
         modelStartNanos = System.nanoTime();
     }
 
@@ -770,6 +835,24 @@ public final class ModelDebugCapture {
             exitGame();
             return;
         }
+        if (!projectileDone && ClientModelManager.PROJECTILE_MODEL_IDS.containsKey(modelId)) {
+            projectileDone = true;
+            mc.gameSettings.hideGUI = true;
+            mc.thePlayer.rotationPitch = mc.thePlayer.prevRotationPitch = 8;
+            beginItem("projectile");
+            projectileEntity = null;
+            String playerName = mc.thePlayer.getCommandSenderName();
+            DeferredWork.server(() -> {
+                EntityPlayerMP owner = mc.getIntegratedServer().getConfigurationManager().func_152612_a(playerName);
+                if (owner == null) return;
+                EntityArrow arrow = new EntityArrow(owner.worldObj, owner, 0);
+                projectileEntity = arrow;
+                owner.worldObj.spawnEntityInWorld(arrow);
+            });
+            state = 7;
+            ticks = 0;
+            return;
+        }
         if (!headDone) {
             // Head sweep runs after the shots and before the feature sweep: world visible, no GUI, same as the shots.
             enterHeadShots();
@@ -797,6 +880,34 @@ public final class ModelDebugCapture {
             headMismatch,
             headSkip);
         advanceModel();
+    }
+
+    private boolean projectileDone;
+    private volatile EntityArrow projectileEntity;
+
+    /** A real server-created player arrow, including the constructor/datawatcher and tracked client render path. */
+    private void projectileProbe() {
+        EntityArrow arrow = projectileEntity;
+        if (arrow != null) {
+            double x = mc.thePlayer.posX + 0.9, y = mc.thePlayer.posY + 0.9, z = mc.thePlayer.posZ;
+            DeferredWork.server(() -> {
+                arrow.setPosition(x, y, z);
+                arrow.motionX = arrow.motionY = arrow.motionZ = 0;
+                arrow.velocityChanged = true;
+            });
+        }
+        if (ticks >= 45) {
+            Object clientArrow = arrow == null ? null : mc.theWorld.getEntityByID(arrow.getEntityId());
+            String bound = clientArrow instanceof IProjectileModelArrow modeled ? modeled.ysmu$getProjectileModelId() : "";
+            boolean ready = modelId.toString().equals(bound)
+                && ClientModelManager.PROJECTILE_TEXTURE_IDS.containsKey(modelId);
+            ysmu.LOG.info("[YSMU-DEBUG][PROJECTILE] model={} tracked={} bound={} textures={} verdict={}",
+                modelId, clientArrow != null, bound, ClientModelManager.PROJECTILE_TEXTURE_IDS.get(modelId), ready ? "PASS" : "FAIL");
+            saveNamedShot("model" + modelIndex + "_projectile.png");
+            if (arrow != null) DeferredWork.server(arrow::setDead);
+            endItem();
+            modelFinished();
+        }
     }
 
     /** Moves the capture on to the next requested model. */
@@ -1025,6 +1136,7 @@ public final class ModelDebugCapture {
     /** Logs the feature summary of one model and moves on. */
     private void finishFeatures() {
         endItem();
+        checkRenderApi();
         mc.displayGuiScreen(null);
         screenHoldTicks = 0;
         ysmu.LOG.info(
@@ -1044,6 +1156,21 @@ public final class ModelDebugCapture {
             headSkip,
             featureResult);
         advanceModel();
+    }
+
+    /** Exercise the external NPC query without issuing a build or drawing an intrinsic fallback. */
+    private void checkRenderApi() {
+        EntityZombie probe = new EntityZombie(mc.theWorld);
+        boolean absent = EntityModelRenderApi.isModelLoaded(probe);
+        ResourceLocation missing = new ResourceLocation("ysmu", "debug_capture_missing_model");
+        EntityModelRenderApi.setModel(probe, missing, new ResourceLocation("ysmu", "debug_capture_missing_texture"));
+        boolean unavailable = EntityModelRenderApi.isModelLoaded(probe);
+        EntityModelRenderApi.setModel(probe, modelId, resolveTexture(modelId));
+        boolean ready = EntityModelRenderApi.isModelLoaded(probe);
+        EntityModelRenderApi.clearModel(probe);
+        boolean cleared = EntityModelRenderApi.isModelLoaded(probe);
+        ysmu.LOG.info("[YSMU-DEBUG][RENDER-API] absent={} unavailable={} ready={} cleared={} verdict={}",
+            absent, unavailable, ready, cleared, !absent && !unavailable && ready && !cleared ? "PASS" : "FAIL");
     }
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -1130,13 +1257,18 @@ public final class ModelDebugCapture {
 
     /** Screenshot after the click's server round trip and the values this model's forms target. */
     private void settingsProbeAfterShot() {
+        if (!probeValueArrived() && ticks < 200) {
+            screenHoldTicks = 240;
+            return;
+        }
         saveNamedShot("model" + modelIndex + "_modelconfig_after.png");
         logConfigSnapshot("after-click");
         ysmu.LOG.info(
             "[YSMU-DEBUG][FEATURE] modelConfig end: screen={} localModel={}",
             screenName(),
             ConfigActionRuntime.isLocalModel(modelId));
-        featureResult = featureResult + " modelConfig=OK";
+        featureResult = featureResult + " modelConfig=" + (probeValueArrived() ? "OK" : "FAIL");
+        logProbeValue("modelConfig");
         endItem();
         // The checkbox path is verified; the user's other report is a radio ("切换表情"), which the per-frame read-back
         // used to snap back to the old selection. Run the same probe on a panel that declares a radio.
@@ -1167,24 +1299,61 @@ public final class ModelDebugCapture {
     }
 
     private void radioProbeOpenedShot() {
+        GuiButton radio = findRadioWidget();
+        if (radio == null && mc.currentScreen instanceof ModelConfigScreen) {
+            Integer page = (Integer) readField(mc.currentScreen, "formPage");
+            Integer total = (Integer) readField(mc.currentScreen, "formPageTotal");
+            if (page != null && total != null && page + 1 < total) {
+                Object next = readField(mc.currentScreen, "FORM_NEXT_ID");
+                for (GuiButton button : screenButtons(mc.currentScreen)) {
+                    if (next instanceof Integer id && button.id == id) {
+                        clickWidget(mc.currentScreen, button, "form-next");
+                        ticks = 0;
+                        screenHoldTicks = 120;
+                        return;
+                    }
+                }
+            }
+        }
         saveNamedShot("model" + modelIndex + "_modelconfig_radio.png");
         GuiScreen screen = mc.currentScreen;
         ysmu.LOG.info("[YSMU-DEBUG][FEATURE] radioProbe screen={} forms={}", screenName(), sizeOf(
             screen instanceof ModelConfigScreen ? readField(screen, "visibleForms") : null));
-        if (screen instanceof ModelConfigScreen) {
-            // The second radio label: the first is the current/default selection, so clicking it would be a no-op.
-            ysmu.LOG.info("[YSMU-DEBUG][FEATURE] radioProbe click -> {}", clickNthFormWidget(screen, 1));
+        if (radio != null) {
+            ysmu.LOG.info("[YSMU-DEBUG][FEATURE] radioProbe click -> {}", clickWidget(screen, radio, "radio"));
+        } else {
+            featureResult += " radio=skip(no-visible-radio)";
+            finishFeatures();
+            return;
         }
         screenHoldTicks = 120;
         featureStep = 13;
         ticks = 0;
     }
 
+    /** Find an actual unselected radio label, rather than assuming the second checkbox belongs to a radio. */
+    private GuiButton findRadioWidget() {
+        if (!(mc.currentScreen instanceof ModelConfigScreen)) return null;
+        Object routes = readField(mc.currentScreen, "formRoutes");
+        if (!(routes instanceof Map<?, ?> map)) return null;
+        for (GuiButton button : screenButtons(mc.currentScreen)) {
+            Object route = map.get(button.id);
+            if (route != null && readField(route, "label") != null
+                && button instanceof ConfigCheckBox checkbox && !checkbox.isChecked()) return button;
+        }
+        return null;
+    }
+
     private void radioProbeAfterShot() {
+        if (!probeValueArrived() && ticks < 200) {
+            screenHoldTicks = 240;
+            return;
+        }
         saveNamedShot("model" + modelIndex + "_modelconfig_radio_after.png");
         logConfigSnapshot("after-radio-click");
         ysmu.LOG.info("[YSMU-DEBUG][FEATURE] radioProbe end: screen={}", screenName());
-        featureResult = featureResult + " radio=OK";
+        featureResult = featureResult + " radio=" + (probeValueArrived() ? "OK" : "FAIL");
+        logProbeValue("radio");
         endItem();
         finishFeatures();
     }
@@ -1260,6 +1429,8 @@ public final class ModelDebugCapture {
 
     /** Delivers a real left click to the {@code wanted}-th checkbox widget (or the first slider when there is none). */
     private String clickNthFormWidget(GuiScreen screen, int wanted) {
+        probeReadButton = null;
+        probeReadIndex = -1;
         List<GuiButton> buttons = screenButtons(screen);
         if (buttons == null) {
             return "no GuiScreen#buttonList";
@@ -1284,6 +1455,40 @@ public final class ModelDebugCapture {
     }
 
     private String clickWidget(GuiScreen screen, GuiButton button, String kind) {
+        Object routes = readField(screen, "formRoutes");
+        Object route = routes instanceof Map<?, ?> map ? map.get(button.id) : null;
+        Object resolved = route == null ? null : readField(route, "form");
+        if (resolved != null) {
+            probeExpectedVariables.clear();
+            probeReadButton = (String) readField(resolved, "buttonId");
+            probeReadIndex = (Integer) readField(resolved, "formIndex");
+            Object label = readField(route, "label");
+            probeExpected = label != null ? ((Integer) readField(label, "index")).doubleValue()
+                : button instanceof ConfigCheckBox checkbox ? (checkbox.isChecked() ? 0 : 1) : Double.NaN;
+            RawYsmModel.ConfigForm declaration = (RawYsmModel.ConfigForm) readField(resolved, "form");
+            if (label != null && declaration != null && (declaration.defaultValue == null || declaration.defaultValue.trim().isEmpty())) {
+                // Action-only radios have a constant read program, not a stored selection (ModelInfoBuilder:154-166).
+                // These presets assign literal variables: verify the declared effects without re-executing the program.
+                String action = declaration.labels.get((String) readField(label, "name"));
+                if (action != null) for (String statement : action.split(";")) {
+                    String compact = statement.replace(" ", "").toLowerCase(Locale.ROOT);
+                    String[] assignment = compact.split("=", -1);
+                    if (assignment.length != 2 || !assignment[0].matches("v\\.[a-z0-9_.]+")) {
+                        probeExpectedVariables.clear();
+                        break;
+                    }
+                    try {
+                        probeExpectedVariables.put(assignment[0], Double.parseDouble(assignment[1]));
+                    } catch (NumberFormatException unsupported) {
+                        probeExpectedVariables.clear();
+                        break;
+                    }
+                }
+                probeExpected = Double.NaN;
+            }
+            ysmu.LOG.info("[YSMU-DEBUG][CONFIG-VALUE] click button={} form={} before={} expected={}",
+                probeReadButton, probeReadIndex, probeCurrentValue(), probeExpected);
+        }
         int x = button.xPosition + button.width / 2;
         int y = button.yPosition + button.height / 2;
         // GuiScreen#mouseClicked / #mouseMovedOrUp are protected in 1.7.10, so the probe invokes the override the screen
@@ -1292,6 +1497,40 @@ public final class ModelDebugCapture {
         invokeHierarchy(screen, "mouseClicked", int3, x, y, 0);
         invokeHierarchy(screen, "mouseMovedOrUp", int3, x, y, 0);
         return kind + "#" + button.id + " clicked at " + x + "," + y;
+    }
+
+    private String probeReadButton;
+    private int probeReadIndex = -1;
+    private double probeExpected = Double.NaN;
+    private final Map<String, Double> probeExpectedVariables = new LinkedHashMap<>();
+
+    private double probeCurrentValue() {
+        return ConfigActionRuntime.read(modelId, probeReadButton, probeReadIndex);
+    }
+
+    private boolean probeValueArrived() {
+        if (!probeExpectedVariables.isEmpty()) {
+            Map<String, Double> actual = MolangPhysicsRuntime.snapshotVariables(mc.thePlayer, mainId);
+            for (Map.Entry<String, Double> entry : probeExpectedVariables.entrySet()) {
+                if (Math.abs(actual.getOrDefault(entry.getKey(), Double.NaN) - entry.getValue()) > 0.0001
+                    || !Double.isFinite(actual.getOrDefault(entry.getKey(), Double.NaN))) return false;
+            }
+            return true;
+        }
+        return probeReadButton != null && Double.isFinite(probeExpected)
+            && Math.abs(probeCurrentValue() - probeExpected) < 0.0001;
+    }
+
+    private void logProbeValue(String kind) {
+        ysmu.LOG.info("[YSMU-DEBUG][CONFIG-VALUE] {} button={} form={} actual={} expected={} verdict={}",
+            kind, probeReadButton, probeReadIndex, probeCurrentValue(), probeExpected,
+            probeValueArrived() ? "PASS" : "FAIL");
+        if (!probeExpectedVariables.isEmpty()) {
+            Map<String, Double> actual = MolangPhysicsRuntime.snapshotVariables(mc.thePlayer, mainId);
+            Map<String, Double> effects = new LinkedHashMap<>();
+            for (String key : probeExpectedVariables.keySet()) effects.put(key, actual.get(key));
+            ysmu.LOG.info("[YSMU-DEBUG][CONFIG-VALUE] actionEffects={} expected={}", effects, probeExpectedVariables);
+        }
     }
 
     /** Invokes a method on the target's class or the nearest superclass that declares it (protected GuiScreen hooks). */

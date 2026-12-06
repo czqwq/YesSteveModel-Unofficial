@@ -81,7 +81,11 @@ public final class ModelCacheWriter {
     // avatars are no longer baked into the player texture list - they are baked as the authors' avatars instead
     // (YSMBinaryDeserializer.assignLegacyAvatars), so an old payload carries them on the wrong side entirely. Both
     // are baked-payload meanings, so every cache has to be re-baked rather than served.
-    static final int OPEN_YSM_BAKE_VERSION = 11;
+    // 11 -> 12: flat legacy sources now carry their arrow render target, including its optional animation.
+    // 12 -> 13: MXC targets carry body/arm numeric types and animation-domain types into the existing sync format.
+    // 13 -> 15: preserve source origin and default-animation provenance. Version 14 was an intermediate
+    // rejected payload with a duplicate legacy origin field; invalidate it as well as pre-origin caches.
+    static final int OPEN_YSM_BAKE_VERSION = 15;
 
     /**
      * M-19:传统缓存容器的最小长度 = 幻数/版本(8) + 载荷 MD5(16) + 至少一个 AES 分组(16)。
