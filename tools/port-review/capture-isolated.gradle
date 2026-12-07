@@ -10,6 +10,12 @@ gradle.projectsEvaluated {
             task.minHeapSize = '256m'
             task.maxHeapSize = '3g'
             task.jvmArgs = task.jvmArgs.findAll { !it.startsWith('-Xms') && !it.startsWith('-Xmx') }
+            def recording = root.providers.gradleProperty('captureJfr').getOrNull()
+            if (recording) {
+                def target = root.file(recording)
+                target.parentFile.mkdirs()
+                task.jvmArgs += ['-XX:StartFlightRecording=filename=' + target.absolutePath + ',settings=profile,dumponexit=true,maxsize=256m']
+            }
             // RunMinecraftTask.calculateArgs() derives --gameDir from workingDir in its later doFirst action.
             logger.lifecycle('Dedicated capture game directory: ' + captureDir + '; client heap: 256m-3g')
         }

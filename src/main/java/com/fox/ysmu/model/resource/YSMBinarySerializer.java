@@ -4,9 +4,6 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import rip.ysm.security.YSMByteBuf;
 import io.netty.buffer.Unpooled;
 
-import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.*;
 
@@ -601,27 +598,10 @@ public class YSMBinarySerializer {
     }
 
     private static byte[] convertRgbaToPng(byte[] rgbaData, int width, int height) {
-        if (rgbaData == null || width <= 0 || height <= 0 || rgbaData.length < width * height * 4) {
-            return rgbaData;
-        }
-
-        BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-        int[] pixels = new int[width * height];
-
-        for (int i = 0; i < pixels.length; i++) {
-            int r = rgbaData[i * 4] & 0xFF;
-            int g = rgbaData[i * 4 + 1] & 0xFF;
-            int b = rgbaData[i * 4 + 2] & 0xFF;
-            int a = rgbaData[i * 4 + 3] & 0xFF;
-            pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
-        }
-
-        img.setRGB(0, 0, width, height, pixels, 0, width);
-
-        try (ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-            ImageIO.write(img, "PNG", baos);
-            return baos.toByteArray();
-        } catch (IOException e) {
+        try {
+            byte[] png = ModelImageConverter.rgbaToPng(rgbaData, width, height);
+            return png == null ? rgbaData : png;
+        } catch (IOException failure) {
             return rgbaData;
         }
     }

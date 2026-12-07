@@ -10,6 +10,41 @@ def compileReview = tasks.register('compilePortReview', JavaCompile) {
     destinationDirectory.set(checkClasses)
     options.encoding = 'UTF-8'
 }
+
+tasks.register('performanceCheck', JavaExec) {
+    minHeapSize = '128m'
+    maxHeapSize = '1536m'
+    group = 'verification'
+    description = 'Checks lossless pixels and animation arithmetic, then measures time and allocation.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.PerformanceCheck')
+    workingDir = projectDir
+}
+
+tasks.register('animationPerformanceCheck', JavaExec) {
+    minHeapSize = '128m'
+    maxHeapSize = '1536m'
+    group = 'verification'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('software.bernie.geckolib3.core.controller.EnginePerformanceCheck')
+    workingDir = projectDir
+}
+
+// Read the compact JFR directly: expanding full stacks into JSON can multiply its size by hundreds.
+tasks.register('performanceRecordingReport', JavaExec) {
+    group = 'verification'
+    dependsOn compileReview
+    maxHeapSize = '384m'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.perf.PerformanceRecordingReport')
+    workingDir = projectDir
+    doFirst {
+        def dir = file(providers.gradleProperty('performanceCapture').get())
+        args new File(dir, 'client.jfr'), new File(dir, 'performance.tsv'), new File(dir, 'sampling.json')
+    }
+}
 tasks.register('portReviewCheck', JavaExec) {
     minHeapSize = '64m'
     maxHeapSize = '768m'

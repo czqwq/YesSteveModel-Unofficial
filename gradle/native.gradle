@@ -94,7 +94,8 @@ tasks.register('nativeParity', JavaExec) {
     group = 'verification'
     description = 'Runs the headless Rust-layer parity + benchmark harness against the packaged artifact.'
     dependsOn compileParity, 'processResources'
-    classpath = files(parityClasses, mainSourceSet.output, mainSourceSet.runtimeClasspath)
+    // The real client receives compileOnly fastutil from GTNHLib; standalone parity needs it explicitly.
+    classpath = files(parityClasses, mainSourceSet.output, mainSourceSet.runtimeClasspath, mainSourceSet.compileClasspath)
     mainClass.set('parity.Main')
     workingDir = projectDir
     def parityArgs = findProperty('parityArgs')

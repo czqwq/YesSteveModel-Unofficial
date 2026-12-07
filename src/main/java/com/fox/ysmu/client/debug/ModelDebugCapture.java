@@ -221,6 +221,7 @@ public final class ModelDebugCapture {
     private AttackDebugProbe attackProbe;
     private HandLoopDebugProbe handLoopProbe;
     private SwordPoseDebugProbe swordPoseProbe;
+    private PerformanceDebugProbe performanceProbe;
     private int ticks;
     private int modelIndex;
     private int modelWait;
@@ -374,6 +375,7 @@ public final class ModelDebugCapture {
 
     @SubscribeEvent
     public void onRenderTick(TickEvent.RenderTickEvent event) {
+        if (performanceProbe != null) performanceProbe.frame(event.phase == TickEvent.Phase.START);
         if (event.phase == TickEvent.Phase.END) {
             renderedFrames++;
         }
@@ -488,6 +490,15 @@ public final class ModelDebugCapture {
             return;
         }
         if (ClientModelManager.isModelReady(modelId) && isDrawnModel()) {
+            if (PerformanceDebugProbe.enabled()) {
+                if (performanceProbe == null) {
+                    endItem(); // Model-ready timing ends here, before the deliberate performance warmup/window.
+                    performanceProbe = new PerformanceDebugProbe(modelId, outputDir, modelIndex);
+                }
+                screenHoldTicks = 2;
+                if (!performanceProbe.tick()) return;
+                if (!AttackDebugProbe.enabled()) { advanceModel(); return; }
+            }
             if (SwordPoseDebugProbe.enabled() && modelLabel.startsWith("末影龙娘")) {
                 if (swordPoseProbe == null) swordPoseProbe = new SwordPoseDebugProbe(modelId, outputDir);
                 if (!swordPoseProbe.tick()) return;
@@ -509,7 +520,7 @@ public final class ModelDebugCapture {
             if (AttackDebugProbe.enabled() && !"review_opus".equals(modelLabel)) {
                 if (attackProbe == null) attackProbe = new AttackDebugProbe(modelId, outputDir, modelIndex);
                 if (!attackProbe.tick()) return;
-                if (HandLoopDebugProbe.enabled()) {
+                if (HandLoopDebugProbe.enabled() || PerformanceDebugProbe.enabled()) {
                     advanceModel();
                     return;
                 }
@@ -912,6 +923,7 @@ public final class ModelDebugCapture {
 
     /** Moves the capture on to the next requested model. */
     private void advanceModel() {
+        performanceProbe = null;
         endItem();
         if (models.length > 0) {
             recordTiming("model-total", modelStartNanos);
@@ -2317,6 +2329,7 @@ public final class ModelDebugCapture {
     /** Shuts down via vanilla's save-and-quit ({@link Minecraft#shutdown()}) so the integrated server stops first;
      *  a 15 s watchdog falls back to the old forced exit. */
     private void exitGame() {
+        if (performanceProbe != null) performanceProbe.close();
         // A timeout or failure can happen mid-shot, so give the input keys back before the process ends.
         releaseMoveKeys();
         try {

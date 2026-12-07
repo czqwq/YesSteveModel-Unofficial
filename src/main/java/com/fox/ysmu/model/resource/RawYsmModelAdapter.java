@@ -1,15 +1,11 @@
 package com.fox.ysmu.model.resource;
 
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-
-import javax.imageio.ImageIO;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -559,24 +555,12 @@ public final class RawYsmModelAdapter {
     }
 
     private static byte[] convertRgbaToPng(byte[] rgbaData, int width, int height) {
-        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-        int[] pixels = new int[width * height];
-        for (int i = 0; i < pixels.length; i++) {
-            int r = rgbaData[i * 4] & 0xFF;
-            int g = rgbaData[i * 4 + 1] & 0xFF;
-            int b = rgbaData[i * 4 + 2] & 0xFF;
-            int a = rgbaData[i * 4 + 3] & 0xFF;
-            pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        try {
+            return ModelImageConverter.rgbaToPng(rgbaData, width, height);
+        } catch (IOException failure) {
+            ysmu.LOG.warn("Failed to convert OpenYSM RGBA texture to PNG", failure);
+            return null;
         }
-        image.setRGB(0, 0, width, height, pixels, 0, width);
-        try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            if (ImageIO.write(image, "PNG", output)) {
-                return output.toByteArray();
-            }
-        } catch (IOException e) {
-            ysmu.LOG.warn("Failed to convert OpenYSM RGBA texture to PNG", e);
-        }
-        return null;
     }
 
     /**

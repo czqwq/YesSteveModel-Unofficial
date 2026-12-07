@@ -140,6 +140,34 @@ public final class ModelImageConverter {
     }
 
     /**
+     * Losslessly packages non-premultiplied sRGB RGBA pixels for the legacy client bridge.
+     * Upstream Image.java:93-110,146-150 keeps raw RGBA distinct from encoded images; this is only the
+     * 1.7.10 bridge encoding, using the same optional PNG codec as normalisation above. No colour conversion.
+     * Declines invalid data with null; leaves I/O failures to each bridge's original fallback/diagnostic contract.
+     */
+    public static byte[] rgbaToPng(byte[] rgba, int width, int height) throws IOException {
+        long count = (long) width * height;
+        if (rgba == null || width <= 0 || height <= 0 || count > rgba.length / 4L) {
+            return null;
+        }
+        int[] pixels = new int[(int) count];
+        for (int i = 0, offset = 0; i < pixels.length; i++, offset += 4) {
+            pixels[i] = ((rgba[offset + 3] & 255) << 24) | ((rgba[offset] & 255) << 16)
+                | ((rgba[offset + 1] & 255) << 8) | (rgba[offset + 2] & 255);
+        }
+        byte[] nativePng = NativeImages.encodePng(width, height, pixels, PNG_DEFLATE_LEVEL);
+        if (nativePng != null) {
+            return nativePng;
+        }
+        // Preserve the former ImageIO path (including its encoded bytes) when native is unavailable.
+        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        image.setRGB(0, 0, width, height, pixels, 0, width);
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            return ImageIO.write(image, "PNG", out) ? out.toByteArray() : null;
+        }
+    }
+
+    /**
      * Re-encodes {@code image} through the Rust image module as an RGBA8 PNG, or returns {@code null} to keep the
      * {@link ImageIO#write} fallback. PNG inputs never reach this method (they pass through untouched), so only the
      * BMP/JPEG/WebP/AVIF-to-PNG normalisation can take the native path.

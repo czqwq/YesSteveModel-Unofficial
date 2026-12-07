@@ -21,6 +21,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.tuple.Pair;
+import org.joml.Quaternionf;
 
 import com.eliotlash.mclib.math.IValue;
 
@@ -57,6 +58,7 @@ import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.model.provider.IAnimatableModelProvider;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 import software.bernie.geckolib3.core.util.Axis;
+import software.bernie.geckolib3.core.util.MathUtil;
 
 /**
  * The type Animation controller.
@@ -133,11 +135,16 @@ public class AnimationController<T extends IAnimatable> {
      * fresh {@code HashMap} plus a fresh {@code double[3][4]} per bone per child per frame; the arrays are reset
      * instead of reallocated. Keys are model bone names, so the map is bounded by the model.
      */
-    private final HashMap<String, double[][]> concurrentFolded = new HashMap<>();
+    private final HashMap<String, FoldedBone> concurrentFolded = new HashMap<>();
     /** Bone names touched by the current {@link #processConcurrent} call, in first-seen order (emission order). */
     private final ArrayList<String> concurrentFoldedOrder = new ArrayList<>();
-    /** Guards {@link #concurrentFoldedOrder} against a bone touched by two concurrent children. */
-    private final HashSet<String> concurrentFoldedSeen = new HashSet<>();
+    /** Controller-owned scratch, matching upstream BedrockAnimationController.java:433-475 active blend queues. */
+    private static final class FoldedBone {
+        final double[][] values = newConcurrentAccumulator();
+        boolean active;
+    }
+    private final Quaternionf blendFrom = new Quaternionf();
+    private final Quaternionf blendTo = new Quaternionf();
     /** Scratch per-channel fold result, reused for every queue in {@link #processConcurrent}. */
     private final double[][] concurrentRaw = newConcurrentAccumulator();
     /** Scratch child event, rebuilt only when the pass' event shape changes; see {@link #processConcurrent}. */
@@ -1419,14 +1426,16 @@ public class AnimationController<T extends IAnimatable> {
                         ignored -> newConcurrentAccumulator());
                     copyConcurrentAccumulator(stored, raw);
                 }
-                double[][] values = concurrentFolded.get(boneName);
-                if (values == null) {
-                    values = newConcurrentAccumulator();
-                    concurrentFolded.put(boneName, values);
+                FoldedBone folded = concurrentFolded.get(boneName);
+                if (folded == null) {
+                    folded = new FoldedBone();
+                    concurrentFolded.put(boneName, folded);
                 }
-                if (concurrentFoldedSeen.add(boneName)) {
+                if (!folded.active) {
+                    folded.active = true;
                     concurrentFoldedOrder.add(boneName);
                 }
+                double[][] values = folded.values;
                 // A child whose blend weight evaluates to zero contributes nothing: its pose must not be emitted at
                 // all, otherwise the fold would hand this controller an identity (rest) pose for every bone the clip
                 // touches and overwrite the pose the earlier controllers just produced. That is what a pack's
@@ -1454,7 +1463,7 @@ public class AnimationController<T extends IAnimatable> {
             if (bone == null) continue;
             BoneAnimationQueue queue = getOrCreateQueue(boneName);
             markActiveBoneAnimationQueue(queue);
-            double[][] v = concurrentFolded.get(boneName);
+            double[][] v = concurrentFolded.get(boneName).values;
             BoneSnapshot from = concurrentSnapshots.get(boneName);
             if (beginning && from != null) {
                 if (v[0][3] != 0) blendRotation(v[0], from, bone.getInitialSnapshot(), progress);
@@ -1501,11 +1510,13 @@ public class AnimationController<T extends IAnimatable> {
 
     /** Clears the reused {@link #processConcurrent} accumulators; see {@link #concurrentFolded}. */
     private void resetConcurrentFolded() {
-        for (double[][] values : concurrentFolded.values()) {
-            resetConcurrentAccumulator(values);
+        // Only last frame's touched bones can contain values. No HashSet nodes are recreated per frame.
+        for (int i = 0; i < concurrentFoldedOrder.size(); i++) {
+            FoldedBone folded = concurrentFolded.get(concurrentFoldedOrder.get(i));
+            resetConcurrentAccumulator(folded.values);
+            folded.active = false;
         }
         concurrentFoldedOrder.clear();
-        concurrentFoldedSeen.clear();
     }
 
     /**
@@ -1523,16 +1534,18 @@ public class AnimationController<T extends IAnimatable> {
 
     private static void foldChannel(double[] result, AnimationPointQueue x, AnimationPointQueue y,
         AnimationPointQueue z, double weight, boolean scale, boolean applies, AnimationController<?> child) {
-        AnimationPoint[] points = { x.poll(), y.poll(), z.poll() };
-        if (points[0] != null && points[1] != null && points[2] != null && applies) {
+        AnimationPoint px = x.poll(), py = y.poll(), pz = z.poll();
+        if (px != null && py != null && pz != null && applies) {
             for (int i = 0; i < 3; i++) {
-                double value = software.bernie.geckolib3.core.util.MathUtil.lerpValues(points[i],
+                double value = MathUtil.lerpValues(i == 0 ? px : i == 1 ? py : pz,
                     child.easingType, child.customEasingMethod);
                 result[i] = scale ? result[i] * (1 + (value - 1) * weight) : result[i] + value * weight;
             }
             result[3] = 1;
         }
-        for (AnimationPoint point : points) if (point != null) point.recycle();
+        if (px != null) px.recycle();
+        if (py != null) py.recycle();
+        if (pz != null) pz.recycle();
     }
 
     private static void emitFold(double[] values, AnimationPointQueue x, AnimationPointQueue y,
@@ -1544,10 +1557,10 @@ public class AnimationController<T extends IAnimatable> {
     }
 
     /** Upstream MathUtil:26-46: quaternion nlerp once after summing rotation targets. */
-    private static void blendRotation(double[] target, BoneSnapshot from, BoneSnapshot initial, double progress) {
-        org.joml.Quaternionf a = new org.joml.Quaternionf().rotateZYX(from.rotationValueZ,
+    private void blendRotation(double[] target, BoneSnapshot from, BoneSnapshot initial, double progress) {
+        Quaternionf a = blendFrom.identity().rotateZYX(from.rotationValueZ,
             from.rotationValueY, from.rotationValueX);
-        org.joml.Quaternionf b = new org.joml.Quaternionf().rotateZYX((float) target[2] + initial.rotationValueZ,
+        Quaternionf b = blendTo.identity().rotateZYX((float) target[2] + initial.rotationValueZ,
             (float) target[1] + initial.rotationValueY, (float) target[0] + initial.rotationValueX);
         a.nlerp(b, (float) progress, b);
         target[0] = Math.atan2(b.y * b.z + b.w * b.x, 0.5 - b.x * b.x - b.y * b.y) - initial.rotationValueX;
