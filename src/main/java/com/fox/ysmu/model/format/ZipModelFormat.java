@@ -260,7 +260,7 @@ public final class ZipModelFormat {
                 @Override
                 public FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attributes) {
                     if (attributes.isRegularFile() && isZipFile(file)) {
-                        cacheArchive(rootPath, file);
+                        ModelScanWork.submit(file, () -> cacheArchive(rootPath, file));
                     }
                     return FileVisitResult.CONTINUE;
                 }

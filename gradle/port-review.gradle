@@ -11,6 +11,42 @@ def compileReview = tasks.register('compilePortReview', JavaCompile) {
     options.encoding = 'UTF-8'
 }
 
+tasks.register('reloadConnectionCheck', JavaExec) {
+    group = 'verification'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.AsyncReloadCheck')
+    workingDir = projectDir
+}
+
+tasks.register('keepAliveCheck', JavaExec) {
+    group = 'verification'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.network.KeepAliveCheck')
+    workingDir = projectDir
+}
+
+tasks.register('catalogScanCheck', JavaExec) {
+    group = 'verification'
+    maxHeapSize = '1536m'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.CatalogScanCheck')
+    workingDir = file('tmp/catalog-reload-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('reloadModesCheck', JavaExec) {
+    group = 'verification'
+    maxHeapSize = '1536m'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.ReloadModesCheck')
+    workingDir = file('tmp/reload-modes-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('performanceCheck', JavaExec) {
     minHeapSize = '128m'
     maxHeapSize = '1536m'

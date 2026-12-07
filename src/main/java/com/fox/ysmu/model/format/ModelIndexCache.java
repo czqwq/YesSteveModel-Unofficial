@@ -119,6 +119,7 @@ public final class ModelIndexCache {
     private final Map<String, String> fingerprints = new LinkedHashMap<>();
 
     private int restored;
+    private boolean allowRestore = true;
     private String cachedDefaultAnimationsFingerprint;
 
     /**
@@ -146,6 +147,10 @@ public final class ModelIndexCache {
      * 于是这一轮所有源都走完整路径 —— 与没有这个类时一致。
      */
     public static void beginReload() {
+        beginReload(true);
+    }
+
+    public static void beginReload(boolean allowRestore) {
         String serverKey = sha256OfBytes(OPEN_YSM_SERVER_KEY);
         String password = sha256OfFile(PASSWORD_FILE);
         if (serverKey == null || password == null) {
@@ -154,6 +159,7 @@ public final class ModelIndexCache {
         }
         ModelIndexCache cache = new ModelIndexCache(CACHE_SERVER, Tags.VERSION, serverKey, password);
         cache.load();
+        cache.allowRestore = allowRestore;
         install(cache);
     }
 
@@ -208,6 +214,7 @@ public final class ModelIndexCache {
         Entry entry = hit.get();
         ServerModelManager.registerModel(modelId, entry.toServerModelInfo(), entry.toOpenYsmSyncInfo(),
             source.getAbsolute(), source.getRoot(), entry.toConfigDeclarations());
+        ModelScanWork.reused();
         return true;
     }
 
@@ -287,7 +294,7 @@ public final class ModelIndexCache {
         }
         try {
             String fingerprint = fingerprint(source, modelId);
-            if (fingerprint == null) {
+            if (fingerprint == null || !allowRestore) {
                 return Optional.empty();
             }
             Entry entry = entries.get(source.key());
@@ -314,6 +321,8 @@ public final class ModelIndexCache {
                 return Optional.empty();
             }
             restored++;
+            // A hit must survive scope replacement too, otherwise every second fast reload misses it.
+            recorded.put(source.key(), entry);
             return Optional.of(entry);
         } catch (Exception | LinkageError failure) {
             ysmu.LOG.warn("Model index lookup failed for {}; rebuilding it", source.getAbsolute(), failure);

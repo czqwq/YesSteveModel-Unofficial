@@ -8,14 +8,19 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
+import java.util.AbstractMap;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.stream.Stream;
@@ -38,6 +43,9 @@ import com.fox.ysmu.model.format.BuiltinModelIndex;
 import com.fox.ysmu.model.format.FolderFormat;
 import com.fox.ysmu.model.format.ModelCacheWriter;
 import com.fox.ysmu.model.format.ModelIndexCache;
+import com.fox.ysmu.model.format.ModelScanWork;
+import com.fox.ysmu.model.ReloadProgress.Mode;
+import com.fox.ysmu.model.ReloadProgress.Phase;
 import com.fox.ysmu.model.format.OpenYsmFormat;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.format.PackFormat;
@@ -48,6 +56,8 @@ import com.fox.ysmu.model.format.ZipModelFormat;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.RequestSyncModel;
 import com.fox.ysmu.network.message.S2CVersionCheck17;
+import com.fox.ysmu.network.message.S2CReloadProgress;
+import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.util.GetJarResources;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
@@ -109,13 +119,11 @@ public final class ServerModelManager {
      * 从而将服务器文件发送给玩家
      * 还可以获取其他服务端模型信息
      *
-     * S-01：这两个表在 reload 期间被重建，同时会被网络线程(收包/发包)读取，
-     * 所以必须用并发容器；{@code Maps.newHashMap()} 在并发 put/iterate 下会
-     * 抛 ConcurrentModificationException 或读到半成品。原先还有一个"只写不读"的
-     * raw 模型表，已按 M-23 删除。
+     * 只读视图：后台扫描使用独立候选目录，主线程一次发布后才对消费者可见。
+     * entrySet 的一次迭代持有原目录，重载不会把正在发送的索引变成半成品。
      */
-    public static final Map<String, ServerModelInfo> CACHE_NAME_INFO = new ConcurrentHashMap<>();
-    public static final Map<String, OpenYsmSyncInfo> OPEN_YSM_SYNC_INFO = new ConcurrentHashMap<>();
+    public static final Map<String, ServerModelInfo> CACHE_NAME_INFO = catalogView(catalog -> catalog.models);
+    public static final Map<String, OpenYsmSyncInfo> OPEN_YSM_SYNC_INFO = catalogView(catalog -> catalog.syncModels);
     /**
      * 服务端保存的模型设置声明快照（phase78），键与 {@link #CACHE_NAME_INFO} 相同（内部 id）。
      * <p>
@@ -126,16 +134,97 @@ public final class ServerModelManager {
      * 快照）随 {@link #registerModel} 交进来。它由 {@link WheelDeclarations} 重建，不作为独立磁盘
      * 格式，只随 {@code ModelIndexCache} 持久化。
      * <p>
-     * reload 期间重建、被网络线程读取，所以与上面两张表一样用并发容器；内容只在赢家登记时写入（同名冲突仍由
-     * {@link #claim} 裁决）。
+     * 声明与模型表属于同一个候选目录，一起发布；内容只在赢家登记时写入（同名冲突仍由 {@link #claim} 裁决）。
      */
-    public static final Map<String, ConfigDeclarations> CONFIG_DECLARATIONS = new ConcurrentHashMap<>();
+    public static final Map<String, ConfigDeclarations> CONFIG_DECLARATIONS = catalogView(catalog -> catalog.declarations);
     /**
      * 包根（含 {@code ysm-pack.json} 的目录）的清单与封面，键是带尾斜杠的层级（例如 {@code wine_fox/}）。
      * 它让客户端的文件夹格子能显示包自己的名字、描述和封面，而不是目录名 + 通用图标；和
-     * {@link #CACHE_NAME_INFO} 一样在 reload 期间重建、被网络线程读取，所以用并发容器。
+     * {@link #CACHE_NAME_INFO} 一样是候选目录的只读视图，随目录一起发布。
      */
-    public static final Map<String, ServerPackData> PACKS = new ConcurrentHashMap<>();
+    public static final Map<String, ServerPackData> PACKS = catalogView(catalog -> catalog.packs);
+
+    /**
+     * A reload builds its own candidate while all other threads retain the published catalog.
+     * Upstream: ReloadableModelCatalog.java:66-68,180-199,255-278. The thread-local only carries the
+     * scanner's candidate through the port's static scanner entry points; it is removed even on failure.
+     */
+    private static volatile Catalog publishedCatalog = new Catalog();
+    private static final ThreadLocal<Catalog> BUILDING = new ThreadLocal<>();
+    private static volatile ReloadSession reloadSession;
+    private static int progressTicks;
+    private static ReloadProgress sentProgress;
+
+    private static final class ReloadSession {
+        final long started = System.nanoTime();
+        volatile ReloadProgress progress;
+
+        ReloadSession(Mode mode) {
+            progress = new ReloadProgress(mode, Phase.VALIDATING, 0, -1, 0, 0, 0);
+        }
+
+        synchronized void update(Phase phase, int processed, int total, int reused, int loaded) {
+            if (!progress.active()) return;
+            progress = new ReloadProgress(progress.mode(), phase, processed, total, reused, loaded,
+                (System.nanoTime() - started) / 1_000_000L);
+        }
+
+        void finish(Phase phase, int loaded) {
+            ReloadProgress previous = progress;
+            update(phase, previous.processed(), previous.total(), previous.reused(), loaded);
+        }
+    }
+    private static final CatalogReload<Catalog> RELOAD = new CatalogReload<>(
+        Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "YSMU catalog reload");
+            thread.setDaemon(true);
+            thread.setPriority(Thread.MIN_PRIORITY);
+            return thread;
+        }),
+        DeferredWork::server);
+
+    static final class Catalog {
+        final Map<String, ServerModelInfo> models = new ConcurrentHashMap<>();
+        final Map<String, OpenYsmSyncInfo> syncModels = new ConcurrentHashMap<>();
+        final Map<String, ConfigDeclarations> declarations = new ConcurrentHashMap<>();
+        final Map<String, ServerPackData> packs = new ConcurrentHashMap<>();
+        final Map<String, RegisteredSource> modelSources = new ConcurrentHashMap<>();
+        final Map<String, RegisteredSource> packSources = new ConcurrentHashMap<>();
+        final AtomicInteger modelConflicts = new AtomicInteger();
+        final AtomicInteger packConflicts = new AtomicInteger();
+        long loadTimeMillis;
+        ReloadSession session;
+    }
+
+    private static Catalog catalog() {
+        Catalog candidate = BUILDING.get();
+        return candidate == null ? publishedCatalog : candidate;
+    }
+
+    /** Stable public field identities, with an entire iteration pinned to one catalog generation. */
+    private static <V> Map<String, V> catalogView(Function<Catalog, Map<String, V>> select) {
+        return new AbstractMap<>() {
+            @Override
+            public Set<Entry<String, V>> entrySet() {
+                return Collections.unmodifiableMap(select.apply(catalog())).entrySet();
+            }
+
+            @Override
+            public V get(Object key) {
+                return select.apply(catalog()).get(key);
+            }
+
+            @Override
+            public boolean containsKey(Object key) {
+                return select.apply(catalog()).containsKey(key);
+            }
+
+            @Override
+            public int size() {
+                return select.apply(catalog()).size();
+            }
+        };
+    }
     public static volatile byte[] OPEN_YSM_SERVER_KEY;
     /**
      * 上一次 {@link #reloadPacks()} 的耗时（毫秒），0 表示还没跑过。
@@ -300,8 +389,94 @@ public final class ServerModelManager {
     }
 
     public static void reloadPacks() {
-        org.apache.commons.lang3.time.StopWatch watch = new org.apache.commons.lang3.time.StopWatch();
-        watch.start();
+        // Startup has no connected consumers. Session keys stay stable during later background reloads.
+        createConfigDirectories();
+        initPassword();
+        initOpenYsmServerIndex();
+        Catalog candidate = prepareCatalog(ServerModelManager::scanPacks);
+        publishCatalog(candidate);
+        pruneCaches();
+    }
+
+    /** The validation callback performs disk work only; success/failure callbacks run on the server thread. */
+    public static boolean reloadPacksAsync(Runnable validate, Consumer<Long> completed, Consumer<Throwable> failed) {
+        return reloadPacksAsync(Mode.FULL, validate, completed, failed);
+    }
+
+    public static boolean reloadPacksAsync(Mode mode, Runnable validate, Consumer<Long> completed,
+        Consumer<Throwable> failed) {
+        ReloadSession session = new ReloadSession(mode);
+        return RELOAD.start(() -> reloadSession = session, () -> prepareCatalog(() -> {
+            validate.run();
+            scanPacks();
+        }, session), candidate -> {
+            publishCatalog(candidate);
+            session.finish(Phase.COMPLETE, candidate.models.size());
+            completed.accept(candidate.loadTimeMillis);
+        }, failure -> {
+            session.finish(Phase.FAILED, session.progress.loaded());
+            failed.accept(failure);
+        });
+    }
+
+    public static ReloadProgress reloadProgress() {
+        ReloadSession session = reloadSession;
+        if (session == null) return new ReloadProgress(Mode.FULL, Phase.IDLE, 0, -1, 0,
+            publishedCatalog.models.size(), 0);
+        ReloadProgress progress = session.progress;
+        return new ReloadProgress(progress.mode(), progress.phase(), progress.processed(), progress.total(),
+            progress.reused(), progress.loaded(), progress.active()
+                ? (System.nanoTime() - session.started) / 1_000_000L : progress.elapsedMillis());
+    }
+
+    /** Tick-owned bounded publication: no per-model callbacks are queued onto the game thread. */
+    public static void tickReloadProgress() {
+        if (++progressTicks < 5) return;
+        progressTicks = 0;
+        ReloadProgress progress = reloadProgress();
+        if (progress.phase() == Phase.IDLE) return;
+        if (progress.active() || !progress.equals(sentProgress)) {
+            NetworkHandler.CHANNEL.sendToAll(new S2CReloadProgress(progress));
+            sentProgress = progress;
+        }
+    }
+
+    public static void cancelPendingReload() {
+        RELOAD.cancel();
+        ReloadSession session = reloadSession;
+        if (session != null) session.finish(Phase.CANCELLED, publishedCatalog.models.size());
+        reloadSession = null;
+        sentProgress = null;
+        progressTicks = 0;
+    }
+
+    static Catalog prepareCatalog(Runnable scan) {
+        return prepareCatalog(scan, null);
+    }
+
+    private static Catalog prepareCatalog(Runnable scan, ReloadSession session) {
+        if (BUILDING.get() != null) {
+            throw new IllegalStateException("Nested model catalog scan");
+        }
+        Catalog candidate = new Catalog();
+        candidate.session = session;
+        long started = System.nanoTime();
+        BUILDING.set(candidate);
+        try {
+            scan.run();
+            candidate.loadTimeMillis = (System.nanoTime() - started) / 1_000_000L;
+            return candidate;
+        } finally {
+            BUILDING.remove();
+        }
+    }
+
+    static void publishCatalog(Catalog candidate) {
+        publishedCatalog = candidate;
+        LAST_LOAD_TIME_MS = candidate.loadTimeMillis;
+    }
+
+    private static void scanPacks() {
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
             ysmu.LOG.info("[YSMU-MODEL] ===== Starting model reload =====");
             ysmu.LOG.info("[YSMU-MODEL] CUSTOM dir: {} (exists={})", CUSTOM, Files.isDirectory(CUSTOM));
@@ -315,16 +490,10 @@ public final class ServerModelManager {
         // 契约校验刻意放在解压**之后**、且不塞进 extractBuiltinModels 内部：将来"内容未变则跳过整树解压"的优化
         // 落进那个方法时，被跳过的那一轮照样有人报多余/缺失文件（见 verifyBuiltinModelIndex 的 javadoc）。
         verifyBuiltinModelIndex();
-        initPassword();
-        initOpenYsmServerIndex();
         initBuiltNoticeFile(BUILT);
         rebuildModelCaches();
-        // M-09:reloadPacks 末尾按本次登记清理 cache/server（保留 PASSWORD 与所有非缓存命名文件）。
-        try {
-            ModelCacheWriter.pruneUnregisteredCaches(CACHE_NAME_INFO, OPEN_YSM_SYNC_INFO);
-        } catch (Exception | LinkageError e) {
-            ysmu.LOG.warn("Failed to prune stale model caches; keeping every existing cache file", e);
-        }
+        // Live reloads retain old content-addressed files: existing transfers may still hold the old catalog.
+        // Startup prunes them before any player can start a transfer. Never do disk pruning on the owner tick.
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
             ysmu.LOG.info("[YSMU-MODEL] ===== Model reload complete =====");
             ysmu.LOG.info("[YSMU-MODEL] CACHE_NAME_INFO size: {}", CACHE_NAME_INFO.size());
@@ -334,9 +503,14 @@ public final class ServerModelManager {
                 ysmu.LOG.info("[YSMU-MODEL] Cached model IDs: {}", CACHE_NAME_INFO.keySet());
             }
         }
-        watch.stop();
-        // 耗时在**最后**取：prune 也算这次 reload 的一部分（参考分支把同一行放在它自己的 reloadPacks 末尾）。
-        LAST_LOAD_TIME_MS = watch.getTime();
+    }
+
+    private static void pruneCaches() {
+        try {
+            ModelCacheWriter.pruneUnregisteredCaches(CACHE_NAME_INFO, OPEN_YSM_SYNC_INFO);
+        } catch (Exception | LinkageError e) {
+            ysmu.LOG.warn("Failed to prune stale model caches; keeping every existing cache file", e);
+        }
     }
 
     /**
@@ -344,17 +518,18 @@ public final class ServerModelManager {
      * 同包的回归用例需要一个能和 reload 起点一样的复位点（用例之间共享静态表，不复位就会互相污染）。
      */
     static void clearModelCaches() {
-        CACHE_NAME_INFO.clear();
-        OPEN_YSM_SYNC_INFO.clear();
-        PACKS.clear();
+        Catalog current = catalog();
+        current.models.clear();
+        current.syncModels.clear();
+        current.packs.clear();
         // phase78: 声明快照与服务端登记同生共死。reload 会重建整张表；索引命中路径会重新交进同一份声明
         // （ModelIndexCache 持久化了它），所以清空不会让命中与完整路径分叉。
-        CONFIG_DECLARATIONS.clear();
+        current.declarations.clear();
         // 第 6 项：来源表与冲突计数与登记表同生共死，每轮 reload 从零开始（上游每次选记录都重建一份 Selection）。
-        MODEL_SOURCES.clear();
-        PACK_SOURCES.clear();
-        MODEL_CONFLICTS.set(0);
-        PACK_CONFLICTS.set(0);
+        current.modelSources.clear();
+        current.packSources.clear();
+        current.modelConflicts.set(0);
+        current.packConflicts.set(0);
     }
 
     private static void createConfigDirectories() {
@@ -415,16 +590,6 @@ public final class ServerModelManager {
         }
     }
 
-    /**
-     * 登记键 → 生效来源。诊断与冲突日志用它，{@link #isBuiltinModel(ResourceLocation)} 也用它（优先级
-     * {@link #PRIORITY_BUILTIN} 即"服务端正在按内置那份提供服务"）。与 {@link #CACHE_NAME_INFO} 一样在 reload
-     * 线程重建、被网络线程与命令线程读取，所以是并发容器。
-     */
-    private static final Map<String, RegisteredSource> MODEL_SOURCES = new ConcurrentHashMap<>();
-    private static final Map<String, RegisteredSource> PACK_SOURCES = new ConcurrentHashMap<>();
-    private static final AtomicInteger MODEL_CONFLICTS = new AtomicInteger();
-    private static final AtomicInteger PACK_CONFLICTS = new AtomicInteger();
-
     /** 契约不可读只提示一次（契约本身在进程内不会变）。 */
     private static volatile boolean builtinContractWarningLogged;
 
@@ -470,21 +635,22 @@ public final class ServerModelManager {
         }
         CatalogRootKind rootKind = rootKindOf(scanRoot);
         int priority = priorityOf(rootKind, scanRoot, modelId);
-        if (!claim("model", modelId, priority, rootKind, source, scanRoot, MODEL_SOURCES, MODEL_CONFLICTS)) {
+        Catalog current = catalog();
+        if (!claim("model", modelId, priority, rootKind, source, scanRoot, current.modelSources, current.modelConflicts)) {
             return;
         }
-        CACHE_NAME_INFO.put(modelId, info);
+        current.models.put(modelId, info);
         if (syncInfo != null) {
-            OPEN_YSM_SYNC_INFO.put(modelId, syncInfo);
+            current.syncModels.put(modelId, syncInfo);
         } else {
-            OPEN_YSM_SYNC_INFO.remove(modelId);
+            current.syncModels.remove(modelId);
         }
         // 声明与登记同生共死、且只存赢家的那份：赢家没有声明时清掉（reload 开始时整表已清空，这里是同一轮内
         // "OpenYSM 先 legacy 半边、再补 17 载荷"两次调用都带同一份声明的防御）。
         if (declarations != null) {
-            CONFIG_DECLARATIONS.put(modelId, declarations);
+            current.declarations.put(modelId, declarations);
         } else {
-            CONFIG_DECLARATIONS.remove(modelId);
+            current.declarations.remove(modelId);
         }
     }
 
@@ -509,19 +675,20 @@ public final class ServerModelManager {
         CatalogRootKind rootKind = rootKindOf(scanRoot);
         int priority = rootKind == CatalogRootKind.AUTH ? PRIORITY_AUTH
             : rootKind == CatalogRootKind.BUILTIN ? PRIORITY_BUILTIN : PRIORITY_CUSTOM;
-        if (claim("model pack", hierarchy, priority, rootKind, source, scanRoot, PACK_SOURCES, PACK_CONFLICTS)) {
-            PACKS.put(hierarchy, pack);
+        Catalog current = catalog();
+        if (claim("model pack", hierarchy, priority, rootKind, source, scanRoot, current.packSources, current.packConflicts)) {
+            current.packs.put(hierarchy, pack);
         }
     }
 
     /** 本轮 reload 里被覆盖或丢弃的同名模型条数（上游把每一条记成一个 {@code ModelScanError}）。 */
     public static int modelConflictCount() {
-        return MODEL_CONFLICTS.get();
+        return catalog().modelConflicts.get();
     }
 
     /** 包清单那半边的计数，口径同 {@link #modelConflictCount()}。 */
     public static int packConflictCount() {
-        return PACK_CONFLICTS.get();
+        return catalog().packConflicts.get();
     }
 
     /**
@@ -542,7 +709,7 @@ public final class ServerModelManager {
     }
 
     private static boolean isBuiltinRegistration(String modelId) {
-        RegisteredSource registered = MODEL_SOURCES.get(modelId);
+        RegisteredSource registered = catalog().modelSources.get(modelId);
         return registered != null && registered.priority == PRIORITY_BUILTIN;
     }
 
@@ -580,7 +747,7 @@ public final class ServerModelManager {
     }
 
     /**
-     * 同名来源的裁决点，也是唯一写 {@link #MODEL_SOURCES}/{@link #PACK_SOURCES} 的地方。
+     * 同名来源的裁决点，也是唯一写候选目录来源表的地方。
      *
      * @return 这次登记是否生效（{@code false} = 保留已登记的那份）
      */
@@ -657,7 +824,7 @@ public final class ServerModelManager {
      * 该模型对玩家是公开的还是需要授权——上游
      * {@code model/catalog/snapshot/CatalogRecord.localEntry:32-33}
      * （{@code access = rootKind == AUTH ? AUTHORIZED : PUBLIC}）的对应物，只不过这里的"记录"是
-     * {@link #MODEL_SOURCES} 里生效的那条来源。
+     * 已发布目录里生效的那条来源。
      *
      * <p>拼写规范化与 {@link #isBuiltinModel(ResourceLocation)} 同一套（裸磁盘名、{@code ysmu:} 全名、
      * {@code _name_<hex>} 内部 id），因为调用方拿到的可能是其中任一种。未知模型返回
@@ -688,7 +855,7 @@ public final class ServerModelManager {
     }
 
     private static CatalogRootKind registeredRootKind(String modelId) {
-        RegisteredSource registered = MODEL_SOURCES.get(modelId);
+        RegisteredSource registered = catalog().modelSources.get(modelId);
         return registered == null ? null : registered.rootKind;
     }
 
@@ -699,7 +866,7 @@ public final class ServerModelManager {
      */
     public static Set<String> authModelIds() {
         Set<String> ids = new TreeSet<>();
-        for (Map.Entry<String, RegisteredSource> entry : MODEL_SOURCES.entrySet()) {
+        for (Map.Entry<String, RegisteredSource> entry : catalog().modelSources.entrySet()) {
             if (entry.getValue().rootKind == CatalogRootKind.AUTH) {
                 ids.add(entry.getKey());
             }
@@ -755,12 +922,19 @@ public final class ServerModelManager {
         // 只是加速 —— 未命中、索引文件缺失/损坏/版本不符、缓存文件不在，都照旧走下面的完整路径，
         // 所以没有索引时的行为与加它之前逐字节一致。侧车按 (扫描器, 根目录名) 记条目，所以多出来的 auth 根
         // 自动拥有自己的一格，不需要提升 INDEX_VERSION。
-        ModelIndexCache.beginReload();
+        ReloadSession session = catalog().session;
+        if (session != null) session.update(Phase.DISCOVERING, 0, -1, 0, 0);
+        ModelIndexCache.beginReload(session == null || session.progress.mode() == Mode.FAST);
         try {
-            cacheRoot("custom", CUSTOM);
-            // 第 3 个根：上游的 AUTH（`config/ysmu/auth`），与前两个根走同一套扫描器，只多一层权限分类。
-            cacheRoot("auth", AUTH);
-            cacheRoot("builtin", BUILT);
+            ModelScanWork.execute(() -> {
+                cacheRoot("custom", CUSTOM);
+                cacheRoot("auth", AUTH);
+                cacheRoot("builtin", BUILT);
+            }, counts -> {
+                if (session != null) session.update(Phase.PROCESSING, counts.processed(), counts.total(),
+                    counts.reused(), catalog().models.size());
+            });
+            if (session != null) session.finish(Phase.FINALIZING, catalog().models.size());
         } finally {
             // 与 beginReload 成对：合并本轮记录并原子落盘，失败只 warn。
             ModelIndexCache.commitReload();
@@ -777,11 +951,11 @@ public final class ServerModelManager {
         runCacheStep("packs (" + label + ")", () -> PackFormat.cacheAllPacks(root));
         runCacheStep("OpenYSM (" + label + ")", () -> {
             OpenYsmFormat.cacheAllModels(root);
-            ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.OPEN_YSM, root);
+            ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.OPEN_YSM, root));
         });
         runCacheStep("zip (" + label + ")", () -> {
             ZipModelFormat.cacheAllModels(root);
-            ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.ZIP, root);
+            ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.ZIP, root));
         });
         runCacheStep("legacy (" + label + ")", () -> cacheAllModels(root));
     }
@@ -1065,9 +1239,9 @@ public final class ServerModelManager {
         YsmFormat.cacheAllModels(rootPath);
         // 这一步里两个扫描器各自有独立的索引命名空间：某个扫描器整棵跑完，才允许 commit 丢掉它在这个根上的
         // 旧条目（上游 ConvertedSourceIndexStore.replaceScopes:102-125 的同一形状）。
-        ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.LEGACY_YSM, rootPath);
+        ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.LEGACY_YSM, rootPath));
         FolderFormat.cacheAllModels(rootPath);
-        ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.LEGACY_FOLDER, rootPath);
+        ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.LEGACY_FOLDER, rootPath));
     }
 
     private static void initPassword() {

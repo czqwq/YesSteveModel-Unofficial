@@ -372,6 +372,7 @@ public final class ModelDebugCapture {
 
     private long renderedFrames;
     private long observedFrame;
+    private ReloadDebugProbe reloadProbe;
 
     @SubscribeEvent
     public void onRenderTick(TickEvent.RenderTickEvent event) {
@@ -390,6 +391,11 @@ public final class ModelDebugCapture {
             mc.displayGuiScreen(null);
         }
         ticks++;
+        if (state >= 2 && "1".equals(System.getenv("YSMU_DEBUG_RELOAD"))) {
+            if (reloadProbe == null) reloadProbe = new ReloadDebugProbe(mc, outputDir);
+            if (reloadProbe.tick()) exitGame();
+            return;
+        }
         if (ticks > MAX_TICKS) {
             ysmu.LOG.warn("[YSMU-DEBUG] timeout after {} ticks, exiting", ticks);
             exitGame();

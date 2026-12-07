@@ -70,17 +70,7 @@ public final class FolderFormat {
                     String modelId = ModelIdUtil.getInternalModelId(OpenYsmFormat.toModelName(rootPath, dir));
                     ModelIndexCache.Source source = ModelIndexCache
                         .Source.of(ModelIndexCache.Scanner.LEGACY_FOLDER, rootPath, dir);
-                    // 命中索引则跳过整个模型目录：不读 main.json/arm.json/贴图，不烘 ModelData，不加密。
-                    if (ModelIndexCache.restoreIfHit(source, modelId)) {
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
-                    BakedModel baked = cacheModel(dir, modelId);
-                    if (baked != null) {
-                        // 第 6 项：唯一登记入口（显式来源优先级 + 同名冲突日志），不再是裸 put。
-                        // phase78：设置声明快照与登记一起交出，服务端 config 动作/roaming 校验要用它。
-                        registerModel(modelId, baked.info, null, dir, rootPath, baked.declarations);
-                        ModelIndexCache.remember(source, modelId, baked.info, null, baked.declarations);
-                    }
+                    ModelScanWork.submit(dir, () -> cacheDiscoveredFolder(rootPath, dir, modelId, source));
                     return FileVisitResult.SKIP_SUBTREE;
                 }
             });
@@ -96,6 +86,17 @@ public final class FolderFormat {
      */
     private static boolean hasOpenYsmRegistration(Path rootPath, Path dir) {
         return CACHE_NAME_INFO.containsKey(ModelIdUtil.getInternalModelId(OpenYsmFormat.toModelName(rootPath, dir)));
+    }
+
+    private static void cacheDiscoveredFolder(Path root, Path dir, String modelId, ModelIndexCache.Source source) {
+        // Modern work runs before this fallback, including when both were discovered before either was processed.
+        if (Files.isRegularFile(dir.resolve("ysm.json")) && hasOpenYsmRegistration(root, dir)) return;
+        if (ModelIndexCache.restoreIfHit(source, modelId)) return;
+        BakedModel baked = cacheModel(dir, modelId);
+        if (baked != null) {
+            registerModel(modelId, baked.info, null, dir, root, baked.declarations);
+            ModelIndexCache.remember(source, modelId, baked.info, null, baked.declarations);
+        }
     }
 
     /**

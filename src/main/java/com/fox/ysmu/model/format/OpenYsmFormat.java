@@ -56,8 +56,8 @@ public final class OpenYsmFormat {
                     }
 
                     String diskModelName = toModelName(rootPath, dir);
-                    cacheFolderModel(rootPath, dir, ModelIdUtil.getInternalModelId(diskModelName),
-                        ModelIndexCache.Source.of(ModelIndexCache.Scanner.OPEN_YSM, rootPath, dir));
+                    ModelScanWork.submit(dir, () -> cacheFolderModel(rootPath, dir, ModelIdUtil.getInternalModelId(diskModelName),
+                        ModelIndexCache.Source.of(ModelIndexCache.Scanner.OPEN_YSM, rootPath, dir)));
                     return FileVisitResult.SKIP_SUBTREE;
                 }
 
@@ -66,8 +66,8 @@ public final class OpenYsmFormat {
                     File diskFile = file.toFile();
                     if (diskFile.isFile()) {
                         String name = diskFile.getName().toLowerCase(Locale.ROOT);
-                        if (name.endsWith(".mxc")) cacheMxcModel(rootPath, file);
-                        else if (name.endsWith(".ysm")) cacheBinaryModel(rootPath, file);
+                        if (name.endsWith(".mxc")) ModelScanWork.submit(file, () -> cacheMxcModel(rootPath, file));
+                        else if (name.endsWith(".ysm")) ModelScanWork.submit(file, () -> cacheBinaryModel(rootPath, file));
                     }
                     return FileVisitResult.CONTINUE;
                 }
