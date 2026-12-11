@@ -37,12 +37,14 @@ public final class ModelCacheWriter {
      * hashes match as well, so a model can stay invisible across reloads and restarts even after the bug that baked
      * it was fixed. Bumping the value changes every hash, which re-bakes the payload and makes the client miss.
      *
-     * <p>3 -> 4: {@code YSMBinarySerializer.writeAnimationFileContent} now appends Bedrock's per-animation
+     * <p>
+     * 3 -> 4: {@code YSMBinarySerializer.writeAnimationFileContent} now appends Bedrock's per-animation
      * {@code anim_speed} / {@code anim_time_update} to every animation record of a baked payload. A payload baked
      * before this change does not carry them and the reader would read the next animation's name as a flag byte, so
      * every cache written by bake version 3 has to be re-baked rather than served.
      *
-     * <p>4 -> 5: {@code RawYsmModelAdapter.getExtraAnimationNames} now fills the wheel labels for a pack whose
+     * <p>
+     * 4 -> 5: {@code RawYsmModelAdapter.getExtraAnimationNames} now fills the wheel labels for a pack whose
      * {@code extra_animation} uses <b>named</b> keys (LaPluma 2.5.3's {@code HI}/{@code WHAT}/{@code Bird}/… and the
      * {@code #} sub-menus) instead of the {@code extra0..extra7} slots; before it, such a pack produced an empty
      * array. On the OpenYSM channel the labels are computed by the client from the raw model it just received, so
@@ -51,7 +53,8 @@ public final class ModelCacheWriter {
      * payload baked by an older build keeps carrying the empty array and the named pack's roulette stays empty no
      * matter what the client does.
      *
-     * <p>5 -> 6: {@code RawYsmModelAdapter} now forwards {@code raw.vehicles} as well - the {@code vehicle_<matchId>}
+     * <p>
+     * 5 -> 6: {@code RawYsmModelAdapter} now forwards {@code raw.vehicles} as well - the {@code vehicle_<matchId>}
      * geometry, its {@code vehicle_<matchId>_<file>.png} textures, the {@code vehicle_<matchId>} animation set and the
      * {@code vehicle_ctrl_<matchId>} controller. A payload baked before this change carries none of those keys, so the
      * vehicle renderer would find no geometry for a vehicle the pack does declare and fall back to drawing the host
@@ -85,7 +88,9 @@ public final class ModelCacheWriter {
     // 12 -> 13: MXC targets carry body/arm numeric types and animation-domain types into the existing sync format.
     // 13 -> 15: preserve source origin and default-animation provenance. Version 14 was an intermediate
     // rejected payload with a duplicate legacy origin field; invalidate it as well as pre-origin caches.
-    static final int OPEN_YSM_BAKE_VERSION = 15;
+    // 15 -> 16: historical decoder now follows upstream v1..32 layouts, property order,
+    // nullable resources and replacement match vectors; old baked meanings must be rebuilt.
+    static final int OPEN_YSM_BAKE_VERSION = 16;
 
     /**
      * M-19:传统缓存容器的最小长度 = 幻数/版本(8) + 载荷 MD5(16) + 至少一个 AES 分组(16)。
@@ -109,7 +114,9 @@ public final class ModelCacheWriter {
         // reload writes the new file, clients miss the new name, and pruneUnregisteredCaches removes the old file.
         // PASSWORD stays v2 (same AES key/IV); no key rotation or OpenYSM bake-salt bump is needed for this container.
         byte[] dataBytes = EncryptTools.assembleEncryptModels(data);
-        data.setMd5(Md5Utils.md5Hex(dataBytes).toUpperCase(Locale.US));
+        data.setMd5(
+            Md5Utils.md5Hex(dataBytes)
+                .toUpperCase(Locale.US));
 
         // M-19:写完之前的自检 —— 容器结构合法、头部 MD5 与载荷一致。
         if (dataBytes.length < MIN_CACHE_FILE_LENGTH) {
@@ -165,15 +172,12 @@ public final class ModelCacheWriter {
         if (expectedMd5 == null || !target.isFile()) {
             return false;
         }
-        if (!ServerModelInfo.hasWellFormedCacheFileName(target.getName())
-            || !target.getName()
-                .equalsIgnoreCase(expectedMd5)) {
+        if (!ServerModelInfo.hasWellFormedCacheFileName(target.getName()) || !target.getName()
+            .equalsIgnoreCase(expectedMd5)) {
             return false;
         }
         try {
-            return ServerModelInfo.matchesCacheContent(
-                target.getName(),
-                Files.readAllBytes(target.toPath()));
+            return ServerModelInfo.matchesCacheContent(target.getName(), Files.readAllBytes(target.toPath()));
         } catch (IOException e) {
             ysmu.LOG.warn("Failed to verify existing model cache {}", target, e);
             return false;
@@ -250,7 +254,8 @@ public final class ModelCacheWriter {
      */
     static String hashSourceFor(RawYsmModel raw, String modelId) {
         String content;
-        if (raw != null && raw.properties != null && raw.properties.sha256 != null
+        if (raw != null && raw.properties != null
+            && raw.properties.sha256 != null
             && !raw.properties.sha256.isEmpty()) {
             content = raw.properties.sha256;
         } else if (raw != null && raw.modelId != null && !raw.modelId.isEmpty()) {
@@ -265,8 +270,9 @@ public final class ModelCacheWriter {
     public static boolean isRegisteredCacheFile(String fileName, Map<String, ServerModelInfo> legacy,
         Map<String, OpenYsmSyncInfo> openYsm) {
         for (ServerModelInfo info : legacy.values()) {
-            if (info != null && info.getMd5() != null && info.getMd5()
-                .equalsIgnoreCase(fileName)) {
+            if (info != null && info.getMd5() != null
+                && info.getMd5()
+                    .equalsIgnoreCase(fileName)) {
                 return true;
             }
         }

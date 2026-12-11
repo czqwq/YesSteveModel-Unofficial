@@ -671,3 +671,16 @@ Legacy origin comes from the native legacy decoder's trailing info field (decode
 See `.agent/hand-loop-origin-execplan.md` for authority, transport and validation.
 
 The same port also removes RawYsmModelAdapter's eager copying of default files: upstream `ModelRenderTargetLoader:375-379` and `AnimationStore:223-228` retain fallback provenance. Embedded AnimationController now preserves a finished unchanged setAnimation request (upstream `AnimationPlayer:139-153`); interrupting active playback through STOP rearms it (`CodedAnimationController:80-85`). Existing explicit reload edges remain in use. These defects were exposed by the separate r1 real-client capture, not accepted from parser-only tests.
+
+
+### 2026-12-12: player rendering state review
+
+The embedded GlStateManager now forwards setters unconditionally because the 1.7.10 host also changes raw GL;
+its private state cannot suppress requests safely. Java and native bone traversals submit pending plain vertices
+on both sides of an emissive lighting change and restore the entry lighting. MaterialDrawSession initializes all
+state on the first face of a partition. GeoReplacedEntityRenderer retains one hurt pass inside its visibility
+gate; RenderHurtColor brackets actual GL attributes, preserving GUI lightmap and active texture state.
+These are fixed-function adaptations of upstream RenderType/packed overlay and native per-bone packed light,
+not changes to material partitioning or animation semantics. Exact authority, scope and regression coverage:
+.agent/render-state-review-fixes.md. The opt-in client RenderStateDebugProbe records real GL state at production
+vertex batch boundaries and tests the visibility, nested hurt and pending applied-arm call paths.

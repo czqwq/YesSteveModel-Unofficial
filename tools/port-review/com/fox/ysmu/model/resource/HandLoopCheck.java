@@ -46,16 +46,7 @@ public final class HandLoopCheck {
                 check(structured.getPreParsedGeometry().get("main").getMinecraftGeometry()[0].getProperties().getOriginVersion() == expected,
                     name + " structured bridge");
             }
-            // No animation records: the body is also a real upstream layout, without baked-only per-clip strings.
-            raw.mainEntity.animationFiles.clear();
-            try (var payload = YSMBinarySerializer.serialize(raw, 32, true)) {
-                byte[] body = payload.toArray(), real = new byte[body.length + 4];
-                real[0] = 32; System.arraycopy(body, 0, real, 4, body.length);
-                try (var reader = new YSMBinaryDeserializer(real)) {
-                    check(ModelOriginVersion.fromModVersion(reader.deserialize().properties.originVer) == expected,
-                        name + " real legacy origin field");
-                }
-            }
+            // Real historical layouts are independently covered by HistoricalBinaryCheck.
         }
         RawYsmModel defaults;
         try (var reader = new YSMFolderDeserializer(Path.of("src/main/resources/assets/ysmu/builtin/misc/3_default_boy"))) {

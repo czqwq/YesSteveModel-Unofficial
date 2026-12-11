@@ -1,27 +1,31 @@
 package com.fox.ysmu.model.resource;
 
-import com.fox.ysmu.model.resource.pojo.RawYsmModel;
-import rip.ysm.security.YSMByteBuf;
-import io.netty.buffer.Unpooled;
-
 import java.io.IOException;
 import java.util.*;
+
+import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+
+import io.netty.buffer.Unpooled;
+import rip.ysm.security.YSMByteBuf;
 
 public class YSMBinarySerializer {
 
     public static YSMByteBuf serialize(RawYsmModel model, int format, boolean writeFooter) {
+        if (format < 27 || format > 32)
+            throw new UnsupportedOperationException("Unsupported YSMU sync format: " + format);
         YSMByteBuf buf = new YSMByteBuf(Unpooled.buffer());
-        if (format >= 16) {
+        try {
             writeModern(buf, model, format);
 
             if (writeFooter) {
                 writeFooter(buf, model); // 这个是服务器模型模型下发的，不是导出.ysm的，两个很像，待分析尝试合并
             }
 
-        } else {
-            throw new UnsupportedOperationException();
+            return buf;
+        } catch (RuntimeException | Error failure) {
+            buf.close();
+            throw failure;
         }
-        return buf;
     }
 
     private static void writeFooter(YSMByteBuf buf, RawYsmModel model) {
@@ -89,7 +93,8 @@ public class YSMBinarySerializer {
         writeYsmJson(buf, model, format);
     }
 
-    private static void writeSubEntities(YSMByteBuf buf, Map<String, RawYsmModel.RawSubEntity> entities, int format, String category) {
+    private static void writeSubEntities(YSMByteBuf buf, Map<String, RawYsmModel.RawSubEntity> entities, int format,
+        String category) {
         buf.writeVarInt(entities.size());
         int index = 0;
         for (RawYsmModel.RawSubEntity sub : entities.values()) {
@@ -101,7 +106,9 @@ public class YSMBinarySerializer {
 
             writeAnimationControllers(buf, sub.animationControllerFiles, format, false);
 
-            RawYsmModel.RawTexture baseTex = sub.textures.values().iterator().next();
+            RawYsmModel.RawTexture baseTex = sub.textures.values()
+                .iterator()
+                .next();
             byte[] baseData = baseTex.data;
             int baseFormat = baseTex.imageFormat;
             if (baseFormat == -1) {
@@ -131,36 +138,13 @@ public class YSMBinarySerializer {
             buf.writeString(sub.model != null && sub.model.sha256 != null ? sub.model.sha256 : "");
             writeGeometry(buf, sub.model, format);
             if (format > 26) {
-                buf.writeVarInt(0x01); // footer
-                buf.writeString(subEntityIdentifier(sub));
+                String[] matches = sub.matchIds;
+                if (matches == null) matches = new String[] { sub.identifier != null ? sub.identifier : "" };
+                buf.writeVarInt(matches.length);
+                for (String match : matches) buf.writeString(match);
             }
             index++;
         }
-    }
-
-    /**
-     * The name a sub-entity's footer carries.
-     * <p>
-     * A pack declares the entity types a projectile answers to in its {@code match} list, and the {@code match} is the
-     * only thing that says a given sub-entity is the arrow. When the declaration is the object form the parsed
-     * identifier already is that entity type, but the array form synthesises a positional name
-     * ({@code projectile_0}) - and writing that would leave the receiving client with a projectile it cannot match to
-     * any entity, so the arrow renders vanilla. The footer therefore carries the first declared match id whenever
-     * there is one.
-     * <p>
-     * Only the first is written, because the footer is a single string and widening it would change the layout that
-     * is also used to read genuine upstream {@code .ysm} files. A sub-entity covering several entity types therefore
-     * keeps all of them when it is loaded locally, and the first one when it arrives over the network.
-     */
-    private static String subEntityIdentifier(RawYsmModel.RawSubEntity sub) {
-        if (sub.matchIds != null) {
-            for (String matchId : sub.matchIds) {
-                if (matchId != null && !matchId.isEmpty()) {
-                    return matchId;
-                }
-            }
-        }
-        return sub.identifier != null ? sub.identifier : "";
     }
 
     private static void writeGeometry(YSMByteBuf buf, RawYsmModel.RawGeometry geo, int format) {
@@ -207,6 +191,7 @@ public class YSMBinarySerializer {
         buf.writeVarInt(geo.footerPad2);
         buf.writeVarInt(geo.footerPad3);
     }
+
     private static void writeAnimationFileContent(YSMByteBuf buf, RawYsmModel.RawAnimationFile animFile, int format) {
         buf.writeVarInt(animFile.animations.size());
         for (RawYsmModel.RawAnimation anim : animFile.animations.values()) {
@@ -308,7 +293,8 @@ public class YSMBinarySerializer {
         }
     }
 
-    private static void writeAnimationControllers(YSMByteBuf buf, List<RawYsmModel.RawAnimationControllerFile> files, int format, boolean writeName) {
+    private static void writeAnimationControllers(YSMByteBuf buf, List<RawYsmModel.RawAnimationControllerFile> files,
+        int format, boolean writeName) {
         buf.writeVarInt(files.size());
 
         for (RawYsmModel.RawAnimationControllerFile file : files) {
@@ -318,7 +304,8 @@ public class YSMBinarySerializer {
         }
     }
 
-    private static void writeAnimationControllerBody(YSMByteBuf buf, Map<String, RawYsmModel.RawAnimationController> controllers, int format) {
+    private static void writeAnimationControllerBody(YSMByteBuf buf,
+        Map<String, RawYsmModel.RawAnimationController> controllers, int format) {
         buf.writeVarInt(controllers.size()); // 对应 animationCount
         for (RawYsmModel.RawAnimationController ac : controllers.values()) {
             buf.writeString(ac.animationName);
@@ -329,17 +316,21 @@ public class YSMBinarySerializer {
                 buf.writeString(state.name);
 
                 // animations
-                buf.writeVarInt(state.animations.size());
-                for (Map.Entry<String, String> e : state.animations.entrySet()) {
-                    buf.writeString(e.getKey());
-                    buf.writeString(e.getValue());
+                List<RawYsmModel.RawEntry> animationEntries = orderedEntries(state.animationEntries, state.animations);
+                buf.writeVarInt(animationEntries.size());
+                for (RawYsmModel.RawEntry e : animationEntries) {
+                    buf.writeString(e.name);
+                    buf.writeString(e.value);
                 }
 
                 // transitions
-                buf.writeVarInt(state.transitions.size());
-                for (Map.Entry<String, String> e : state.transitions.entrySet()) {
-                    buf.writeString(e.getKey());
-                    buf.writeString(e.getValue());
+                List<RawYsmModel.RawEntry> transitionEntries = orderedEntries(
+                    state.transitionEntries,
+                    state.transitions);
+                buf.writeVarInt(transitionEntries.size());
+                for (RawYsmModel.RawEntry e : transitionEntries) {
+                    buf.writeString(e.name);
+                    buf.writeString(e.value);
                 }
 
                 // on_entry
@@ -499,7 +490,7 @@ public class YSMBinarySerializer {
             for (RawYsmModel.ExtraAnimationButton btn : props.extraAnimationButtons) {
                 buf.writeString(btn.id != null ? btn.id : "");
                 buf.writeString(btn.name != null ? btn.name : "");
-                buf.writeVarInt(0); // buttonPadding
+                buf.writeString(btn.sound);
 
                 buf.writeVarInt(btn.forms.size());
                 for (RawYsmModel.ConfigForm form : btn.forms) {
@@ -604,5 +595,12 @@ public class YSMBinarySerializer {
         } catch (IOException failure) {
             return rgbaData;
         }
+    }
+
+    static List<RawYsmModel.RawEntry> orderedEntries(List<RawYsmModel.RawEntry> entries, Map<String, String> values) {
+        if (!entries.isEmpty()) return entries;
+        List<RawYsmModel.RawEntry> result = new ArrayList<>();
+        values.forEach((name, value) -> result.add(new RawYsmModel.RawEntry(name, value)));
+        return result;
     }
 }

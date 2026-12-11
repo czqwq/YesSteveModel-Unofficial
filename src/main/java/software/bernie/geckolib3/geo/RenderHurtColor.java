@@ -21,7 +21,15 @@ public final class RenderHurtColor {
             return false;
         }
 
+        // Upstream carries the hurt tint as a packed overlay, without changing the surrounding texture state
+        // (GeoReplacedEntityRenderer.java:121-153). This extra pass is a 1.7.10 adaptation: preserve the actual
+        // host state, including GUI draws with the lightmap disabled and callers using another active unit.
         float brightness = entity.getBrightness(partialTicks);
+        GL11.glPushAttrib(
+            GL11.GL_ENABLE_BIT | GL11.GL_TEXTURE_BIT
+                | GL11.GL_COLOR_BUFFER_BIT
+                | GL11.GL_DEPTH_BUFFER_BIT
+                | GL11.GL_CURRENT_BIT);
         OpenGlHelper.setActiveTexture(OpenGlHelper.lightmapTexUnit);
         GL11.glDisable(GL11.GL_TEXTURE_2D);
         OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
@@ -35,25 +43,18 @@ public final class RenderHurtColor {
     }
 
     public static void unset() {
-        GL11.glDepthFunc(GL11.GL_LEQUAL);
-        GL11.glDisable(GL11.GL_BLEND);
-        GL11.glEnable(GL11.GL_ALPHA_TEST);
-        GL11.glEnable(GL11.GL_TEXTURE_2D);
-        GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
-        OpenGlHelper.setActiveTexture(OpenGlHelper.lightmapTexUnit);
-        GL11.glEnable(GL11.GL_TEXTURE_2D);
-        OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
+        GL11.glPopAttrib();
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static boolean render(IGeoRenderer renderer, GeoModel model, Object animatable,
-        EntityLivingBase entity, float partialTicks) {
+    public static boolean render(IGeoRenderer renderer, GeoModel model, Object animatable, EntityLivingBase entity,
+        float partialTicks) {
         if (!set(entity, partialTicks)) {
             return false;
         }
 
-        float brightness = entity.getBrightness(partialTicks);
         try {
+            float brightness = entity.getBrightness(partialTicks);
             renderer.renderEarly(model, animatable, partialTicks, brightness, 0.0F, 0.0F, 0.4F);
             try {
                 renderer.renderLate(model, animatable, partialTicks, brightness, 0.0F, 0.0F, 0.4F);

@@ -10,8 +10,6 @@ import javax.vecmath.Matrix4f;
 import javax.vecmath.Vector3f;
 import javax.vecmath.Vector4f;
 
-import com.fox.ysmu.nativebridge.NativeDrawGroups;
-
 import net.geckominecraft.client.renderer.GlStateManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Tessellator;
@@ -20,8 +18,11 @@ import net.minecraft.util.ResourceLocation;
 
 import org.lwjgl.opengl.GL11;
 
+import com.fox.ysmu.nativebridge.NativeDrawGroups;
+
 import software.bernie.example.config.ConfigHandler;
 import software.bernie.geckolib3.GeckoLib;
+import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.core.util.Color;
 import software.bernie.geckolib3.geo.material.MaterialDrawSession;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
@@ -29,7 +30,6 @@ import software.bernie.geckolib3.geo.render.built.GeoCube;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.geo.render.built.GeoQuad;
 import software.bernie.geckolib3.geo.render.built.GeoVertex;
-import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.model.provider.GeoModelProvider;
 import software.bernie.geckolib3.util.GeoStats;
 import software.bernie.geckolib3.util.MatrixStack;
@@ -69,10 +69,12 @@ public interface IGeoRenderer<T> {
      * @param where what was being drawn, for example {@code "cube #3 of bone LeftLeg"}
      */
     default void reportRenderFailure(String where, Throwable failure) {
-        String key = where + " | " + failure.getClass()
-            .getName() + " | " + failure.getMessage();
-        if (REPORTED_RENDER_FAILURES.size() >= MAX_REPORTED_RENDER_FAILURES
-            || !REPORTED_RENDER_FAILURES.add(key)) {
+        String key = where + " | "
+            + failure.getClass()
+                .getName()
+            + " | "
+            + failure.getMessage();
+        if (REPORTED_RENDER_FAILURES.size() >= MAX_REPORTED_RENDER_FAILURES || !REPORTED_RENDER_FAILURES.add(key)) {
             return;
         }
         GeckoLib.LOG.warn(
@@ -122,9 +124,8 @@ public interface IGeoRenderer<T> {
 
             // builder.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
             tess.startDrawing(GL11.GL_QUADS);// , DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
-            MaterialDrawSession session =
-                MaterialDrawSession.begin(
-                    model.properties != null && Boolean.TRUE.equals(model.properties.getForceCulling()), type);
+            MaterialDrawSession session = MaterialDrawSession
+                .begin(model.properties != null && Boolean.TRUE.equals(model.properties.getForceCulling()), type);
             try {
                 // M4: the Rust emitter replaces the per-vertex Java loops only when every model-level
                 // condition holds (native geometry handle, no face-classifying material session, no
@@ -170,12 +171,13 @@ public interface IGeoRenderer<T> {
     /**
      * 骨骼是否因缩放退化而整体不渲染：**任意一轴为 0** 即为隐藏。
      *
-     * <p>三轴全 0 是最常见的显式隐藏；单轴 0 同样不可见（现代管线法线矩阵 invert 退化，
-     * 且 0 厚度的面片不是作者想要的外观）。抽出来是为了能单测这条判定。</p>
+     * <p>
+     * 三轴全 0 是最常见的显式隐藏；单轴 0 同样不可见（现代管线法线矩阵 invert 退化，
+     * 且 0 厚度的面片不是作者想要的外观）。抽出来是为了能单测这条判定。
+     * </p>
      */
     static boolean isScaleInvisible(IBone bone) {
-        return bone == null
-            || bone.getScaleX() == 0f || bone.getScaleY() == 0f || bone.getScaleZ() == 0f;
+        return bone == null || bone.getScaleX() == 0f || bone.getScaleY() == 0f || bone.getScaleZ() == 0f;
     }
 
     default boolean isBoneRenderOverriden(T animatable, GeoBone bone) {
@@ -199,7 +201,8 @@ public interface IGeoRenderer<T> {
 
             if (isBoneRenderOverriden(animatable, bone)) {
                 if (MaterialDrawSession.active() != null) {
-                    MaterialDrawSession.active().drain(builder);
+                    MaterialDrawSession.active()
+                        .drain(builder);
                 }
                 drawOverridenBone(animatable, bone);
                 return;
@@ -207,10 +210,10 @@ public interface IGeoRenderer<T> {
 
             if (!bone.isHidden()) {
                 // 任意一轴缩放为 0 = 该骨骼及其子树不渲染。两种写法都是"隐藏"：
-                //   * 三轴全 0：模型里最常见的显式隐藏（护甲动画 wiki：并行动画把护甲组缩放到 0，
-                //     护甲动画再缩放回 1）；
-                //   * 单轴 0：现代渲染管线的法线矩阵由 invert() 得到，缩放矩阵奇异时退化 → 整块
-                //     画不出来；而且"压成 0 厚度的面片"也从来不是作者想要的外观。
+                // * 三轴全 0：模型里最常见的显式隐藏（护甲动画 wiki：并行动画把护甲组缩放到 0，
+                // 护甲动画再缩放回 1）；
+                // * 单轴 0：现代渲染管线的法线矩阵由 invert() 得到，缩放矩阵奇异时退化 → 整块
+                // 画不出来；而且"压成 0 厚度的面片"也从来不是作者想要的外观。
                 // 实测：某弹射物命中后把箭身写成 [0,1,1]（贴图 alpha 全不透明），官方客户端看不到
                 // 箭身，我们却画出一块很显眼的面片 —— 作者的本意是"收掉箭身"。
                 if (isScaleInvisible(bone)) {
@@ -228,14 +231,18 @@ public interface IGeoRenderer<T> {
                 // needs the fixed-function lighting state that applies to this bone, and the material path is the one
                 // place that used to ask GL per face (`glIsEnabled`); carrying it in the segment instead keeps that
                 // state decision where it is already made and removes the per-face query.
-                MaterialDrawSession materialSession =
-                    MaterialDrawSession.active();
+                MaterialDrawSession materialSession = MaterialDrawSession.active();
                 boolean emissive = bone.getRenderGlow() >= 0;
+                boolean savedLighting = emissive && GL11.glIsEnabled(GL11.GL_LIGHTING);
                 if (emissive) {
                     // The fixed-function pipeline has no per-bone lightmap, so an emissive bone is simply drawn
                     // unlit. Upstream's level selects a light value there; what a pack asks for by calling
                     // bone_glow at all is that the bone glows, and the level is kept on the bone for a future
                     // brightness mapping rather than being invented here.
+                    // Upstream writes packed_light per bone (native render_state_impl.inc:248-253). Our GL
+                    // lighting switch is sampled at submission, so finish plain vertices on both sides. This
+                    // does not drain classified faces: their stored lighting still travels with the sorted face.
+                    flushBatch(builder);
                     GlStateManager.disableLighting();
                     if (materialSession != null) {
                         materialSession.setLit(false);
@@ -247,24 +254,29 @@ public interface IGeoRenderer<T> {
                 ITextureObject savedSource = materialSession == null ? null : materialSession.source();
                 int savedMaterialTexture = materialSession == null ? -1 : materialSession.texture();
                 int savedTextureId = -1;
-                if (bone.textureOverride != null) {
-                    savedTextureId = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-                    ITextureObject overrideTex = Minecraft.getMinecraft()
-                        .getTextureManager().getTexture(bone.textureOverride);
-                    if (overrideTex != null) {
-                        flushBatch(builder);
-                        GlStateManager.bindTexture(overrideTex.getGlTextureId());
-                        if (materialSession != null) materialSession.setTexture(bone.textureOverride);
-                    }
-                }
-
                 try {
+                    if (bone.textureOverride != null) {
+                        savedTextureId = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+                        ITextureObject overrideTex = Minecraft.getMinecraft()
+                            .getTextureManager()
+                            .getTexture(bone.textureOverride);
+                        if (overrideTex != null) {
+                            flushBatch(builder);
+                            GlStateManager.bindTexture(overrideTex.getGlTextureId());
+                            if (materialSession != null) materialSession.setTexture(bone.textureOverride);
+                        }
+                    }
                     renderBoneCubes(builder, bone, boneRed, boneGreen, boneBlue, boneAlpha);
                 } finally {
                     if (emissive) {
-                        GlStateManager.enableLighting();
+                        flushBatch(builder);
+                        if (savedLighting) {
+                            GlStateManager.enableLighting();
+                        } else {
+                            GlStateManager.disableLighting();
+                        }
                         if (materialSession != null) {
-                            materialSession.setLit(true);
+                            materialSession.setLit(savedLighting);
                         }
                     }
                     if (materialSession != null) materialSession.restoreSource(savedSource, savedMaterialTexture);
@@ -291,15 +303,19 @@ public interface IGeoRenderer<T> {
      * {@link #renderRecursively} 的原生发射版本：逐骨骼算出与 Java 路径完全相同的矩阵，再把每根骨骼的
      * cube 组交给 Rust 模块（{@link NativeDrawGroups}）一次写完。
      *
-     * <p>形状与 Java 路径逐条对齐：push/transformBone、hidden/零缩放跳过、逐骨骼颜色与发光（emissive 骨骼
+     * <p>
+     * 形状与 Java 路径逐条对齐：push/transformBone、hidden/零缩放跳过、逐骨骼颜色与发光（emissive 骨骼
      * 关光照）、子骨骼递归、每骨骼 try/catch 报错、finally pop。区别只在最内层：{@link #renderBoneCubes} 换成
-     * {@link #renderBoneCubesNative}。</p>
+     * {@link #renderBoneCubesNative}。
+     * </p>
      *
-     * <p><b>回退粒度。</b>宿主覆盖骨骼（{@link #isBoneRenderOverriden}）、逐骨骼贴图覆盖、以及没有原生
+     * <p>
+     * <b>回退粒度。</b>宿主覆盖骨骼（{@link #isBoneRenderOverriden}）、逐骨骼贴图覆盖、以及没有原生
      * {@code nativeBoneIndex} 的骨骼会让整棵子树交给原 Java 方法——它们的判定都在 push/transform 之前，
      * 原方法自己会重新 push/pop，所以不会出现"矩阵已变换一次、又交给 Java 再变换一次"。骨骼内部的分组在
      * {@link #renderBoneCubesNative} 里先验证后发射，验证失败同样整根骨骼回退。任何路径都不会留下
-     * "一半顶点已提交、另一半走 Java"的批次。</p>
+     * "一半顶点已提交、另一半走 Java"的批次。
+     * </p>
      *
      * @param geometry 模型的原生几何 handle（{@code GeoModel#nativeHandle}），调用方保证非 0
      */
@@ -330,8 +346,10 @@ public interface IGeoRenderer<T> {
                 float boneAlpha = alpha * bone.getRenderAlpha();
                 MaterialDrawSession materialSession = MaterialDrawSession.active();
                 boolean emissive = bone.getRenderGlow() >= 0;
+                boolean savedLighting = emissive && GL11.glIsEnabled(GL11.GL_LIGHTING);
                 if (emissive) {
                     // 与 renderRecursively 一致：固定管线没有逐骨骼光照图，发光骨骼就是不参与光照。
+                    flushBatch(builder);
                     GlStateManager.disableLighting();
                     if (materialSession != null) {
                         materialSession.setLit(false);
@@ -342,15 +360,28 @@ public interface IGeoRenderer<T> {
                     copyModelMatrix(MATRIX_STACK.getModelMatrix(), NATIVE_MODEL_MATRIX);
                     copyNormalMatrix(MATRIX_STACK.getNormalMatrix(), NATIVE_NORMAL_MATRIX);
                     int colorArgb = packNativeColor(boneRed, boneGreen, boneBlue, boneAlpha);
-                    if (!renderBoneCubesNative(builder, bone, geometry, bone.nativeBoneIndex, colorArgb, boneRed,
-                        boneGreen, boneBlue, boneAlpha)) {
+                    if (!renderBoneCubesNative(
+                        builder,
+                        bone,
+                        geometry,
+                        bone.nativeBoneIndex,
+                        colorArgb,
+                        boneRed,
+                        boneGreen,
+                        boneBlue,
+                        boneAlpha)) {
                         renderBoneCubes(builder, bone, boneRed, boneGreen, boneBlue, boneAlpha);
                     }
                 } finally {
                     if (emissive) {
-                        GlStateManager.enableLighting();
+                        flushBatch(builder);
+                        if (savedLighting) {
+                            GlStateManager.enableLighting();
+                        } else {
+                            GlStateManager.disableLighting();
+                        }
                         if (materialSession != null) {
-                            materialSession.setLit(true);
+                            materialSession.setLit(savedLighting);
                         }
                     }
                 }
@@ -372,11 +403,13 @@ public interface IGeoRenderer<T> {
      * 一批顶点快塞满共享 Tessellator 的 raw 缓冲时先 flush 再重新开一批（调用点在
      * {@link #renderCube} 的**每个面**之前 —— 一个 mesh cube 可能自己就超过预留量）。
      *
-     * <p>见 {@link software.bernie.geckolib3.util.TessellatorBufferKeep}：只要容量不超过 0x20000
+     * <p>
+     * 见 {@link software.bernie.geckolib3.util.TessellatorBufferKeep}：只要容量不超过 0x20000
      * （512 KiB），原版补丁与 Angelica 的 {@code TessellatorStreamingDrawer} 里那段
      * "容量大就缩回 256 KiB"的分支就永远不执行，{@code func_78377_a} 也就不会每帧
      * {@code Arrays.copyOf} 把缓冲翻倍长回来。代价是超大模型会多几次 draw（每批
-     * ≈ 0x20000 个 int ≈ 1.5 万顶点 ≈ 3.8 千个 quad），比起每帧数 MB 的拷贝划算。</p>
+     * ≈ 0x20000 个 int ≈ 1.5 万顶点 ≈ 3.8 千个 quad），比起每帧数 MB 的拷贝划算。
+     * </p>
      */
     static void flushBatchIfNearlyFull(Tessellator builder) {
         if (software.bernie.geckolib3.util.TessellatorBufferKeep.nearlyFull(builder)) {
@@ -403,8 +436,8 @@ public interface IGeoRenderer<T> {
     }
 
     /** sign: 0 = all cubes, -1 = negative-size, +1 = positive-size; preserve source order. */
-    default void renderCubeGroup(Tessellator builder, GeoBone bone, int sign,
-        float red, float green, float blue, float alpha) {
+    default void renderCubeGroup(Tessellator builder, GeoBone bone, int sign, float red, float green, float blue,
+        float alpha) {
         boolean offset = false;
         try {
             for (int cubeIndex = 0; cubeIndex < bone.childCubes.size(); cubeIndex++) {
@@ -455,10 +488,8 @@ public interface IGeoRenderer<T> {
      * <p>
      * If the bone has only positive-size cubes, a single pass is used.
      */
-    default void renderBoneCubes(Tessellator builder, GeoBone bone,
-        float red, float green, float blue, float alpha) {
-        MaterialDrawSession session =
-            MaterialDrawSession.active();
+    default void renderBoneCubes(Tessellator builder, GeoBone bone, float red, float green, float blue, float alpha) {
+        MaterialDrawSession session = MaterialDrawSession.active();
         if (session != null && session.classified()) {
             for (GeoCube cube : bone.childCubes) renderCube(builder, cube, red, green, blue, alpha);
             return;
@@ -505,9 +536,11 @@ public interface IGeoRenderer<T> {
      * {@link #renderBoneCubes} 的原生版本，GL 状态切换与 Java 方法逐条一致（负尺寸先 CULL_FRONT 一趟、
      * 正尺寸后一趟、两趟之间 flush）。
      *
-     * <p>返回 {@code false} 表示这根骨骼一个顶点都没发射（或负尺寸一趟已画出、正尺寸一趟由本方法内部的
+     * <p>
+     * 返回 {@code false} 表示这根骨骼一个顶点都没发射（或负尺寸一趟已画出、正尺寸一趟由本方法内部的
      * Java 组方法补齐，此时返回 {@code true}）；调用方随后对整根骨骼运行原 Java 方法。两趟轮廓在改 GL
-     * 状态之前就把两组都验证一遍，所以"验证失败"不会留下半趟顶点。</p>
+     * 状态之前就把两组都验证一遍，所以"验证失败"不会留下半趟顶点。
+     * </p>
      */
     default boolean renderBoneCubesNative(Tessellator builder, GeoBone bone, long geometry, int boneIndex,
         int colorArgb, float red, float green, float blue, float alpha) {
@@ -637,8 +670,15 @@ public interface IGeoRenderer<T> {
                     }
                 }
             }
-            int vertices = NativeDrawGroups.emitAt(geometry, boneIndex, NATIVE_MODEL_MATRIX, NATIVE_NORMAL_MATRIX,
-                colorArgb, cubeFilterForSign(sign), buffer, offset);
+            int vertices = NativeDrawGroups.emitAt(
+                geometry,
+                boneIndex,
+                NATIVE_MODEL_MATRIX,
+                NATIVE_NORMAL_MATRIX,
+                colorArgb,
+                cubeFilterForSign(sign),
+                buffer,
+                offset);
             if (vertices < 0) {
                 return false;
             }
@@ -660,9 +700,11 @@ public interface IGeoRenderer<T> {
     /**
      * 一组 cube 交给原生发射会写多少个 int，或 {@code -1} 表示这组必须走 Java 循环。
      *
-     * <p>返回 -1 的唯一情况是"这组选中的 cube 里既有平面（polygon offset）又有非平面"——此时 Java 会在组
+     * <p>
+     * 返回 -1 的唯一情况是"这组选中的 cube 里既有平面（polygon offset）又有非平面"——此时 Java 会在组
      * 中间切状态、flush 并 draw，一次 JNI 调用表达不了，整组交回 Java。这个判定与
-     * {@code renderCubeGroup} 的 {@code flat != offset} 分支同源。</p>
+     * {@code renderCubeGroup} 的 {@code flat != offset} 分支同源。
+     * </p>
      */
     static int nativeCubeGroupInts(GeoBone bone, int sign) {
         int ints = 0;
@@ -717,16 +759,20 @@ public interface IGeoRenderer<T> {
      * 模型级门槛：有任一条不满足就整帧走原 Java 循环（连窗口都不会开）。通过之后每根骨骼/每个分组在发射
      * 前还有各自的保守判定。
      *
-     * <p><b>nativeHandle 的含义。</b>{@code GeoModel#nativeHandle} 是 {@code transient} 的，只有真正由
+     * <p>
+     * <b>nativeHandle 的含义。</b>{@code GeoModel#nativeHandle} 是 {@code transient} 的，只有真正由
      * {@code NativeGeometry.bake} + {@code NativeGeometryReader.read} 物化出来的模型才非 0；从烘焙几何缓存
      * 反序列化回来的模型该字段是 0（没有 native 几何可用），因此一律留在 Java 路径。handle 的生命周期由
-     * 几何释放路径管理，本帧渲染期间非 0 即有效。</p>
+     * 几何释放路径管理，本帧渲染期间非 0 即有效。
+     * </p>
      *
-     * <p><b>刻意不接的入口。</b>只有 {@link #render} 走这条快速路径。{@link #renderMaterialRoot}（第一人称
+     * <p>
+     * <b>刻意不接的入口。</b>只有 {@link #render} 走这条快速路径。{@link #renderMaterialRoot}（第一人称
      * 手臂）、{@code RenderHurtColor.render}，以及直接调用 {@link #renderRecursively} 的
      * {@code ArrowProjectileRenderer}/{@code VehicleRenderer} 都保持原 Java 路径：它们各自叠加了额外的
      * 外层矩阵与 GL 状态（手臂镜像、受伤红叠色、投射物/载具的自定义 transform），本里程碑不把"gate 之外
-     * 的调用方"也接进来。</p>
+     * 的调用方"也接进来。
+     * </p>
      */
     default boolean canRenderNative(GeoModel model, MaterialDrawSession session, Tessellator tessellator) {
         if (model == null || model.nativeHandle == 0L) {
@@ -839,14 +885,18 @@ public interface IGeoRenderer<T> {
     }
 
     /** Direct first-arm root uses the same material owner after its outer alignment/mirror is applied. */
-    default void renderMaterialRoot(T animatable, GeoModel model, GeoBone root, ResourceLocation texture, YsmRenderType type) {
+    default void renderMaterialRoot(T animatable, GeoModel model, GeoBone root, ResourceLocation texture,
+        YsmRenderType type) {
         Tessellator builder = Tessellator.instance;
         builder.startDrawing(GL11.GL_QUADS);
-        MaterialDrawSession session =
-            MaterialDrawSession.begin(
-                model != null && model.properties != null && Boolean.TRUE.equals(model.properties.getForceCulling()), type);
-        try { renderRecursively(builder, animatable, root, 1, 1, 1, 1); }
-        finally { session.close(builder); }
+        MaterialDrawSession session = MaterialDrawSession.begin(
+            model != null && model.properties != null && Boolean.TRUE.equals(model.properties.getForceCulling()),
+            type);
+        try {
+            renderRecursively(builder, animatable, root, 1, 1, 1, 1);
+        } finally {
+            session.close(builder);
+        }
         software.bernie.geckolib3.util.TessellatorBufferKeep.draw(builder);
     }
 
@@ -861,8 +911,7 @@ public interface IGeoRenderer<T> {
 
         final javax.vecmath.Matrix4f model = MATRIX_STACK.getCubeModelMatrix();
         final javax.vecmath.Matrix3f normalMatrix = MATRIX_STACK.getCubeNormalMatrix();
-        MaterialDrawSession session =
-            MaterialDrawSession.active();
+        MaterialDrawSession session = MaterialDrawSession.active();
         if (session != null && session.collect(cube, model, normalMatrix, red, green, blue, alpha)) return;
 
         for (GeoQuad quad : cube.quads) {
@@ -907,7 +956,8 @@ public interface IGeoRenderer<T> {
                     model.m00 * vx + model.m01 * vy + model.m02 * vz + model.m03,
                     model.m10 * vx + model.m11 * vy + model.m12 * vz + model.m13,
                     model.m20 * vx + model.m21 * vy + model.m22 * vz + model.m23,
-                    vertex.textureU, vertex.textureV);
+                    vertex.textureU,
+                    vertex.textureV);
             }
         }
 

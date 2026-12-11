@@ -1,15 +1,16 @@
 package com.fox.ysmu.model.resource;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
 import com.fox.ysmu.Config;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
-import rip.ysm.security.YSMByteBuf;
-import io.netty.buffer.Unpooled;
 
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import io.netty.buffer.Unpooled;
+import rip.ysm.security.YSMByteBuf;
 
 public class YSMBinaryDeserializer implements AutoCloseable {
 
@@ -27,17 +28,20 @@ public class YSMBinaryDeserializer implements AutoCloseable {
      * the format the baker used, which is the same number.
      */
     private final boolean bakedPayload;
+    private final HistoricalYsmDecoder historical;
 
     public YSMBinaryDeserializer(byte[] decompressedData) {
-        this.reader = new YSMByteBuf(Unpooled.wrappedBuffer(decompressedData));
-        this.format = (int) this.reader.readDword();
-        this.model = new RawYsmModel();
-        this.model.formatVersion = this.format;
-        this.model.properties.originVer = ModelOriginVersion.toModVersion(ModelOriginVersion.LEGACY);
+        this.historical = new HistoricalYsmDecoder(decompressedData);
+        this.reader = historical.reader();
+        this.format = historical.format();
+        this.model = historical.model();
         this.bakedPayload = false;
     }
 
     public YSMBinaryDeserializer(byte[] decompressedData, int format) {
+        if (format < 27 || format > 32)
+            throw new UnsupportedOperationException("Unsupported YSMU sync format: " + format);
+        this.historical = null;
         this.reader = new YSMByteBuf(Unpooled.wrappedBuffer(decompressedData));
         this.format = format;
         this.model = new RawYsmModel();
@@ -46,27 +50,22 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         this.bakedPayload = true;
     }
 
-
     private RawYsmModel deserializeInternal(boolean closeOnExit) {
-        if (format < 4) {
-            deserializeLegacyV1();
-        } else if (format <= 15) {
-            deserializeLegacyV15();
-        } else if (format <= 32) {
-            deserializeModern();
-        } else {
-            // M-24:dev 基线对 format > 32 直接抛 UnsupportedOperationException,新版本模型会被整包跳过且
-            // 只剩一句没有版本号的警告。参考实现(OpenYSM 的 YSMBinaryDeserializer:35-41)对
-            // 16 以上一律按 modern 布局解析,这里跟随该宽容策略,并把版本号写进日志。
-            ysmu.LOG.warn(
-                "OpenYSM binary format {} is newer than the supported 32; parsing it with the format-32 layout on a best-effort basis",
-                format);
-            deserializeModern();
+        if (historical != null) {
+            try {
+                historical.decode();
+                if (closeOnExit) historical.finish(model);
+                return model;
+            } finally {
+                if (closeOnExit) reader.close();
+            }
         }
-        if (closeOnExit) {
-            this.reader.close();
+        try {
+            deserializeModern();
+            return model;
+        } finally {
+            if (closeOnExit) this.reader.close();
         }
-        return model;
     }
 
     public RawYsmModel deserialize() {
@@ -78,11 +77,16 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     }
 
     public void parseYSMFooter(RawYsmModel footer) {
+        if (historical != null) {
+            historical.finish(footer);
+            return;
+        }
         try {
             if (format < 9) { // 《9没有
                 return;
             }
-            if (reader.getRawBuf().readableBytes() == 0) {
+            if (reader.getRawBuf()
+                .readableBytes() == 0) {
                 return;
             }
             model.footer.unkInt1 = reader.readVarInt(); // always 1
@@ -101,296 +105,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
                 }
             }
 
-        } catch (Throwable t) {
+        } catch (RuntimeException t) {
             throw new RuntimeException("Failed to parse YSM footer", t);
-        }
-    }
-
-    private void deserializeLegacyV1() {
-        int unknownNeedSkipBytes = reader.readVarInt();
-        reader.skipBytes(unknownNeedSkipBytes);
-
-        List<RawYsmModel.RawGeometry> tempModels = new ArrayList<>();
-        int modelCount = reader.readVarInt();
-        for (int i = 0; i < modelCount; ++i) {
-            int modelId = reader.readVarInt(); // 棄用或僅作為內部ID
-            int unknownMustBeOneFlag = reader.readVarInt();
-            if (unknownMustBeOneFlag != 1) throw new RuntimeException("Expected 1");
-            RawYsmModel.RawGeometry rawGeometry = parseModels();
-            rawGeometry.modelType = modelId;
-            tempModels.add(rawGeometry);
-        }
-        assignMainModels(tempModels);
-
-        Map<Integer, RawYsmModel.RawAnimationFile> tempAnims = new HashMap<>();
-        int animationBlobCount = reader.readVarInt();
-        for (int i = 0; i < animationBlobCount; ++i) {
-            int animationId = reader.readVarInt();
-            int unknownPadding = reader.readVarInt();
-            if (unknownPadding != 1) throw new RuntimeException("Expected 1");
-            RawYsmModel.RawAnimationFile rawAnimationFile = parseAnimations();
-
-            String animKey = YSMFolderDeserializer.getAnimKeyFromType(animationId);
-            if (animationId == 5) {
-                RawYsmModel.RawSubEntity arrowEntity = model.projectiles.computeIfAbsent("minecraft:arrow", k -> {
-                    RawYsmModel.RawSubEntity newSub = new RawYsmModel.RawSubEntity();
-                    newSub.identifier = k;
-                    return newSub;
-                });
-                arrowEntity.animationFiles.put(animKey, rawAnimationFile);
-            } else {
-                model.mainEntity.animationFiles.put(animKey, rawAnimationFile);
-            }
-
-            rawAnimationFile.animType = animationId;
-            tempAnims.put(animationId, rawAnimationFile);
-        }
-
-        List<RawYsmModel.RawTexture> tempTextures = new ArrayList<>();
-        int customTextureCount = reader.readVarInt();
-        for (int i = 0; i < customTextureCount; ++i) {
-            RawYsmModel.RawTexture tex = new RawYsmModel.RawTexture();
-            tex.name = reader.readString();
-            if (format < 4) {
-                int unknownFormatFlag = reader.readVarInt();
-                if (unknownFormatFlag != 0x01) throw new RuntimeException("Expected 0x01");
-            }
-            tex.data = reader.readByteArray();
-            tex.width = reader.readVarInt();
-            tex.height = reader.readVarInt();
-            tex.imageFormat = -1; // RGBA
-            model.mainEntity.textures.put(tex.name, tex);
-            tempTextures.add(tex);
-        }
-
-        // Tables回填Hash
-        int modelTableSize = reader.readVarInt();
-        for (int i = 0; i < modelTableSize; ++i) {
-            int modelId = reader.readVarInt();
-            String modelHash = reader.readString();
-            for (RawYsmModel.RawGeometry tempModel : tempModels) {
-                if (tempModel.modelType == modelId)
-                    tempModel.sha256 = modelHash;
-            }
-        }
-
-        int animationTableSize = reader.readVarInt();
-        for (int i = 0; i < animationTableSize; ++i) {
-            int animationId = reader.readVarInt();
-            tempAnims.get(animationId).fileHash = reader.readString();
-        }
-
-        int textureTableSize = reader.readVarInt();
-        for (int i = 0; i < textureTableSize; ++i) {
-            String textureName = reader.readString();
-            String textureHash = reader.readString();
-            RawYsmModel.RawTexture tex = model.mainEntity.textures.get(textureName);
-            if (tex != null) tex.hash = textureHash;
-        }
-
-        String unkString = reader.readString();
-        model.properties.sha256 = unkString;
-    }
-
-    private void deserializeLegacyV15() {
-        int unknownNeedSkipBytes = reader.readVarInt();
-        reader.skipBytes(unknownNeedSkipBytes);
-
-        List<RawYsmModel.RawGeometry> tempModels = new ArrayList<>();
-        int modelCount = reader.readVarInt();
-        for (int i = 0; i < modelCount; ++i) {
-            int modelId = reader.readVarInt();
-            int unknownPadding = reader.readVarInt();
-            if (unknownPadding != 1) throw new RuntimeException("Expected 1");
-            RawYsmModel.RawGeometry rawGeometry = parseModels();
-            rawGeometry.modelType = modelId;
-            tempModels.add(rawGeometry);
-        }
-
-        assignMainModels(tempModels);
-
-        Map<Integer, RawYsmModel.RawAnimationFile> tempAnims = new HashMap<>();
-        int animationBlobCount = reader.readVarInt();
-        for (int i = 0; i < animationBlobCount; ++i) {
-            int animationId = reader.readVarInt();
-            int unknownPadding = reader.readVarInt();
-            if (unknownPadding != 1) throw new RuntimeException("Expected 1");
-            RawYsmModel.RawAnimationFile rawAnimationFile = parseAnimations();
-
-            String animKey = YSMFolderDeserializer.getAnimKeyFromType(animationId);
-            if (animationId == 5) {
-                RawYsmModel.RawSubEntity arrowEntity = model.projectiles.computeIfAbsent("minecraft:arrow", k -> {
-                    RawYsmModel.RawSubEntity newSub = new RawYsmModel.RawSubEntity();
-                    newSub.identifier = k;
-                    return newSub;
-                });
-                arrowEntity.animationFiles.put(animKey, rawAnimationFile);
-            } else {
-                model.mainEntity.animationFiles.put(animKey, rawAnimationFile);
-            }
-
-            rawAnimationFile.animType = animationId;
-            tempAnims.put(animationId, rawAnimationFile);
-        }
-
-        if (format > 9) {
-            parseAnimationControllers(model.mainEntity.animationControllerFiles, false);
-            int animationControllerTableSize = reader.readVarInt();
-            for (int i = 0; i < animationControllerTableSize; ++i) {
-                String controllerName = reader.readString();
-                String controllerHash = reader.readString();
-                for (RawYsmModel.RawAnimationControllerFile file : model.mainEntity.animationControllerFiles) {
-                    if (controllerName.equals(file.name)) {
-                        file.hash = controllerHash;
-                        break;
-                    }
-                }
-            }
-        }
-
-        List<RawYsmModel.RawTexture> tempTextures = new ArrayList<>();
-        int customTextureCount = reader.readVarInt();
-        for (int i = 0; i < customTextureCount; ++i) {
-            RawYsmModel.RawTexture tex = new RawYsmModel.RawTexture();
-            tex.name = reader.readString();
-            tex.data = reader.readByteArray();
-            tex.width = reader.readVarInt();
-            tex.height = reader.readVarInt();
-            tex.imageFormat = -1; // RGBA
-
-            int subTextureSize = reader.readVarInt();
-            for (int j = 0; j < subTextureSize; ++j) {
-                RawYsmModel.RawTexture.SubTexture sub = new RawYsmModel.RawTexture.SubTexture();
-                sub.specularType = reader.readVarInt();
-                sub.data = reader.readByteArray();
-                sub.width = reader.readVarInt();
-                sub.height = reader.readVarInt();
-                sub.imageFormat = -1; // RGBA
-                tex.subTextures.add(sub);
-            }
-
-            // 特殊處理一下
-            if ("/ARROW\\".equals(tex.name))
-                model.projectiles.get("minecraft:arrow").textures.put(tex.name, tex);
-
-            model.mainEntity.textures.put(tex.name, tex);
-
-            tempTextures.add(tex);
-        }
-
-        if (format > 9) {
-            parseSoundFiles();
-            int soundTableCount = reader.readVarInt();
-            for (int i = 0; i < soundTableCount; ++i) {
-                String soundName = reader.readString();
-                String soundHash = reader.readString();
-                RawYsmModel.RawDataFile sf = model.soundFiles.get(soundName);
-                if (sf != null) sf.hash = soundHash;
-            }
-        }
-
-        // 作者头像。这一段在原生解码器里是作者的 avatars：键是作者名、值是头像图片，版本 4 起才有
-        // （tmp/YesSteveModel-Native-dev/modules/legacy/src/v3/container/decoder.cc:1690-1703 的 author_avatars，
-        // 位置与本块一致——在贴图/音效之后、各 hash 表之前），投影时按名字配给同名作者
-        // （.../v3/conversion/projector.cc:991-1002），配不上的头像视为非法模型（:1007-1010）。
-        // 此前这里把它们当"额外纹理"塞进主实体贴图表：头像于是成了玩家皮肤列表里的条目——列表里那两张
-        // 看起来像作者头像的图就是它们——而且还能被选成皮肤，把整个玩家画成一张身份证照片。
-        // 头像不是贴图：与 ysm.json 的 metadata.authors[].avatar 同一去处（见 parseYSMJson 的头像分支）。
-        List<RawYsmModel.RawImage> legacyAvatars = new ArrayList<>();
-        int avatarCount = reader.readVarInt();
-        for (int i = 0; i < avatarCount; ++i) {
-            RawYsmModel.RawImage avatar = new RawYsmModel.RawImage();
-            avatar.name = reader.readString();
-            avatar.data = reader.readByteArray();
-            avatar.width = reader.readVarInt();
-            avatar.height = reader.readVarInt();
-            // 这个版本的容器存的是裸 RGBA（同一段的贴图也是），不是归档的图片文件：记为 -1，由
-            // YSMBinarySerializer 在烘载荷时转成 PNG（:570-575），与 parseYSMJson 读到的头像同一形状。
-            avatar.format = -1;
-            avatar.unknownFlag = 1;
-            avatar.isPng = false;
-            legacyAvatars.add(avatar);
-        }
-
-        // Tables回填Hash
-        int modelTableSize = reader.readVarInt();
-        for (int i = 0; i < modelTableSize; ++i) {
-            int modelId = reader.readVarInt();
-            String modelHash = reader.readString();
-            for (RawYsmModel.RawGeometry tempModel : tempModels) {
-                if (tempModel.modelType == modelId)
-                    tempModel.sha256 = modelHash;
-            }
-        }
-
-        int animationTableSize = reader.readVarInt();
-        for (int i = 0; i < animationTableSize; ++i) {
-            int animationId = reader.readVarInt();
-            String animationHash = reader.readString();
-            if (tempAnims.get(animationId) == null) {
-                "".hashCode();
-
-            }
-            tempAnims.get(animationId).fileHash = animationHash;
-        }
-
-        int textureTableSize = reader.readVarInt();
-        for (int i = 0; i < textureTableSize; ++i) {
-            String textureName = reader.readString();
-            String textureHash = reader.readString();
-            RawYsmModel.RawTexture tex = model.mainEntity.textures.get(textureName);
-            if (tex != null) {
-                tex.hash = textureHash;
-            }
-            int subTextureSize = reader.readVarInt();
-            for (int j = 0; j < subTextureSize; ++j) {
-                int specularType = reader.readVarInt();
-                String specialImageHash = reader.readString();
-                // 修復舊版丟棄子紋理Hash
-                if (tex != null) {
-                    for (RawYsmModel.RawTexture.SubTexture sub : tex.subTextures) {
-                        if (sub.specularType == specularType) {
-                            sub.hash = specialImageHash;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        for (RawYsmModel.RawSubEntity value : model.projectiles.values()) {
-            for (RawYsmModel.RawTexture rawTexture : value.textures.values()) {
-                model.mainEntity.textures.remove(rawTexture.name);
-            }
-        }
-
-        parseYSMJson();
-        assignLegacyAvatars(legacyAvatars);
-    }
-
-    /**
-     * Hands the legacy container's author avatars to the authors they belong to.
-     * <p>
-     * The pairing key is the author's name: the container stores avatars as a name-to-image map keyed by the author
-     * name, and the native projector resolves them the same way
-     * ({@code tmp/YesSteveModel-Native-dev/modules/legacy/src/v3/conversion/projector.cc:991-1002}: find the avatar
-     * whose key equals {@code source_author.name}). The authors come from either the geometry's {@code extra_info}
-     * block or the trailing {@code ysm.json} payload, so this runs after {@link #parseYSMJson()} - which is also why
-     * the avatars are read into a local list rather than assigned where they are parsed.
-     * <p>
-     * An avatar no author answers to is kept in {@link RawYsmModel.RawMetadata#extraAvatars} instead of being
-     * dropped: the native projector treats that case as an invalid model ({@code :1007-1010}), which this port cannot
-     * afford (a pack with a stale avatar would stop loading entirely), and {@code YSMBinarySerializer} already knows
-     * how to carry extra avatars.
-     */
-    private void assignLegacyAvatars(List<RawYsmModel.RawImage> avatars) {
-        for (RawYsmModel.RawImage avatar : avatars) {
-            RawYsmModel.RawMetadata.Author target = authorWithoutAvatarNamed(avatar.name);
-            if (target == null) {
-                model.metadata.extraAvatars.add(avatar);
-                continue;
-            }
-            target.avatar = avatar.name;
-            target.avatarImage = avatar;
         }
     }
 
@@ -461,15 +177,12 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             String hash = reader.readString();
 
             RawYsmModel.RawAnimationFile animRef = parseAnimations();
-            model.mainEntity.animationFiles.put(
-                    YSMFolderDeserializer.getAnimKeyFromType(type),
-                    animRef
-            );
+            model.mainEntity.animationFiles.put(HistoricalYsmDecoder.animationKey(type), animRef);
             animRef.animType = type;
             animRef.fileHash = hash;
         }
 
-        parseAnimationControllers(model.mainEntity.animationControllerFiles,true);
+        parseAnimationControllers(model.mainEntity.animationControllerFiles, true);
 
         parseTextureFiles(model.mainEntity.textures);
 
@@ -513,10 +226,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             logOffset("parseSubEntity anim HASH done -> call parseAnimations");
             RawYsmModel.RawAnimationFile rawAnimationFile = parseAnimations();
             logOffset("parseSubEntity parseAnimations DONE");
-            subEntity.animationFiles.put(
-                    categoryName,
-                    rawAnimationFile
-            );
+            subEntity.animationFiles.put(categoryName, rawAnimationFile);
             rawAnimationFile.fileHash = hash;
         }
 
@@ -524,11 +234,18 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         // Hex dump the raw bytes at transition boundary to compare with C++ offsets
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_BINARY) {
             int pos = reader.getOffset();
-            int dumpLen = Math.min(200, reader.getRawBuf().readableBytes());
+            int dumpLen = Math.min(
+                200,
+                reader.getRawBuf()
+                    .readableBytes());
             byte[] raw = new byte[dumpLen];
-            reader.getRawBuf().getBytes(pos, raw);
+            reader.getRawBuf()
+                .getBytes(pos, raw);
             StringBuilder sb = new StringBuilder("[YSMU-MODEL] HEXDUMP @ 0x");
-            sb.append(Integer.toHexString(pos)).append(" (").append(dumpLen).append(" bytes):");
+            sb.append(Integer.toHexString(pos))
+                .append(" (")
+                .append(dumpLen)
+                .append(" bytes):");
             for (int bi = 0; bi < raw.length; bi++) {
                 if (bi % 32 == 0) sb.append('\n');
                 sb.append(String.format("%02X ", raw[bi] & 0xFF));
@@ -572,12 +289,14 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         logOffset("parseSubEntity parseModels DONE");
         subEntity.model.sha256 = modelHash;
 
-
         if (format > 26) {
             logOffset("parseSubEntity footer names start");
-            int footerFlag = reader.readVarInt(); // always 01
-            String footerSubModuleName = reader.readString();
-            subEntity.identifier = footerSubModuleName;
+            int matchCount = reader.readVarInt();
+            if (matchCount < 0 || matchCount > reader.getRawBuf()
+                .readableBytes()) throw new IllegalArgumentException("Invalid replacement match count");
+            subEntity.matchIds = new String[matchCount];
+            for (int i = 0; i < matchCount; i++) subEntity.matchIds[i] = reader.readString();
+            if (matchCount == 1) subEntity.identifier = subEntity.matchIds[0];
             logOffset("parseSubEntity footer names DONE");
         }
 
@@ -624,7 +343,6 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             geo.bones.add(bone);
         }
 
-
         geo.identifier = reader.readString();
         geo.textureHeight = reader.readFloat();
         geo.textureWidth = reader.readFloat();
@@ -639,7 +357,9 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             .readableBytes();
         if (visibleBoundsOffsetSize < 0 || (long) visibleBoundsOffsetSize * 4L > remainingBytes) {
             throw new RuntimeException(
-                "Invalid visible bounds offset count " + visibleBoundsOffsetSize + " (" + remainingBytes
+                "Invalid visible bounds offset count " + visibleBoundsOffsetSize
+                    + " ("
+                    + remainingBytes
                     + " byte(s) left)");
         }
         geo.visibleBoundsOffset = new float[visibleBoundsOffsetSize];
@@ -709,7 +429,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
                 RawYsmModel.ExtraAnimationButton btn = new RawYsmModel.ExtraAnimationButton();
                 btn.id = reader.readString();
                 btn.name = reader.readString();
-                reader.readVarInt(); // buttonPadding
+                btn.sound = reader.readString();
 
                 int configurationFormsCount = reader.readVarInt();
                 for (int j = 0; j < configurationFormsCount; j++) {
@@ -823,7 +543,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
 
         logOffset("parseAnimations ENTER (before animCount)");
         int animationCount = reader.readVarInt();
-        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_BINARY) ysmu.LOG.info("[YSMU-MODEL] parseAnimations animCount={}", animationCount);
+        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_BINARY)
+            ysmu.LOG.info("[YSMU-MODEL] parseAnimations animCount={}", animationCount);
         for (int animIndex = 0; animIndex < animationCount; ++animIndex) {
             logOffset("parseAnimations anim[" + animIndex + "] name start");
             RawYsmModel.RawAnimation anim = new RawYsmModel.RawAnimation();
@@ -969,7 +690,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     private void parseAnimationControllers(List<RawYsmModel.RawAnimationControllerFile> targetList, boolean readName) {
         logOffset("parseAnimationControllers ENTER count");
         int controllerCount = reader.readVarInt();
-        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_BINARY) ysmu.LOG.info("[YSMU-MODEL] parseAnimationControllers count={}, readName={}", controllerCount, readName);
+        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_BINARY)
+            ysmu.LOG.info("[YSMU-MODEL] parseAnimationControllers count={}, readName={}", controllerCount, readName);
         for (int i = 0; i < controllerCount; i++) {
             RawYsmModel.RawAnimationControllerFile file = new RawYsmModel.RawAnimationControllerFile();
 
@@ -989,7 +711,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     private void parseAnimationControllerBody(Map<String, RawYsmModel.RawAnimationController> targetMap) {
         logOffset("parseAnimationControllerBody ENTER");
         int animationCount = reader.readVarInt();
-        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_BINARY) ysmu.LOG.info("[YSMU-MODEL] parseAnimationControllerBody animationCount={}", animationCount);
+        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_BINARY)
+            ysmu.LOG.info("[YSMU-MODEL] parseAnimationControllerBody animationCount={}", animationCount);
         for (int animIndex = 0; animIndex < animationCount; ++animIndex) {
             RawYsmModel.RawAnimationController entry = new RawYsmModel.RawAnimationController();
             entry.animationName = reader.readString();
@@ -1003,12 +726,16 @@ public class YSMBinaryDeserializer implements AutoCloseable {
                 // animations
                 int animationsSize = reader.readVarInt();
                 for (int j = 0; j < animationsSize; j++) {
-                    state.animations.put(reader.readString(), reader.readString());
+                    RawYsmModel.RawEntry value = new RawYsmModel.RawEntry(reader.readString(), reader.readString());
+                    state.animationEntries.add(value);
+                    state.animations.put(value.name, value.value);
                 }
                 // transitions
                 int transitionsSize = reader.readVarInt();
                 for (int j = 0; j < transitionsSize; j++) {
-                    state.transitions.put(reader.readString(), reader.readString());
+                    RawYsmModel.RawEntry value = new RawYsmModel.RawEntry(reader.readString(), reader.readString());
+                    state.transitionEntries.add(value);
+                    state.transitions.put(value.name, value.value);
                 }
                 // on_entry
                 int onEntryCount = reader.readVarInt();
@@ -1072,7 +799,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             String languageName = reader.readString();
             String hash = reader.readString();
             int nodesCount = reader.readVarInt();
-            Map<String, String> langMap = new java.util.LinkedHashMap<>();
+            Map<String, String> langMap = new LinkedHashMap<>();
             for (int j = 0; j < nodesCount; j++) {
                 langMap.put(reader.readString(), reader.readString());
             }
@@ -1116,7 +843,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     }
 
     private float[] readVector3D() {
-        return new float[]{reader.readFloat(), reader.readFloat(), reader.readFloat()};
+        return new float[] { reader.readFloat(), reader.readFloat(), reader.readFloat() };
     }
 
     private void assignMainModels(List<RawYsmModel.RawGeometry> tempMainModels) {
@@ -1148,8 +875,10 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     }
 
     private static class SpecialImageResult {
+
         public String hash;
         public byte[] data;
+
         public SpecialImageResult(String hash, byte[] data) {
             this.hash = hash;
             this.data = data;

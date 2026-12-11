@@ -14,6 +14,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.texture.ITextureObject;
 import net.minecraft.util.ResourceLocation;
+
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 
@@ -24,7 +25,8 @@ import software.bernie.geckolib3.geo.render.built.GeoCube;
 /**
  * One uninterrupted model draw segment. Never sorts across layers, callbacks or nested render invocations.
  *
- * <p><b>When this runs at all.</b> The per-face work below is the Java form of the native renderer's baked
+ * <p>
+ * <b>When this runs at all.</b> The per-face work below is the Java form of the native renderer's baked
  * partitions ({@code render_state_impl.inc}, {@code baked_model.cc:685-734}): it classifies each face by the
  * texels its UV region samples, culls back-facing faces in the cutout partitions and sorts the translucent ones
  * far-to-near. Upstream pays for that inside the native renderer, where the bake already partitioned the geometry,
@@ -45,7 +47,8 @@ import software.bernie.geckolib3.geo.render.built.GeoCube;
  * double-sided (irregular geometry the bake classifies as {@code cutout_no_culling}) was already the render type's
  * own behaviour. The plain path is the behaviour every model had before this class existed.
  *
- * <p><b>Allocation discipline.</b> The segment is polled from a small pool and its per-face storage is reused,
+ * <p>
+ * <b>Allocation discipline.</b> The segment is polled from a small pool and its per-face storage is reused,
  * because this runs once per model per frame. The previous revision allocated a {@link Matrix4f}, a
  * {@code float[4]} coefficient, one {@link Face} and one {@code float[12]} per cube of every drawn model, plus a
  * {@code glIsEnabled(GL_LIGHTING)} call per face. See .agent/perf-material-draw.md.
@@ -61,8 +64,8 @@ public final class MaterialDrawSession {
         .withInitial(() -> BufferUtils.createFloatBuffer(16));
 
     /** Translucent faces are drawn far-to-near, stable on insertion order, exactly like {@link MaterialSort}. */
-    private static final Comparator<Face> TRANSLUCENT_ORDER = (a, b) -> MaterialSort.compare(a.depth, a.index, b.depth,
-        b.index);
+    private static final Comparator<Face> TRANSLUCENT_ORDER = (a, b) -> MaterialSort
+        .compare(a.depth, a.index, b.depth, b.index);
 
     private static MaterialDrawSession active;
 
@@ -189,8 +192,7 @@ public final class MaterialDrawSession {
         this.lit = lit;
     }
 
-    public boolean collect(GeoCube cube, Matrix4f model, Matrix3f normalMatrix,
-        float r, float g, float b, float a) {
+    public boolean collect(GeoCube cube, Matrix4f model, Matrix3f normalMatrix, float r, float g, float b, float a) {
         if (!enabled) {
             return false;
         }
@@ -336,13 +338,16 @@ public final class MaterialDrawSession {
         for (int i = 0; i < count; i++) {
             Face face = group[i];
             // GL state is sampled when the batch is drawn, so anything that affects the draw must be flushed first.
-            if (i == 0 || currentTexture != face.texture || currentLit != face.lit || currentFlat != face.flat
+            // The first face establishes every state, including false values, independently of the previous group.
+            if (i == 0 || currentTexture != face.texture
+                || currentLit != face.lit
+                || currentFlat != face.flat
                 || currentTranslucent != translucentGroup) {
                 IGeoRenderer.flushBatch(builder);
-                if (currentTexture != face.texture) {
+                if (i == 0 || currentTexture != face.texture) {
                     GlStateManager.bindTexture(face.texture);
                 }
-                if (currentTranslucent != translucentGroup) {
+                if (i == 0 || currentTranslucent != translucentGroup) {
                     if (translucentGroup) {
                         GlStateManager.enableBlend();
                         GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
@@ -353,14 +358,14 @@ public final class MaterialDrawSession {
                         GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
                     }
                 }
-                if (currentLit != face.lit) {
+                if (i == 0 || currentLit != face.lit) {
                     if (face.lit) {
                         GlStateManager.enableLighting();
                     } else {
                         GlStateManager.disableLighting();
                     }
                 }
-                if (currentFlat != face.flat) {
+                if (i == 0 || currentFlat != face.flat) {
                     if (face.flat) {
                         GlStateManager.enablePolygonOffset();
                         GlStateManager.doPolygonOffset(-1.0F, -10.0F);

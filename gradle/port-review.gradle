@@ -2,6 +2,16 @@ import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.compile.JavaCompile
 
+tasks.register('historicalBinaryCheck', JavaExec) {
+    group = 'verification'
+    dependsOn 'compilePortReview', 'processResources'
+    def main = project.extensions.getByType(SourceSetContainer).getByName('main')
+    classpath = files(layout.buildDirectory.dir('port-review-classes'), main.output, main.runtimeClasspath, main.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.HistoricalBinaryCheck')
+    maxHeapSize = '1536m'
+    workingDir = projectDir
+}
+
 def mainSources = extensions.getByType(SourceSetContainer).getByName('main')
 def checkClasses = layout.buildDirectory.dir('port-review-classes')
 def compileReview = tasks.register('compilePortReview', JavaCompile) {
