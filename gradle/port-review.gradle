@@ -27,6 +27,9 @@ tasks.register('nativeModelCheck', JavaExec) {
     classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
     mainClass.set('com.fox.ysmu.model.resource.NativeModelCheck')
     if (providers.gradleProperty('nativeModelLifecycleOnly').isPresent()) args '--lifecycle'
+    if (providers.gradleProperty('nativeProjectionOnly').isPresent()) args '--projection'
+    def checkedLibrary = providers.gradleProperty('nativeModelLibrary').orNull
+    if (checkedLibrary) systemProperty 'ysmu.check.library', project.file(checkedLibrary).absolutePath
     maxHeapSize = '1536m'
     workingDir = projectDir
 }

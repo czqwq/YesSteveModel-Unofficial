@@ -6,6 +6,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,10 +36,10 @@ import com.fox.ysmu.ysmu;
  *
  * <p>
  * <b>Where it is unpacked.</b> The jar carries {@code assets/ysmu/native/<platform>/<library>} (for
- * example {@code windows-x86_64/ysmu_native.dll}). It is copied once per ABI version into
+ * example {@code windows-x86_64/ysmu_native.dll}). Its bytes are checked before loading from
  * {@code config/ysmu/native/<platform>-abi<N>-<modversion>/} and loaded from that absolute path, so no
- * {@code java.library.path} or {@code LD_LIBRARY_PATH} setup is needed and an upgrade can never load a
- * library extracted by an older jar.
+ * {@code java.library.path} or {@code LD_LIBRARY_PATH} setup is needed. Same-version development builds
+ * also replace an older extracted artifact before loading it.
  */
 public final class NativeLoader {
 
@@ -162,8 +163,11 @@ public final class NativeLoader {
                 .resolve(platform + "-abi" + ABI_VERSION + "-" + sanitize(Tags.VERSION));
             Files.createDirectories(directory);
             Path target = directory.resolve(libraryName);
-            if (!Files.isRegularFile(target)) {
-                extract(artifact, target);
+            // Upstream NativeLibUtil.java:348-360 compares embedded and extracted bytes, including
+            // same-version builds. Keep the atomic replacement needed by this port's shared cache.
+            byte[] packaged = artifact.readAllBytes();
+            if (!Files.isRegularFile(target) || !Arrays.equals(packaged, Files.readAllBytes(target))) {
+                extract(packaged, target);
             }
             System.load(
                 target.toAbsolutePath()
@@ -187,12 +191,12 @@ public final class NativeLoader {
      * Copies the packaged library next to its final name and moves it into place, so a process that is
      * killed mid-write never leaves a half-written library behind.
      */
-    private static void extract(InputStream artifact, Path target) throws IOException {
+    private static void extract(byte[] artifact, Path target) throws IOException {
         Path temporary = target.resolveSibling(target.getFileName() + ".tmp-" + System.nanoTime());
         try {
-            Files.copy(artifact, temporary, StandardCopyOption.REPLACE_EXISTING);
+            Files.write(temporary, artifact);
             try {
-                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException notAtomic) {
                 Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
             }

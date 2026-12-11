@@ -59,13 +59,17 @@ public final class NativeModelCheck {
         String platform = System.getProperty("os.name").toLowerCase().contains("win") ? "windows-x86_64" : "linux-x86_64";
         String library = platform.startsWith("windows") ? "ysmu_native.dll" : "libysmu_native.so";
         Path scratch = Files.createTempDirectory(Path.of("tmp"), "native-model-check-").resolve(library);
-        Files.copy(Path.of("build/resources/main/assets/ysmu/native", platform, library), scratch, StandardCopyOption.REPLACE_EXISTING);
+        Files.copy(Path.of(System.getProperty("ysmu.check.library", "build/resources/main/assets/ysmu/native/" + platform + "/" + library)), scratch, StandardCopyOption.REPLACE_EXISTING);
         System.load(scratch.toAbsolutePath().toString());
         Method version = NativeLoader.class.getDeclaredMethod("nVersion"); version.setAccessible(true);
         require((Integer) version.invoke(null) == NativeLoader.ABI_VERSION, "current Native ABI");
         for (String field : List.of("attempted", "available")) { Field f = NativeLoader.class.getDeclaredField(field); f.setAccessible(true); f.setBoolean(null, true); }
         Config.ENABLE_RUST_NATIVE = true;
         require(NativeLoader.moduleUsable("model"), "Native decoder enabled");
+        if (args.length > 0 && args[0].equals("--projection")) {
+            projection();
+            System.out.println("NATIVE_PROJECTION_RESULT checks="+checks+" fail=0"); return;
+        }
         Method fixture = HistoricalBinaryCheck.class.getDeclaredMethod("fixture", int.class, boolean.class, boolean.class, boolean.class);
         fixture.setAccessible(true);
         if (args.length > 0 && args[0].equals("--lifecycle")) {
@@ -88,6 +92,32 @@ public final class NativeModelCheck {
         lifecycle(lifecycleFixture);
         HistoricalBinaryCheck.main(new String[0]);
         System.out.println("NATIVE_MODEL_RESULT checks="+checks+" models="+models+" geometries="+geometries+" fail=0");
+    }
+
+    private static void projection() throws Exception {
+        Path root=Path.of("run/client/config/ysmu/custom");
+        for(String name:List.of("LaPluma2.5.3.ysm","芙宁娜v3.14中文配音.ysm")) {
+            byte[] bytes=YsmCrypt.decryptYsmFile(Files.readAllBytes(root.resolve(name)));
+            RawYsmModel java=decodeJava(bytes,0);
+            long start=System.nanoTime();
+            RawYsmModel nativeModel=NativeModel.decode(bytes,0);
+            long decoded=System.nanoTime();
+            var expected=RawYsmModelAdapter.toLegacyModelData(java,"projection");
+            long legacyStart=System.nanoTime();
+            var actual=RawYsmModelAdapter.toLegacyModelData(nativeModel,"projection");
+            long legacyEnd=System.nanoTime();
+            equal(expected.getModel(),actual.getModel(),name+" legacy geometry export");
+            equal(expected.getAnimation(),actual.getAnimation(),name+" legacy animation export");
+            byte[] javaWire;
+            try(var wire=YSMBinarySerializer.serialize(java,32,true)){javaWire=wire.toArray();}
+            long syncStart=System.nanoTime();
+            try(var wire=YSMBinarySerializer.serialize(nativeModel,32,true)) {
+                require(Arrays.equals(javaWire,wire.toArray()),name+" native sync serialization bytes");
+            }
+            long syncEnd=System.nanoTime();
+            System.out.println("NATIVE_PROJECTION_TIME model="+name+" decodeMs="+(decoded-start)/1_000_000
+                +" legacyExportMs="+(legacyEnd-legacyStart)/1_000_000+" syncExportMs="+(syncEnd-syncStart)/1_000_000);
+        }
     }
 
     private static void compareModel(byte[] bytes,String label,boolean render) throws Exception {

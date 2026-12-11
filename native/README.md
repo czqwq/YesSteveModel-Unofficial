@@ -16,3 +16,9 @@
 - 更新本平台：`.\gradlew.bat -PysmuNative=build processResources`（要求 cargo，产物覆盖本平台文件）。
 - 更新其他平台：换上对应平台的构建产物（同一份 Rust 源码构建，ABI 必须与 `NativeLoader.ABI_VERSION` 一致）。
 - 修改 Rust 代码或 JNI 布局后：重编所有平台并更新这里，同时 bump 两处 `ABI_VERSION`。
+
+2026-12-12 的启动停顿修复更新了 Windows x86_64 产物（ABI 3，1,717,248 字节，
+SHA256 7abeaa934de0695248fd9e9829873826eb8bd570923f5836b38a87f43d871f9c）。JNI 签名/布局未变，
+本轮投影查询优化不改变 ABI。其余平台保留已有 ABI 3 产物，尚未包含本轮投影优化，未作本轮运行验证。
+NativeLoader 会按上游 NativeLibUtil.java:348-360 比较提取文件与嵌入文件，替换内容不同的同版本旧库。
+真实模型字节对照、启动采样及六模型 Capture 记录见 docs/NATIVE_MODEL_MIGRATION.md。

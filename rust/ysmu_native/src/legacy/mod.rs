@@ -5,7 +5,8 @@ mod decoder;
 mod reader;
 mod value;
 use crate::jni_util;
-use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
+use jni::objects::{JByteArray, JClass, JMethodID, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jint, jlong, jobject};
 use jni::JNIEnv;
 use std::collections::HashMap;
@@ -161,77 +162,152 @@ fn scan_texts(file: &V) -> V {
     result
 }
 
-fn project<'a>(env: &mut JNIEnv<'a>, value: &V, metadata: bool) -> Result<JObject<'a>, String> {
-    let result = match value {
-        V::Null => JObject::null(),
-        V::Bool(v) => env
-            .new_object("java/lang/Boolean", "(Z)V", &[JValue::Bool(*v as u8)])
-            .map_err(|e| e.to_string())?,
-        V::Int(v) => env
-            .new_object("java/lang/Long", "(J)V", &[JValue::Long(*v)])
-            .map_err(|e| e.to_string())?,
-        V::Float(v) => env
-            .new_object("java/lang/Float", "(F)V", &[JValue::Float(*v)])
-            .map_err(|e| e.to_string())?,
-        V::String(v) => env.new_string(v).map_err(|e| e.to_string())?.into(),
-        V::Bytes(v) => jni_util::new_bytes(env, v)?.into(),
-        V::Floats(v) => {
-            let a = env
-                .new_float_array(v.len() as i32)
+// Resolve the Java collection contract once per projection. Upstream projector.cc:1130-1182
+// projects native-owned records in batches; this port also needs Java collection views for the
+// 1.7.10 legacy sync serializer. Local class references outlive all recursive child frames.
+struct Projection<'a> {
+    boolean: (JClass<'a>, JMethodID),
+    long: (JClass<'a>, JMethodID),
+    float: (JClass<'a>, JMethodID),
+    list: (JClass<'a>, JMethodID),
+    map: (JClass<'a>, JMethodID),
+    add: JMethodID,
+    put: JMethodID,
+}
+impl<'a> Projection<'a> {
+    fn new(env: &mut JNIEnv<'a>) -> Result<Self, String> {
+        fn constructor<'a>(
+            env: &mut JNIEnv<'a>,
+            name: &str,
+            signature: &str,
+        ) -> Result<(JClass<'a>, JMethodID), String> {
+            let class = env.find_class(name).map_err(|e| e.to_string())?;
+            let method = env
+                .get_method_id(&class, "<init>", signature)
                 .map_err(|e| e.to_string())?;
-            env.set_float_array_region(&a, 0, v)
-                .map_err(|e| e.to_string())?;
-            a.into()
+            Ok((class, method))
         }
-        V::List(values) => {
-            let list = env
-                .new_object(
-                    "java/util/ArrayList",
-                    "(I)V",
-                    &[JValue::Int(values.len() as i32)],
+        let boolean = constructor(env, "java/lang/Boolean", "(Z)V")?;
+        let long = constructor(env, "java/lang/Long", "(J)V")?;
+        let float = constructor(env, "java/lang/Float", "(F)V")?;
+        let list = constructor(env, "java/util/ArrayList", "(I)V")?;
+        let map = constructor(env, "java/util/LinkedHashMap", "()V")?;
+        let add = env
+            .get_method_id(&list.0, "add", "(Ljava/lang/Object;)Z")
+            .map_err(|e| e.to_string())?;
+        let put = env
+            .get_method_id(
+                &map.0,
+                "put",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            boolean,
+            long,
+            float,
+            list,
+            map,
+            add,
+            put,
+        })
+    }
+
+    fn project<'b>(
+        &self,
+        env: &mut JNIEnv<'b>,
+        value: &V,
+        metadata: bool,
+    ) -> Result<JObject<'b>, String> {
+        // SAFETY: IDs match these exact live classes, signatures and argument layouts. Child
+        // references are installed into their parent before their local frame is popped.
+        let result = match value {
+            V::Null => JObject::null(),
+            V::Bool(v) => unsafe {
+                env.new_object_unchecked(
+                    &self.boolean.0,
+                    self.boolean.1,
+                    &[JValue::Bool(*v as u8).as_jni()],
                 )
-                .map_err(|e| e.to_string())?;
-            for value in values {
-                local_frame(env, |env| -> Result<(), String> {
-                    let child = project(env, value, metadata)?;
-                    env.call_method(
-                        &list,
-                        "add",
-                        "(Ljava/lang/Object;)Z",
-                        &[JValue::Object(&child)],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(())
-                })?;
             }
-            list
-        }
-        V::Object(values) => {
-            let map = env
-                .new_object("java/util/LinkedHashMap", "()V", &[])
-                .map_err(|e| e.to_string())?;
-            for (key, value) in values {
-                // Geometry vertices and animation records stay native until a consumer asks for that resource.
-                if metadata && native_payload(values, key, value) {
-                    continue;
+            .map_err(|e| e.to_string())?,
+            V::Int(v) => unsafe {
+                env.new_object_unchecked(&self.long.0, self.long.1, &[JValue::Long(*v).as_jni()])
+            }
+            .map_err(|e| e.to_string())?,
+            V::Float(v) => unsafe {
+                env.new_object_unchecked(&self.float.0, self.float.1, &[JValue::Float(*v).as_jni()])
+            }
+            .map_err(|e| e.to_string())?,
+            V::String(v) => env.new_string(v).map_err(|e| e.to_string())?.into(),
+            V::Bytes(v) => jni_util::new_bytes(env, v)?.into(),
+            V::Floats(v) => {
+                let array = env
+                    .new_float_array(v.len() as i32)
+                    .map_err(|e| e.to_string())?;
+                env.set_float_array_region(&array, 0, v)
+                    .map_err(|e| e.to_string())?;
+                array.into()
+            }
+            V::List(values) => {
+                let list = unsafe {
+                    env.new_object_unchecked(
+                        &self.list.0,
+                        self.list.1,
+                        &[JValue::Int(values.len() as i32).as_jni()],
+                    )
                 }
-                local_frame(env, |env| -> Result<(), String> {
-                    let k = env.new_string(key).map_err(|e| e.to_string())?;
-                    let v = project(env, value, metadata)?;
-                    env.call_method(
-                        &map,
-                        "put",
-                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-                        &[JValue::Object(&k), JValue::Object(&v)],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(())
-                })?;
+                .map_err(|e| e.to_string())?;
+                for value in values {
+                    local_frame(env, |env| -> Result<(), String> {
+                        let child = self.project(env, value, metadata)?;
+                        unsafe {
+                            env.call_method_unchecked(
+                                &list,
+                                self.add,
+                                ReturnType::Primitive(Primitive::Boolean),
+                                &[JValue::Object(&child).as_jni()],
+                            )
+                        }
+                        .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })?;
+                }
+                list
             }
-            map
-        }
-    };
-    Ok(result)
+            V::Object(values) => {
+                let map = unsafe { env.new_object_unchecked(&self.map.0, self.map.1, &[]) }
+                    .map_err(|e| e.to_string())?;
+                for (key, value) in values {
+                    if metadata && native_payload(values, key, value) {
+                        continue;
+                    }
+                    local_frame(env, |env| -> Result<(), String> {
+                        let key = env.new_string(key).map_err(|e| e.to_string())?;
+                        let child = self.project(env, value, metadata)?;
+                        unsafe {
+                            env.call_method_unchecked(
+                                &map,
+                                self.put,
+                                ReturnType::Object,
+                                &[
+                                    JValue::Object(&key).as_jni(),
+                                    JValue::Object(&child).as_jni(),
+                                ],
+                            )
+                        }
+                        .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })?;
+                }
+                map
+            }
+        };
+        Ok(result)
+    }
+}
+fn project<'a>(env: &mut JNIEnv<'a>, value: &V, metadata: bool) -> Result<JObject<'a>, String> {
+    Projection::new(env)?.project(env, value, metadata)
 }
 
 fn local_frame<T>(
