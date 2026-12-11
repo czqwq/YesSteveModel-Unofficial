@@ -56,6 +56,18 @@ use jni::JNIEnv;
 use crate::geometry::model::registry;
 use crate::jni_util;
 
+#[no_mangle]
+pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeGeometry_skeletonNative<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    handle: jlong,
+) -> jni::sys::jbyteArray {
+    jni_util::guard(&mut env, std::ptr::null_mut(), |env| {
+        let geometry = registry().get(handle as u64).ok_or("released geometry")?;
+        Ok(jni_util::new_bytes(env, &geometry.skeleton)?.into_raw())
+    })
+}
+
 /// `NativeGeometry.bakeNative`: bakes one geometry JSON document, returning a registry handle or `0`.
 ///
 /// A decline is the normal "use the Java path" answer and is returned, not thrown; only a panic or a JNI
@@ -110,12 +122,14 @@ pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeGeometry_readBlobNat
         let blob = &geometry.blob;
         let length = env
             .get_array_length(&destination)
-            .map_err(|error| format!("failed to read byte[] length: {error}"))? as usize;
+            .map_err(|error| format!("failed to read byte[] length: {error}"))?
+            as usize;
         if blob.len() > length {
             return Ok(-1);
         }
-        let mut elements = unsafe { env.get_array_elements(&destination, jni::objects::ReleaseMode::CopyBack) }
-            .map_err(|error| format!("failed to access byte[]: {error}"))?;
+        let mut elements =
+            unsafe { env.get_array_elements(&destination, jni::objects::ReleaseMode::CopyBack) }
+                .map_err(|error| format!("failed to access byte[]: {error}"))?;
         for (target, source) in elements.iter_mut().zip(blob.iter()) {
             *target = *source as i8;
         }
@@ -166,11 +180,14 @@ pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeGeometry_freeNative<
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use crate::geometry::blob::test_support::read_summary;
     use crate::geometry::bake::bake_json;
+    use crate::geometry::blob::test_support::read_summary;
     use crate::geometry::model::{registry, FLAG_FLAT_CUBES, FLAG_MESH_CUBES, FLAG_NEGATIVE_CUBES};
 
-    const CORPUS_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/main/resources/assets/ysmu/builtin");
+    const CORPUS_ROOT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../src/main/resources/assets/ysmu/builtin"
+    );
 
     fn collect_json_files(directory: &Path, files: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(directory) else {
@@ -180,7 +197,10 @@ mod tests {
             let path = entry.path();
             if path.is_dir() {
                 collect_json_files(&path, files);
-            } else if path.extension().is_some_and(|extension| extension == "json") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
                 files.push(path);
             }
         }
@@ -206,7 +226,10 @@ mod tests {
     }
 
     fn relative(path: &Path) -> String {
-        path.strip_prefix(CORPUS_ROOT).unwrap_or(path).display().to_string()
+        path.strip_prefix(CORPUS_ROOT)
+            .unwrap_or(path)
+            .display()
+            .to_string()
     }
 
     /// Acceptance for M3: every geometry file of the built-in corpus bakes without panicking, produces
@@ -219,7 +242,11 @@ mod tests {
     #[test]
     fn every_builtin_geometry_bakes_and_round_trips() {
         let files = geometry_files();
-        assert!(files.len() >= 80, "expected the full built-in geometry corpus, found {}", files.len());
+        assert!(
+            files.len() >= 80,
+            "expected the full built-in geometry corpus, found {}",
+            files.len()
+        );
         let mut healthy = 0usize;
         let mut declined: Vec<String> = Vec::new();
         let mut total_bones = 0usize;
@@ -243,13 +270,31 @@ mod tests {
             // Plausible counts: at least one bone, the declared counts equal the vectors, and every
             // bone's cube range is inside the cube list.
             assert!(baked.bone_count > 0, "{}: no bones", relative(path));
-            assert_eq!(baked.bone_count as usize, baked.bones.len(), "{}", relative(path));
-            assert_eq!(baked.cube_count as usize, baked.cubes.len(), "{}", relative(path));
+            assert_eq!(
+                baked.bone_count as usize,
+                baked.bones.len(),
+                "{}",
+                relative(path)
+            );
+            assert_eq!(
+                baked.cube_count as usize,
+                baked.cubes.len(),
+                "{}",
+                relative(path)
+            );
             for (index, bone) in baked.bones.iter().enumerate() {
                 let start = bone.cube_start as usize;
                 let end = start + bone.cube_count as usize;
-                assert!(end <= baked.cubes.len(), "{}: bone {index} cube range", relative(path));
-                assert!(bone.parent < index as i32, "{}: bone {index} parent order", relative(path));
+                assert!(
+                    end <= baked.cubes.len(),
+                    "{}: bone {index} cube range",
+                    relative(path)
+                );
+                assert!(
+                    bone.parent < index as i32,
+                    "{}: bone {index} parent order",
+                    relative(path)
+                );
             }
             assert!(
                 baked
@@ -272,8 +317,16 @@ mod tests {
                 max_vertices_per_cube = max_vertices_per_cube.max(positions.len());
                 for position in &positions {
                     for axis in position {
-                        assert!(axis.is_finite(), "{}: non-finite vertex position", relative(path));
-                        assert!(axis.abs() < 4096.0, "{}: vertex position {axis} out of range", relative(path));
+                        assert!(
+                            axis.is_finite(),
+                            "{}: non-finite vertex position",
+                            relative(path)
+                        );
+                        assert!(
+                            axis.abs() < 4096.0,
+                            "{}: vertex position {axis} out of range",
+                            relative(path)
+                        );
                     }
                 }
                 for quad in &cube.quads {
@@ -290,22 +343,52 @@ mod tests {
             let has_flat = baked.cubes.iter().any(|cube| !cube.mesh && cube.flat);
             let has_negative = baked.cubes.iter().any(|cube| cube.negative);
             let has_mesh = baked.cubes.iter().any(|cube| cube.mesh);
-            assert_eq!(baked.flags & FLAG_FLAT_CUBES != 0, has_flat, "{}: flat flag", relative(path));
+            assert_eq!(
+                baked.flags & FLAG_FLAT_CUBES != 0,
+                has_flat,
+                "{}: flat flag",
+                relative(path)
+            );
             assert_eq!(
                 baked.flags & FLAG_NEGATIVE_CUBES != 0,
                 has_negative,
                 "{}: negative flag",
                 relative(path)
             );
-            assert_eq!(baked.flags & FLAG_MESH_CUBES != 0, has_mesh, "{}: mesh flag", relative(path));
+            assert_eq!(
+                baked.flags & FLAG_MESH_CUBES != 0,
+                has_mesh,
+                "{}: mesh flag",
+                relative(path)
+            );
 
             // Blob round-trip: the header counts match, every field is consumed and the size is exact.
             let summary = read_summary(&baked.blob);
-            assert_eq!(summary.bones, baked.bone_count as usize, "{}: blob bones", relative(path));
-            assert_eq!(summary.cubes, baked.cube_count as usize, "{}: blob cubes", relative(path));
-            assert_eq!(summary.quads, baked.quad_count as usize, "{}: blob quads", relative(path));
+            assert_eq!(
+                summary.bones,
+                baked.bone_count as usize,
+                "{}: blob bones",
+                relative(path)
+            );
+            assert_eq!(
+                summary.cubes,
+                baked.cube_count as usize,
+                "{}: blob cubes",
+                relative(path)
+            );
+            assert_eq!(
+                summary.quads,
+                baked.quad_count as usize,
+                "{}: blob quads",
+                relative(path)
+            );
             let rendered_quads: usize = baked.cubes.iter().map(|cube| cube.quads.len()).sum();
-            assert_eq!(rendered_quads, baked.quad_count as usize, "{}: rendered quads", relative(path));
+            assert_eq!(
+                rendered_quads,
+                baked.quad_count as usize,
+                "{}: rendered quads",
+                relative(path)
+            );
 
             // Registry lifecycle: insert -> inspect -> remove, and a freed handle is gone.
             let handle = registry().insert(baked);
@@ -315,16 +398,29 @@ mod tests {
                 .map(|geometry| {
                     (
                         geometry.blob.len(),
-                        [geometry.bone_count, geometry.cube_count, geometry.quad_count, geometry.flags],
+                        [
+                            geometry.bone_count,
+                            geometry.cube_count,
+                            geometry.quad_count,
+                            geometry.flags,
+                        ],
                     )
                 })
                 .expect("handle is live");
             assert!(blob_length > 16, "{}: blob too small", relative(path));
-            assert!(info[0] > 0 && info[1] > 0 && info[2] > 0, "{}: info counts", relative(path));
+            assert!(
+                info[0] > 0 && info[1] > 0 && info[2] > 0,
+                "{}: info counts",
+                relative(path)
+            );
             assert!(registry().remove(handle));
             assert!(registry().get(handle).is_none());
         }
-        assert!(declined.is_empty(), "native bake declined built-in geometry:\n{}", declined.join("\n"));
+        assert!(
+            declined.is_empty(),
+            "native bake declined built-in geometry:\n{}",
+            declined.join("\n")
+        );
         assert_eq!(healthy, files.len());
         assert!(total_bones > 0 && total_cubes > 0 && total_quads > 0);
         // Informational output for `cargo test --release -- --nocapture`.
@@ -349,6 +445,9 @@ mod tests {
         let document = br#"{"format_version": "1.12.0",
             "minecraft:geometry": [{"description": {}, "bones": [{"name": "a"}]}]}"#;
         assert!(bake_json(document, 1).is_ok());
-        assert!(bake_json(document, 9).is_err(), "out-of-range hint is a programming error");
+        assert!(
+            bake_json(document, 9).is_err(),
+            "out-of-range hint is a programming error"
+        );
     }
 }

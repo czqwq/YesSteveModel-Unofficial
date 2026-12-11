@@ -16,7 +16,10 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
  * {@code GeoBuilder.constructGeoModel}. The native bake parses the geometry JSON and produces a compact
  * little-endian blob that {@link NativeGeometryReader} materialises into the engine's existing
  * {@code GeoModel}/{@code GeoBone}/{@code GeoCube}/{@code GeoQuad}/{@code GeoVertex} objects, so every
- * consumer of the object graph (animation processor, renderer, locators) is unchanged.
+ * consumer of the JSON path's object graph remains compatible. Decoded binary resources instead use
+ * {@link NativeModel.Resource#bake(boolean)} and {@link NativeGeometryReader#readSkeleton(long)}:
+ * Java receives the animated bones, locators and cube summaries; quads and vertices remain native.
+ * Both paths use the same explicit geometry release and connection sweep.
  *
  * <p>
  * The reference is upstream's {@code natives/render/NativeBakedModel.java}: a bake returns an immutable
@@ -37,6 +40,24 @@ public final class NativeGeometry {
     private static final Set<Long> EMPTY_KEEP = Collections.emptySet();
 
     private NativeGeometry() {}
+
+    /** Adopts a geometry baked directly from a native decoded resource. */
+    public static long adopt(long handle) {
+        try {
+            if (handle != 0L) LIVE_HANDLES.add(handle);
+            return handle;
+        } catch (RuntimeException | Error failure) {
+            freeNative(handle);
+            throw failure;
+        }
+    }
+
+    /** Animated skeleton/cube summaries only; geometry remains owned by the handle. */
+    public static byte[] skeleton(long handle) {
+        return skeletonNative(handle);
+    }
+
+    private static native byte[] skeletonNative(long handle);
 
     /** Whether native baking can be attempted at all. */
     public static boolean isUsable() {
@@ -105,7 +126,8 @@ public final class NativeGeometry {
                 // module is turned off for the session instead of producing a corrupt model next time.
                 NativeLoader.onModuleFailure(
                     MODULE,
-                    new IllegalStateException("native geometry blob size changed between calls: " + size + " vs " + written));
+                    new IllegalStateException(
+                        "native geometry blob size changed between calls: " + size + " vs " + written));
             }
             return null;
         } catch (Throwable failure) {

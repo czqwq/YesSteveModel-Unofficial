@@ -49,9 +49,10 @@ public final class NativeLoader {
      *
      * <p>
      * History: 1 = zstd + PNG; 2 = geometry bake/blob/info entries, the render-ready geometry layout and
-     * the render draw-group emitter.
+     * the render draw-group emitter; 3 = decoded resource ownership, direct resource bake, skeleton-only
+     * host views and native material/vertex streams.
      */
-    public static final int ABI_VERSION = 2;
+    public static final int ABI_VERSION = 3;
 
     private static final String RESOURCE_ROOT = "/assets/ysmu/native/";
     private static final String NATIVE_DIRECTORY = "native";
@@ -157,16 +158,16 @@ public final class NativeLoader {
                 ysmu.LOG.info("[YSMU-NATIVE] {} - using the Java implementations", status);
                 return;
             }
-            Path directory = ServerModelManager.FOLDER
-                .resolve(NATIVE_DIRECTORY)
+            Path directory = ServerModelManager.FOLDER.resolve(NATIVE_DIRECTORY)
                 .resolve(platform + "-abi" + ABI_VERSION + "-" + sanitize(Tags.VERSION));
             Files.createDirectories(directory);
             Path target = directory.resolve(libraryName);
             if (!Files.isRegularFile(target)) {
                 extract(artifact, target);
             }
-            System.load(target.toAbsolutePath()
-                .toString());
+            System.load(
+                target.toAbsolutePath()
+                    .toString());
             int version = nVersion();
             if (version != ABI_VERSION) {
                 status = "abi mismatch: library " + version + ", jar " + ABI_VERSION;

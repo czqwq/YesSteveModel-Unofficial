@@ -62,22 +62,53 @@ const NULL_STRING: u32 = u32::MAX;
 
 /// Serialises one built model into its materialisation blob.
 pub(crate) fn write_blob(model: &GeoModelIr) -> Result<Vec<u8>, String> {
+    write_model(model, false)
+}
+
+/// Layout 2 carries only the animated skeleton and cube summaries. Vertices stay native.
+pub(crate) fn write_skeleton(model: &GeoModelIr) -> Result<Vec<u8>, String> {
+    write_model(model, true)
+}
+
+fn write_model(model: &GeoModelIr, skeleton: bool) -> Result<Vec<u8>, String> {
     let mut writer = Writer::with_capacity(estimate_size(model));
     writer.bytes(&BLOB_MAGIC);
-    writer.u32(BLOB_VERSION);
+    writer.u32(if skeleton { 2 } else { BLOB_VERSION });
     writer.u32(checked_u32(model.bones.len(), "bone count")?);
-    writer.u32(checked_u32(model.bones.iter().map(|bone| bone.cubes.len()).sum(), "cube count")?);
-    writer.u32(checked_u32(model.bones.iter().flat_map(|bone| bone.cubes.iter()).flat_map(|cube| cube.quads.iter()).flatten().count(), "quad count")?);
+    writer.u32(checked_u32(
+        model.bones.iter().map(|bone| bone.cubes.len()).sum(),
+        "cube count",
+    )?);
+    writer.u32(checked_u32(
+        model
+            .bones
+            .iter()
+            .flat_map(|bone| bone.cubes.iter())
+            .flat_map(|cube| cube.quads.iter())
+            .flatten()
+            .count(),
+        "quad count",
+    )?);
     writer.u8(1); // properties present: bake_json rejects a document without `description`.
     write_properties(&mut writer, model.properties);
     write_indices(&mut writer, &model.top_level);
     write_indices(&mut writer, &model.left_hand_bones);
     write_indices(&mut writer, &model.right_hand_bones);
     write_indices(&mut writer, &model.elytra_bones);
-    writer.i32(model.first_person_head.map(|index| index as i32).unwrap_or(-1));
-    writer.i32(model.first_person_view_locator.map(|index| index as i32).unwrap_or(-1));
+    writer.i32(
+        model
+            .first_person_head
+            .map(|index| index as i32)
+            .unwrap_or(-1),
+    );
+    writer.i32(
+        model
+            .first_person_view_locator
+            .map(|index| index as i32)
+            .unwrap_or(-1),
+    );
     for bone in &model.bones {
-        write_bone(&mut writer, bone)?;
+        write_bone(&mut writer, bone, skeleton)?;
     }
     Ok(writer.finish())
 }
@@ -149,7 +180,7 @@ fn write_extra_info(writer: &mut Writer, extra_info: &ExtraInfo) {
     writer.string(extra_info.license.as_deref());
 }
 
-fn write_bone(writer: &mut Writer, bone: &GeoBoneIr) -> Result<(), String> {
+fn write_bone(writer: &mut Writer, bone: &GeoBoneIr, skeleton: bool) -> Result<(), String> {
     writer.string(Some(&bone.name));
     writer.i32(bone.parent);
     write_indices(writer, &bone.children);
@@ -161,12 +192,12 @@ fn write_bone(writer: &mut Writer, bone: &GeoBoneIr) -> Result<(), String> {
     writer.f32s(&bone.rotation);
     writer.u32(checked_u32(bone.cubes.len(), "bone cube count")?);
     for cube in &bone.cubes {
-        write_cube(writer, cube)?;
+        write_cube(writer, cube, skeleton)?;
     }
     Ok(())
 }
 
-fn write_cube(writer: &mut Writer, cube: &GeoCubeIr) -> Result<(), String> {
+fn write_cube(writer: &mut Writer, cube: &GeoCubeIr, skeleton: bool) -> Result<(), String> {
     writer.f32s(&cube.size);
     writer.f32s(&cube.pivot);
     writer.f32s(&cube.rotation);
@@ -175,6 +206,13 @@ fn write_cube(writer: &mut Writer, cube: &GeoCubeIr) -> Result<(), String> {
     writer.u8(u8::from(cube.mesh));
     writer.u8(u8::from(cube.has_neg_size));
     writer.u32(checked_u32(cube.quads.len(), "cube quad slot count")?);
+    if skeleton {
+        writer.u32(checked_u32(
+            cube.quads.iter().flatten().count(),
+            "cube quad count",
+        )?);
+        return Ok(());
+    }
     for quad in &cube.quads {
         match quad {
             Some(quad) => {
@@ -227,7 +265,9 @@ struct Writer {
 
 impl Writer {
     fn with_capacity(capacity: usize) -> Self {
-        Self { data: Vec::with_capacity(capacity) }
+        Self {
+            data: Vec::with_capacity(capacity),
+        }
     }
 
     fn finish(self) -> Vec<u8> {
@@ -445,7 +485,10 @@ pub(crate) mod test_support {
 
         fn quad(&mut self) {
             let direction = self.i8();
-            assert!((-1..=5).contains(&direction), "invalid direction {direction}");
+            assert!(
+                (-1..=5).contains(&direction),
+                "invalid direction {direction}"
+            );
             for _ in 0..3 {
                 self.i32();
             }
@@ -510,7 +553,15 @@ pub(crate) mod test_support {
             assert_eq!(seen_cubes, cubes, "cube count in header");
             assert_eq!(seen_quads, quads, "quad count in header");
             assert_eq!(self.offset, self.data.len(), "blob has trailing bytes");
-            Summary { bones, cubes, quads, top_level, left_hand, right_hand, elytra }
+            Summary {
+                bones,
+                cubes,
+                quads,
+                top_level,
+                left_hand,
+                right_hand,
+                elytra,
+            }
         }
     }
 

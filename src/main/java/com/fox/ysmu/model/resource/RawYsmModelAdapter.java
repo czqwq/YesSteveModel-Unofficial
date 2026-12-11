@@ -102,6 +102,7 @@ public final class RawYsmModelAdapter {
 
     /** 已烘焙(可直接序列化)的面数;只看 bones/cubes/faces,与 sourceJson 无关。 */
     public static int countBakedFaces(RawYsmModel.RawGeometry geometry) {
+        if (geometry != null && geometry.nativeResource != null) return geometry.nativeResource.faceCount();
         if (geometry == null) {
             return 0;
         }
@@ -469,6 +470,7 @@ public final class RawYsmModelAdapter {
         if (geometry.sourceJson != null) {
             return true;
         }
+        if (geometry.nativeResource != null) return geometry.nativeResource.faceCount() > 0;
         for (RawYsmModel.RawBone bone : geometry.bones) {
             for (RawYsmModel.RawCube cube : bone.cubes) {
                 if (!cube.faces.isEmpty()) {
@@ -744,6 +746,13 @@ public final class RawYsmModelAdapter {
 
         MinecraftGeometry model = new MinecraftGeometry();
         model.setProperties(createModelPropertiesPojo(raw, geometry, includeModelInfo));
+
+        if (geometry.nativeResource != null) {
+            root.nativeResource = geometry.nativeResource;
+            root.nativeIncludeModelInfo = includeModelInfo;
+            root.setMinecraftGeometry(new MinecraftGeometry[] { model });
+            return root;
+        }
 
         Bone[] bones = new Bone[geometry.bones.size()];
         for (int index = 0; index < geometry.bones.size(); index++) {

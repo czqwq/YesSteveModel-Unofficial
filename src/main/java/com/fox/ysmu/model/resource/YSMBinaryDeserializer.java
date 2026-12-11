@@ -7,6 +7,7 @@ import java.util.Map;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.nativebridge.NativeModel;
 import com.fox.ysmu.ysmu;
 
 import io.netty.buffer.Unpooled;
@@ -29,8 +30,19 @@ public class YSMBinaryDeserializer implements AutoCloseable {
      */
     private final boolean bakedPayload;
     private final HistoricalYsmDecoder historical;
+    private final boolean nativeBacked;
 
     public YSMBinaryDeserializer(byte[] decompressedData) {
+        RawYsmModel nativeModel = NativeModel.decode(decompressedData, 0);
+        this.nativeBacked = nativeModel != null;
+        if (nativeBacked) {
+            this.historical = null;
+            this.reader = new YSMByteBuf(Unpooled.buffer(0));
+            this.format = nativeModel.formatVersion;
+            this.model = nativeModel;
+            this.bakedPayload = false;
+            return;
+        }
         this.historical = new HistoricalYsmDecoder(decompressedData);
         this.reader = historical.reader();
         this.format = historical.format();
@@ -42,6 +54,15 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         if (format < 27 || format > 32)
             throw new UnsupportedOperationException("Unsupported YSMU sync format: " + format);
         this.historical = null;
+        RawYsmModel nativeModel = NativeModel.decode(decompressedData, format);
+        this.nativeBacked = nativeModel != null;
+        if (nativeBacked) {
+            this.reader = new YSMByteBuf(Unpooled.buffer(0));
+            this.format = format;
+            this.model = nativeModel;
+            this.bakedPayload = true;
+            return;
+        }
         this.reader = new YSMByteBuf(Unpooled.wrappedBuffer(decompressedData));
         this.format = format;
         this.model = new RawYsmModel();
@@ -51,6 +72,10 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     }
 
     private RawYsmModel deserializeInternal(boolean closeOnExit) {
+        if (nativeBacked) {
+            if (closeOnExit) reader.close();
+            return model;
+        }
         if (historical != null) {
             try {
                 historical.decode();
@@ -77,6 +102,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     }
 
     public void parseYSMFooter(RawYsmModel footer) {
+        if (nativeBacked) return;
         if (historical != null) {
             historical.finish(footer);
             return;

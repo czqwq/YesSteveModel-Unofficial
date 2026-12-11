@@ -23,9 +23,11 @@
 //! cost performance but never correctness or a crash.
 
 mod codec;
+mod faces;
 mod geometry;
 mod image;
 mod jni_util;
+mod legacy;
 mod render;
 
 use jni::objects::JClass;
@@ -41,8 +43,9 @@ use jni::JNIEnv;
 /// History: 1 = zstd + PNG only; 2 = geometry bake/blob/info entries and the render-ready layout
 /// (`BakedGeometry`/`BakedBone`/`BakedCube`/`BakedQuad`) plus the geometry handle registry, and the two
 /// draw-group render entries (`emitNative` = single-group parity contract, `emitAtNative` = production
-/// append path that keeps one Tessellator draw per model).
-pub const ABI_VERSION: i32 = 2;
+/// append path that keeps one Tessellator draw per model); 3 = decoded resource ownership, direct
+/// resource bake, skeleton-only host views and native material/vertex streams.
+pub const ABI_VERSION: i32 = 3;
 
 #[no_mangle]
 pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeLoader_nVersion<'local>(

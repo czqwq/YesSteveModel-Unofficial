@@ -19,6 +19,7 @@ import net.minecraft.util.ResourceLocation;
 import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.nativebridge.NativeDrawGroups;
+import com.fox.ysmu.nativebridge.NativeFaces;
 
 import software.bernie.example.config.ConfigHandler;
 import software.bernie.geckolib3.GeckoLib;
@@ -686,7 +687,7 @@ public interface IGeoRenderer<T> {
             // Java 在 renderCube 里按 cube.quads.length * 4 记诊断数（含空 face 槽位），原生路径保持同一个数。
             for (GeoCube cube : bone.childCubes) {
                 if (sign < 0 && !cube.hasNegSize || sign > 0 && cube.hasNegSize) continue;
-                GeoStats.noteCube(cube.quads.length * 4);
+                GeoStats.noteCube(cube.quadSlots() * 4);
             }
             return true;
         } finally {
@@ -718,6 +719,10 @@ public interface IGeoRenderer<T> {
                 first = false;
             } else if (flat != cubeFlat) {
                 return -1;
+            }
+            if (cube.nativeGeometry != 0L) {
+                ints = Math.addExact(ints, Math.multiplyExact(cube.nativeQuadCount, 32));
+                continue;
             }
             for (GeoQuad quad : cube.quads) {
                 if (quad == null) continue;
@@ -907,12 +912,16 @@ public interface IGeoRenderer<T> {
         MATRIX_STACK.beginCube(cube);
         // 诊断计数：只有引擎开关 GeckoLib.geoStatsEnabled 打开时才真的自增（宿主按自己的调试开关设置它，
         // 见 GeoStats 与 AGENTS.md「Host Contract」）。
-        software.bernie.geckolib3.util.GeoStats.noteCube(cube.quads.length * 4);
+        software.bernie.geckolib3.util.GeoStats.noteCube(cube.quadSlots() * 4);
 
         final javax.vecmath.Matrix4f model = MATRIX_STACK.getCubeModelMatrix();
         final javax.vecmath.Matrix3f normalMatrix = MATRIX_STACK.getCubeNormalMatrix();
         MaterialDrawSession session = MaterialDrawSession.active();
         if (session != null && session.collect(cube, model, normalMatrix, red, green, blue, alpha)) return;
+        if (cube.nativeGeometry != 0L) {
+            NativeFaces.draw(builder, cube, model, normalMatrix, red, green, blue, alpha);
+            return;
+        }
 
         for (GeoQuad quad : cube.quads) {
             if (quad == null) continue;

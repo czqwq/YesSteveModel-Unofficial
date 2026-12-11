@@ -5,7 +5,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.fox.ysmu.nativebridge.NativeModel;
+
 public class RawYsmModel {
+
+    public transient NativeModel nativeOwner;
 
     public String modelId = "";
     public int formatVersion;
@@ -48,6 +52,8 @@ public class RawYsmModel {
     }
 
     public static class RawGeometry {
+
+        public transient NativeModel.Resource nativeResource;
 
         // Historical decoder.cc:404-445,488-491: parsed container data, not global metadata.
         public RawMetadata extraInfo;
@@ -105,6 +111,8 @@ public class RawYsmModel {
     }
 
     public static class RawAnimationFile {
+
+        public transient NativeModel.Resource nativeResource;
 
         public int animType;
         public String fileHash = "";

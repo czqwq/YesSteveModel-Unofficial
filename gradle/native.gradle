@@ -16,14 +16,18 @@ def cargoTemp = layout.buildDirectory.dir('rust-tmp')
 
 def runCargo = { String... args ->
     cargoTemp.get().asFile.mkdirs()
+    // Gradle's daemon may own inherited handles; keep Cargo diagnostics visible in the task log.
+    def cargoLog = layout.buildDirectory.file('rust-last.log').get().asFile
     def processBuilder = new ProcessBuilder(['cargo'] + (args as List)).directory(file('rust'))
-        .inheritIO()
+        .redirectErrorStream(true).redirectOutput(cargoLog)
     def env = processBuilder.environment()
     env.put('CARGO_TARGET_DIR', cargoTarget.get().asFile.absolutePath)
     env.put('TMP', cargoTemp.get().asFile.absolutePath)
     env.put('TEMP', cargoTemp.get().asFile.absolutePath)
     env.put('TMPDIR', cargoTemp.get().asFile.absolutePath)
-    if (processBuilder.start().waitFor() != 0) {
+    def result = processBuilder.start().waitFor()
+    logger.lifecycle(cargoLog.getText('UTF-8'))
+    if (result != 0) {
         throw new GradleException("cargo ${args.join(' ')} failed; see the output above")
     }
 }
@@ -79,6 +83,12 @@ tasks.register('cargoTest') {
     }
 }
 
+tasks.register('cargoFormat') {
+    group = 'formatting'
+    description = 'Formats the Rust source with rustfmt through the repository build.'
+    doLast { runCargo('fmt', '--all') }
+}
+
 // 无头 parity/benchmark（rust/parity/src，见 rust/parity/README.md）：打 PASS/FAIL 与耗时表并重写 rust/parity/out/report.md。
 def mainSourceSet = extensions.getByType(SourceSetContainer).getByName('main')
 def parityClasses = layout.buildDirectory.dir('parity-classes')
@@ -96,10 +106,12 @@ tasks.register('nativeParity', JavaExec) {
     dependsOn compileParity, 'processResources'
     // The real client receives compileOnly fastutil from GTNHLib; standalone parity needs it explicitly.
     classpath = files(parityClasses, mainSourceSet.output, mainSourceSet.runtimeClasspath, mainSourceSet.compileClasspath)
+    minHeapSize = '64m'
+    maxHeapSize = '768m'
     mainClass.set('parity.Main')
     workingDir = projectDir
     def parityArgs = findProperty('parityArgs')
     if (parityArgs) {
-        args = parityArgs.toString().split(' ')
+        setArgs(parityArgs.toString().split(' ') as List)
     }
 }

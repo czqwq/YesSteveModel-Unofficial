@@ -36,12 +36,12 @@ use std::collections::HashMap;
 
 use crate::geometry::jmap::JavaHashMap;
 use crate::geometry::model::{
-    BakedBone, BakedCube, BakedGeometry, BakedQuad, CUBE_VERTEX_COUNT, FLAG_FLAT_CUBES, FLAG_MESH_CUBES,
-    FLAG_NEGATIVE_CUBES,
+    BakedBone, BakedCube, BakedGeometry, BakedQuad, CUBE_VERTEX_COUNT, FLAG_FLAT_CUBES,
+    FLAG_MESH_CUBES, FLAG_NEGATIVE_CUBES,
 };
 use crate::geometry::schema::{
-    is_supported_format_version, Bone, Cube, FaceUv, ModelProperties, PolyMesh, PolysUnion, RawGeoModel,
-    UvUnion,
+    is_supported_format_version, Bone, Cube, FaceUv, ModelProperties, PolyMesh, PolysUnion,
+    RawGeoModel, UvUnion,
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -143,8 +143,8 @@ pub fn bake_json(json: &[u8], format_version_hint: i32) -> Result<BakedGeometry,
         return Err(format!("invalid format_version hint {format_version_hint}"));
     }
     let cleaned = strip_json_comments(json);
-    let raw: RawGeoModel =
-        serde_json::from_slice(cleaned.as_ref()).map_err(|error| format!("geometry JSON: {error}"))?;
+    let raw: RawGeoModel = serde_json::from_slice(cleaned.as_ref())
+        .map_err(|error| format!("geometry JSON: {error}"))?;
     if format_version_hint == 0 && !is_supported_format_version(raw.format_version.as_deref()) {
         // Unsupported/missing `format_version`: `RawGeometryTree` is only reached for a version
         // `FormatVersion` accepted, and `ClientModelManager` rejects the rest with a warning.
@@ -153,6 +153,16 @@ pub fn bake_json(json: &[u8], format_version_hint: i32) -> Result<BakedGeometry,
             raw.format_version.as_deref().unwrap_or("<missing>")
         ));
     }
+    bake_raw(&raw)
+}
+
+/// Already decoded resources bypass JSON and the host raw geometry graph.
+pub fn bake_raw(raw: &RawGeoModel) -> Result<BakedGeometry, String> {
+    bake_resource(raw, true)
+}
+
+/// Decoded resources need only a skeleton view; retaining a second full blob wastes vertex memory.
+pub fn bake_resource(raw: &RawGeoModel, materialize: bool) -> Result<BakedGeometry, String> {
     let geometry = raw
         .minecraft_geometry
         .as_ref()
@@ -175,12 +185,20 @@ pub fn bake_json(json: &[u8], format_version_hint: i32) -> Result<BakedGeometry,
         .as_ref()
         .ok_or_else(|| "geometry document has no 'description'".to_string())?;
     if properties.height_scale.is_none() || properties.width_scale.is_none() {
-        return Err("geometry description declares a null ysm_height_scale/ysm_width_scale".to_string());
+        return Err(
+            "geometry description declares a null ysm_height_scale/ysm_width_scale".to_string(),
+        );
     }
     let tree = parse_hierarchy(bones)?;
     let model = construct_model(&tree, bones, properties)?;
-    let blob = crate::geometry::blob::write_blob(&model)?;
-    Ok(into_baked(&model, blob))
+    let blob = if materialize {
+        crate::geometry::blob::write_blob(&model)?
+    } else {
+        Vec::new()
+    };
+    let mut baked = into_baked(&model, blob);
+    baked.skeleton = crate::geometry::blob::write_skeleton(&model)?;
+    Ok(baked)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -232,7 +250,8 @@ fn strip_json_comments(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             b'/' if input.get(index + 1) == Some(&b'*') => {
                 output.push(b' ');
                 index += 2;
-                while index + 1 < input.len() && !(input[index] == b'*' && input[index + 1] == b'/') {
+                while index + 1 < input.len() && !(input[index] == b'*' && input[index + 1] == b'/')
+                {
                     index += 1;
                 }
                 index = (index + 2).min(input.len());
@@ -275,7 +294,10 @@ struct HierarchyTree {
 /// unique) gets an incrementally maintained lookup table here, and only a hierarchy with duplicate
 /// names takes the faithful rebuild-on-every-attach path.
 fn parse_hierarchy(bones: &[Bone]) -> Result<HierarchyTree, String> {
-    let mut tree = HierarchyTree { top_level: JavaHashMap::new(), nodes: Vec::new() };
+    let mut tree = HierarchyTree {
+        top_level: JavaHashMap::new(),
+        nodes: Vec::new(),
+    };
     let mut remaining: Vec<usize> = (0..bones.len()).collect();
     let mut index: isize = remaining.len() as isize - 1;
     let mut loops_without_change = 0u32;
@@ -303,14 +325,22 @@ fn parse_hierarchy(bones: &[Bone]) -> Result<HierarchyTree, String> {
                     if flattened.is_none() {
                         flattened = Some(flatten(&tree, bones));
                     }
-                    flattened.as_ref().expect("flattened map is built").get(parent_name).copied().map(Some)
+                    flattened
+                        .as_ref()
+                        .expect("flattened map is built")
+                        .get(parent_name)
+                        .copied()
+                        .map(Some)
                 }
             }
         };
         match attached {
             Some(parent_node) => {
                 let node = tree.nodes.len();
-                tree.nodes.push(TreeNode { bone: bone_id, children: JavaHashMap::new() });
+                tree.nodes.push(TreeNode {
+                    bone: bone_id,
+                    children: JavaHashMap::new(),
+                });
                 match parent_node {
                     None => tree.top_level.put(raw_bone.name.clone(), node),
                     Some(parent) => tree.nodes[parent].children.put(raw_bone.name.clone(), node),
@@ -470,7 +500,12 @@ fn construct_bone(
     let mut cubes = Vec::with_capacity(raw_bone.cubes.as_ref().map_or(0, Vec::len) + 2);
     if let Some(raw_cubes) = &raw_bone.cubes {
         for cube in raw_cubes {
-            cubes.push(build_box_cube(cube, properties, bone_inflate_blocks, raw_bone.mirror)?);
+            cubes.push(build_box_cube(
+                cube,
+                properties,
+                bone_inflate_blocks,
+                raw_bone.mirror,
+            )?);
         }
     }
     if let Some(mesh) = &raw_bone.poly_mesh {
@@ -497,7 +532,14 @@ fn construct_bone(
     });
     let mut children = Vec::new();
     for child in tree.nodes[node].children.values() {
-        children.push(construct_bone(child, index as i32, tree, raw_bones, properties, out)?);
+        children.push(construct_bone(
+            child,
+            index as i32,
+            tree,
+            raw_bones,
+            properties,
+            out,
+        )?);
     }
     out[index].children = children;
     Ok(index)
@@ -506,20 +548,30 @@ fn construct_bone(
 /// `VectorUtils.fromArray` requires three components; the rotation is cast to float, X and Y are negated
 /// and the result converted to radians (`GeoBuilder.java:75-89`).
 fn bone_rotation(raw_bone: &Bone) -> Result<[f32; 3], String> {
-    let values = raw_bone.rotation.as_deref().ok_or_else(|| "bone.rotation is null".to_string())?;
+    let values = raw_bone
+        .rotation
+        .as_deref()
+        .ok_or_else(|| "bone.rotation is null".to_string())?;
     if values.len() < 3 {
         return Err("bone.rotation needs three components".to_string());
     }
     let mut rotation = [values[0] as f32, values[1] as f32, values[2] as f32];
     rotation[0] *= -1.0;
     rotation[1] *= -1.0;
-    Ok([to_radians(rotation[0]), to_radians(rotation[1]), to_radians(rotation[2])])
+    Ok([
+        to_radians(rotation[0]),
+        to_radians(rotation[1]),
+        to_radians(rotation[2]),
+    ])
 }
 
 /// `GeoBone.rotationPoint = (-pivot.x, pivot.y, pivot.z)` after the double -> float cast
 /// (`GeoBuilder.java:76`, `:91-93`).
 fn bone_rotation_point(raw_bone: &Bone) -> Result<[f32; 3], String> {
-    let values = raw_bone.pivot.as_deref().ok_or_else(|| "bone.pivot is null".to_string())?;
+    let values = raw_bone
+        .pivot
+        .as_deref()
+        .ok_or_else(|| "bone.pivot is null".to_string())?;
     if values.len() < 3 {
         return Err("bone.pivot needs three components".to_string());
     }
@@ -547,18 +599,44 @@ const FACE_ORDINALS: [i8; 6] = [5, 4, 2, 3, 1, 0];
 /// 1.7.10 `EnumFacing` front offsets in the same slot order. Note that 1.7.10's EAST offset is `-X` and
 /// WEST is `+X`, the opposite of modern versions
 /// (`build/rfg/minecraft-src/java/net/minecraft/util/EnumFacing.java:3-8`).
-const FACE_NORMALS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 0, -1], [0, 0, 1], [0, 1, 0], [0, -1, 0]];
+const FACE_NORMALS: [[i32; 3]; 6] = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 0, -1],
+    [0, 0, 1],
+    [0, 1, 0],
+    [0, -1, 0],
+];
 /// Unmirrored vertex order per face (indices into `P1..P8`, i.e. 0-based) (`GeoCube.java:262-327`).
-const FACE_VERTICES: [[u8; 4]; 6] = [[3, 2, 0, 1], [6, 7, 5, 4], [2, 6, 4, 0], [7, 3, 1, 5], [3, 7, 6, 2], [0, 4, 5, 1]];
+const FACE_VERTICES: [[u8; 4]; 6] = [
+    [3, 2, 0, 1],
+    [6, 7, 5, 4],
+    [2, 6, 4, 0],
+    [7, 3, 1, 5],
+    [3, 7, 6, 2],
+    [0, 4, 5, 1],
+];
 /// Vertex order under a mirrored bone/cube on the **per-face-UV** channel (`GeoCube.java:329-396`):
 /// west/east, up and down all swap.
-const FACE_VERTICES_MIRRORED: [[u8; 4]; 6] =
-    [[6, 7, 5, 4], [3, 2, 0, 1], [2, 6, 4, 0], [7, 3, 1, 5], [0, 4, 5, 1], [3, 7, 6, 2]];
+const FACE_VERTICES_MIRRORED: [[u8; 4]; 6] = [
+    [6, 7, 5, 4],
+    [3, 2, 0, 1],
+    [2, 6, 4, 0],
+    [7, 3, 1, 5],
+    [0, 4, 5, 1],
+    [3, 7, 6, 2],
+];
 /// Vertex order under a mirrored bone/cube on the **box-UV** channel (`GeoCube.java:476-531`): only
 /// west/east swap, up and down keep the unmirrored order - the box-UV mirrored branch does not rebuild
 /// those two faces with the swapped corners the per-face branch uses.
-const FACE_VERTICES_BOX_MIRRORED: [[u8; 4]; 6] =
-    [[6, 7, 5, 4], [3, 2, 0, 1], [2, 6, 4, 0], [7, 3, 1, 5], [3, 7, 6, 2], [0, 4, 5, 1]];
+const FACE_VERTICES_BOX_MIRRORED: [[u8; 4]; 6] = [
+    [6, 7, 5, 4],
+    [3, 2, 0, 1],
+    [2, 6, 4, 0],
+    [7, 3, 1, 5],
+    [3, 7, 6, 2],
+    [0, 4, 5, 1],
+];
 
 /// The engine's texture size fallback: a missing or `0` declaration means 64
 /// (`GeoCube.java:129-140`; upstream's own rule is `textureWidth != 0 ? textureWidth : 64f`).
@@ -584,7 +662,10 @@ fn build_box_cube(
     bone_mirror: Option<bool>,
 ) -> Result<GeoCubeIr, String> {
     // `GeoCube(cubeIn.getSize())` dereferences the array, so a null size fails the Java build.
-    let raw_size = cube.size.as_deref().ok_or_else(|| "cube.size is null".to_string())?;
+    let raw_size = cube
+        .size
+        .as_deref()
+        .ok_or_else(|| "cube.size is null".to_string())?;
     // Negative sizes are detected before any transformation; the origin is shifted to the true minimum
     // corner and the size normalised to `abs` (`GeoCube.java:108-155`).
     let has_neg_size =
@@ -640,30 +721,80 @@ fn build_box_cube(
     let inflate_f = inflate;
     let corner = |x: f64, y: f64, z: f64| [x as f32, y as f32, z as f32];
     let positions: [[f32; 3]; CUBE_VERTEX_COUNT] = [
-        corner(origin_x - inflate_f, origin_y - inflate_f, origin_z - inflate_f),
-        corner(origin_x - inflate_f, origin_y - inflate_f, origin_z + size_z + inflate_f),
-        corner(origin_x - inflate_f, origin_y + size_y + inflate_f, origin_z - inflate_f),
-        corner(origin_x - inflate_f, origin_y + size_y + inflate_f, origin_z + size_z + inflate_f),
-        corner(origin_x + size_x + inflate_f, origin_y - inflate_f, origin_z - inflate_f),
-        corner(origin_x + size_x + inflate_f, origin_y - inflate_f, origin_z + size_z + inflate_f),
-        corner(origin_x + size_x + inflate_f, origin_y + size_y + inflate_f, origin_z - inflate_f),
-        corner(origin_x + size_x + inflate_f, origin_y + size_y + inflate_f, origin_z + size_z + inflate_f),
+        corner(
+            origin_x - inflate_f,
+            origin_y - inflate_f,
+            origin_z - inflate_f,
+        ),
+        corner(
+            origin_x - inflate_f,
+            origin_y - inflate_f,
+            origin_z + size_z + inflate_f,
+        ),
+        corner(
+            origin_x - inflate_f,
+            origin_y + size_y + inflate_f,
+            origin_z - inflate_f,
+        ),
+        corner(
+            origin_x - inflate_f,
+            origin_y + size_y + inflate_f,
+            origin_z + size_z + inflate_f,
+        ),
+        corner(
+            origin_x + size_x + inflate_f,
+            origin_y - inflate_f,
+            origin_z - inflate_f,
+        ),
+        corner(
+            origin_x + size_x + inflate_f,
+            origin_y - inflate_f,
+            origin_z + size_z + inflate_f,
+        ),
+        corner(
+            origin_x + size_x + inflate_f,
+            origin_y + size_y + inflate_f,
+            origin_z - inflate_f,
+        ),
+        corner(
+            origin_x + size_x + inflate_f,
+            origin_y + size_y + inflate_f,
+            origin_z + size_z + inflate_f,
+        ),
     ];
 
-    let raw_rotation = cube.rotation.as_deref().ok_or_else(|| "cube.rotation is null".to_string())?;
+    let raw_rotation = cube
+        .rotation
+        .as_deref()
+        .ok_or_else(|| "cube.rotation is null".to_string())?;
     if raw_rotation.len() < 3 {
         return Err("cube.rotation needs three components".to_string());
     }
-    let mut rotation = [raw_rotation[0] as f32, raw_rotation[1] as f32, raw_rotation[2] as f32];
+    let mut rotation = [
+        raw_rotation[0] as f32,
+        raw_rotation[1] as f32,
+        raw_rotation[2] as f32,
+    ];
     rotation[0] *= -1.0;
     rotation[1] *= -1.0;
-    let rotation = [to_radians(rotation[0]), to_radians(rotation[1]), to_radians(rotation[2])];
+    let rotation = [
+        to_radians(rotation[0]),
+        to_radians(rotation[1]),
+        to_radians(rotation[2]),
+    ];
 
-    let raw_pivot = cube.pivot.as_deref().ok_or_else(|| "cube.pivot is null".to_string())?;
+    let raw_pivot = cube
+        .pivot
+        .as_deref()
+        .ok_or_else(|| "cube.pivot is null".to_string())?;
     if raw_pivot.len() < 3 {
         return Err("cube.pivot needs three components".to_string());
     }
-    let mut pivot = [raw_pivot[0] as f32, raw_pivot[1] as f32, raw_pivot[2] as f32];
+    let mut pivot = [
+        raw_pivot[0] as f32,
+        raw_pivot[1] as f32,
+        raw_pivot[2] as f32,
+    ];
     pivot[0] *= -1.0;
 
     let mut quads: [Option<GeoQuadIr>; 6] = std::array::from_fn(|_| None);
@@ -680,13 +811,21 @@ fn build_box_cube(
             // `cubeIn.getMirror() == TRUE || bone mirror == TRUE` selects the mirrored *layout*
             // (vertex order); the cube's own flag is what `GeoQuad` receives as `mirrorIn`.
             let mirrored_layout = cube.mirror == Some(true) || bone_mirror == Some(true);
-            let vertex_orders = if mirrored_layout { &FACE_VERTICES_MIRRORED } else { &FACE_VERTICES };
+            let vertex_orders = if mirrored_layout {
+                &FACE_VERTICES_MIRRORED
+            } else {
+                &FACE_VERTICES
+            };
             for slot in 0..6 {
                 let Some(face) = face_refs[slot] else {
                     continue;
                 };
-                let Some(uv) = face.uv.as_deref() else { continue };
-                let Some(uv_size) = face.uv_size.as_deref() else { continue };
+                let Some(uv) = face.uv.as_deref() else {
+                    continue;
+                };
+                let Some(uv_size) = face.uv_size.as_deref() else {
+                    continue;
+                };
                 quads[slot] = Some(build_quad(
                     vertex_orders[slot],
                     uv,
@@ -711,7 +850,11 @@ fn build_box_cube(
         }
         let u = box_uv[0];
         let v = box_uv[1];
-        let uv_size = [raw_size[0].floor(), raw_size[1].floor(), raw_size[2].floor()];
+        let uv_size = [
+            raw_size[0].floor(),
+            raw_size[1].floor(),
+            raw_size[2].floor(),
+        ];
         let west_uv = [u + uv_size[2] + uv_size[0], v + uv_size[2]];
         let west_size = [uv_size[2], uv_size[1]];
         let east_uv = [u, v + uv_size[2]];
@@ -735,7 +878,11 @@ fn build_box_cube(
         ];
         let mirrored_layout = cube.mirror == Some(true) || bone_mirror == Some(true);
         // Box UV: the mirrored layout swaps only west/east (`GeoCube.java:476-531`).
-        let vertex_orders = if mirrored_layout { &FACE_VERTICES_BOX_MIRRORED } else { &FACE_VERTICES };
+        let vertex_orders = if mirrored_layout {
+            &FACE_VERTICES_BOX_MIRRORED
+        } else {
+            &FACE_VERTICES
+        };
         for (slot, (uv, uv_size)) in box_uvs.iter().enumerate() {
             quads[slot] = Some(build_quad(
                 vertex_orders[slot],
@@ -764,7 +911,9 @@ fn build_box_cube(
 }
 
 fn component_or(values: Option<&[f64]>, index: usize, fallback: f64) -> f64 {
-    values.and_then(|values| values.get(index).copied()).unwrap_or(fallback)
+    values
+        .and_then(|values| values.get(index).copied())
+        .unwrap_or(fallback)
 }
 
 /// `GeoCube.usableFace` (`GeoCube.java:550-567`): a face without usable uv/uv_size data builds no quad.
@@ -812,7 +961,12 @@ fn build_quad(
     }
     // `FaceUv.getRotationEnum()` is always `NONE`, so `rotateUvs` returns the unrotated corner order:
     // (u1,v1), (u2,v1), (u2,v2), (u1,v2) (`FaceUv.java:126-137`).
-    let uvs = [[u_start, v_start], [u_end, v_start], [u_end, v_end], [u_start, v_end]];
+    let uvs = [
+        [u_start, v_start],
+        [u_end, v_start],
+        [u_end, v_end],
+        [u_start, v_end],
+    ];
 
     let mut vertices = [GeoVertexIr::default(); 4];
     for (index, position_index) in vertex_order.iter().enumerate() {
@@ -854,12 +1008,6 @@ fn build_poly_mesh_cube(
             let (texture_width, texture_height) = texture_dimensions(properties);
             let normalized_uvs = mesh.normalized_uvs.unwrap_or(false);
             let quad_count = (positions.len() / 12).min(uvs.len() / 8);
-            // `BakedQuad.vertex_indices` is `[u8;4]`, so the render-ready copy addresses at most 256 mesh
-            // vertices; a mesh cube above that falls back to the Java path (the blob/materialisation path
-            // itself has no such limit, but this bake produces both in one pass).
-            if quad_count * 4 > u8::MAX as usize + 1 {
-                return Err("poly_mesh cube has more than 64 quads".to_string());
-            }
             let mut built = Vec::with_capacity(quad_count);
             for quad_index in 0..quad_count {
                 let mut vertices = [GeoVertexIr::default(); 4];
@@ -886,7 +1034,11 @@ fn build_poly_mesh_cube(
                 built.push(GeoQuadIr {
                     // The poly-mesh `GeoQuad` constructor leaves `direction` null and `uvRotation` 0.
                     direction: -1,
-                    normal: [java_round(normal[0]), java_round(normal[1]), java_round(normal[2])],
+                    normal: [
+                        java_round(normal[0]),
+                        java_round(normal[1]),
+                        java_round(normal[2]),
+                    ],
                     normal_vector: normal,
                     uv_rotation: 0,
                     vertices,
@@ -923,7 +1075,11 @@ fn poly_mesh_normal(normals: Option<&[f64]>, quad_index: usize) -> [f32; 3] {
     } else if normals.len() >= (quad_index + 1) * 3 {
         index = quad_index * 3;
     }
-    [normals[index] as f32, normals[index + 1] as f32, normals[index + 2] as f32]
+    [
+        normals[index] as f32,
+        normals[index + 1] as f32,
+        normals[index + 2] as f32,
+    ]
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -959,7 +1115,11 @@ fn into_baked(model: &GeoModelIr, blob: Vec<u8>) -> BakedGeometry {
             cube_count: cubes.len() as u32 - cube_start,
             // `GeoBone.rotationPoint*` is in model units; `MatrixStack` divides by 16, so the render-ready
             // copy keeps it in the block units the emitter's matrix expects.
-            pivot: [bone.rotation_point[0] / 16.0, bone.rotation_point[1] / 16.0, bone.rotation_point[2] / 16.0],
+            pivot: [
+                bone.rotation_point[0] / 16.0,
+                bone.rotation_point[1] / 16.0,
+                bone.rotation_point[2] / 16.0,
+            ],
             rotation: bone.rotation,
         });
     }
@@ -970,6 +1130,7 @@ fn into_baked(model: &GeoModelIr, blob: Vec<u8>) -> BakedGeometry {
         bones,
         cubes,
         blob,
+        skeleton: Vec::new(),
         flags,
     }
 }
@@ -981,7 +1142,11 @@ fn baked_cube(cube: &GeoCubeIr) -> BakedCube {
         size: cube.size,
         mesh: cube.mesh,
         negative: cube.has_neg_size,
-        pivot: [cube.pivot[0] / 16.0, cube.pivot[1] / 16.0, cube.pivot[2] / 16.0],
+        pivot: [
+            cube.pivot[0] / 16.0,
+            cube.pivot[1] / 16.0,
+            cube.pivot[2] / 16.0,
+        ],
         rotation,
         rotated,
         // `IGeoRenderer.renderCubeGroup`'s flat test is `!cube.mesh && one axis of GeoCube.size is 0`.
@@ -995,7 +1160,7 @@ fn baked_cube(cube: &GeoCubeIr) -> BakedCube {
             let base = mesh_positions.len() as u32;
             mesh_positions.extend(quad.vertices.iter().map(|vertex| vertex.position));
             baked.quads.push(BakedQuad {
-                vertex_indices: [base as u8, (base + 1) as u8, (base + 2) as u8, (base + 3) as u8],
+                vertex_indices: [base, base + 1, base + 2, base + 3],
                 uvs: [
                     [quad.vertices[0].u, quad.vertices[0].v],
                     [quad.vertices[1].u, quad.vertices[1].v],
@@ -1010,7 +1175,7 @@ fn baked_cube(cube: &GeoCubeIr) -> BakedCube {
         baked.positions = cube.positions;
         for quad in cube.quads.iter().flatten() {
             baked.quads.push(BakedQuad {
-                vertex_indices: quad.vertex_indices,
+                vertex_indices: quad.vertex_indices.map(u32::from),
                 uvs: [
                     [quad.vertices[0].u, quad.vertices[0].v],
                     [quad.vertices[1].u, quad.vertices[1].v],
@@ -1037,21 +1202,31 @@ mod tests {
         let input = br#"{"a": "http://x/*y*/", // trailing
             "b": /* inline */ 2}"#;
         let cleaned = String::from_utf8(strip_json_comments(input).into_owned()).expect("utf8");
-        assert_eq!(cleaned, "{\"a\": \"http://x/*y*/\", \n            \"b\":   2}");
+        assert_eq!(
+            cleaned,
+            "{\"a\": \"http://x/*y*/\", \n            \"b\":   2}"
+        );
         // A block comment between two tokens must not fuse them into a different token.
         assert_eq!(
             String::from_utf8(strip_json_comments(b"1/*c*/2").into_owned()).unwrap(),
             "1 2"
         );
         // A comment-free document is returned borrowed, i.e. not copied.
-        assert!(matches!(strip_json_comments(br#"{"a":1}"#), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(
+            strip_json_comments(br#"{"a":1}"#),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
     fn malformed_and_unsupported_documents_are_declined_not_panicked() {
         assert!(bake_json(b"not json", 0).is_err());
         assert!(bake_json(b"{}", 0).is_err());
-        assert!(bake_json(br#"{"format_version":"9.9.9","minecraft:geometry":[{"bones":[]}]}"#, 0).is_err());
+        assert!(bake_json(
+            br#"{"format_version":"9.9.9","minecraft:geometry":[{"bones":[]}]}"#,
+            0
+        )
+        .is_err());
     }
 
     #[test]
@@ -1073,10 +1248,26 @@ mod tests {
         let cube = &baked.cubes[0];
         assert_eq!(cube.quads.len(), 6);
         // Slot order: west, east, north, south, up, down; vertex indices are the P1..P8 corner indices.
-        assert_eq!(cube.quads[0].vertex_indices, [6, 7, 5, 4], "west swaps under the mirrored layout");
-        assert_eq!(cube.quads[1].vertex_indices, [3, 2, 0, 1], "east swaps under the mirrored layout");
-        assert_eq!(cube.quads[4].vertex_indices, [3, 7, 6, 2], "up keeps P4,P8,P7,P3");
-        assert_eq!(cube.quads[5].vertex_indices, [0, 4, 5, 1], "down keeps P1,P5,P6,P2");
+        assert_eq!(
+            cube.quads[0].vertex_indices,
+            [6, 7, 5, 4],
+            "west swaps under the mirrored layout"
+        );
+        assert_eq!(
+            cube.quads[1].vertex_indices,
+            [3, 2, 0, 1],
+            "east swaps under the mirrored layout"
+        );
+        assert_eq!(
+            cube.quads[4].vertex_indices,
+            [3, 7, 6, 2],
+            "up keeps P4,P8,P7,P3"
+        );
+        assert_eq!(
+            cube.quads[5].vertex_indices,
+            [0, 4, 5, 1],
+            "down keeps P1,P5,P6,P2"
+        );
     }
 
     #[test]
@@ -1100,8 +1291,16 @@ mod tests {
         }"#;
         let baked = bake_json(document, 0).expect("mirrored per-face cube bakes");
         let cube = &baked.cubes[0];
-        assert_eq!(cube.quads[4].vertex_indices, [0, 4, 5, 1], "up swaps on the per-face channel");
-        assert_eq!(cube.quads[5].vertex_indices, [3, 7, 6, 2], "down swaps on the per-face channel");
+        assert_eq!(
+            cube.quads[4].vertex_indices,
+            [0, 4, 5, 1],
+            "up swaps on the per-face channel"
+        );
+        assert_eq!(
+            cube.quads[5].vertex_indices,
+            [3, 7, 6, 2],
+            "down swaps on the per-face channel"
+        );
     }
 
     #[test]
@@ -1115,12 +1314,18 @@ mod tests {
                 let path = entry.path();
                 if path.is_dir() {
                     collect(&path, files);
-                } else if path.extension().is_some_and(|extension| extension == "json") {
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+                {
                     files.push(path);
                 }
             }
         }
-        const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/main/resources/assets/ysmu/builtin");
+        const ROOT: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src/main/resources/assets/ysmu/builtin"
+        );
         let mut files = Vec::new();
         collect(Path::new(ROOT), &mut files);
         files.sort();
@@ -1139,16 +1344,24 @@ mod tests {
         let mut rows = Vec::new();
         for path in files {
             let bytes = std::fs::read(&path).expect("read corpus file");
-            if !bytes.windows(18).any(|window| window == b"minecraft:geometry") {
+            if !bytes
+                .windows(18)
+                .any(|window| window == b"minecraft:geometry")
+            {
                 continue;
             }
             let start = Instant::now();
             let cleaned = strip_json_comments(&bytes);
             let strip = start.elapsed().as_secs_f64() * 1000.0;
             let start = Instant::now();
-            let raw: RawGeoModel = serde_json::from_slice(cleaned.as_ref()).expect("corpus JSON parses");
+            let raw: RawGeoModel =
+                serde_json::from_slice(cleaned.as_ref()).expect("corpus JSON parses");
             let parse = start.elapsed().as_secs_f64() * 1000.0;
-            let geometry = raw.minecraft_geometry.as_ref().and_then(|list| list.first()).expect("geometry");
+            let geometry = raw
+                .minecraft_geometry
+                .as_ref()
+                .and_then(|list| list.first())
+                .expect("geometry");
             let bones = geometry.bones.as_ref().expect("bones");
             let properties = geometry.description.as_ref().expect("description");
             let start = Instant::now();
@@ -1166,7 +1379,11 @@ mod tests {
             let baked_ms = start.elapsed().as_secs_f64() * 1000.0;
             drop(baked);
             rows.push(Row {
-                name: path.strip_prefix(ROOT).unwrap_or(&path).display().to_string(),
+                name: path
+                    .strip_prefix(ROOT)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string(),
                 bytes: bytes.len(),
                 strip,
                 parse,

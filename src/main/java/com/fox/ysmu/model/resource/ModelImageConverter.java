@@ -49,6 +49,32 @@ public final class ModelImageConverter {
 
     private ModelImageConverter() {}
 
+    /** Native legacy image.cc:59-98; codecs are the host publishing boundary on 1.7.10. */
+    public static void validateHistoricalImage(byte[] data, int width, int height, int encoding, int frames) {
+        if (data == null || width <= 0 || height <= 0 || width > 4096 || height > 4096 || frames != 1)
+            throw new IllegalArgumentException("Invalid historical image dimensions or frame count");
+        if (encoding == -1 || encoding == 1) {
+            if ((long) width * height * 4 != data.length)
+                throw new IllegalArgumentException("Inconsistent RGBA image length");
+            return;
+        }
+        if (YSMFolderDeserializer.detectFormat(data) != encoding)
+            throw new IllegalArgumentException("Inconsistent image encoding");
+        try {
+            BufferedImage image = switch (encoding) {
+                case 2 -> ImageIO.read(new ByteArrayInputStream(data));
+                case 3 -> new JpegDecoder().read(data);
+                case 4 -> new WebpDecoder().read(data);
+                case 5 -> new AvifDecoder().read(data);
+                default -> null;
+            };
+            if (image == null || image.getWidth() != width || image.getHeight() != height)
+                throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+        } catch (Exception failure) {
+            throw new IllegalArgumentException("Historical image cannot be decoded", failure);
+        }
+    }
+
     /** The image bytes to ship plus the size and format that go with them. */
     public static final class Result {
 
@@ -118,8 +144,10 @@ public final class ModelImageConverter {
             // Error) when the ImageStream providers are invisible to it - see PackFormat.readImageSize. A missing
             // ImageStream (or an image its decoders reject) must not fail the model: keep the original bytes,
             // exactly like before this class existed, and say so once per format.
-            warnOnce(format, e.getClass()
-                .getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+            warnOnce(
+                format,
+                e.getClass()
+                    .getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage()));
             return null;
         }
     }
@@ -153,7 +181,8 @@ public final class ModelImageConverter {
         int[] pixels = new int[(int) count];
         for (int i = 0, offset = 0; i < pixels.length; i++, offset += 4) {
             pixels[i] = ((rgba[offset + 3] & 255) << 24) | ((rgba[offset] & 255) << 16)
-                | ((rgba[offset + 1] & 255) << 8) | (rgba[offset + 2] & 255);
+                | ((rgba[offset + 1] & 255) << 8)
+                | (rgba[offset + 2] & 255);
         }
         byte[] nativePng = NativeImages.encodePng(width, height, pixels, PNG_DEFLATE_LEVEL);
         if (nativePng != null) {
@@ -207,9 +236,11 @@ public final class ModelImageConverter {
         if (data.length < 24) {
             return new int[] { 0, 0 };
         }
-        int width = ((data[16] & 0xFF) << 24) | ((data[17] & 0xFF) << 16) | ((data[18] & 0xFF) << 8)
+        int width = ((data[16] & 0xFF) << 24) | ((data[17] & 0xFF) << 16)
+            | ((data[18] & 0xFF) << 8)
             | (data[19] & 0xFF);
-        int height = ((data[20] & 0xFF) << 24) | ((data[21] & 0xFF) << 16) | ((data[22] & 0xFF) << 8)
+        int height = ((data[20] & 0xFF) << 24) | ((data[21] & 0xFF) << 16)
+            | ((data[22] & 0xFF) << 8)
             | (data[23] & 0xFF);
         return new int[] { width, height };
     }

@@ -18,7 +18,8 @@ import software.bernie.geckolib3.geo.render.built.GeoQuad;
 import software.bernie.geckolib3.geo.render.built.GeoVertex;
 
 /**
- * Reads the native geometry materialisation blob into the engine's object graph.
+ * Reads the native geometry host view. Version 1 materialises the JSON path's complete graph;
+ * version 2 contains only animated bones, locators and cube summaries for native-owned binary resources.
  *
  * <p>
  * This is the Java half of the M3 geometry module ({@code .agent/phase78-rust-native-modules.md}): the Rust
@@ -92,6 +93,15 @@ public final class NativeGeometryReader {
      * @throws IllegalStateException    when the blob is truncated, malformed or declares inconsistent counts
      */
     public static GeoModel read(byte[] blob) {
+        return read(blob, 0L);
+    }
+
+    /** Reads layout 2 without allocating any GeoQuad/GeoVertex objects; caller owns the handle. */
+    public static GeoModel readSkeleton(long handle) {
+        return read(NativeGeometry.skeleton(handle), handle);
+    }
+
+    private static GeoModel read(byte[] blob, long handle) {
         if (blob == null) {
             throw new IllegalArgumentException("native geometry blob is null");
         }
@@ -101,7 +111,7 @@ public final class NativeGeometryReader {
             throw new IllegalStateException("native geometry blob: bad magic");
         }
         int version = cursor.u32();
-        if (version != BLOB_VERSION) {
+        if (version != BLOB_VERSION && !(version == 2 && handle != 0L)) {
             throw new IllegalStateException("native geometry blob: unsupported version " + version);
         }
         int boneCount = cursor.length("bone count");
@@ -143,10 +153,14 @@ public final class NativeGeometryReader {
             bone.setRotationZ(cursor.f32());
             int boneCubeCount = cursor.length("bone cube count");
             for (int cubeIndex = 0; cubeIndex < boneCubeCount; cubeIndex++) {
-                GeoCube cube = readCube(cursor, properties);
-                for (GeoQuad quad : cube.quads) {
-                    if (quad != null) {
-                        quadsRead++;
+                GeoCube cube = readCube(cursor, properties, version == 2);
+                if (version == 2) {
+                    cube.nativeGeometry = handle;
+                    cube.nativeCubeIndex = cubesRead + cubeIndex;
+                    quadsRead += cube.nativeQuadCount;
+                } else {
+                    for (GeoQuad quad : cube.quads) {
+                        if (quad != null) quadsRead++;
                     }
                 }
                 bone.childCubes.add(cube);
@@ -206,7 +220,7 @@ public final class NativeGeometryReader {
         return bones[index];
     }
 
-    private static GeoCube readCube(Cursor cursor, ModelProperties properties) {
+    private static GeoCube readCube(Cursor cursor, ModelProperties properties, boolean skeleton) {
         GeoCube cube = blankCube(properties);
         cube.size.set(cursor.f32(), cursor.f32(), cursor.f32());
         cube.pivot = new Vector3f(cursor.f32(), cursor.f32(), cursor.f32());
@@ -216,6 +230,12 @@ public final class NativeGeometryReader {
         cube.mesh = cursor.u8() == 1;
         cube.hasNegSize = cursor.u8() == 1;
         int quadSlots = cursor.length("cube quad slots");
+        if (skeleton) {
+            cube.nativeQuadSlots = quadSlots;
+            cube.nativeQuadCount = cursor.length("cube quad count");
+            cube.quads = new GeoQuad[0];
+            return cube;
+        }
         GeoQuad[] quads = new GeoQuad[quadSlots];
         for (int slot = 0; slot < quadSlots; slot++) {
             if (cursor.u8() == 1) {
@@ -261,7 +281,12 @@ public final class NativeGeometryReader {
         GeoQuad quad = new GeoQuad(vertices, normalVector);
         if (quad.normal.getX() != normalX || quad.normal.getY() != normalY || quad.normal.getZ() != normalZ) {
             throw new IllegalStateException(
-                "native geometry blob: quad normal " + normalX + "," + normalY + "," + normalZ + " does not round to itself");
+                "native geometry blob: quad normal " + normalX
+                    + ","
+                    + normalY
+                    + ","
+                    + normalZ
+                    + " does not round to itself");
         }
         quad.direction = direction < 0 ? null : EnumFacing.values()[direction];
         quad.uvRotation = uvRotation;
@@ -313,7 +338,8 @@ public final class NativeGeometryReader {
         private final int length;
 
         private Cursor(byte[] blob) {
-            this.buffer = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN);
+            this.buffer = ByteBuffer.wrap(blob)
+                .order(ByteOrder.LITTLE_ENDIAN);
             this.length = blob.length;
         }
 
@@ -435,7 +461,8 @@ public final class NativeGeometryReader {
             for (int index = 0; index < count; index++) {
                 int value = i32();
                 if (value < 0 || value >= bound) {
-                    throw new IllegalStateException("native geometry blob: index " + value + " outside [0, " + bound + ")");
+                    throw new IllegalStateException(
+                        "native geometry blob: index " + value + " outside [0, " + bound + ")");
                 }
                 values[index] = value;
             }

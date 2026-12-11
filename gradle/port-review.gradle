@@ -21,6 +21,16 @@ def compileReview = tasks.register('compilePortReview', JavaCompile) {
     options.encoding = 'UTF-8'
 }
 
+tasks.register('nativeModelCheck', JavaExec) {
+    group = 'verification'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.NativeModelCheck')
+    if (providers.gradleProperty('nativeModelLifecycleOnly').isPresent()) args '--lifecycle'
+    maxHeapSize = '1536m'
+    workingDir = projectDir
+}
+
 tasks.register('reloadConnectionCheck', JavaExec) {
     group = 'verification'
     dependsOn compileReview, 'processResources'

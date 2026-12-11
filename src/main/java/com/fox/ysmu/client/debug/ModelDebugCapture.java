@@ -65,6 +65,7 @@ import software.bernie.geckolib3.core.manager.AnimationData;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
+import software.bernie.geckolib3.geo.render.built.GeoCube;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
@@ -401,6 +402,19 @@ public final class ModelDebugCapture {
     @SubscribeEvent
     public void onRenderTick(TickEvent.RenderTickEvent event) {
         if (performanceProbe != null) performanceProbe.frame(event.phase == TickEvent.Phase.START);
+        if (state == 6 && headPhase == 1 && mc.thePlayer != null) {
+            if (event.phase == TickEvent.Phase.START) {
+                // Tick-end inputs can be changed by another catch-up tick before this frame. Apply
+                // the fixture at the actual render boundary and sample that same frame after drawing.
+                keepFixedHeadCamera();
+                reassertHeadPose(mc.thePlayer, HEAD_SHOTS[headIndex][0], HEAD_SHOTS[headIndex][1]);
+            } else if (ticks >= HEAD_SETTLE_TICKS) {
+                captureHeadShot(headIndex);
+                endItem();
+                headPhase = 2;
+                ticks = 0;
+            }
+        }
         if (event.phase == TickEvent.Phase.END) {
             renderedFrames++;
         }
@@ -898,14 +912,26 @@ public final class ModelDebugCapture {
             beginItem("projectile");
             projectileEntity = null;
             String playerName = mc.thePlayer.getCommandSenderName();
+            double probeX = mc.thePlayer.posX + 1.5;
+            double probeY = mc.thePlayer.boundingBox.minY + 1.0;
+            double probeZ = mc.thePlayer.posZ;
             DeferredWork.server(() -> {
                 EntityPlayerMP owner = mc.getIntegratedServer()
                     .getConfigurationManager()
                     .func_152612_a(playerName);
                 if (owner == null) return;
                 EntityArrow arrow = new EntityArrow(owner.worldObj, owner, 0);
+                // This is a stationary render fixture: spawn outside the owner before tracking starts,
+                // and prevent vanilla pickup from deleting it during the observation window.
+                arrow.setPosition(probeX, probeY, probeZ);
+                arrow.motionX = arrow.motionY = arrow.motionZ = 0;
+                arrow.canBePickedUp = 0;
                 projectileEntity = arrow;
-                owner.worldObj.spawnEntityInWorld(arrow);
+                ysmu.LOG.info(
+                    "[YSMU-DEBUG][PROJECTILE] spawned={} id={} owner={}",
+                    owner.worldObj.spawnEntityInWorld(arrow),
+                    arrow.getEntityId(),
+                    owner.getEntityId());
             });
             state = 7;
             ticks = 0;
@@ -947,7 +973,7 @@ public final class ModelDebugCapture {
     private void projectileProbe() {
         EntityArrow arrow = projectileEntity;
         if (arrow != null) {
-            double x = mc.thePlayer.posX + 0.9, y = mc.thePlayer.posY + 0.9, z = mc.thePlayer.posZ;
+            double x = mc.thePlayer.posX + 1.5, y = mc.thePlayer.boundingBox.minY + 1.0, z = mc.thePlayer.posZ;
             DeferredWork.server(() -> {
                 arrow.setPosition(x, y, z);
                 arrow.motionX = arrow.motionY = arrow.motionZ = 0;
@@ -961,10 +987,11 @@ public final class ModelDebugCapture {
             boolean ready = modelId.toString()
                 .equals(bound) && ClientModelManager.PROJECTILE_TEXTURE_IDS.containsKey(modelId);
             ysmu.LOG.info(
-                "[YSMU-DEBUG][PROJECTILE] model={} tracked={} bound={} textures={} verdict={}",
+                "[YSMU-DEBUG][PROJECTILE] model={} tracked={} bound={} serverDead={} textures={} verdict={}",
                 modelId,
                 clientArrow != null,
                 bound,
+                arrow == null ? null : arrow.isDead,
                 ClientModelManager.PROJECTILE_TEXTURE_IDS.get(modelId),
                 ready ? "PASS" : "FAIL");
             saveNamedShot("model" + modelIndex + "_projectile.png");
@@ -1942,6 +1969,16 @@ public final class ModelDebugCapture {
             ysmu.LOG.info("[YSMU-DEBUG] the geometry of {} is not in the engine cache", mainId);
             return;
         }
+        int nativeCubes = 0, javaQuads = 0;
+        for (GeoBone bone : flatten(model)) for (GeoCube cube : bone.childCubes) {
+            if (cube.nativeGeometry != 0L) nativeCubes++;
+            javaQuads += cube.quads.length;
+        }
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][NATIVE] geometry={} nativeCubes={} javaQuadSlots={}",
+            model.nativeHandle,
+            nativeCubes,
+            javaQuads);
         for (String boneName : bones) {
             GeoBone bone = model.getBone(boneName)
                 .orElse(null);
@@ -2025,12 +2062,6 @@ public final class ModelDebugCapture {
         if (headPhase == 1) {
             keepFixedHeadCamera();
             reassertHeadPose(player, HEAD_SHOTS[headIndex][0], HEAD_SHOTS[headIndex][1]);
-            if (ticks >= HEAD_SETTLE_TICKS) {
-                captureHeadShot(headIndex);
-                endItem();
-                headPhase = 2;
-                ticks = 0;
-            }
             return;
         }
         headIndex++;
@@ -2116,6 +2147,10 @@ public final class ModelDebugCapture {
      * equal so partial-tick interpolation cannot mix poses.
      */
     private static void reassertHeadPose(EntityPlayer player, float pitchDeg, float yawOffsetDeg) {
+        // Keep the body fixed throughout the sweep, as enterHeadShots promises. Vanilla may turn
+        // renderYawOffset between ticks; updating only the head compares different inputs per frame.
+        player.renderYawOffset = player.rotationYaw;
+        player.prevRenderYawOffset = player.rotationYaw;
         player.rotationPitch = pitchDeg;
         player.prevRotationPitch = pitchDeg;
         float headYaw = player.rotationYaw + yawOffsetDeg;

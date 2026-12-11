@@ -36,7 +36,7 @@ pub const FLAG_MESH_CUBES: u32 = 1 << 2;
 #[derive(Clone, Debug, Default)]
 pub struct BakedQuad {
     /// Indices into [`BakedCube::positions`], in emission order.
-    pub vertex_indices: [u8; 4],
+    pub vertex_indices: [u32; 4],
     /// Per-vertex texture coordinates, matching `vertex_indices`.
     pub uvs: [[f32; 2]; 4],
     /// The quad's normal before the bone's normal matrix is applied.
@@ -95,6 +95,8 @@ pub struct BakedGeometry {
     pub cubes: Vec<BakedCube>,
     /// Materialisation blob handed to the Java reader (see the module docs).
     pub blob: Vec<u8>,
+    /// Skeleton-only host view; no vertex data.
+    pub skeleton: Vec<u8>,
     /// `FLAG_*` bits describing the whole model.
     pub flags: u32,
     pub bone_count: u32,
@@ -156,12 +158,24 @@ impl Registry {
 
     /// Drops one model; returns whether it existed.
     pub fn remove(&self, handle: u64) -> bool {
-        self.entries.lock().expect("geometry registry poisoned").remove(&handle).is_some()
+        // Remove ownership before clearing derived caches. A concurrent bake checks this registry
+        // under the material lock before publishing, so it cannot resurrect a released cache.
+        let removed = self
+            .entries
+            .lock()
+            .expect("geometry registry poisoned")
+            .remove(&handle)
+            .is_some();
+        crate::faces::release_geometry(handle);
+        removed
     }
 
     /// Number of live models (used by tests and the debug status line).
     pub fn len(&self) -> usize {
-        self.entries.lock().expect("geometry registry poisoned").len()
+        self.entries
+            .lock()
+            .expect("geometry registry poisoned")
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -182,8 +196,17 @@ mod tests {
 
     fn one_cube_model() -> BakedGeometry {
         BakedGeometry {
-            bones: vec![BakedBone { name: "body".to_string(), parent: -1, cube_start: 0, cube_count: 1, ..Default::default() }],
-            cubes: vec![BakedCube { quads: vec![BakedQuad::default()], ..Default::default() }],
+            bones: vec![BakedBone {
+                name: "body".to_string(),
+                parent: -1,
+                cube_start: 0,
+                cube_count: 1,
+                ..Default::default()
+            }],
+            cubes: vec![BakedCube {
+                quads: vec![BakedQuad::default()],
+                ..Default::default()
+            }],
             bone_count: 1,
             cube_count: 1,
             quad_count: 1,
@@ -198,7 +221,10 @@ mod tests {
         let second = registry().insert(model);
         assert_ne!(first, second);
         assert_ne!(first, 0);
-        assert_eq!(registry().with(first, |geometry| geometry.vertex_count()), Some(4));
+        assert_eq!(
+            registry().with(first, |geometry| geometry.vertex_count()),
+            Some(4)
+        );
         assert!(registry().remove(first));
         assert!(!registry().remove(first));
         assert_eq!(registry().with(first, |_| ()), None);
