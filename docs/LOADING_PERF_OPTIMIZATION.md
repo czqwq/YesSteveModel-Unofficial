@@ -135,7 +135,7 @@ PASS 08 serializer reuses the metadata conversion result
 PASS 07 author metadata registered
 PASS 07 avatar upload is deferred until the page asks
 PASS 07 pack cover upload is deferred until the selection page asks
-LOADING_PERF_RESULT pass=15 fail=0
+LOADING_PERF_RESULT pass=22 fail=0
 ```
 
 `reloadModesCheck` 的扫描读数（本机、28 个来源、3 workers）：
