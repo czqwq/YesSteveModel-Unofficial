@@ -4,6 +4,7 @@ import static com.fox.ysmu.model.ServerModelManager.*;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -15,7 +16,6 @@ import java.util.Map;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.filefilter.FileFileFilter;
-import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 
 import com.fox.ysmu.data.ConfigDeclarations;
@@ -276,9 +276,17 @@ public final class FolderFormat {
     }
 
     private static boolean isNotBlankFile(File file) {
-        try {
-            String fileText = FileUtils.readFileToString(file, StandardCharsets.UTF_8);
-            return StringUtils.isNoneBlank(fileText);
+        try (Reader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
+            char[] buffer = new char[4096];
+            int read;
+            while ((read = reader.read(buffer)) >= 0) {
+                for (int i = 0; i < read; i++) {
+                    if (!Character.isWhitespace(buffer[i])) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         } catch (IOException e) {
             // M-16:统一走日志。
             ysmu.LOG.warn("Failed to read model file {}", file, e);

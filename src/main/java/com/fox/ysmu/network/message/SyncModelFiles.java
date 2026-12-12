@@ -7,6 +7,8 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -227,14 +229,17 @@ public class SyncModelFiles implements IMessage {
                         .getMd5())
                 .filter(ServerModelInfo::hasWellFormedCacheFileName)
                 .collect(Collectors.toList());
-            List<String> output = Lists.newArrayList(cache);
             List<String> loadFromClientCache = Lists.newArrayList();
+            // 评审 15：旧路径对每个客户端 md5 做 cache.contains（List 线性）再 output.remove（又一次线性）。
+            Set<String> advertised = new HashSet<>(cache);
+            Set<String> stillMissing = new LinkedHashSet<>(cache);
             for (String md5 : md5Info) {
-                if (md5 != null && cache.contains(md5)) {
-                    output.remove(md5);
+                if (md5 != null && advertised.contains(md5)) {
+                    stillMissing.remove(md5);
                     loadFromClientCache.add(md5);
                 }
             }
+            List<String> output = Lists.newArrayList(stillMissing);
             return new LegacyTransfer(sender, loadFromClientCache, output);
         }
 

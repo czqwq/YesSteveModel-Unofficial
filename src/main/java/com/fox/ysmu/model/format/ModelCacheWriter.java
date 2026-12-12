@@ -8,9 +8,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.data.EncryptTools;
@@ -287,6 +289,30 @@ public final class ModelCacheWriter {
     }
 
     /**
+     * 本轮登记的有效缓存文件名（小写）。{@link #isRegisteredCacheFile(String, Map, Map)} 保留给单文件查询；
+     * 清理整目录时先用这个集合，避免每个文件都全表扫一遍（评审 13）。
+     */
+    private static Set<String> registeredCacheFileNames(Map<String, ServerModelInfo> legacy,
+        Map<String, OpenYsmSyncInfo> openYsm) {
+        Set<String> names = new HashSet<>();
+        for (ServerModelInfo info : legacy.values()) {
+            if (info != null && info.getMd5() != null) {
+                names.add(
+                    info.getMd5()
+                        .toLowerCase(Locale.ROOT));
+            }
+        }
+        for (OpenYsmSyncInfo info : openYsm.values()) {
+            if (info != null && info.getCacheFileName() != null) {
+                names.add(
+                    info.getCacheFileName()
+                        .toLowerCase(Locale.ROOT));
+            }
+        }
+        return names;
+    }
+
+    /**
      * M-09:按本次 reload 的登记结果清理 {@code cache/server} 里的陈旧缓存,保留密码文件。
      * 只删除"32 位十六进制"这一种缓存命名,以及本类自己产生的 {@code *.tmp} 写入产物;
      * 其余文件可能是用户的其它数据,一律不动。
@@ -300,6 +326,8 @@ public final class ModelCacheWriter {
         if (files == null) {
             return 0;
         }
+        // 评审 13：旧路径对每个磁盘文件遍历全部登记（O(files × models)）。先把本轮有效文件名收成集合。
+        Set<String> registered = registeredCacheFileNames(legacy, openYsm);
         int removed = 0;
         for (File file : files) {
             String name = file.getName();
@@ -311,7 +339,8 @@ public final class ModelCacheWriter {
                 if ("PASSWORD".equals(name) || !ServerModelInfo.hasWellFormedCacheFileName(name)) {
                     continue;
                 }
-                if (isRegisteredCacheFile(name, legacy, openYsm)) {
+                if (registered.contains(
+                    name.toLowerCase(Locale.ROOT))) {
                     continue;
                 }
             }

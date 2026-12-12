@@ -6,6 +6,7 @@ import java.io.RandomAccessFile;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -94,6 +95,7 @@ public final class OpenYsmModelSyncServer {
         int sessionId = 1 + RANDOM.nextInt(Integer.MAX_VALUE);
         PlayerSyncState state = new PlayerSyncState(player, sessionId, createClientCacheKey(serverKey));
         state.allowedModels.addAll(snapshotAllowedModels(player));
+        state.indexAllowedModels();
         SYNC_STATES.put(playerId, state);
         ysmu.LOG.info(
             "Starting OpenYSM model sync for {}: models={}, session={}",
@@ -679,12 +681,8 @@ public final class OpenYsmModelSyncServer {
     }
 
     private static OpenYsmSyncInfo findAllowedModel(PlayerSyncState state, long hash1, long hash2) {
-        for (OpenYsmSyncInfo info : state.allowedModels) {
-            if (info.matches(hash1, hash2)) {
-                return info;
-            }
-        }
-        return null;
+        // 评审 15：每个 chunk 请求都线性扫整份授权目录；改为启动同步时构建一次 hash 对索引。
+        return state.allowedByHash.get(new UUID(hash1, hash2));
     }
 
     private static byte[] randomGarbage() {
@@ -713,6 +711,8 @@ public final class OpenYsmModelSyncServer {
         private final int sessionId;
         private final byte[] clientCacheKey;
         private final List<OpenYsmSyncInfo> allowedModels = new ArrayList<>();
+        /** 评审 15：hash 对 → 已授权模型；chunk 请求只查表，不再线性扫描。 */
+        private final Map<UUID, OpenYsmSyncInfo> allowedByHash = new HashMap<>();
         private byte[] key1;
         private byte[] clientNextKey;
         private int step = 1;
@@ -727,6 +727,15 @@ public final class OpenYsmModelSyncServer {
 
         private void touch() {
             this.lastTouched = System.currentTimeMillis();
+        }
+
+        private void indexAllowedModels() {
+            allowedByHash.clear();
+            for (OpenYsmSyncInfo info : allowedModels) {
+                if (info != null) {
+                    allowedByHash.put(new UUID(info.getHash1(), info.getHash2()), info);
+                }
+            }
         }
     }
 }

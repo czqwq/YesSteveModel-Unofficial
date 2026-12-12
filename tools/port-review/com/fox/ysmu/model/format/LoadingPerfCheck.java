@@ -3,6 +3,7 @@ package com.fox.ysmu.model.format;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -42,6 +43,8 @@ public final class LoadingPerfCheck {
             Path root = Files.createDirectories(temp.resolve("custom"));
             checkSoundPolicyChangesCacheIdentity();
             checkModernHotReloadReadsSourceOnce(root, temp);
+            checkIndexSaveSkipsUnchanged(temp);
+            checkWhitespaceProbe(temp);
             checkLegacyScannerSkipsModernHeader(root);
             checkLegacyHeaderStillScanned(root);
             checkVerifiedLocalClientCacheHit(temp);
@@ -66,6 +69,36 @@ public final class LoadingPerfCheck {
         } finally {
             Config.ACCEPT_SOUND_FX = previous;
         }
+    }
+
+    /** 13：索引内容/作用域未变时不再重写侧车。 */
+    private static void checkIndexSaveSkipsUnchanged(Path temp) throws Exception {
+        Path cacheDir = temp.resolve("cache").resolve("server");
+        Path index = cacheDir.resolve(ModelIndexCache.INDEX_FILE_NAME);
+        byte[] before = Files.readAllBytes(index);
+        FileTime modified = Files.getLastModifiedTime(index);
+        ModelIndexCache cache = new ModelIndexCache(cacheDir, "perf-check", "server-key-fp", "password-fp");
+        cache.load();
+        check(cache.save(), "13 unchanged index save accepted");
+        check(Arrays.equals(before, Files.readAllBytes(index)), "13 unchanged index keeps identical bytes");
+        check(
+            modified.equals(Files.getLastModifiedTime(index)),
+            "13 unchanged index is not rewritten");
+    }
+
+    /** 13：空白判定不再整读大 JSON，但仍能区分"只有空白"和"有内容"。 */
+    private static void checkWhitespaceProbe(Path temp) throws Exception {
+        Path blank = Files.createDirectories(temp.resolve("blank_probe"));
+        Files.writeString(blank.resolve("main.json"), " ".repeat(8192));
+        Files.writeString(blank.resolve("arm.json"), "{}");
+        Files.write(blank.resolve("skin.png"), new byte[] { 1 });
+        check(!FolderFormat.isModelDirectory(blank), "13 whitespace-only main.json is rejected without a full read");
+
+        Path model = Files.createDirectories(temp.resolve("model_probe"));
+        Files.writeString(model.resolve("main.json"), "\n\t{\"minecraft:geometry\":[]}");
+        Files.writeString(model.resolve("arm.json"), "{}");
+        Files.write(model.resolve("skin.png"), new byte[] { 1 });
+        check(FolderFormat.isModelDirectory(model), "13 non-blank main.json is still accepted");
     }
 
     /** 04：有有效索引的现代 .ysm 热启动只整读源文件一次（源指纹），而不是扫描器各读一次。 */

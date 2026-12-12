@@ -123,6 +123,8 @@ public final class ModelIndexCache {
     private int restored;
     private boolean allowRestore = true;
     private volatile String cachedDefaultAnimationsFingerprint;
+    /** 本实例 load() 读到的原始索引文本；save() 用它判断内容/作用域未变时跳过重写。 */
+    private String loadedText;
 
     /**
      * @param cacheServerDir       缓存目录（生产是 {@link ServerModelManager#CACHE_SERVER}，测试用临时目录）
@@ -261,6 +263,7 @@ public final class ModelIndexCache {
         fingerprints.clear();
         restored = 0;
         cachedDefaultAnimationsFingerprint = null;
+        loadedText = null;
         if (serverKeyFingerprint == null || passwordFingerprint == null || !Files.isRegularFile(indexFile)) {
             return;
         }
@@ -272,6 +275,7 @@ public final class ModelIndexCache {
                 .warn("Model index cache {} is unreadable; rebuilding every model this reload", indexFile, unreadable);
             return;
         }
+        loadedText = text;
         try {
             StoredIndex stored = ysmu.GSON.fromJson(text, StoredIndex.class);
             if (stored == null || !SCHEMA.equals(stored.schema)
@@ -434,7 +438,14 @@ public final class ModelIndexCache {
                 }
             }
             merged.putAll(recorded);
-            writeAtomically(ysmu.GSON.toJson(toStored(merged)));
+            String text = ysmu.GSON.toJson(toStored(merged));
+            if (text.equals(loadedText)) {
+                // 评审 13：本轮内容/作用域未变，侧车不需要再写一遍。旧路径每轮都临时文件+回读+原子替换。
+                ysmu.LOG.info("[YSMU-PERF] reload index unchanged; skipped rewrite of {}", indexFile);
+            } else {
+                writeAtomically(text);
+                loadedText = text;
+            }
             entries.clear();
             entries.putAll(merged);
             if (restored > 0) {

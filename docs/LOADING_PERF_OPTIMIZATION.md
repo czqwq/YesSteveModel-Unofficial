@@ -1,4 +1,4 @@
-# 2026-12-13 加载性能第一轮：评审 00–09 实施记录
+# 2026-12-13 加载性能第一轮：评审 00–15 实施记录
 
 基线：`perf-optimize` / `6e4b158`（Windows x64、Zulu 21）。
 本轮目标：减少 init 阶段模型贴图解析的重复工作，减少进服缓存模型的重复读取/转码，
@@ -23,7 +23,10 @@
 | 08 重复图片解码/编码 | 部分完成 | `RawYsmModel.RawTexture.convertedPngData`、`RawYsmModelAdapter`、`YSMBinarySerializer` | 同一解析对象内 RGBA/非 PNG 转 PNG 的结果被服务端信息、桥接和序列化共用，不再重复转换 |
 | 09 当前玩家优先 | 已完成（第一层） | `ClientEventHandler.onClientTick` 缓存选择、`OpenYsmModelSyncClient.prioritizeLocalPlayerModel` | packet 03 的缓存候选和下载请求把本地玩家当前模型稳定排到最前；选择未到达时顺序不变；未改服务端目录语义 |
 | 11a 透明分类像素复制 | 已完成 | `NativeFaces.samplesTranslucent(long, Pixels)`、`ClientModelManager.samplesTranslucentTexel` | 一张图的多几何透明采样共用一个 `Pixels`，不再每个 native 几何新建 4·w·h 副本 |
-| 10 在途构建内存上限 | 部分完成 | `ClientModelManager.MAX_OUTSTANDING_BUILDS`/`OUTSTANDING_BUILDS` | 排队 + 正在构建的模型总数限制为 16（加完成队列约 32 个模型），被拒绝的请求不写请求标记、下一帧重试；像素数/压缩字节预算未做 |
+| 10 在途构建内存上限 | 基本完成 | `ClientModelManager` 的 `OUTSTANDING_BUILDS`、`IN_FLIGHT_COMPRESSED_BYTES`、`IN_FLIGHT_PIXELS` | 排队 + 构建中的模型数限制 16；压缩字节预算 64 MiB、解码像素预算 512 MiB（PNG 只读 IHDR 估算）；超预算请求下一帧重试，单个超大模型可在队列为空时独占前进 |
+| 13 扫描/冷烘焙 | 部分完成 | `ModelIndexCache.save`、`ModelCacheWriter.pruneUnregisteredCaches`、`FolderFormat.isNotBlankFile` | 侧车内容/作用域未变时跳过重写；陈旧缓存清理先建有效文件名集合；空白判定改为流式首字符，不再整读大 JSON。五个扫描器仍各走一次目录树 |
+| 14 default 准备/安装分离 | 部分完成 | `ClientModelManager.cachedBuiltinDefault` | 内置 default 的解析图在资源重载间复用，不再每次 recource reload 重读 ysm.json/几何/贴图；仍在内置目录解析完成后同步 eager 安装，未拆成后台准备/客户端 tick 安装 |
+| 15 次级路径 | 部分完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引。legacy 枚举、音效预取未做 |
 | 12 解密/解压临时分配 | 部分完成 | `YsmZstd.decompressOwned`、`YsmCrypt.decompressClientPlaintext` | 私有压缩帧直接解压，省掉公共 `decompress` 的整份克隆；公共入口仍保证不修改调用方数组。范围哈希/工作区复用未做 |
 
 ## 关键实现说明
@@ -106,9 +109,9 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | 任务 | 结果 |
 | --- | --- |
 | `compileJava` | BUILD SUCCESSFUL |
-| `loadingPerfCheck` | `LOADING_PERF_RESULT pass=22 fail=0` |
+| `loadingPerfCheck` | `LOADING_PERF_RESULT pass=27 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=40 fail=0 models=28` |
-| `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=219–222` |
+| `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=217–222` |
 | `reloadConnectionCheck` | `ASYNC_RELOAD_RESULT pass=23 fail=0` |
 | `performanceCheck` | `PERFORMANCE_RESULT pass=1119 fail=0 corpus=154`，动画检查 48972 项通过 |
 | `portReviewCheck` | `PORT_REVIEW_RESULT pass=58 fail=0` |
@@ -121,6 +124,11 @@ PASS 04 hot modern model took the index hit
 PASS 04 hot modern model read the source fully once, got 1
 PASS 04 hot modern model used one short header read
 PASS 04 full read was the fingerprint read
+PASS 13 unchanged index save accepted
+PASS 13 unchanged index keeps identical bytes
+PASS 13 unchanged index is not rewritten
+PASS 13 whitespace-only main.json is rejected without a full read
+PASS 13 non-blank main.json is still accepted
 PASS 04 legacy scanner skipped modern source without a full read
 PASS 04 legacy YSGP header is still read by the legacy scanner
 PASS 06b transcode returns the clear payload directly
@@ -135,7 +143,7 @@ PASS 08 serializer reuses the metadata conversion result
 PASS 07 author metadata registered
 PASS 07 avatar upload is deferred until the page asks
 PASS 07 pack cover upload is deferred until the selection page asks
-LOADING_PERF_RESULT pass=22 fail=0
+LOADING_PERF_RESULT pass=27 fail=0
 ```
 
 `reloadModesCheck` 的扫描读数（本机、28 个来源、3 workers）：
@@ -164,7 +172,8 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 - 未启动真实 Forge 客户端/专服，未测 GPU 上传、实际模型库、多人同模型、断线重连压力。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
 - 12 只做了 owned 解压路径，未实现范围哈希/复用工作区；没有 63/64/65 字节边界的独立计时。
-- 10 只限制了构建任务数，没有按已验证像素数/压缩字节做预算，也没有实机测峰值堆。
+- 13 的五个扫描器仍各自 walk 一遍目录树；14 只做了内置 default 解析复用，未拆后台准备/安装；16（目录与内容分离）未实施。
+- 10 的预算是按 PNG IHDR/载荷字节估算，非 PNG 仍用保守倍数；没有实机测峰值堆、GC 和超大单模型。
 - 06a/06b 的本地命中与转码清楚载荷有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
 - 07 首次打开作者页/模型选择页会支付解码上传，需单独测首次翻页耗时。
 - 09 当前玩家优先只覆盖 packet 03 的候选/下载顺序；没有实现上游的完整资源调度器

@@ -30,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.annotation.Nullable;
 import javax.imageio.ImageIO;
@@ -74,6 +75,7 @@ import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.FolderFormat;
 import com.fox.ysmu.model.format.ServerModelInfo;
+import com.fox.ysmu.model.resource.ModelImageConverter;
 import com.fox.ysmu.model.resource.ModelOriginVersion;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
@@ -384,6 +386,12 @@ public class ClientModelManager {
 
     /** The built-in fallback model's path inside this mod's domain; see {@link #isDefaultModelId}. */
     private static final String BUILT_IN_DEFAULT_MODEL = "default";
+    /**
+     * 评审 14（部分）：内置 default 的不可变解析结果。资源重载会再次调用 {@link #loadDefaultModel()}，
+     * 但内置目录只在模组更新时变化；复用解析图可以省掉每次 recource reload 的 ysm.json/几何/贴图桥接。
+     * 用户自己的 {@code custom/default} 不缓存，仍然每次重新读取。
+     */
+    private static volatile ModelData cachedBuiltinDefault;
 
     /**
      * True when {@code id} — a base id, a mainId, or any sub-model id such as
@@ -622,6 +630,15 @@ public class ClientModelManager {
      */
     private static final int MAX_OUTSTANDING_BUILDS = MAX_COMPLETED_BUILDS;
     private static final AtomicInteger OUTSTANDING_BUILDS = new AtomicInteger();
+    /**
+     * 评审 10：在途压缩字节与解码像素预算。大小为 0 表示不启用（测试/诊断可关）。压缩字节按载荷 map 求和；
+     * 像素按 PNG IHDR 的 w·h·4 估算，未知格式按压缩字节的保守倍数。单个超过预算的模型在队列为空时允许
+     * 独占前进，避免一个合法大模型永远被自己的大小挡住。
+     */
+    private static final long MAX_IN_FLIGHT_COMPRESSED_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_IN_FLIGHT_PIXELS = 512L * 1024 * 1024;
+    private static final AtomicLong IN_FLIGHT_COMPRESSED_BYTES = new AtomicLong();
+    private static final AtomicLong IN_FLIGHT_PIXELS = new AtomicLong();
 
     /** Animation-install budget per tick, for the same reason as {@link #MAX_PUBLISH_PER_TICK}. */
     private static final int MAX_ANIMATION_INSTALL_PER_TICK = 4;
@@ -735,14 +752,16 @@ public class ClientModelManager {
             ysmu.LOG.info("YSM client skipping model {}: identical content is already registered", modelId);
             return;
         }
-        ysmu.LOG.info(
-            "YSM client registering model {}: geometry={}, textures={}, animations={}",
-            modelId,
-            geometryKeys(data),
-            data.getTexture()
-                .keySet(),
-            AnimationPayload.of(data)
-                .keys());
+        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
+            ysmu.LOG.info(
+                "YSM client registering model {}: geometry={}, textures={}, animations={}",
+                modelId,
+                geometryKeys(data),
+                data.getTexture()
+                    .keySet(),
+                AnimationPayload.of(data)
+                    .keys());
+        }
         // The texture *list* is the model index the selection screen builds its tiles from, so it stays here; only
         // the uploads are deferred.
         indexTextures(modelId, data.getTexture());
@@ -1076,6 +1095,67 @@ public class ClientModelManager {
         return false;
     }
 
+    /**
+     * 评审 10：一个待构建模型在 loader 队列里会占用的压缩字节（纹理、几何、动画、GUI 图与 PBR）。
+     * 这些字节本来就随 ModelData 驻留，预算只限制“同时在途”的数量，不改变单个模型的内容。
+     */
+    private static long estimateCompressedBytes(ModelData data) {
+        long total = sumBytes(data.getModel());
+        total += sumBytes(data.getTexture());
+        total += sumBytes(data.getAnimation());
+        total += sumBytes(data.getGuiImages());
+        for (Map<Integer, byte[]> roles : data.getPbrComponents()
+            .values()) {
+            total += sumBytes(roles);
+        }
+        return total;
+    }
+
+    private static long sumBytes(Map<?, byte[]> files) {
+        long total = 0L;
+        for (byte[] bytes : files.values()) {
+            if (bytes != null) total += bytes.length;
+        }
+        return total;
+    }
+
+    /**
+     * 评审 10：解码后的 ARGB 估算。PNG 只读 IHDR（不解像素）；其他格式无法廉价得到尺寸时用压缩字节的保守
+     * 倍数。预算只用于限流，纹理真正上传前的尺寸检查仍由 {@code OuterFileTexture} 负责。
+     */
+    private static long estimatePixelBytes(ModelData data) {
+        long total = 0L;
+        for (byte[] bytes : data.getTexture()
+            .values()) {
+            total += estimatePixelBytes(bytes);
+        }
+        for (Map<Integer, byte[]> roles : data.getPbrComponents()
+            .values()) {
+            for (byte[] bytes : roles.values()) {
+                total += estimatePixelBytes(bytes);
+            }
+        }
+        for (byte[] bytes : data.getGuiImages()
+            .values()) {
+            total += estimatePixelBytes(bytes);
+        }
+        return total;
+    }
+
+    private static long estimatePixelBytes(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return 0L;
+        }
+        if (YSMFolderDeserializer.detectFormat(bytes) == ModelImageConverter.FORMAT_PNG) {
+            int[] size = ModelImageConverter.pngSize(bytes);
+            if (size[0] > 0 && size[1] > 0) {
+                return 4L * size[0] * size[1];
+            }
+        }
+        // Non-PNG is normalised to PNG before it reaches this path; this branch is only a safe fallback.
+        return Math.max(4L, 4L * bytes.length);
+    }
+
     private static void requestBuild(ModelData data) {
         ResourceLocation modelId = getModelId(data);
         // Transient rejection, which is upstream's shape for the same problem: it caps how much work may be
@@ -1088,17 +1168,37 @@ public class ClientModelManager {
         if (COMPLETED_BUILDS.size() >= MAX_COMPLETED_BUILDS) {
             return;
         }
+        long estimatedCompressed = estimateCompressedBytes(data);
+        long estimatedPixels = estimatePixelBytes(data);
+        long reserveCompressed;
+        long reservePixels;
         // The marker is written under the same lock as every other transition, so the generation drop below cannot
         // clear a marker another request has just set and cost a duplicate build.
         synchronized (GEOMETRY_STATE_LOCK) {
             if (OUTSTANDING_BUILDS.get() >= MAX_OUTSTANDING_BUILDS) {
                 return;
             }
+            boolean oversized = estimatedCompressed > MAX_IN_FLIGHT_COMPRESSED_BYTES
+                || estimatedPixels > MAX_IN_FLIGHT_PIXELS;
+            if (oversized && OUTSTANDING_BUILDS.get() > 0) {
+                return;
+            }
+            reserveCompressed = oversized ? MAX_IN_FLIGHT_COMPRESSED_BYTES : estimatedCompressed;
+            reservePixels = oversized ? MAX_IN_FLIGHT_PIXELS : estimatedPixels;
+            if (!oversized && (IN_FLIGHT_COMPRESSED_BYTES.get() + reserveCompressed
+                > MAX_IN_FLIGHT_COMPRESSED_BYTES
+                || IN_FLIGHT_PIXELS.get() + reservePixels > MAX_IN_FLIGHT_PIXELS)) {
+                return;
+            }
             if (!GEOMETRY_REQUESTED.add(modelId)) {
                 return;
             }
             OUTSTANDING_BUILDS.incrementAndGet();
+            IN_FLIGHT_COMPRESSED_BYTES.addAndGet(reserveCompressed);
+            IN_FLIGHT_PIXELS.addAndGet(reservePixels);
         }
+        final long reservedCompressed = reserveCompressed;
+        final long reservedPixels = reservePixels;
         // Remember which connection asked for this build. A build outlives the connection it was queued on - the
         // loader has a queue - so without this the next server could have its model replaced by the previous
         // server's geometry, simply because it happens to use the same model id.
@@ -1109,12 +1209,16 @@ public class ClientModelManager {
                     buildModel(modelId, data, generation);
                 } finally {
                     OUTSTANDING_BUILDS.decrementAndGet();
+                    IN_FLIGHT_COMPRESSED_BYTES.addAndGet(-reservedCompressed);
+                    IN_FLIGHT_PIXELS.addAndGet(-reservedPixels);
                 }
             });
         } catch (RuntimeException rejected) {
             synchronized (GEOMETRY_STATE_LOCK) {
                 GEOMETRY_REQUESTED.remove(modelId);
                 OUTSTANDING_BUILDS.decrementAndGet();
+                IN_FLIGHT_COMPRESSED_BYTES.addAndGet(-reservedCompressed);
+                IN_FLIGHT_PIXELS.addAndGet(-reservedPixels);
             }
             ysmu.LOG.warn("YSM client could not schedule geometry build for {}", modelId, rejected);
             return;
@@ -3738,20 +3842,26 @@ public class ClientModelManager {
         }
         if (data == null) {
             // 新装机器走的就是这一支。
-            Path builtinDefault = ServerModelManager.BUILT.resolve("default");
-            if (Files.isDirectory(builtinDefault)) {
-                try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(builtinDefault)) {
-                    RawYsmModel raw = deserializer.deserialize();
-                    raw.modelId = "default";
-                    // SOURCE 在 :1336-1340 手动把 default_texture 填进它自己的 DEFAULT_TEXTURE 表，因为它这条路径
-                    // 绕开了会登记该字段的 OpenYSM 同步路径。本端不需要这一步：RawYsmModelAdapter 把
-                    // default_texture 写进几何的 ysm_default_texture，下面的 registerAll(eager) -> publishGeo 会
-                    // 照常把它读进 DECLARED_DEFAULT_TEXTURES。
-                    if (RawYsmModelAdapter.isBridgeable(raw)) {
-                        data = RawYsmModelAdapter.toLegacyModelData(raw, "default");
+            data = cachedBuiltinDefault;
+            if (data != null) {
+                ysmu.LOG.info("Reusing cached built-in default model parse for this resource reload");
+            } else {
+                Path builtinDefault = ServerModelManager.BUILT.resolve("default");
+                if (Files.isDirectory(builtinDefault)) {
+                    try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(builtinDefault)) {
+                        RawYsmModel raw = deserializer.deserialize();
+                        raw.modelId = "default";
+                        // SOURCE 在 :1336-1340 手动把 default_texture 填进它自己的 DEFAULT_TEXTURE 表，因为它这条路径
+                        // 绕开了会登记该字段的 OpenYSM 同步路径。本端不需要这一步：RawYsmModelAdapter 把
+                        // default_texture 写进几何的 ysm_default_texture，下面的 registerAll(eager) -> publishGeo 会
+                        // 照常把它读进 DECLARED_DEFAULT_TEXTURES。
+                        if (RawYsmModelAdapter.isBridgeable(raw)) {
+                            data = RawYsmModelAdapter.toLegacyModelData(raw, "default");
+                            cachedBuiltinDefault = data;
+                        }
+                    } catch (Exception e2) {
+                        ysmu.LOG.warn("Failed to load default model from the built-in OpenYSM pack", e2);
                     }
-                } catch (Exception e2) {
-                    ysmu.LOG.warn("Failed to load default model from the built-in OpenYSM pack", e2);
                 }
             }
         }
