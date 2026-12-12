@@ -26,7 +26,7 @@
 | 10 在途构建内存上限 | 基本完成 | `ClientModelManager` 的 `OUTSTANDING_BUILDS`、`IN_FLIGHT_COMPRESSED_BYTES`、`IN_FLIGHT_PIXELS` | 排队 + 构建中的模型数限制 16；压缩字节预算 64 MiB、解码像素预算 512 MiB（PNG 只读 IHDR 估算）；超预算请求下一帧重试，单个超大模型可在队列为空时独占前进 |
 | 13 扫描/冷烘焙 | 基本完成 | `ModelScanWork.ScanTree`、`BuiltinModelIndex` stat 摘要缓存、`ModelIndexCache.save`、`ModelCacheWriter.pruneUnregisteredCaches`、`FolderFormat.isNotBlankFile` | 每个扫描根只 capture 一次目录树，Pack/OpenYSM/ZIP/legacy folder/legacy ysm 共享回放；保留各 visitor 的包根/嵌套/SKIP_SUBTREE 语义；侧车未变跳过重写、清理建集合、空白流式判定、进度按完成顺序、内置契约 stat 未变时复用 sha256。冷烘焙与缓存投影未做 |
 | 14 default 准备/安装分离 | 基本完成 | `ClientModelManager.loadDefaultModel/loadDefaultModelData/installPreparedDefaultModel` | 后台线程只读解析/桥接并缓存内置 default；客户端 tick 重新登记、urgent 构建并发布，失败走原 refuse/回滚路径；资源重载复用解析缓存。动画准备仍可能在 tick 内 inline 回退 |
-| 15 次级路径 | 部分完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台验证任务。legacy 逐文件校验、音效预取未做 |
+| 15 次级路径 | 基本完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync`、`CACHE_VERIFICATIONS` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台；已验签缓存按路径/长度/mtime 复用 MD5 结果。音效预取仍未做 |
 | 16 目录/模型内容分离 | 未实施 | — | 需要新的持久化状态或改变“同步完成”的协议语义；本轮只在评审 01 合并同一轮内同内容任务，未跨连接复用投影 |
 | 12 解密/解压临时分配 | 基本完成 | `YsmZstd.decompressOwned`、`YsmCrypt` 区间哈希/区间解密 | 私有压缩帧直接解压；校验用 `CityHash.hash64WithSeed(data,start,len,seed)`；解密直接在源数组区间进行，省掉密文副本；公共入口仍保证不修改调用方数组。逐操作工作区复用未做 |
 

@@ -698,6 +698,22 @@ public class ClientModelManager {
     /** Bedrock cache files are named after the hex MD5 of their bytes, which is always 32 characters long. */
     private static final int MD5_HEX_LENGTH = 32;
     private static final int CACHE_HASH_BUFFER_BYTES = 8192;
+    /**
+     * 评审 15：客户端缓存文件的内容校验结果。文件按 MD5 命名且写入是原子的，路径/长度/mtime 未变时
+     * 不需要每次进服都重读整份模型；文件被替换或截断会改变 mtime/length，下一次自然重验。
+     */
+    private static final Map<String, CacheVerification> CACHE_VERIFICATIONS = new ConcurrentHashMap<>();
+
+    private static final class CacheVerification {
+
+        private final long length;
+        private final long modified;
+
+        private CacheVerification(long length, long modified) {
+            this.length = length;
+            this.modified = modified;
+        }
+    }
     /** How long a model sync waits for the client world before it gives up instead of blocking a thread. */
     private static final long SYNC_WORLD_WAIT_MILLIS = 30000L;
     /** Bumped on every sync request and on disconnect, so a superseded verification never sends its reply. */
@@ -4027,11 +4043,15 @@ public class ClientModelManager {
             }
             File file = ServerModelManager.CACHE_CLIENT.resolve(name)
                 .toFile();
-            if (contentMatchesFileName(file, name)) {
+            if (cacheFileStillVerified(file, name)) {
+                verified.add(name);
+            } else if (contentMatchesFileName(file, name)) {
+                rememberCacheVerified(file);
                 verified.add(name);
             } else {
                 // A crash or a disconnect can leave a half-written file under a full MD5 name; reporting it would
                 // make the server grant a load request that can never succeed, and it would never resend the file.
+                CACHE_VERIFICATIONS.remove(cacheVerificationKey(file));
                 ysmu.LOG.warn("YSM client discarding stale model cache file {}: its content is not {}", file, name);
             }
         }
@@ -4163,6 +4183,27 @@ public class ClientModelManager {
             }
         }
         return true;
+    }
+
+    private static boolean cacheFileStillVerified(File file, String name) {
+        if (!file.isFile() || !isCacheMd5Name(name)) {
+            return false;
+        }
+        CacheVerification verified = CACHE_VERIFICATIONS.get(cacheVerificationKey(file));
+        return verified != null && verified.length == file.length()
+            && verified.modified == file.lastModified();
+    }
+
+    private static void rememberCacheVerified(File file) {
+        CACHE_VERIFICATIONS.put(
+            cacheVerificationKey(file),
+            new CacheVerification(
+                file.length(),
+                file.lastModified()));
+    }
+
+    private static String cacheVerificationKey(File file) {
+        return file.getAbsolutePath();
     }
 
     /** Whether the file's bytes hash to the name they are stored under, which is the criterion the writer used. */
