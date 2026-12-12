@@ -22,7 +22,18 @@ public final class DefaultModelLoadCheck {
 
     private static int passed;
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
+        try {
+            run();
+            // ThreadTools.THREAD_POOL is non-daemon (it is the game's shared IO pool); a JavaExec task must exit explicitly.
+            System.exit(0);
+        } catch (Throwable failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static void run() throws Exception {
         Path temp = Files.createTempDirectory("ysmu-default-model-");
         Path customDefault = ServerModelManager.CUSTOM.resolve("default");
         Path builtinDefault = ServerModelManager.BUILT.resolve("default");

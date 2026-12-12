@@ -272,7 +272,11 @@ public final class ModelScanWork {
             walkNode(rootNode, visitor);
         }
 
-        /** 当前树里某个目录下的所有普通文件；目录不在树里时返回 {@code null}。 */
+        /**
+         * 当前树里某个目录下的直接普通文件；目录不在树里时返回 {@code null}。
+         * 与 {@code FileUtils.listFiles(dir, ..., null)} 的非递归语义一致，不能在这里递归，
+         * 否则包根/父目录会被误判成模型。
+         */
         public List<Path> regularFilesUnder(Path directory) {
             if (directory == null) {
                 return null;
@@ -287,7 +291,11 @@ public final class ModelScanWork {
                 return null;
             }
             List<Path> files = new ArrayList<>();
-            collectFiles(node, files);
+            for (Node child : node.children) {
+                if (child.attributes.isRegularFile()) {
+                    files.add(child.path);
+                }
+            }
             return files;
         }
 
@@ -342,15 +350,6 @@ public final class ModelScanWork {
                 if (found != null) return found;
             }
             return null;
-        }
-
-        private static void collectFiles(Node node, List<Path> files) {
-            if (node.attributes.isRegularFile()) {
-                files.add(node.path);
-            }
-            for (Node child : node.children) {
-                collectFiles(child, files);
-            }
         }
 
         private static final class Node {

@@ -39,10 +39,17 @@ public final class ModernModelFixtureGenerator {
                 raw = deserializer.deserialize();
             }
             raw.modelId = "bench";
-            byte[] clear;
+            // A real .ysm has a little-endian format dword before the body; the sync serializer omits it.
+            // This fixture has no animations, so the sync/non-sync animation-record difference does not apply.
+            raw.mainEntity.animationFiles.clear();
+            raw.mainEntity.animationControllerFiles.clear();
+            byte[] body;
             try (YSMByteBuf buffer = YSMBinarySerializer.serialize(raw, 32, true)) {
-                clear = buffer.toArray();
+                body = buffer.toArray();
             }
+            byte[] clear = new byte[4 + body.length];
+            clear[0] = 32;
+            System.arraycopy(body, 0, clear, 4, body.length);
             for (int i = 0; i < count; i++) {
                 byte[] encrypted = YsmCrypt.encryptYsmFile(clear);
                 Files.write(target.resolve(String.format("model_%03d.ysm", i)), encrypted);

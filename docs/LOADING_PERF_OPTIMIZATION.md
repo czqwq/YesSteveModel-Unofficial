@@ -183,6 +183,39 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 - 09 当前玩家优先只覆盖 packet 03 的候选/下载顺序；没有实现上游的完整资源调度器
   （构建、动画、发布层的抢占）。
 
+
+
+## 2026-12-13 扫描耗时对照（16c0953 vs 当前分支）
+
+对照方法：两个独立 worktree，同一份 `config/ysmu` 语料（26 个内置模型 + 64 个目录模型，共 90 个来源），
+每个进程先清空 `config/ysmu/cache`，再调用 `ServerModelManager.reloadPacks()` 一次（冷），紧接着再调用一次（热）。
+运行环境与 JDK 相同，Gradle 使用同一代理和 `--no-daemon`。该语料是目录模型，用于比较扫描/index 路径；
+现代 `.ysm` 的“热启动 1 次整读 + 1 次短头”由 `loadingPerfCheck` 的逻辑读取计数验证，不能由这组墙钟直接推断。
+
+| 版本 | 冷启动 | 热启动 |
+| --- | ---: | ---: |
+| 基线 `16c0953` | 8501 ms / 8221 ms | 2211 ms / 2133 ms |
+| 当前 `perf-optimize` | 7985 ms / 7656 ms | 1288 ms / 1225 ms |
+
+热启动两次中位数约从 **2172 ms 降到 1257 ms**（约 **42%** 减少）；冷启动约从 **8361 ms 降到 7821 ms**。
+差异主要来自单次目录 capture、legacy 扫描器跳过现代容器、索引锁外指纹/缓存校验和侧车无变化跳过重写。
+冷启动仍受 90 个源的解析/烘焙主导，不能把热启动比例当成真实客户端进服端到端收益。
+
+原始输出（每轮同一进程）：
+
+```text
+# baseline 16c0953, run 1
+SCAN_BENCH coldMs=8221 hotMs=2133 models=90 modern=24
+# baseline 16c0953, run 2
+SCAN_BENCH coldMs=8501 hotMs=2211 models=90 modern=24
+# current, run 1
+SCAN_BENCH coldMs=7985 hotMs=1288 models=90 modern=24
+# current, run 2
+SCAN_BENCH coldMs=7656 hotMs=1225 models=90 modern=24
+```
+
+对应 `[YSMU-SCAN]` 热启动工作段：基线约 624 ms / 626 ms，当前约 232 ms / 237 ms。
+
 ## 实机验收清单（集中一次跑完）
 
 1. **启动热缓存**：安装至少一个现代 `.ysm` 和一个目录模型，第一次启动后重启客户端；
