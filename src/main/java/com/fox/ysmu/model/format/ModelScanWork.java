@@ -14,6 +14,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.ysmu;
 
@@ -83,7 +84,7 @@ public final class ModelScanWork {
                 1,
                 Runtime.getRuntime()
                     .maxMemory() / (512L * 1024 * 1024));
-            int workerCount = Math.min(cpuWorkers, memoryWorkers);
+            int workerCount = Math.min(Config.MODEL_SCAN_WORKERS, Math.min(cpuWorkers, memoryWorkers));
             ExecutorService executor = Executors.newFixedThreadPool(workerCount, action -> {
                 Thread thread = new Thread(action, "YSMU catalog scan");
                 thread.setDaemon(true);

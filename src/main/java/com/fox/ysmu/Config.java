@@ -443,6 +443,8 @@ public class Config {
      * 0 = 关闭（后缀控制器不播放）。
      */
     public static int SLOT_EXTRA_CONTROLLERS = ControllerUtils.DEFAULT_SLOT_EXTRA_CONTROLLERS;
+    /** Maximum requested worker count for local model catalog scanning; CPU and heap limits still apply. */
+    public static int MODEL_SCAN_WORKERS = 6;
     public static int THREAD_COUNT = 4;
     public static int BANDWIDTH_LIMIT = 0;
     public static int PLAYER_SYNC_TIMEOUT = 60;
@@ -883,6 +885,14 @@ public class Config {
             "Extra pool controllers, shared by all eight player.<slot> slots and routed per model, carrying suffix controllers such as player.pre_main_<suffix> or player.post_main_<suffix>. Upstream registers every name matching ^player\\.<slot>(_.+)?$ as its own controller, so one slot can host a control script plus several JSON controllers; each entity registers this many extra controllers, so it is bounded. Raise only if a model declares more suffixed controllers than the default. 0 disables suffix slot controllers.",
             0,
             ControllerUtils.MAX_SLOT_EXTRA_CONTROLLERS,
+            load);
+        MODEL_SCAN_WORKERS = syncInt(
+            "ModelScanWorkers",
+            "performance",
+            MODEL_SCAN_WORKERS,
+            "Maximum worker count requested for local model catalog scanning. CPU and heap safeguards may lower the effective count.",
+            1,
+            32,
             load);
         THREAD_COUNT = syncInt(
             "ThreadCount",

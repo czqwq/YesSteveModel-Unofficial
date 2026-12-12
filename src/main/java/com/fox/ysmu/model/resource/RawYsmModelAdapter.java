@@ -129,8 +129,10 @@ public final class RawYsmModelAdapter {
      * unused representation made cold scans walk every native bone twice. Keep the exact legacy skin-name filtering
      * and order without constructing geometry, animation JSON, or a legacy cache container.
      *
-     * <p>Upstream keeps decoded model data structured in RawModelAssembler.java:200-206; it does not create a
-     * second legacy JSON cache for the same model.</p>
+     * <p>
+     * Upstream keeps decoded model data structured in RawModelAssembler.java:200-206; it does not create a
+     * second legacy JSON cache for the same model.
+     * </p>
      */
     public static ServerModelInfo toServerModelInfo(RawYsmModel raw, String modelId) throws IOException {
         if (raw == null || raw.mainEntity == null) {

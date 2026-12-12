@@ -257,22 +257,42 @@ public class Animation implements Serializable {
                 continue;
             }
             double startTick = keyFrame.getStartTick();
-            MolangExpression program = parseQuietly(parser, keyFrame.getEventData());
+            String sourceText = keyFrame.getEventData();
+            List<String> statements = null;
+            boolean hasSectionMarker = false;
+            if (sourceText != null && (sourceText.indexOf('[') >= 0 || sourceText.indexOf(']') >= 0)) {
+                try {
+                    statements = MolangParser.splitStatements(sourceText);
+                    for (String statement : statements) {
+                        if (isInstructionSectionMarker(statement)) {
+                            hasSectionMarker = true;
+                            break;
+                        }
+                    }
+                } catch (Exception failure) {
+                    statements = null;
+                }
+            }
+            // Upstream recognizes section openers/closers as no-op statements (MolangSourceSegments.java:85-104;
+            // MolangSourceParser.java:370-391). Avoid parsing the combined source first when it contains one, since the
+            // legacy parser reports a false expression error for these structural markers.
+            MolangExpression program = hasSectionMarker ? null : parseQuietly(parser, sourceText);
             if (program != null) {
                 parsed.add(new EventKeyFrame<>(startTick, program));
                 continue;
             }
             // One bad statement must not discard the entry's other statements; see the javadoc above.
-            List<String> statements;
-            try {
-                statements = MolangParser.splitStatements(keyFrame.getEventData());
-            } catch (Exception failure) {
-                statements = java.util.Collections.emptyList();
+            if (statements == null) {
+                try {
+                    statements = MolangParser.splitStatements(sourceText);
+                } catch (Exception failure) {
+                    statements = java.util.Collections.emptyList();
+                }
             }
             boolean any = false;
             for (String statement : statements) {
                 String trimmed = statement.trim();
-                if (trimmed.isEmpty()) {
+                if (trimmed.isEmpty() || isInstructionSectionMarker(trimmed)) {
                     continue;
                 }
                 MolangExpression statementProgram = parseQuietly(parser, trimmed);
@@ -290,6 +310,10 @@ public class Animation implements Serializable {
         this.parsedInstructionKeyframes = parsed;
         this.parsedInstructionKeyframesSource = source;
         return parsed;
+    }
+
+    private static boolean isInstructionSectionMarker(String statement) {
+        return "[".equals(statement.trim()) || "]".equals(statement.trim());
     }
 
     /**
