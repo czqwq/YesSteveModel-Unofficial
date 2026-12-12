@@ -11,7 +11,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 
 import org.apache.commons.io.FileUtils;
@@ -47,7 +49,7 @@ public final class FolderFormat {
             return;
         }
         try {
-            Files.walkFileTree(rootPath, new SimpleFileVisitor<Path>() {
+            ModelScanWork.walkTree(rootPath, new SimpleFileVisitor<Path>() {
 
                 @Override
                 public FileVisitResult preVisitDirectory(@NotNull Path dir, @NotNull BasicFileAttributes attrs) {
@@ -108,7 +110,7 @@ public final class FolderFormat {
         boolean hasMainModelFile = false;
         boolean hasArmModelFile = false;
         boolean hasTextureFile = false;
-        Collection<File> files = FileUtils.listFiles(dir.toFile(), FileFileFilter.FILE, null);
+        Collection<File> files = filesUnder(dir);
         for (File file : files) {
             String fileName = file.getName();
             if (MAIN_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
@@ -122,6 +124,23 @@ public final class FolderFormat {
             }
         }
         return hasMainModelFile && hasArmModelFile && hasTextureFile;
+    }
+
+    /**
+     * 评审 13：扫描根下的候选目录直接用共享快照，不再为每个候选递归 {@code FileUtils.listFiles}。
+     * ZIP 暂存目录不在快照里，仍回退到文件系统列表。
+     */
+    private static Collection<File> filesUnder(Path dir) {
+        ModelScanWork.ScanTree tree = ModelScanWork.currentScanTree();
+        if (tree != null) {
+            List<Path> paths = tree.regularFilesUnder(dir);
+            if (paths != null) {
+                List<File> files = new ArrayList<>(paths.size());
+                for (Path path : paths) files.add(path.toFile());
+                return files;
+            }
+        }
+        return FileUtils.listFiles(dir.toFile(), FileFileFilter.FILE, null);
     }
 
     private static BakedModel cacheModel(Path modelPath, String modelId) {

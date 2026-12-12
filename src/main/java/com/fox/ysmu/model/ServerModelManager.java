@@ -1017,16 +1017,19 @@ public final class ServerModelManager {
      * resolver），只影响日志顺序，不影响同名裁决（见 {@link #registerModel}）。
      */
     private static void cacheRoot(String label, Path root) {
-        runCacheStep("packs (" + label + ")", () -> PackFormat.cacheAllPacks(root));
-        runCacheStep("OpenYSM (" + label + ")", () -> {
-            OpenYsmFormat.cacheAllModels(root);
-            ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.OPEN_YSM, root));
+        // 评审 13：一个根只 capture 一次目录树，五个发现器共享；每个发现器仍按原 visitor 语义回放。
+        ModelScanWork.withScanTree(root, () -> {
+            runCacheStep("packs (" + label + ")", () -> PackFormat.cacheAllPacks(root));
+            runCacheStep("OpenYSM (" + label + ")", () -> {
+                OpenYsmFormat.cacheAllModels(root);
+                ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.OPEN_YSM, root));
+            });
+            runCacheStep("zip (" + label + ")", () -> {
+                ZipModelFormat.cacheAllModels(root);
+                ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.ZIP, root));
+            });
+            runCacheStep("legacy (" + label + ")", () -> cacheAllModels(root));
         });
-        runCacheStep("zip (" + label + ")", () -> {
-            ZipModelFormat.cacheAllModels(root);
-            ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.ZIP, root));
-        });
-        runCacheStep("legacy (" + label + ")", () -> cacheAllModels(root));
     }
 
     private static void runCacheStep(String name, Runnable step) {

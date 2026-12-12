@@ -1,7 +1,15 @@
 package com.fox.ysmu.model.format;
 
+import java.io.IOException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 
 import com.fox.ysmu.Config;
@@ -32,11 +41,14 @@ public final class ModelScanWork {
     private record Task(Path source, Runnable action) {}
 
     private static final ThreadLocal<ModelScanWork> CURRENT = new ThreadLocal<>();
+    private static final LongAdder TREE_CAPTURES = new LongAdder();
+    private static final LongAdder FALLBACK_WALKS = new LongAdder();
     private final List<Task> tasks = new ArrayList<>();
     private final Map<Path, Integer> remaining = new HashMap<>();
     private final Set<Path> reused;
     private Path currentSource;
     private boolean discovering = true;
+    private ScanTree scanTree;
 
     private ModelScanWork() {
         this(ConcurrentHashMap.newKeySet());
@@ -44,6 +56,66 @@ public final class ModelScanWork {
 
     private ModelScanWork(Set<Path> reused) {
         this.reused = reused;
+    }
+
+    /**
+     * 评审 13：一个扫描根只遍历一次目录树，供 Pack/OpenYSM/ZIP/legacy 五个发现器共享。
+     * 直接调用公开扫描器（没有 ModelScanWork 上下文）时仍回退到原来的 {@link Files#walkFileTree}。
+     */
+    public static void withScanTree(Path root, Runnable action) {
+        ModelScanWork work = CURRENT.get();
+        if (work == null) {
+            action.run();
+            return;
+        }
+        ScanTree previous = work.scanTree;
+        work.scanTree = ScanTree.capture(root);
+        try {
+            action.run();
+        } finally {
+            work.scanTree = previous;
+        }
+    }
+
+    /** 当前发现线程是否已经为本根捕获了目录树；没有时返回 {@code null}。 */
+    public static ScanTree currentScanTree() {
+        ModelScanWork work = CURRENT.get();
+        return work == null ? null : work.scanTree;
+    }
+
+    /** 五个扫描器的统一入口：有捕获树就回放，没有就保持旧的 {@link Files#walkFileTree} 行为。 */
+    public static void walkTree(Path root, SimpleFileVisitor<Path> visitor) throws IOException {
+        ScanTree tree = scanTreeFor(root);
+        if (tree == null) {
+            FALLBACK_WALKS.increment();
+            Files.walkFileTree(root, visitor);
+            return;
+        }
+        tree.walk(visitor);
+    }
+
+    private static ScanTree scanTreeFor(Path root) {
+        ScanTree tree = currentScanTree();
+        if (tree == null || root == null) {
+            return null;
+        }
+        Path normalized = root.toAbsolutePath()
+            .normalize();
+        return tree.root()
+            .equals(normalized) ? tree : null;
+    }
+
+    public static long treeCaptureCount() {
+        return TREE_CAPTURES.sum();
+    }
+
+    public static long fallbackWalkCount() {
+        return FALLBACK_WALKS.sum();
+    }
+
+    public static void resetTreeStats() {
+        TREE_CAPTURES.reset();
+        FALLBACK_WALKS.reset();
     }
 
     public static void submit(Path source, Runnable action) {
@@ -152,6 +224,158 @@ public final class ModelScanWork {
                 (System.nanoTime() - started) / 1_000_000L);
         } finally {
             CURRENT.remove();
+        }
+    }
+
+    /**
+     * 一次目录遍历的不可变快照。节点按文件系统目录项排序，回放时仍走
+     * {@link SimpleFileVisitor#preVisitDirectory} / {@link SimpleFileVisitor#visitFile} / {@code postVisitDirectory}，
+     * 因此每个扫描器原来的 SKIP_SUBTREE 与包根/嵌套目录裁决逻辑保持不变。
+     */
+    public static final class ScanTree {
+
+        private final Path root;
+        private final Node rootNode;
+
+        private ScanTree(Path root, Node rootNode) {
+            this.root = root;
+            this.rootNode = rootNode;
+        }
+
+        public static ScanTree capture(Path root) {
+            if (root == null || !Files.isDirectory(root)) {
+                return null;
+            }
+            long started = System.nanoTime();
+            Path normalized = root.toAbsolutePath()
+                .normalize();
+            Node node = captureNode(root);
+            if (node == null) {
+                return null;
+            }
+            TREE_CAPTURES.increment();
+            ysmu.LOG.info(
+                "[YSMU-SCAN] tree root={} dirs={} files={} elapsedMs={}",
+                normalized,
+                node.directoryCount(),
+                node.fileCount(),
+                (System.nanoTime() - started) / 1_000_000L);
+            return new ScanTree(normalized, node);
+        }
+
+        public Path root() {
+            return root;
+        }
+
+        /** 回放一次遍历；语义与 {@link Files#walkFileTree} 的 CONTINUE/SKIP_SUBTREE 相同。 */
+        public void walk(SimpleFileVisitor<Path> visitor) throws IOException {
+            walkNode(rootNode, visitor);
+        }
+
+        /** 当前树里某个目录下的所有普通文件；目录不在树里时返回 {@code null}。 */
+        public List<Path> regularFilesUnder(Path directory) {
+            if (directory == null) {
+                return null;
+            }
+            Path normalized = directory.toAbsolutePath()
+                .normalize();
+            Node node = find(rootNode, normalized);
+            if (node == null) {
+                node = find(rootNode, directory);
+            }
+            if (node == null || !node.attributes.isDirectory()) {
+                return null;
+            }
+            List<Path> files = new ArrayList<>();
+            collectFiles(node, files);
+            return files;
+        }
+
+        private static FileVisitResult walkNode(Node node, SimpleFileVisitor<Path> visitor) throws IOException {
+            if (node.attributes.isDirectory()) {
+                FileVisitResult result = visitor.preVisitDirectory(node.path, node.attributes);
+                if (result == FileVisitResult.SKIP_SUBTREE || result == FileVisitResult.TERMINATE) {
+                    return result;
+                }
+                for (Node child : node.children) {
+                    if (walkNode(child, visitor) == FileVisitResult.TERMINATE) {
+                        return FileVisitResult.TERMINATE;
+                    }
+                }
+                return visitor.postVisitDirectory(node.path, null);
+            }
+            return visitor.visitFile(node.path, node.attributes);
+        }
+
+        private static Node captureNode(Path path) {
+            try {
+                BasicFileAttributes attributes = Files.readAttributes(
+                    path,
+                    BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+                List<Node> children = new ArrayList<>();
+                if (attributes.isDirectory()) {
+                    try (DirectoryStream<Path> stream = Files.newDirectoryStream(path)) {
+                        for (Path child : stream) {
+                            Node node = captureNode(child);
+                            if (node != null) children.add(node);
+                        }
+                    }
+                    children.sort(
+                        Comparator.comparing(
+                            node -> node.path.getFileName()
+                                .toString()));
+                }
+                return new Node(path, attributes, children);
+            } catch (IOException | RuntimeException unreadable) {
+                ysmu.LOG.warn("Failed to snapshot scan entry {}; skipping it", path, unreadable);
+                return null;
+            }
+        }
+
+        private static Node find(Node node, Path target) {
+            if (node.path.equals(target)) {
+                return node;
+            }
+            for (Node child : node.children) {
+                Node found = find(child, target);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private static void collectFiles(Node node, List<Path> files) {
+            if (node.attributes.isRegularFile()) {
+                files.add(node.path);
+            }
+            for (Node child : node.children) {
+                collectFiles(child, files);
+            }
+        }
+
+        private static final class Node {
+
+            private final Path path;
+            private final BasicFileAttributes attributes;
+            private final List<Node> children;
+
+            private Node(Path path, BasicFileAttributes attributes, List<Node> children) {
+                this.path = path;
+                this.attributes = attributes;
+                this.children = children;
+            }
+
+            private long directoryCount() {
+                long count = attributes.isDirectory() ? 1 : 0;
+                for (Node child : children) count += child.directoryCount();
+                return count;
+            }
+
+            private long fileCount() {
+                long count = attributes.isRegularFile() ? 1 : 0;
+                for (Node child : children) count += child.fileCount();
+                return count;
+            }
         }
     }
 
