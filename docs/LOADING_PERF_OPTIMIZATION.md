@@ -108,7 +108,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `compileJava` | BUILD SUCCESSFUL |
 | `loadingPerfCheck` | `LOADING_PERF_RESULT pass=22 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=40 fail=0 models=28` |
-| `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=221` |
+| `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=219–222` |
 | `reloadConnectionCheck` | `ASYNC_RELOAD_RESULT pass=23 fail=0` |
 | `performanceCheck` | `PERFORMANCE_RESULT pass=1119 fail=0 corpus=154`，动画检查 48972 项通过 |
 | `portReviewCheck` | `PORT_REVIEW_RESULT pass=58 fail=0` |
