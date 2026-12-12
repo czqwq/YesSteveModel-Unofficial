@@ -106,7 +106,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `compileJava` | BUILD SUCCESSFUL |
 | `loadingPerfCheck` | `LOADING_PERF_RESULT pass=17 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=40 fail=0 models=28` |
-| `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=211` |
+| `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=221` |
 | `reloadConnectionCheck` | `ASYNC_RELOAD_RESULT pass=23 fail=0` |
 | `performanceCheck` | `PERFORMANCE_RESULT pass=1119 fail=0 corpus=154`，动画检查 48972 项通过 |
 | `portReviewCheck` | `PORT_REVIEW_RESULT pass=58 fail=0` |
@@ -134,9 +134,9 @@ LOADING_PERF_RESULT pass=15 fail=0
 `reloadModesCheck` 的扫描读数（本机、28 个来源、3 workers）：
 
 ```text
-首次发现/处理 elapsedMs=2568（冷启动，文件系统未预热）
-FULL 重载 elapsedMs=1300
-连续 FAST 重载 elapsedMs=179 / 168 / 168 / 190 / 196 / 166 / 190
+首次发现/处理 elapsedMs=2107（冷启动，文件系统未预热）
+FULL 重载 elapsedMs=1283
+连续 FAST 重载 elapsedMs=166 / 163 / 187 / 165 / 193 / 165 / 190
 FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 ```
 
