@@ -39,6 +39,7 @@ import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.compat.BackhandCompat;
 import com.fox.ysmu.data.EntityClips;
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.resource.ModelOriginVersion;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.google.common.collect.Lists;
 
@@ -50,6 +51,7 @@ import software.bernie.geckolib3.core.builder.AnimationBuilder;
 import software.bernie.geckolib3.core.builder.ILoopType;
 import software.bernie.geckolib3.core.controller.AnimationController;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
+import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
 public final class AnimationManager {
@@ -405,6 +407,11 @@ public final class AnimationManager {
             // stop outright - meaning such an entity never played walk/idle at all. Drive the same
             // locomotion states from the animatable's own entity instead.
             return predicateEntityLocomotion(event);
+        }
+        // The vehicle controller owns the riding pose, including the clip's leg and skirt bones.
+        if (player.ridingEntity != null && player.ridingEntity.isEntityAlive()) {
+            rememberMainState(player, "");
+            return PlayState.STOP;
         }
         PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
         if (controllerState != null) {
@@ -963,34 +970,34 @@ public final class AnimationManager {
         PackUserFunctions.begin(event.getAnimatable() == null ? null : event.getAnimatable().getMainModel());
         // Already resolved by whoever owns the animation logic for this entity; replay it verbatim.
         EntityClips.Clip pushed = EntityClips.get(entity);
+        String animationName;
+        ILoopType loopType = ILoopType.EDefaultLoopTypes.LOOP;
         if (pushed != null && hasAnimation(event, pushed.getName())) {
-            return playAnimation(event, pushed.getName(), pushed.getLoopType());
-        }
-        // What she is holding, before what she is doing. The condition names are the ones the player path asks
-        // through ConditionalHold (hold_mainhand$<registry name>), and both paths now build them with the shared
-        // InnerClassify#holdConditionName helper (D-A3) - before that, a maid holding a sword fell back to walk or
-        // idle instead of playing the model's own held-item animation.
-        String heldAnimation = findEntityHoldAnimation(event, entity);
-        if (heldAnimation != null) {
-            return playLoopAnimation(event, heldAnimation);
-        }
-        // A sitting tameable - a vanilla cat or wolf, or a companion another mod hands us - is neither walking nor
-        // idle, so it plays the model's own seat animation while the flag is set. The ending holds the last frame
-        // rather than looping, because a seat animation is usually a transition into a pose and looping that
-        // transition stands the entity up and sits it back down again every cycle. The flag is read through vanilla's
-        // EntityTameable API, so this stays a general rule rather than knowledge of one mod's entity.
-        if (entity instanceof EntityTameable && ((EntityTameable) entity).isSitting() && hasAnimation(event, "sit")) {
-            return playAnimation(event, "sit", ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME);
-        }
-        if (entity.onGround) {
-            if (entity.isSprinting() && hasAnimation(event, "run")) {
-                return playLoopAnimation(event, "run");
+            animationName = pushed.getName();
+            loopType = pushed.getLoopType();
+        } else {
+            String heldAnimation = findEntityHoldAnimation(event, entity);
+            if (heldAnimation != null) {
+                return playLoopAnimation(event, heldAnimation);
             }
-            if (Math.abs(event.getLimbSwingAmount()) > 0.05F && hasAnimation(event, "walk")) {
-                return playLoopAnimation(event, "walk");
+            if (entity instanceof EntityTameable && ((EntityTameable) entity).isSitting()
+                && hasAnimation(event, "sit")) {
+                animationName = "sit";
+                loopType = ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME;
+            } else if (entity.onGround && entity.isSprinting() && hasAnimation(event, "run")) {
+                animationName = "run";
+            } else if (entity.onGround && Math.abs(event.getLimbSwingAmount()) > 0.05F
+                && hasAnimation(event, "walk")) {
+                animationName = "walk";
+            } else if (hasAnimation(event, "idle")) {
+                animationName = "idle";
+            } else {
+                return PlayState.STOP;
             }
         }
-        return hasAnimation(event, "idle") ? playLoopAnimation(event, "idle") : PlayState.STOP;
+        // Upstream YsmMaidMainPredicate lets the held gun override the selected main clip.
+        PlayState gunMainAnimation = TACZCompat.playGunMainAnimation(event, animationName, loopType);
+        return gunMainAnimation == null ? playAnimation(event, animationName, loopType) : gunMainAnimation;
     }
 
     public PlayState predicateOffhandHold(AnimationEvent<CustomPlayerEntity> event) {
@@ -1016,7 +1023,7 @@ public final class AnimationManager {
             // reference branch AnimationManager.java:1258-1264）。
             if (com.fox.ysmu.compat.TinkersCrossbowCompat
                 .isCrossbowLoaded(BackhandCompat.getOffhandItem(player))) {
-                PlayState charged = playIfPresent(
+                PlayState charged = playCompatIfPresent(
                     event,
                     "hold_offhand:charged_crossbow",
                     ILoopType.EDefaultLoopTypes.LOOP);
@@ -1024,7 +1031,7 @@ public final class AnimationManager {
                     return charged;
                 }
             }
-            return playIfPresent(event, findHoldAnimation(event, player, false));
+            return playCompatIfPresent(event, findHoldAnimation(event, player, false), ILoopType.EDefaultLoopTypes.LOOP);
         }
         // A-07: upstream answers PAUSE here, not STOP (client/animation/predicate/OffhandPredicate.java:27-29).
         // Stopping made the off-hand clip reload mid-swing; pausing holds the pose the player had instead.
@@ -1035,7 +1042,15 @@ public final class AnimationManager {
         EntityPlayer player = event.getAnimatable()
             .getPlayer();
         if (player == null) {
-            return PlayState.STOP;
+            EntityLivingBase entity = event.getAnimatable().getEntity();
+            if (entity == null || !TACZCompat.isMainhandHoldingGun(entity)) {
+                return PlayState.STOP;
+            }
+            if (entity.isSwingInProgress) {
+                return PlayState.PAUSE;
+            }
+            PlayState gunHoldAnimation = TACZCompat.playGunHoldAnimation(entity.getHeldItem(), event);
+            return gunHoldAnimation == null ? PlayState.STOP : gunHoldAnimation;
         }
         PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
         if (controllerState != null) {
@@ -1059,7 +1074,7 @@ public final class AnimationManager {
         // TinkersCrossbowCompat 读它。所以蓄能待机分支不是"不可能命中"，而是走 TiCon 这一路。
         // (reference branch AnimationManager.java:1313-1319；参考库把这条判断放在同一位置)
         if (com.fox.ysmu.compat.TinkersCrossbowCompat.isCrossbowLoaded(player.getHeldItem())) {
-            PlayState charged = playIfPresent(
+            PlayState charged = playCompatIfPresent(
                 event,
                 "hold_mainhand:charged_crossbow",
                 ILoopType.EDefaultLoopTypes.LOOP);
@@ -1070,12 +1085,12 @@ public final class AnimationManager {
         if (player.fishEntity != null) {
             // D-A5: exist-checked, so a model without `hold_mainhand:fishing` gets STOP instead of driving
             // AnimationController#setAnimation into its "Could not load animation" branch every frame.
-            return playIfPresent(event, "hold_mainhand:fishing", ILoopType.EDefaultLoopTypes.LOOP);
+            return playCompatIfPresent(event, "hold_mainhand:fishing", ILoopType.EDefaultLoopTypes.LOOP);
         }
 
         // A-01: the "main hand must hold something" precondition is gone - an empty hand now reaches
         // ConditionalHold#doTest, which answers `hold_mainhand:empty` (1.20.1 MainHandHoldPredicate does the same).
-        return playIfPresent(event, findHoldAnimation(event, player, true));
+        return playCompatIfPresent(event, findHoldAnimation(event, player, true), ILoopType.EDefaultLoopTypes.LOOP);
     }
 
     /**
@@ -1086,13 +1101,13 @@ public final class AnimationManager {
      */
     @NotNull
     public PlayState predicateGunFire(AnimationEvent<CustomPlayerEntity> event) {
-        EntityPlayer player = event.getAnimatable()
-            .getPlayer();
-        if (player == null) {
+        EntityLivingBase entity = event.getAnimatable()
+            .getEntity();
+        if (entity == null) {
             return PlayState.STOP;
         }
-        if (!player.isSwingInProgress && !player.isUsingItem()) {
-            PlayState result = TACZCompat.playGunOnceAnimation(player.getHeldItem(), event);
+        if (!entity.isSwingInProgress && !(entity instanceof EntityPlayer && ((EntityPlayer) entity).isUsingItem())) {
+            PlayState result = TACZCompat.playGunOnceAnimation(entity.getHeldItem(), event);
             return result == null ? PlayState.STOP : result;
         }
         return PlayState.STOP;
@@ -1121,7 +1136,8 @@ public final class AnimationManager {
         }
         if (!player.isSwingInProgress) {
             swingProgressByPlayer.remove(player.getUniqueID());
-            return PlayState.STOP;
+            // Upstream SwingPredicate.java:50-70: keep the current one-shot running through its authored tail.
+            return PlayState.CONTINUE;
         }
         if (!player.isPlayerSleeping()) {
             if (markSwingStart(player)) {
@@ -1165,13 +1181,13 @@ public final class AnimationManager {
                 }
             }
             if (StringUtils.isNoneBlank(conditionalAnimation)) {
-                return playAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.PLAY_ONCE);
+                return playCompatAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.PLAY_ONCE);
             }
             // A-02: the offhand fallback name is `swing_offhand` (1.20.1 ItemHoldAnimationPredicate), and both
             // fallbacks go through the exist-check so a model without them stops instead of spamming the log.
-            return playIfPresent(event, fallbackAnimation, ILoopType.EDefaultLoopTypes.PLAY_ONCE);
+            return playCompatIfPresent(event, fallbackAnimation, ILoopType.EDefaultLoopTypes.PLAY_ONCE);
         }
-        return PlayState.STOP;
+        return PlayState.CONTINUE;
     }
 
     /**
@@ -1226,8 +1242,7 @@ public final class AnimationManager {
      * 分支并留下一个没有回退的控制器。名字缺失时这里返回 {@link PlayState#STOP} 并顺手清掉本帧
      * 状态，让尾迹计数器当帧就归零 —— 与"动画结束"是同一个结尾，而不是又起一段 5 tick 空转。
      * <p>
-     * 循环类型与 SOURCE 一致：条件动画与格挡回退是 {@code HOLD_ON_LAST_FRAME}（格挡是一个姿态），
-     * 非格挡回退保持原来的 {@code LOOP}。
+     * 格挡保留宿主适配的 HOLD_ON_LAST_FRAME；普通使用走上游 UsePredicate.java:35-47 的来源版本兼容规则。
      */
     public PlayState predicateUse(AnimationEvent<CustomPlayerEntity> event) {
         EntityPlayer player = event.getAnimatable()
@@ -1252,7 +1267,7 @@ public final class AnimationManager {
             blockingTailTicks.put(playerId, BLOCKING_TAIL_TICKS);
 
             boolean needReset = isUsingItem && markUseStart(player);
-            if (needReset || event.getController()
+            if (needReset || isBlocking && event.getController()
                 .getAnimationState() == software.bernie.geckolib3.core.AnimationState.Stopped) {
                 event.getController().shouldResetTick = true;
                 event.getController().markNeedsReload();
@@ -1265,12 +1280,13 @@ public final class AnimationManager {
             boolean isMainHand = !isBlocking || isUsingItem ? BackhandCompat.getUsedItemHand(player) : false;
             String conditionalAnimation = findUseAnimation(event, player, isMainHand);
             if (StringUtils.isNoneBlank(conditionalAnimation)) {
-                return playAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME);
+                return isBlocking ? playAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME)
+                    : playCompatAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.LOOP);
             }
             String fallbackAnim = isMainHand ? "use_mainhand" : "use_offhand";
             if (hasAnimation(event, fallbackAnim)) {
                 return isBlocking ? playBlockingAnimation(event, fallbackAnim)
-                    : playAnimation(event, fallbackAnim, ILoopType.EDefaultLoopTypes.LOOP);
+                    : playCompatAnimation(event, fallbackAnim, ILoopType.EDefaultLoopTypes.LOOP);
             }
             // 模型既没有条件名也没有回退名：没有姿态可播，当帧结束（见方法说明第①条）。
             blockingTailTicks.remove(playerId);
@@ -1415,6 +1431,24 @@ public final class AnimationManager {
     private static ResourceLocation getAnimationId(AnimationEvent<CustomPlayerEntity> event) {
         return event.getAnimatable()
             .getAnimation();
+    }
+
+    /** Upstream IAnimationPredicate.java:26-33. Read the drawn target, and resolve in this animatable's own domain. */
+    private static PlayState playCompatAnimation(AnimationEvent<CustomPlayerEntity> event, String animationName,
+        ILoopType legacyLoop) {
+        GeoModel model = GeckoLibCache.getInstance().getGeoModels().get(event.getAnimatable().getMainModel());
+        Integer declared = model == null || model.properties == null ? null : model.properties.getOriginVersion();
+        int origin = declared == null ? ModelOriginVersion.CURRENT : declared;
+        AnimationStore store = origin < ModelOriginVersion.FILE_HAND_LOOP ? ensureAnimationStore(event) : null;
+        AnimationResolution resolution = store == null ? null : store.resolve(animationName);
+        return ModelOriginVersion.usesFileHandLoop(origin, resolution != null && resolution.fallback())
+            ? playAnimation(event, animationName) : playAnimation(event, animationName, legacyLoop);
+    }
+
+    private static PlayState playCompatIfPresent(AnimationEvent<CustomPlayerEntity> event, String animationName,
+        ILoopType legacyLoop) {
+        return StringUtils.isBlank(animationName) || !hasAnimation(event, animationName) ? PlayState.STOP
+            : playCompatAnimation(event, animationName, legacyLoop);
     }
 
     private static PlayState playIfPresent(AnimationEvent<CustomPlayerEntity> event, String animationName) {

@@ -5,7 +5,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.fox.ysmu.nativebridge.NativeModel;
+
 public class RawYsmModel {
+
+    public transient NativeModel nativeOwner;
 
     public String modelId = "";
     public int formatVersion;
@@ -20,6 +24,7 @@ public class RawYsmModel {
     public RawFooter footer = new RawFooter();
 
     public static class RawMainEntity {
+
         public RawGeometry mainModel;
         public RawGeometry armModel;
         public Map<String, RawTexture> textures = new LinkedHashMap<>();
@@ -28,6 +33,7 @@ public class RawYsmModel {
     }
 
     public static class RawAnimationControllerFile {
+
         public String name = "";
         public String hash = "";
         public int legacyUnknownInt;
@@ -36,6 +42,7 @@ public class RawYsmModel {
     }
 
     public static class RawSubEntity {
+
         public String identifier = "";
         public String[] matchIds;
         public RawGeometry model;
@@ -45,6 +52,17 @@ public class RawYsmModel {
     }
 
     public static class RawGeometry {
+
+        public transient NativeModel.Resource nativeResource;
+
+        // Historical decoder.cc:404-445,488-491: parsed container data, not global metadata.
+        public RawMetadata extraInfo;
+        public boolean extraInfoFree;
+        public List<String> extraAnimationNames = new ArrayList<>();
+        public Map<String, String> scriptVariables = new LinkedHashMap<>();
+        public List<String> initialize = new ArrayList<>();
+        public List<String> preAnimation = new ArrayList<>();
+        public int v5GlobalCubeCount;
         public int modelType;
         public String identifier = "";
         public String sha256 = "";
@@ -63,6 +81,7 @@ public class RawYsmModel {
     }
 
     public static class RawBone {
+
         public String name = "";
         public String parentName = "";
         public float[] pivot = new float[3];
@@ -76,6 +95,7 @@ public class RawYsmModel {
     }
 
     public static class RawCube {
+
         public List<RawFace> faces = new ArrayList<>();
         public int unkInt1;
         public int unkInt2;
@@ -83,6 +103,7 @@ public class RawYsmModel {
     }
 
     public static class RawFace {
+
         public float[] normal = new float[3];
         public float[][] positions = new float[4][3];
         public float[] u = new float[4];
@@ -90,6 +111,9 @@ public class RawYsmModel {
     }
 
     public static class RawAnimationFile {
+
+        public transient NativeModel.Resource nativeResource;
+
         public int animType;
         public String fileHash = "";
         public byte[] sourceJson;
@@ -97,6 +121,11 @@ public class RawYsmModel {
     }
 
     public static class RawAnimation {
+
+        // Native projector.cc:274-310 does not activate these legacy fields; retain them as parsed data.
+        public Object startDelay;
+        public Object loopDelay;
+        public Boolean overridePrevious;
         public String name = "";
         public float length;
         public int loopMode;
@@ -112,7 +141,8 @@ public class RawYsmModel {
          * Carried to the engine's {@link software.bernie.geckolib3.core.builder.Animation#animSpeed} by
          * {@code RawYsmModelAdapter.createAnimationJson} and read there by {@code ClientModelManager.attachAnimSpeed}.
          *
-         * <p>Before this field existed the value only survived the paths that keep the animation's original JSON
+         * <p>
+         * Before this field existed the value only survived the paths that keep the animation's original JSON
          * ({@code RawAnimationFile.sourceJson}, i.e. a flat folder model and a legacy bare-YSGP {@code .ysm}); the
          * OpenYSM binary payload is re-emitted from these structure fields, so without a field here the value was
          * dropped for every model on the binary channel - which is the default channel
@@ -129,6 +159,7 @@ public class RawYsmModel {
     }
 
     public static class RawBoneAnimation {
+
         public String boneName = "";
         public List<RawKeyframe> rotation = new ArrayList<>();
         public List<RawKeyframe> position = new ArrayList<>();
@@ -136,6 +167,7 @@ public class RawYsmModel {
     }
 
     public static class RawKeyframe {
+
         public float timestamp;
         public int interpolationMode;
         public Object[] postData = new Object[] { 0f, 0f, 0f };
@@ -144,16 +176,19 @@ public class RawYsmModel {
     }
 
     public static class RawTimelineEvent {
+
         public float timestamp;
         public List<String> events = new ArrayList<>();
     }
 
     public static class RawSoundEffect {
+
         public String effectName = "";
         public float timestamp;
     }
 
     public static class RawTexture {
+
         public String name = "";
         public String sourceFileName = "";
         public String hash = "";
@@ -165,6 +200,7 @@ public class RawYsmModel {
         public List<SubTexture> subTextures = new ArrayList<>();
 
         public static class SubTexture {
+
             public String hash = "";
             public int specularType;
             public int width;
@@ -176,12 +212,16 @@ public class RawYsmModel {
     }
 
     public static class RawAnimationController {
+
         public String animationName = "";
         public String initialState = "";
         public List<RawControllerState> states = new ArrayList<>();
     }
 
     public static class RawControllerState {
+
+        public List<RawEntry> animationEntries = new ArrayList<>();
+        public List<RawEntry> transitionEntries = new ArrayList<>();
         public String name = "";
         public Map<String, String> animations = new LinkedHashMap<>();
         public Map<String, String> transitions = new LinkedHashMap<>();
@@ -194,6 +234,7 @@ public class RawYsmModel {
     }
 
     public static class RawMetadata {
+
         public String name = "";
         public String tips = "";
         public String licenseType = "";
@@ -203,6 +244,7 @@ public class RawYsmModel {
         public List<RawImage> extraAvatars = new ArrayList<>();
 
         public static class Author {
+
             public String name = "";
             public String role = "";
             public String comment = "";
@@ -213,6 +255,7 @@ public class RawYsmModel {
     }
 
     public static class RawImage {
+
         public String name = "";
         public byte[] data;
         public int width;
@@ -223,6 +266,9 @@ public class RawYsmModel {
     }
 
     public static class RawProperties {
+
+        // RawModelAssembler.java:82-85,119-125: source folders default to the current release.
+        public String originVer = "3.0.0";
         public String sha256 = "";
         public float widthScale = 0.7f;
         public float heightScale = 0.7f;
@@ -270,11 +316,14 @@ public class RawYsmModel {
     }
 
     public static class ExtraAnimationClassify {
+
         public String id = "";
         public Map<String, String> extras = new LinkedHashMap<>();
     }
 
     public static class ExtraAnimationButton {
+
+        public String sound = "";
         public String id = "";
         public String name = "";
         public String description = "";
@@ -282,6 +331,7 @@ public class RawYsmModel {
     }
 
     public static class ConfigForm {
+
         public String type = "";
         public String title = "";
         public String description = "";
@@ -299,6 +349,7 @@ public class RawYsmModel {
     }
 
     public static class RawDataFile {
+
         public String hash = "";
         public byte[] data;
 
@@ -311,6 +362,7 @@ public class RawYsmModel {
     }
 
     public static class RawLanguageFile {
+
         public String hash = "";
         public Map<String, String> data = new LinkedHashMap<>();
 
@@ -323,11 +375,25 @@ public class RawYsmModel {
     }
 
     public static class RawFooter {
+
+        public String orderInfo = "";
         public int version = 65535;
         public int unkInt1 = 1;
         public String rand = "";
         public long time;
         public String extra = "";
         public int unkInt2;
+    }
+
+    /** Native ControllerState animations/transitions are ordered vectors, with repeatable names. */
+    public static class RawEntry {
+
+        public final String name;
+        public final String value;
+
+        public RawEntry(String name, String value) {
+            this.name = name;
+            this.value = value;
+        }
     }
 }

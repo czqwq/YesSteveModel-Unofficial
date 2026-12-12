@@ -1,5 +1,7 @@
 package com.fox.ysmu.model.format;
 
+import com.fox.ysmu.model.resource.LegacyArrow;
+
 import static com.fox.ysmu.model.ServerModelManager.*;
 
 import java.io.File;
@@ -68,17 +70,7 @@ public final class FolderFormat {
                     String modelId = ModelIdUtil.getInternalModelId(OpenYsmFormat.toModelName(rootPath, dir));
                     ModelIndexCache.Source source = ModelIndexCache
                         .Source.of(ModelIndexCache.Scanner.LEGACY_FOLDER, rootPath, dir);
-                    // 命中索引则跳过整个模型目录：不读 main.json/arm.json/贴图，不烘 ModelData，不加密。
-                    if (ModelIndexCache.restoreIfHit(source, modelId)) {
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
-                    BakedModel baked = cacheModel(dir, modelId);
-                    if (baked != null) {
-                        // 第 6 项：唯一登记入口（显式来源优先级 + 同名冲突日志），不再是裸 put。
-                        // phase78：设置声明快照与登记一起交出，服务端 config 动作/roaming 校验要用它。
-                        registerModel(modelId, baked.info, null, dir, rootPath, baked.declarations);
-                        ModelIndexCache.remember(source, modelId, baked.info, null, baked.declarations);
-                    }
+                    ModelScanWork.submit(dir, () -> cacheDiscoveredFolder(rootPath, dir, modelId, source));
                     return FileVisitResult.SKIP_SUBTREE;
                 }
             });
@@ -94,6 +86,17 @@ public final class FolderFormat {
      */
     private static boolean hasOpenYsmRegistration(Path rootPath, Path dir) {
         return CACHE_NAME_INFO.containsKey(ModelIdUtil.getInternalModelId(OpenYsmFormat.toModelName(rootPath, dir)));
+    }
+
+    private static void cacheDiscoveredFolder(Path root, Path dir, String modelId, ModelIndexCache.Source source) {
+        // Modern work runs before this fallback, including when both were discovered before either was processed.
+        if (Files.isRegularFile(dir.resolve("ysm.json")) && hasOpenYsmRegistration(root, dir)) return;
+        if (ModelIndexCache.restoreIfHit(source, modelId)) return;
+        BakedModel baked = cacheModel(dir, modelId);
+        if (baked != null) {
+            registerModel(modelId, baked.info, null, dir, root, baked.declarations);
+            ModelIndexCache.remember(source, modelId, baked.info, null, baked.declarations);
+        }
     }
 
     /**
@@ -192,8 +195,6 @@ public final class FolderFormat {
                 // 平铺模型根下这个 png 是**箭的**贴图，不是玩家皮肤：上游的 legacy 清单把根目录每个 png 都收成
                 // 玩家贴图，唯独把这个名字单独拿去建 arrow 替换目标
                 // （format/parser/LegacyManifestBuilder.java:22,49-66）。
-                // 本仓的平铺模型没有 arrow 替换目标（差异记在 .agent/phase66-texture-list-and-avatar-split.md），
-                // 所以这里只做上游那条"它不是玩家皮肤"的判定；把它当皮肤会让玩家能把自己画成一根箭。
                 continue;
             }
             texture.put(fileName, getBytes(modelPath, fileName));
@@ -204,7 +205,16 @@ public final class FolderFormat {
         animation.put("arm", getBytes(modelPath, ARM_ANIMATION_FILE_NAME));
         animation.put("extra", getBytes(modelPath, EXTRA_ANIMATION_FILE_NAME));
 
+        LegacyArrow.append(model, texture, animation,
+            readOptional(modelPath, LegacyArrow.MODEL_FILE), readOptional(modelPath, LegacyArrow.TEXTURE_FILE),
+            readOptional(modelPath, LegacyArrow.ANIMATION_FILE));
+
         return new ModelData(modelId, Type.FOLDER, model, texture, animation);
+    }
+
+    private static byte[] readOptional(Path root, String fileName) throws IOException {
+        Path file = root.resolve(fileName);
+        return Files.isRegularFile(file) ? Files.readAllBytes(file) : null;
     }
 
     private static byte[] getBytes(Path root, String fileName) throws IOException {

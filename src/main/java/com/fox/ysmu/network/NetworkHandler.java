@@ -108,9 +108,13 @@ public final class NetworkHandler {
      * Nothing existing is renumbered or reused.</li>
      * </ul>
      */
-    public static final int NETWORK_PROTOCOL = 13;
+    // 14 preserves source-origin semantics in baked model info; older peers ignore this compatibility level.
+    // 15 adds clientbound reload progress (42); older clients must fail the handshake before receiving it.
+    public static final int NETWORK_PROTOCOL = 15;
 
-    public static final SimpleNetworkWrapper CHANNEL = NetworkRegistry.INSTANCE.newSimpleChannel("ysmu_network");
+    public static final String CHANNEL_NAME = "ysmu_network";
+    public static final SimpleNetworkWrapper CHANNEL = NetworkRegistry.INSTANCE.newSimpleChannel(CHANNEL_NAME);
+    private static final int CLIENTBOUND_RELOAD_PROGRESS = 42;
 
     // Packet ids are part of the wire protocol. Add new ids; do not renumber existing ones.
     //
@@ -583,6 +587,8 @@ public final class NetworkHandler {
             S2CMolangSync.class,
             CLIENTBOUND_MOLANG_SYNC,
             Side.CLIENT);
+        CHANNEL.registerMessage(S2CReloadProgress.Handler.class, S2CReloadProgress.class,
+            CLIENTBOUND_RELOAD_PROGRESS, Side.CLIENT);
     }
 
     public static void sendToClientPlayer(IMessage message, EntityPlayer player) {

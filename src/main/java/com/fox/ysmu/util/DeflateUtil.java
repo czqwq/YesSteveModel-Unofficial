@@ -8,12 +8,16 @@ import java.util.zip.Inflater;
 public final class DeflateUtil {
 
     public static byte[] compressBytes(final byte[] input) {
+        return compressBytes(input, Deflater.BEST_COMPRESSION);
+    }
+
+    public static byte[] compressBytes(final byte[] input, final int level) {
         if (input.length == 0) {
             return new byte[] {};
         }
         final ByteArrayOutputStream stream = new ByteArrayOutputStream();
-        final byte[] buf = new byte[1024];
-        final Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION);
+        final byte[] buf = new byte[64 * 1024];
+        final Deflater deflater = new Deflater(level);
         try {
             deflater.setInput(input);
             deflater.finish();
@@ -43,10 +47,12 @@ public final class DeflateUtil {
      * {@link DataFormatException}，让调用方按“数据损坏”处理；{@code inflater.end()} 放进 finally，
      * 保证抛异常时也释放 native 资源。
      *
-     * <p><b>上限是上传校验的防解压炸弹手段（phase55）。</b>deflate 的压缩比没有上界，几十 KB 的输入可以声明
+     * <p>
+     * <b>上限是上传校验的防解压炸弹手段（phase55）。</b>deflate 的压缩比没有上界，几十 KB 的输入可以声明
      * 出数 GB 的输出；{@link #decompressBytes(byte[])} 的调用方读的是磁盘上已经存在的模型文件，这一段输入
      * 的规模受服务器磁盘控制，而上传路径的字节来自网络，必须先证明它撑不出一个 OOM。超限在写满
-     * {@code maxOutputBytes} 后立刻抛异常，已经解出的字节随调用失败被丢弃。</p>
+     * {@code maxOutputBytes} 后立刻抛异常，已经解出的字节随调用失败被丢弃。
+     * </p>
      */
     public static byte[] decompressBytes(final byte[] input, final long maxOutputBytes) throws DataFormatException {
         if (input.length == 0) {
@@ -71,7 +77,8 @@ public final class DeflateUtil {
                     break;
                 }
                 if (inflater.needsInput()) {
-                    throw new DataFormatException("Truncated deflate stream: input exhausted before the end of the stream");
+                    throw new DataFormatException(
+                        "Truncated deflate stream: input exhausted before the end of the stream");
                 }
                 if (inflater.needsDictionary()) {
                     throw new DataFormatException("Deflate stream needs a preset dictionary");

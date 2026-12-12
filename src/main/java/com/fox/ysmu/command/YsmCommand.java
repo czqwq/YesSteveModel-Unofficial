@@ -6,6 +6,7 @@ import static com.fox.ysmu.model.ServerModelManager.*;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 
@@ -17,6 +18,7 @@ import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.event.ClickEvent;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.ChatComponentTranslation;
+import net.minecraft.util.IChatComponent;
 import net.minecraft.util.ResourceLocation;
 
 import cpw.mods.fml.common.FMLCommonHandler;
@@ -25,7 +27,6 @@ import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.filefilter.DirectoryFileFilter;
 import org.apache.commons.io.filefilter.FileFileFilter;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.time.StopWatch;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.api.ModelAuthorization;
@@ -34,6 +35,7 @@ import com.fox.ysmu.compat.ServerUtilitiesCompat;
 import com.fox.ysmu.eep.ExtendedAuthModels;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.ReloadProgress;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.manage.ServerModelManage;
 import com.fox.ysmu.model.upload.ModelUploadTarget;
@@ -86,7 +88,7 @@ public class YsmCommand extends CommandBase {
      * here because {@link #processHelp} walks this array. {@code molang} is upstream's {@code MolangCommand}, placed
      * after {@code play} because that is where {@code command/RootCommand.java:21-22} registers it.
      */
-    private static final String[] HELP_TOPICS = { "reload", "play", "molang", "playsound", "buffer", "setgamepath",
+    private static final String[] HELP_TOPICS = { "reload", "reload_status", "play", "molang", "playsound", "buffer", "setgamepath",
         "welcome", "sync", "reset", "auth", "model", "upload", "manage", "debug", "ysmclient" };
 
     /**
@@ -140,7 +142,7 @@ public class YsmCommand extends CommandBase {
         // The reference's own usage line (YsmCommand:38), now that every subcommand it lists exists here. The list is
         // the reference's, not an inventory: /ysm auth and /ysm model are upstream's two authorization subcommands and
         // are documented by /ysm help (HELP_TOPICS) rather than by rewriting this string.
-        return "/ysm <reload|play|playsound|setgamepath|buffer|welcome|debug|reset|sync|help> [args] (type /ysm help for details)";
+        return "/ysm <reload|reload_status|play|playsound|setgamepath|buffer|welcome|debug|reset|sync|help> [args] (type /ysm help for details)";
     }
 
     @Override
@@ -193,10 +195,13 @@ public class YsmCommand extends CommandBase {
         if (args.length == 1) {
             return getListOfStringsMatchingLastWord(
                 args,
-                "reload", "play", "molang", "playsound", "setgamepath", "buffer", "welcome", "debug", "reset",
+                "reload", "reload_status", "play", "molang", "playsound", "setgamepath", "buffer", "welcome", "debug", "reset",
                 "sync", "auth", "model", "upload", "manage", "help");
         }
         if (args.length == 2) {
+            if ("reload".equalsIgnoreCase(args[0])) {
+                return getListOfStringsMatchingLastWord(args, "fast", "full");
+            }
             if ("welcome".equalsIgnoreCase(args[0])) {
                 return getListOfStringsMatchingLastWord(args, "on", "off");
             }
@@ -358,7 +363,10 @@ public class YsmCommand extends CommandBase {
             throw new CommandException("commands.generic.permission");
         }
         if ("reload".equalsIgnoreCase(args[0])) {
-            processReload(sender);
+            processReload(sender, reloadMode(args));
+        } else if ("reload_status".equalsIgnoreCase(args[0])) {
+            if (args.length != 1) throw new WrongUsageException("commands.yes_steve_model.reload_status.usage");
+            processReloadStatus(sender);
         } else if ("play".equalsIgnoreCase(args[0])) {
             processPlay(sender, args);
         } else if ("molang".equalsIgnoreCase(args[0])) {
@@ -1779,15 +1787,53 @@ public class YsmCommand extends CommandBase {
         ModelGrantSync.sendAll();
     }
 
-    private void processReload(ICommandSender sender) {
-        StopWatch watch = new StopWatch();
-        watch.start();
-        checkModelFiles(sender, CUSTOM);
-        // 本仓的 auth 根与 custom 同构（上游的第三个扫描根，见 AGENTS"模型授权"），同一次 reload 也要校验它：
-        // 只查 custom 会让搬进 config/ysmu/auth 的坏模型目录在 reload 时完全静默。builtin 根是随包契约资产
-        // （内容不可由用户修），不在此列。
-        checkModelFiles(sender, AUTH);
-        ServerModelManager.reloadPacks();
+    public static ReloadProgress.Mode reloadMode(String[] args) {
+        if (args.length == 1) return ReloadProgress.Mode.FULL;
+        if (args.length == 2) {
+            try {
+                return ReloadProgress.Mode.parse(args[1]);
+            } catch (IllegalArgumentException ignored) {}
+        }
+        throw new WrongUsageException("commands.yes_steve_model.reload.usage");
+    }
+
+    private static void processReloadStatus(ICommandSender sender) {
+        ReloadProgress progress = ServerModelManager.reloadProgress();
+        sendReloadFeedback(sender, new ChatComponentTranslation("message.yes_steve_model.model.reload.status",
+            progress.mode().label(), new ChatComponentTranslation(progress.phaseKey()),
+            Integer.toString(progress.processed()), progress.total() < 0 ? "?" : Integer.toString(progress.total()),
+            Integer.toString(progress.loaded()), Integer.toString(progress.reused()),
+            Integer.toString(ServerModelManager.CACHE_NAME_INFO.size()), Long.toString(progress.elapsedMillis())));
+    }
+
+    private void processReload(ICommandSender sender, ReloadProgress.Mode mode) {
+        // Upstream ModelCommand.java:105-129 starts reload and reports completion asynchronously.
+        // Disk validation collects messages; only the server-thread completion may touch a sender/world.
+        List<IChatComponent> warnings = new ArrayList<>();
+        boolean started = ServerModelManager.reloadPacksAsync(mode, () -> {
+            checkModelFiles(warnings, CUSTOM);
+            checkModelFiles(warnings, AUTH);
+        }, elapsedMillis -> {
+            for (IChatComponent warning : warnings) {
+                sendReloadFeedback(sender, warning);
+            }
+            finishReload(sender, elapsedMillis);
+        }, failure -> {
+            ysmu.LOG.error("Failed to reload YSM model catalog; retaining the previous catalog", failure);
+            sendReloadFeedback(sender, new ChatComponentTranslation("message.yes_steve_model.model.reload.failed"));
+        });
+        sendReloadFeedback(sender, new ChatComponentTranslation(
+            started ? "message.yes_steve_model.model.reload.started" : "message.yes_steve_model.model.reload.busy"));
+    }
+
+    private static void sendReloadFeedback(ICommandSender sender, IChatComponent message) {
+        if (sender instanceof EntityPlayerMP && !NetworkHandler.isChannelOpen((EntityPlayerMP) sender)) {
+            return;
+        }
+        sender.addChatMessage(message);
+    }
+
+    private void finishReload(ICommandSender sender, long elapsedMillis) {
 
         // 模型授权随目录一起重算：把模型移进/移出 config/ysmu/auth 或撤销授权后，在线玩家的当前选择可能不再可用，
         // 且受限集合本身变了。上游在提交目录时做同一件事（ServerModelSession.commitCatalog -> buildAuthority
@@ -1809,15 +1855,17 @@ public class YsmCommand extends CommandBase {
             ServerModelManager.sendRequestSyncModelMessage(sender.getEntityWorld().playerEntities);
         }
 
-        watch.stop();
         // CU-02: 语言串只能是 %s（%.2f 会被 ChatComponentTranslation 当作非法格式串并抛异常），
         // 且 %.2f 必须接收 double —— 传 long 会抛 IllegalFormatConversionException。
-        sender.addChatMessage(new ChatComponentTranslation(
+        sendReloadFeedback(sender, new ChatComponentTranslation(
             "message.yes_steve_model.model.reload.info",
-            String.format(Locale.ROOT, "%.2f", (double) watch.getTime())));
+            String.format(Locale.ROOT, "%.2f", (double) elapsedMillis)));
     }
 
-    private void checkModelFiles(ICommandSender sender, Path rootPath) {
+    private void checkModelFiles(List<IChatComponent> warnings, Path rootPath) {
+        if (!Files.isDirectory(rootPath)) {
+            return;
+        }
         Collection<File> dirs = FileUtils.listFiles(rootPath.toFile(), DirectoryFileFilter.INSTANCE, null);
         for (File dir : dirs) {
             String dirName = dir.getName();
@@ -1839,18 +1887,18 @@ public class YsmCommand extends CommandBase {
                     name = name.substring(0, name.length() - 4);
                     if (!isValidResourceLocation(name)) {
                         String showName = String.format("%s/%s.png", dirName, name);
-                        sender.addChatMessage(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.texture_name", showName));
+                        warnings.add(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.texture_name", showName));
                     }
                 }
             }
             if (noMainModelFile) {
-                sender.addChatMessage(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_main_file", dirName));
+                warnings.add(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_main_file", dirName));
             }
             if (noArmModelFile) {
-                sender.addChatMessage(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_arm_file", dirName));
+                warnings.add(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_arm_file", dirName));
             }
             if (noTextureFile) {
-                sender.addChatMessage(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_texture_file", dirName));
+                warnings.add(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_texture_file", dirName));
             }
         }
     }

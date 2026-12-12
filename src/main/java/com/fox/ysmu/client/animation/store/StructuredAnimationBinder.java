@@ -2,6 +2,7 @@ package com.fox.ysmu.client.animation.store;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -40,16 +41,24 @@ public final class StructuredAnimationBinder implements AnimationBinder {
 
     private final String key;
     private final Map<String, RawYsmModel.RawAnimation> animations;
+    private final Set<String> names;
     private final MolangParser parser;
 
     /**
-     * @param key the payload key these structures arrived under, for diagnostics
-     * @param file the structures
+     * @param key    the payload key these structures arrived under, for diagnostics
+     * @param file   the structures
      * @param parser the engine's parser, which turns every keyframe expression into a MoLang value
      */
     public StructuredAnimationBinder(String key, @Nullable RawYsmModel.RawAnimationFile file, MolangParser parser) {
         this.key = key;
         this.parser = parser;
+        if (file != null && file.nativeResource != null) {
+            this.animations = file.animations;
+            Set<String> declaredNames = new LinkedHashSet<>();
+            for (String name : file.animations.keySet()) if (!StringUtils.isBlank(name)) declaredNames.add(name);
+            this.names = Collections.unmodifiableSet(declaredNames);
+            return;
+        }
         Map<String, RawYsmModel.RawAnimation> declared = new LinkedHashMap<>();
         if (file != null) {
             for (RawYsmModel.RawAnimation animation : file.animations.values()) {
@@ -60,6 +69,7 @@ public final class StructuredAnimationBinder implements AnimationBinder {
             }
         }
         this.animations = Collections.unmodifiableMap(declared);
+        this.names = this.animations.keySet();
     }
 
     /** The payload key these structures arrived under. */
@@ -69,7 +79,7 @@ public final class StructuredAnimationBinder implements AnimationBinder {
 
     /** Every animation name these structures declare, in payload order, without having bound any of them. */
     public Set<String> names() {
-        return this.animations.keySet();
+        return this.names;
     }
 
     /**
@@ -80,7 +90,7 @@ public final class StructuredAnimationBinder implements AnimationBinder {
     @Override
     @Nullable
     public Animation bind(String name) throws Exception {
-        RawYsmModel.RawAnimation source = this.animations.get(name);
+        RawYsmModel.RawAnimation source = this.names.contains(name) ? this.animations.get(name) : null;
         return source == null ? null : RawAnimationBuilder.toAnimation(source, this.parser);
     }
 }

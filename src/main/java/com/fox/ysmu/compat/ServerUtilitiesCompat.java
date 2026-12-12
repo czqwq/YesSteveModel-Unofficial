@@ -539,6 +539,7 @@ public final class ServerUtilitiesCompat {
          * {@code /ysm reload}：重扫模型目录并重新同步。
          */
         RELOAD("reload", VanillaGate.LEVEL_TWO, DefaultLevel.OP, "Allow /ysm reload (rebuild and resync the model catalog)"),
+        RELOAD_STATUS("reload_status", VanillaGate.LEVEL_TWO, DefaultLevel.OP, "Allow /ysm reload_status (inspect model reload progress)"),
 
         /**
          * {@code /ysm play <targets> <animation>}：上游 {@code PlayAnimationCommand} 的 2 级门。

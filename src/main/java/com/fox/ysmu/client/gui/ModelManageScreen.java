@@ -364,6 +364,8 @@ public class ModelManageScreen extends GuiScreen {
             stem = stem.substring(0, stem.length() - ModelUploadInstaller.MODEL_SUFFIX.length());
         } else if (lower.endsWith(ZipModelFormat.SUFFIX)) {
             stem = stem.substring(0, stem.length() - ZipModelFormat.SUFFIX.length());
+        } else if (lower.endsWith(".7z") || lower.endsWith(".mxc")) {
+            stem = stem.substring(0, stem.lastIndexOf('.'));
         }
         return stem + suffix;
     }
@@ -374,7 +376,8 @@ public class ModelManageScreen extends GuiScreen {
             return false;
         }
         String lower = name.toLowerCase(Locale.ROOT);
-        return lower.endsWith(ModelUploadInstaller.MODEL_SUFFIX) || lower.endsWith(ZipModelFormat.SUFFIX);
+        return lower.endsWith(ModelUploadInstaller.MODEL_SUFFIX) || lower.endsWith(ZipModelFormat.SUFFIX)
+            || lower.endsWith(".7z") || lower.endsWith(".mxc");
     }
 
     // ---------------------------------------------------------------------------------------------------------------

@@ -10,7 +10,8 @@
 /.dsh/
 /bin/
 /tmp/
-/tools/
+/tools/*
+!/tools/port-review/
 /.agent-teams/
 /.agent/
 /config/
@@ -29,6 +30,7 @@ servers.dat
 usercache.json
 whitelist.json
 /out/
+/rust/target*/
 *.iml
 *.ipr
 *.iws
@@ -42,3 +44,4 @@ addon.late.local.gradle
 addon.late.local.gradle.kts
 layout.json
 __pycache__/
+/rust/parity/out/

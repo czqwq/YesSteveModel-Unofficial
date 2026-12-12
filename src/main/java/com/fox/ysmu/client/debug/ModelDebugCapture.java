@@ -3,17 +3,26 @@ package com.fox.ysmu.client.debug;
 import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.entity.EntityOtherPlayerMP;
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.settings.KeyBinding;
+import net.minecraft.entity.monster.EntityZombie;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.entity.projectile.EntityArrow;
+import net.minecraft.util.MathHelper;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.ScreenShotHelper;
 import net.minecraft.world.WorldSettings;
@@ -24,6 +33,7 @@ import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientProxy;
 import com.fox.ysmu.client.animation.AnimationManager;
 import com.fox.ysmu.client.animation.store.AnimationStore;
+import com.fox.ysmu.client.audio.OpusDebugProbe;
 import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.client.gui.AnimationRouletteScreen;
@@ -32,6 +42,7 @@ import com.fox.ysmu.client.gui.ModelConfigRegistry;
 import com.fox.ysmu.client.gui.ModelConfigScreen;
 import com.fox.ysmu.client.gui.button.ConfigCheckBox;
 import com.fox.ysmu.client.gui.button.FlatSlider;
+import com.fox.ysmu.client.renderer.EntityModelRenderApi;
 import com.fox.ysmu.client.roaming.ConfigActionRuntime;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
@@ -39,8 +50,11 @@ import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.SetModelAndTexture;
 import com.fox.ysmu.network.message.SetPlayAnimation;
 import com.fox.ysmu.util.ControllerUtils;
+import com.fox.ysmu.util.DeferredWork;
+import com.fox.ysmu.util.IProjectileModelArrow;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
+import com.mojang.authlib.GameProfile;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -51,20 +65,23 @@ import software.bernie.geckolib3.core.manager.AnimationData;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
+import software.bernie.geckolib3.geo.render.built.GeoCube;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
 /**
- * Developer-only auto-capture harness: launches a flat creative world, selects one or more models, takes third-person
- * and first-person screenshots and dumps the model/animation/bone state, then exits the game.
+ * Developer-only auto-capture harness: captures screenshots plus animation/bone state for selected models, then shuts
+ * the client down through vanilla's save-and-quit path ({@link Minecraft#shutdown()}).
  *
- * <p><b>It is inert unless an environment variable is set</b>, so a normal launch - dev or shipped - does nothing. It
+ * <p>
+ * <b>It is inert unless an environment variable is set</b>, so a normal launch - dev or shipped - does nothing. It
  * exists because the two things this port keeps getting wrong are visual (a body part facing the wrong way, a texture
  * wrapped instead of clamped, an animation dropped by the parser) and a screenshot shows them in one look, while
  * describing them in words takes a paragraph. The harness makes that screenshot automatic: point it at model packs with
  * environment variables, collect the PNGs and the diagnostic block from the client log.
  *
- * <p>Environment variables:
+ * <p>
+ * Environment variables:
  * <ul>
  * <li>{@code YSMU_DEBUG_CAPTURE} - output directory for the PNGs; <b>unset means the harness is completely
  * disabled</b>. Screenshots land in {@code <dir>/screenshots}, the diagnostic dump in the normal client log (both the
@@ -86,6 +103,11 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * then play one of its playable root entries through the real {@link AnimationRouletteScreen#activateRootSlot(int)}
  * path (client -> server {@link SetPlayAnimation} -> sync -> cap controller) and check the EEP flag, the animation
  * name and that the pose moves; (3) <b>settings</b> - open the real {@link ConfigScreen} and screenshot it.</li>
+ * <li>{@code YSMU_DEBUG_RENDER_STATE=1} - run real-GL state and batch regression checks once a model is drawn.</li>
+ * <li>{@code YSMU_DEBUG_HAND_LOOP=1} - dedicated source-version hand-loop acceptance; skips the general camera
+ * suite.</li>
+ * <li>{@code YSMU_DEBUG_SWORD_POSE=1} - dragon sword-pose diagnostic; compare actual rotations with its authored
+ * Bedrock output.</li>
  * <li>{@code YSMU_DEBUG_SETTINGS} - optional; adds the model-settings-panel probe to the feature sweep: open the
  * panel the wheel would open (the real {@code AnimationRouletteScreen#openConfig}), log why the screen would close
  * itself, screenshot it, deliver a real mouse click to its first form widget and screenshot again after the server
@@ -93,39 +115,57 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * a static model can see. Unset means the probe is inert even when the capture harness runs.</li>
  * </ul>
  *
- * <p>Flow: main menu -&gt; delete the harness's own save folder -&gt; create a superflat creative world -&gt; for each
+ * <p>
+ * Flow: main menu -&gt; delete the harness's own save folder -&gt; create a superflat creative world -&gt; for each
  * requested model: select it, wait until the client reports it ready, take one screenshot per entry of {@link #SHOTS}
- * (front / back / wide / close-up / walking / sprinting / first-person) -&gt; exit the game. Selection goes through the
+ * (front / back / wide / close-up / walking / sprinting / first-person), then the head-pose sweep of
+ * {@link #HEAD_SHOTS}
+ * (neutral / look up / look down / turn left / turn right), then the feature sweep described above -&gt; exit the game.
+ * Selection goes through the
  * same pair of calls the model screen uses ({@link ExtendedModelInfo#setModelAndTexture} plus the
  * {@link SetModelAndTexture} packet), so the server-side selection and its sync are exercised too; the selection is
  * re-asserted while waiting in case the login sync overwrites it.
  *
- * <p><b>Walking vs sprinting.</b> Two of the seven shots move the player: the walking shot holds forward for 20 ticks,
- * and the sprinting shot inserted after it holds forward <em>and</em> the sprint key for the same 20 ticks, so its frame
- * is taken while a real run is in progress. That distinction is the point: "walk" and "run" are two different entries of
+ * <p>
+ * <b>Walking vs sprinting.</b> Two of the seven shots move the player: the walking shot holds forward for 20 ticks,
+ * and the sprinting shot inserted after it holds forward <em>and</em> the sprint key for the same 20 ticks, so its
+ * frame
+ * is taken while a real run is in progress. That distinction is the point: "walk" and "run" are two different entries
+ * of
  * YSMU's state table ({@code run} is gated on {@code EntityPlayer#isSprinting()}, {@code AnimationRegister:151}) and a
- * pack's OpenYSM controllers read the same flag through {@code query.is_sprinting} ({@code EntityQueryBindings:142}), so
+ * pack's OpenYSM controllers read the same flag through {@code query.is_sprinting} ({@code EntityQueryBindings:142}),
+ * so
  * a screenshot of the walking shot alone proves only the walk clip. The harness never calls
  * {@code mc.thePlayer.setSprinting(...)}: 1.7.10's own {@code EntityPlayerSP#onLivingUpdate} derives the flag from the
  * held key while moving forward, and that is exactly the input the animation reads. Every shot logs one
  * {@code [YSMU-DEBUG][LOCO]} line with the keys that were held, the player's actual {@code isSprinting()}, the
- * horizontal speed and the clip/state the engine has mounted; after the sprint shot the walk and sprint pose samples are
+ * horizontal speed and the clip/state the engine has mounted; after the sprint shot the walk and sprint pose samples
+ * are
  * compared and the result is logged as
  * {@code [YSMU-DEBUG][FEATURE] locomotion walkVsSprint bonesMoved=<n>} and carried into the feature summary. Both lines
- * are log-only evidence for a run clip that a still frame cannot provide (the {@code clip=} field is what tells "the run
- * clip played" apart from "the run state fell back to the walk clip"; on the first-person shot the body is not drawn, so
+ * are log-only evidence for a run clip that a still frame cannot provide (the {@code clip=} field is what tells "the
+ * run
+ * clip played" apart from "the run state fell back to the walk clip"; on the first-person shot the body is not drawn,
+ * so
  * it reports the last frame the body was processed). Neither line is gated by {@code YSMU_DEBUG_FEATURES}: they belong
  * to the shots, which are taken either way.
  *
- * <p>Launching it, e.g. under PowerShell:
- * <pre>{@code
- * $env:YSMU_DEBUG_CAPTURE='E:\ysmu-shot'
- * $env:YSMU_DEBUG_MODELS='e4ba8ce998b6e5a082'   # substring of the model id / its display name
- * $env:YSMU_DEBUG_BONES='beijing'
- * .\gradlew.bat runClient25
- * }</pre>
- * The harness exits the game itself when it is done, so the Gradle task returns on its own. The variables only affect
- * that process; run {@code Remove-Item Env:YSMU_DEBUG_CAPTURE} (or open a new shell) for a normal launch.
+ * <p>
+ * <b>Head-pose sweep.</b> Screenshot {@link #HEAD_SHOTS} per model by writing the real {@code rotationPitch}/
+ * {@code rotationYawHead} fields, then check the head-bone rotation against
+ * {@code data.headPitch}/{@code data.netHeadYaw}.
+ *
+ * <p>
+ * <b>Per-item timings.</b> {@code beginItem}/{@code endItem} log {@code [YSMU-DEBUG][TIME] item=... ms=...} per item
+ * and write {@code <dir>/timings.tsv}; durations include each item's settle ticks.
+ *
+ * <p>
+ * Under PowerShell, set {@code YSMU_DEBUG_CAPTURE} to the output directory, optionally set
+ * {@code YSMU_DEBUG_MODELS} to a model-name substring and {@code YSMU_DEBUG_BONES} to bone names, then launch
+ * {@code .\gradlew.bat runClient25}.
+ *
+ * The harness shuts the game down itself through vanilla's save-and-quit path, so the Gradle task returns on its own;
+ * unset {@code YSMU_DEBUG_CAPTURE} (or open a new shell) for a normal launch.
  */
 public final class ModelDebugCapture {
 
@@ -134,7 +174,9 @@ public final class ModelDebugCapture {
     private static final String ENV_TEXTURE = "YSMU_DEBUG_TEXTURE";
     private static final String ENV_BONES = "YSMU_DEBUG_BONES";
     private static final String ENV_FEATURES = "YSMU_DEBUG_FEATURES";
-    /** Enables the per-model settings-panel probe (open the real settings screen, click a form widget, screenshot both). */
+    /**
+     * Enables the per-model settings-panel probe (open the real settings screen, click a form widget, screenshot both).
+     */
     private static final String ENV_SETTINGS = "YSMU_DEBUG_SETTINGS";
 
     /** The save folder the harness owns, so a run never touches a human's world. */
@@ -156,6 +198,25 @@ public final class ModelDebugCapture {
         { 0, 0, 70, 0, 0 } }; // first person (arm / held item)
 
     /**
+     * One head pose: {@code rotationPitch} degrees (negative = up) and {@code rotationYawHead - renderYawOffset}
+     * degrees.
+     */
+    private static final float[][] HEAD_SHOTS = { { 0f, 0f }, // neutral (the baseline every other pose is compared to)
+        { -40f, 0f }, // look up
+        { 40f, 0f }, // look down
+        { 0f, 70f }, // turn left
+        { 0f, -70f } }; // turn right
+
+    /** File-name label per {@link #HEAD_SHOTS} entry, in the same order. */
+    private static final String[] HEAD_SHOT_NAMES = { "neutral", "look_up", "look_down", "turn_left", "turn_right" };
+
+    /** Ticks a head pose is held before the screenshot: 20 lets the smoothed yaw query ({@code 0.45}/tick) settle. */
+    private static final int HEAD_SETTLE_TICKS = 20;
+
+    /** Head verification tolerance floor, in radians (a handful of degrees of animation sway is not a defect). */
+    private static final double HEAD_TOLERANCE = Math.toRadians(8.0);
+
+    /**
      * Safety net: a run that cannot reach the world or a model exits instead of hanging the Gradle task forever. It is
      * deliberately generous, because the login model-sync storm is not: a cold client receives the whole catalogue at
      * once and installs it at a bounded rate, so the first requested model can sit behind a five-minute queue (a real
@@ -164,7 +225,9 @@ public final class ModelDebugCapture {
      */
     private static final int MAX_TICKS = 20 * 1800;
 
-    /** How long one requested model may take to become drawable (cold sync included) before the harness gives up on it. */
+    /**
+     * How long one requested model may take to become drawable (cold sync included) before the harness gives up on it.
+     */
     private static final int MODEL_READY_TIMEOUT_TICKS = 20 * 600;
 
     private final File outputDir;
@@ -176,6 +239,11 @@ public final class ModelDebugCapture {
     private final Minecraft mc = Minecraft.getMinecraft();
 
     private int state;
+    private OpusDebugProbe opusProbe;
+    private AttackDebugProbe attackProbe;
+    private HandLoopDebugProbe handLoopProbe;
+    private SwordPoseDebugProbe swordPoseProbe;
+    private PerformanceDebugProbe performanceProbe;
     private int ticks;
     private int modelIndex;
     private int modelWait;
@@ -207,6 +275,47 @@ public final class ModelDebugCapture {
     private int probeConfigIndex = -1;
     private String probeButtonId;
 
+    // ---- head-pose sweep (see the class javadoc) ----
+    /** Whether the head sweep of the current model already ran; the feature sweep runs after it. */
+    private boolean headDone;
+    private int headIndex;
+    private int headPhase;
+    /** Bones {@code CustomPlayerModel#codeAnimation} rotates for this model, resolved once per model. */
+    private List<GeoBone> headBones;
+    /**
+     * Head bone rotation X/Y at the neutral pose, in bone order; the deltas of the other poses are measured against it.
+     */
+    private double[] headBaselineX;
+    private double[] headBaselineY;
+    /**
+     * Expected/observed rotation delta per {@link #HEAD_SHOTS} entry (radians); the verdict is computed at sweep end.
+     */
+    private double[] headExpectedRad;
+    private double[] headObservedRad;
+    private final List<String> headRows = new ArrayList<>();
+    private String headResult = "";
+    private int headPass;
+    private int headFail;
+    private int headMismatch;
+    private int headSkip;
+
+    /**
+     * Third-person camera decoupled from the head pose: a fixed dummy view entity keeps the camera level while
+     * the player's own rotation drives the head.
+     */
+    private EntityOtherPlayerMP fixedHeadCamera;
+    private boolean fixedHeadCameraActive;
+
+    // ---- per-item timings (see the class javadoc) ----
+    private final List<String> timingRows = new ArrayList<>();
+    private long itemStartNanos;
+    private String itemName;
+    private long modelStartNanos;
+    private long runStartNanos = System.nanoTime();
+    private String modelLabel = "<current-selection>";
+    /** Guard so the timing table is written exactly once (normal end and the timeout/max-ticks path both exit). */
+    private boolean timingsWritten;
+
     private ModelDebugCapture(File outputDir, String[] models, String texture, String[] bones, boolean features,
         boolean settingsProbe) {
         this.outputDir = outputDir;
@@ -231,13 +340,11 @@ public final class ModelDebugCapture {
         String[] bones = splitEnv(ENV_BONES);
         String texture = System.getenv(ENV_TEXTURE);
         String featureEnv = System.getenv(ENV_FEATURES);
-        boolean features = featureEnv == null || !("0".equals(featureEnv.trim())
-            || "false".equalsIgnoreCase(featureEnv.trim()));
+        boolean features = featureEnv == null
+            || !("0".equals(featureEnv.trim()) || "false".equalsIgnoreCase(featureEnv.trim()));
         String settingsEnv = System.getenv(ENV_SETTINGS);
         boolean settingsProbe = settingsEnv != null && !settingsEnv.trim()
-            .isEmpty()
-            && !"0".equals(settingsEnv.trim())
-            && !"false".equalsIgnoreCase(settingsEnv.trim());
+            .isEmpty() && !"0".equals(settingsEnv.trim()) && !"false".equalsIgnoreCase(settingsEnv.trim());
         ysmu.LOG.info(
             "[YSMU-DEBUG] auto capture enabled: dir={} models={} texture={} bones={} features={} settingsProbe={}",
             outputDir,
@@ -273,6 +380,12 @@ public final class ModelDebugCapture {
         if (event.phase != TickEvent.Phase.END) {
             return;
         }
+        // A client frame may run several catch-up ticks before drawing. Advance the capture only after a new
+        // rendered frame; otherwise a screenshot can contain the previous screen and GUI waits finish unseen.
+        if (renderedFrames == observedFrame) {
+            return;
+        }
+        observedFrame = renderedFrames;
         try {
             tick();
         } catch (Throwable failure) {
@@ -281,8 +394,35 @@ public final class ModelDebugCapture {
         }
     }
 
+    private long renderedFrames;
+    private long observedFrame;
+    private ReloadDebugProbe reloadProbe;
+    private boolean renderStateChecked;
+
+    @SubscribeEvent
+    public void onRenderTick(TickEvent.RenderTickEvent event) {
+        if (performanceProbe != null) performanceProbe.frame(event.phase == TickEvent.Phase.START);
+        if (state == 6 && headPhase == 1 && mc.thePlayer != null) {
+            if (event.phase == TickEvent.Phase.START) {
+                // Tick-end inputs can be changed by another catch-up tick before this frame. Apply
+                // the fixture at the actual render boundary and sample that same frame after drawing.
+                keepFixedHeadCamera();
+                reassertHeadPose(mc.thePlayer, HEAD_SHOTS[headIndex][0], HEAD_SHOTS[headIndex][1]);
+            } else if (ticks >= HEAD_SETTLE_TICKS) {
+                captureHeadShot(headIndex);
+                endItem();
+                headPhase = 2;
+                ticks = 0;
+            }
+        }
+        if (event.phase == TickEvent.Phase.END) {
+            renderedFrames++;
+        }
+    }
+
     private void tick() {
-        // A screen opening on its own (the loading overlay, chat, ...) would freeze the capture; keep the world visible.
+        // A screen opening on its own (the loading overlay, chat, ...) would freeze the capture; keep the world
+        // visible.
         // A screen the harness opened itself (the feature checks) is kept for its screenshot window instead.
         if (screenHoldTicks > 0) {
             screenHoldTicks--;
@@ -290,6 +430,11 @@ public final class ModelDebugCapture {
             mc.displayGuiScreen(null);
         }
         ticks++;
+        if (state >= 2 && "1".equals(System.getenv("YSMU_DEBUG_RELOAD"))) {
+            if (reloadProbe == null) reloadProbe = new ReloadDebugProbe(mc, outputDir);
+            if (reloadProbe.tick()) exitGame();
+            return;
+        }
         if (ticks > MAX_TICKS) {
             ysmu.LOG.warn("[YSMU-DEBUG] timeout after {} ticks, exiting", ticks);
             exitGame();
@@ -331,6 +476,12 @@ public final class ModelDebugCapture {
             case 5:
                 featureSweep();
                 break;
+            case 6:
+                headShots();
+                break;
+            case 7:
+                projectileProbe();
+                break;
             default:
                 break;
         }
@@ -360,6 +511,7 @@ public final class ModelDebugCapture {
                         models[modelIndex],
                         modelId,
                         ModelIdUtil.getModelDisplayName(modelId));
+                    beginItem("model-ready");
                     selectModel(modelId);
                     ticks = 0;
                 } else {
@@ -383,11 +535,55 @@ public final class ModelDebugCapture {
             return;
         }
         if (ClientModelManager.isModelReady(modelId) && isDrawnModel()) {
+            if (RenderStateDebugProbe.enabled() && !renderStateChecked) {
+                renderStateChecked = true;
+                new RenderStateDebugProbe().run(mc);
+            }
+            if (PerformanceDebugProbe.enabled()) {
+                if (performanceProbe == null) {
+                    endItem(); // Model-ready timing ends here, before the deliberate performance warmup/window.
+                    performanceProbe = new PerformanceDebugProbe(modelId, outputDir, modelIndex);
+                }
+                screenHoldTicks = 2;
+                if (!performanceProbe.tick()) return;
+                if (!AttackDebugProbe.enabled()) {
+                    advanceModel();
+                    return;
+                }
+            }
+            if (SwordPoseDebugProbe.enabled() && modelLabel.startsWith("末影龙娘")) {
+                if (swordPoseProbe == null) swordPoseProbe = new SwordPoseDebugProbe(modelId, outputDir);
+                if (!swordPoseProbe.tick()) return;
+                if (!AttackDebugProbe.enabled()) {
+                    advanceModel();
+                    return;
+                }
+            }
+            if (HandLoopDebugProbe.enabled() && modelLabel.startsWith("review_hand_")) {
+                if (handLoopProbe == null) handLoopProbe = new HandLoopDebugProbe(modelId, outputDir, modelIndex);
+                if (!handLoopProbe.tick()) return;
+                advanceModel();
+                return;
+            }
+            if (OpusDebugProbe.enabled()) {
+                if (opusProbe == null) opusProbe = new OpusDebugProbe();
+                if (!opusProbe.tick(mainId)) return;
+            }
+            if (AttackDebugProbe.enabled() && !"review_opus".equals(modelLabel)) {
+                if (attackProbe == null) attackProbe = new AttackDebugProbe(modelId, outputDir, modelIndex);
+                if (!attackProbe.tick()) return;
+                if (HandLoopDebugProbe.enabled() || PerformanceDebugProbe.enabled()) {
+                    advanceModel();
+                    return;
+                }
+            }
             if (features && !earlyDone) {
                 // The interesting window: the model is drawn but its animation store may still be installing. That is
                 // exactly where the concurrent children used to be created with an unresolvable clip and never
                 // retried, which left the standing/walking pose at the bind pose. Measure before doing anything else.
                 ysmu.LOG.info("[YSMU-DEBUG] model {} is ready and drawn; running the early pose checks", modelId);
+                endItem();
+                beginItem("early-idle");
                 earlyPhase = 0;
                 earlyPose = null;
                 state = 4;
@@ -396,6 +592,7 @@ public final class ModelDebugCapture {
             }
             if (earlyDone || ticks > 100) {
                 ysmu.LOG.info("[YSMU-DEBUG] model {} is ready and drawn, capturing", modelId);
+                endItem();
                 dumpState();
                 enterShots();
             }
@@ -460,6 +657,7 @@ public final class ModelDebugCapture {
     }
 
     private void applyCamera(int[] shot) {
+        beginItem("shot" + shotIndex + "_" + shotLabel(shot));
         boolean walking = shot[3] > 0;
         boolean sprinting = shot[4] != 0;
         // The sprint shot has to hold the real key, not set the flag: 1.7.10 derives isSprinting() from the held
@@ -477,7 +675,8 @@ public final class ModelDebugCapture {
         // Re-asserted per shot, not just once on world entry: F1 toggles hideGUI, and a harness run that happens to
         // catch a stray F1 should still produce HUD-free frames. pauseOnLostFocus likewise, in case the window is not
         // focused while the automation runs.
-        mc.gameSettings.hideGUI = true;
+        // Vanilla gates first-person hands on hideGUI as well as the HUD. Keep it visible for that shot.
+        mc.gameSettings.hideGUI = shot[0] != 0;
         mc.gameSettings.pauseOnLostFocus = false;
         mc.gameSettings.thirdPersonView = shot[0];
         mc.gameSettings.fovSetting = shot[2];
@@ -502,8 +701,15 @@ public final class ModelDebugCapture {
         logLocomotion();
         releaseMoveKeys();
         mc.gameSettings.hideGUI = true;
-        String name = "model" + modelIndex + "_shot" + shotIndex + "_tpv" + shot[0] + "_fov" + shot[2]
-            + (shot[4] != 0 ? "_sprint" : (shot[3] > 0 ? "_walk" : "")) + ".png";
+        String name = "model" + modelIndex
+            + "_shot"
+            + shotIndex
+            + "_tpv"
+            + shot[0]
+            + "_fov"
+            + shot[2]
+            + (shot[4] != 0 ? "_sprint" : (shot[3] > 0 ? "_walk" : ""))
+            + ".png";
         try {
             ScreenShotHelper.saveScreenshot(outputDir, name, mc.displayWidth, mc.displayHeight, mc.getFramebuffer());
             ysmu.LOG.info("[YSMU-DEBUG] screenshot {}", name);
@@ -512,12 +718,27 @@ public final class ModelDebugCapture {
         }
         captureLocomotionPose(shot);
         dumpState();
+        endItem();
         shotIndex++;
         shotPhase = 0;
         ticks = 0;
         if (shotIndex >= SHOTS.length) {
             modelFinished();
         }
+    }
+
+    /** Human-readable suffix of a shot for the timing row and the HEAD/TIME log lines. */
+    private static String shotLabel(int[] shot) {
+        if (shot[4] != 0) {
+            return "sprint";
+        }
+        if (shot[3] > 0) {
+            return "walk";
+        }
+        if (shot[0] == 0) {
+            return "first_person";
+        }
+        return "tpv" + shot[0] + "_fov" + shot[2];
     }
 
     /**
@@ -601,13 +822,32 @@ public final class ModelDebugCapture {
         wheelSlot = -1;
         featureResult = "";
         screenHoldTicks = 0;
+        headDone = false;
+        projectileDone = false;
+        headIndex = 0;
+        headPhase = 0;
+        headBones = null;
+        headBaselineX = null;
+        headBaselineY = null;
+        headResult = "";
+        headPass = 0;
+        headFail = 0;
+        headMismatch = 0;
+        headSkip = 0;
         if (models.length == 0) {
             return;
         }
+        // Bounds first: advanceModel() increments past the last index and calls startModel() to reach this exit.
         if (modelIndex >= models.length) {
             ysmu.LOG.info("[YSMU-DEBUG] all models captured, exiting");
             exitGame();
+            return;
         }
+        modelLabel = models[modelIndex];
+        attackProbe = null;
+        handLoopProbe = null;
+        swordPoseProbe = null;
+        modelStartNanos = System.nanoTime();
     }
 
     /**
@@ -665,6 +905,43 @@ public final class ModelDebugCapture {
             exitGame();
             return;
         }
+        if (!projectileDone && ClientModelManager.PROJECTILE_MODEL_IDS.containsKey(modelId)) {
+            projectileDone = true;
+            mc.gameSettings.hideGUI = true;
+            mc.thePlayer.rotationPitch = mc.thePlayer.prevRotationPitch = 8;
+            beginItem("projectile");
+            projectileEntity = null;
+            String playerName = mc.thePlayer.getCommandSenderName();
+            double probeX = mc.thePlayer.posX + 1.5;
+            double probeY = mc.thePlayer.boundingBox.minY + 1.0;
+            double probeZ = mc.thePlayer.posZ;
+            DeferredWork.server(() -> {
+                EntityPlayerMP owner = mc.getIntegratedServer()
+                    .getConfigurationManager()
+                    .func_152612_a(playerName);
+                if (owner == null) return;
+                EntityArrow arrow = new EntityArrow(owner.worldObj, owner, 0);
+                // This is a stationary render fixture: spawn outside the owner before tracking starts,
+                // and prevent vanilla pickup from deleting it during the observation window.
+                arrow.setPosition(probeX, probeY, probeZ);
+                arrow.motionX = arrow.motionY = arrow.motionZ = 0;
+                arrow.canBePickedUp = 0;
+                projectileEntity = arrow;
+                ysmu.LOG.info(
+                    "[YSMU-DEBUG][PROJECTILE] spawned={} id={} owner={}",
+                    owner.worldObj.spawnEntityInWorld(arrow),
+                    arrow.getEntityId(),
+                    owner.getEntityId());
+            });
+            state = 7;
+            ticks = 0;
+            return;
+        }
+        if (!headDone) {
+            // Head sweep runs after the shots and before the feature sweep: world visible, no GUI, same as the shots.
+            enterHeadShots();
+            return;
+        }
         if (features) {
             featureStep = 0;
             featurePose = null;
@@ -677,11 +954,60 @@ public final class ModelDebugCapture {
             ticks = 0;
             return;
         }
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][SUMMARY] model={} display='{}' cameraShots={} headPass={} headFail={} headMismatch={} headSkip={} features=disabled",
+            modelId,
+            displayName(),
+            SHOTS.length,
+            headPass,
+            headFail,
+            headMismatch,
+            headSkip);
         advanceModel();
+    }
+
+    private boolean projectileDone;
+    private volatile EntityArrow projectileEntity;
+
+    /** A real server-created player arrow, including the constructor/datawatcher and tracked client render path. */
+    private void projectileProbe() {
+        EntityArrow arrow = projectileEntity;
+        if (arrow != null) {
+            double x = mc.thePlayer.posX + 1.5, y = mc.thePlayer.boundingBox.minY + 1.0, z = mc.thePlayer.posZ;
+            DeferredWork.server(() -> {
+                arrow.setPosition(x, y, z);
+                arrow.motionX = arrow.motionY = arrow.motionZ = 0;
+                arrow.velocityChanged = true;
+            });
+        }
+        if (ticks >= 45) {
+            Object clientArrow = arrow == null ? null : mc.theWorld.getEntityByID(arrow.getEntityId());
+            String bound = clientArrow instanceof IProjectileModelArrow modeled ? modeled.ysmu$getProjectileModelId()
+                : "";
+            boolean ready = modelId.toString()
+                .equals(bound) && ClientModelManager.PROJECTILE_TEXTURE_IDS.containsKey(modelId);
+            ysmu.LOG.info(
+                "[YSMU-DEBUG][PROJECTILE] model={} tracked={} bound={} serverDead={} textures={} verdict={}",
+                modelId,
+                clientArrow != null,
+                bound,
+                arrow == null ? null : arrow.isDead,
+                ClientModelManager.PROJECTILE_TEXTURE_IDS.get(modelId),
+                ready ? "PASS" : "FAIL");
+            saveNamedShot("model" + modelIndex + "_projectile.png");
+            if (arrow != null) DeferredWork.server(arrow::setDead);
+            endItem();
+            modelFinished();
+        }
     }
 
     /** Moves the capture on to the next requested model. */
     private void advanceModel() {
+        performanceProbe = null;
+        endItem();
+        if (models.length > 0) {
+            recordTiming("model-total", modelStartNanos);
+        }
         modelIndex++;
         startModel();
         state = 2;
@@ -697,6 +1023,7 @@ public final class ModelDebugCapture {
         GeoModel model = geometry();
         if (model == null) {
             ysmu.LOG.warn("[YSMU-DEBUG][FEATURE] no geometry for {} during the early checks; skipping", mainId);
+            endItem();
             earlyDone = true;
             state = 2;
             ticks = 0;
@@ -708,6 +1035,8 @@ public final class ModelDebugCapture {
                     earlyPose = capturePose(model);
                     int posed = logPose("early-idle", model);
                     featureResult = "earlyIdlePosedBones=" + posed;
+                    endItem();
+                    beginItem("early-walk");
                     earlyPhase = 1;
                     ticks = 0;
                 }
@@ -734,6 +1063,7 @@ public final class ModelDebugCapture {
                         moved);
                     featureResult = featureResult + " earlyWalkBonesMoved=" + moved;
                     saveNamedShot("model" + modelIndex + "_early_walk.png");
+                    endItem();
                     earlyDone = true;
                     state = 2;
                     ticks = 0;
@@ -776,6 +1106,7 @@ public final class ModelDebugCapture {
                     "[YSMU-DEBUG][FEATURE] playing wheel slot {} ('{}') through the real wheel path",
                     wheelSlot,
                     wheelAnimation);
+                beginItem("emote");
                 AnimationRouletteScreen.activateRootSlot(wheelSlot);
                 featureStep = 1;
                 ticks = 0;
@@ -813,18 +1144,22 @@ public final class ModelDebugCapture {
                         nameOk,
                         moved);
                     saveNamedShot("model" + modelIndex + "_emote.png");
+                    endItem();
                     NetworkHandler.CHANNEL.sendToServer(SetPlayAnimation.stop());
                     if (eep != null) {
                         eep.stopAnimation();
                     }
-                    featureResult = featureResult + " emote" + (flagOn && nameOk ? "=OK" : "=FAIL")
-                        + " emoteBonesMoved=" + moved;
+                    featureResult = featureResult + " emote"
+                        + (flagOn && nameOk ? "=OK" : "=FAIL")
+                        + " emoteBonesMoved="
+                        + moved;
                     featureStep = 4;
                     ticks = 0;
                 }
                 break;
             case 4:
                 ysmu.LOG.info("[YSMU-DEBUG][FEATURE] opening the roulette screen");
+                beginItem("roulette");
                 mc.displayGuiScreen(new AnimationRouletteScreen());
                 screenHoldTicks = 6;
                 featureStep = 5;
@@ -833,6 +1168,7 @@ public final class ModelDebugCapture {
             case 5:
                 if (ticks >= 5) {
                     saveNamedShot("model" + modelIndex + "_roulette.png");
+                    endItem();
                     mc.displayGuiScreen(null);
                     featureStep = 6;
                     ticks = 0;
@@ -840,6 +1176,7 @@ public final class ModelDebugCapture {
                 break;
             case 6:
                 ysmu.LOG.info("[YSMU-DEBUG][FEATURE] opening the settings screen");
+                beginItem("settings");
                 mc.displayGuiScreen(new ConfigScreen(null));
                 screenHoldTicks = 6;
                 featureStep = 7;
@@ -848,6 +1185,7 @@ public final class ModelDebugCapture {
             case 7:
                 if (ticks >= 5) {
                     saveNamedShot("model" + modelIndex + "_settings.png");
+                    endItem();
                     mc.displayGuiScreen(null);
                     featureStep = 8;
                     ticks = 0;
@@ -891,14 +1229,47 @@ public final class ModelDebugCapture {
 
     /** Logs the feature summary of one model and moves on. */
     private void finishFeatures() {
+        endItem();
+        checkRenderApi();
         mc.displayGuiScreen(null);
         screenHoldTicks = 0;
         ysmu.LOG.info(
-            "[YSMU-DEBUG][FEATURE] summary model={} display='{}' roulette=OK settings=OK{}",
+            "[YSMU-DEBUG][FEATURE] summary model={} display='{}' head={} roulette=OK settings=OK{}",
             modelId,
             modelId == null ? null : ModelIdUtil.getModelDisplayName(modelId),
+            headResult,
+            featureResult);
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][SUMMARY] model={} display='{}' cameraShots={} headPass={} headFail={} headMismatch={} headSkip={} features={}",
+            modelId,
+            modelId == null ? null : ModelIdUtil.getModelDisplayName(modelId),
+            SHOTS.length,
+            headPass,
+            headFail,
+            headMismatch,
+            headSkip,
             featureResult);
         advanceModel();
+    }
+
+    /** Exercise the external NPC query without issuing a build or drawing an intrinsic fallback. */
+    private void checkRenderApi() {
+        EntityZombie probe = new EntityZombie(mc.theWorld);
+        boolean absent = EntityModelRenderApi.isModelLoaded(probe);
+        ResourceLocation missing = new ResourceLocation("ysmu", "debug_capture_missing_model");
+        EntityModelRenderApi.setModel(probe, missing, new ResourceLocation("ysmu", "debug_capture_missing_texture"));
+        boolean unavailable = EntityModelRenderApi.isModelLoaded(probe);
+        EntityModelRenderApi.setModel(probe, modelId, resolveTexture(modelId));
+        boolean ready = EntityModelRenderApi.isModelLoaded(probe);
+        EntityModelRenderApi.clearModel(probe);
+        boolean cleared = EntityModelRenderApi.isModelLoaded(probe);
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][RENDER-API] absent={} unavailable={} ready={} cleared={} verdict={}",
+            absent,
+            unavailable,
+            ready,
+            cleared,
+            !absent && !unavailable && ready && !cleared ? "PASS" : "FAIL");
     }
 
     // ----------------------------------------------------------------------------------------------------------------
@@ -906,7 +1277,8 @@ public final class ModelDebugCapture {
     //
     // The regression this exists for: after the model-settings rework a click on a form widget (二阶堂希罗's 猫耳
     // checkbox / [嘴巴差分] radio) appeared to do nothing and the settings screen's own preview stopped showing the
-    // change. The probe opens the screen exactly the way the roulette does (private AnimationRouletteScreen#openConfig),
+    // change. The probe opens the screen exactly the way the roulette does (private
+    // AnimationRouletteScreen#openConfig),
     // logs why the screen would close itself, screenshots it, then delivers a real mouse click to the first form widget
     // the screen built and screenshots again after the server round trip. No production code is involved beyond the
     // real click path.
@@ -931,7 +1303,8 @@ public final class ModelDebugCapture {
         for (RawYsmModel.ExtraAnimationButton panel : panels) {
             List<String> forms = new ArrayList<>();
             for (RawYsmModel.ConfigForm form : panel.forms) {
-                forms.add(form.type + ":" + form.defaultValue + " labels=" + (form.labels == null ? 0 : form.labels.size()));
+                forms.add(
+                    form.type + ":" + form.defaultValue + " labels=" + (form.labels == null ? 0 : form.labels.size()));
             }
             ysmu.LOG.info("[YSMU-DEBUG][FEATURE] modelConfig panel '{}' forms={}", panel.id, forms);
         }
@@ -948,6 +1321,7 @@ public final class ModelDebugCapture {
             "[YSMU-DEBUG][FEATURE] modelConfig opening wheel slot {} (button='{}') through AnimationRouletteScreen#openConfig",
             probeConfigIndex,
             probeButtonId);
+        beginItem("modelconfig");
         mc.displayGuiScreen(new AnimationRouletteScreen());
         screenHoldTicks = 120;
         invokePrivate(mc.currentScreen, "openConfig", new Class<?>[] { int.class }, probeConfigIndex);
@@ -984,13 +1358,19 @@ public final class ModelDebugCapture {
 
     /** Screenshot after the click's server round trip and the values this model's forms target. */
     private void settingsProbeAfterShot() {
+        if (!probeValueArrived() && ticks < 200) {
+            screenHoldTicks = 240;
+            return;
+        }
         saveNamedShot("model" + modelIndex + "_modelconfig_after.png");
         logConfigSnapshot("after-click");
         ysmu.LOG.info(
             "[YSMU-DEBUG][FEATURE] modelConfig end: screen={} localModel={}",
             screenName(),
             ConfigActionRuntime.isLocalModel(modelId));
-        featureResult = featureResult + " modelConfig=OK";
+        featureResult = featureResult + " modelConfig=" + (probeValueArrived() ? "OK" : "FAIL");
+        logProbeValue("modelConfig");
+        endItem();
         // The checkbox path is verified; the user's other report is a radio ("切换表情"), which the per-frame read-back
         // used to snap back to the old selection. Run the same probe on a panel that declares a radio.
         featureStep = 11;
@@ -1010,6 +1390,7 @@ public final class ModelDebugCapture {
             return;
         }
         ysmu.LOG.info("[YSMU-DEBUG][FEATURE] radioProbe opening wheel slot {} through openConfig", index);
+        beginItem("radio");
         mc.displayGuiScreen(new AnimationRouletteScreen());
         screenHoldTicks = 120;
         invokePrivate(mc.currentScreen, "openConfig", new Class<?>[] { int.class }, index);
@@ -1019,24 +1400,65 @@ public final class ModelDebugCapture {
     }
 
     private void radioProbeOpenedShot() {
+        GuiButton radio = findRadioWidget();
+        if (radio == null && mc.currentScreen instanceof ModelConfigScreen) {
+            Integer page = (Integer) readField(mc.currentScreen, "formPage");
+            Integer total = (Integer) readField(mc.currentScreen, "formPageTotal");
+            if (page != null && total != null && page + 1 < total) {
+                Object next = readField(mc.currentScreen, "FORM_NEXT_ID");
+                for (GuiButton button : screenButtons(mc.currentScreen)) {
+                    if (next instanceof Integer id && button.id == id) {
+                        clickWidget(mc.currentScreen, button, "form-next");
+                        ticks = 0;
+                        screenHoldTicks = 120;
+                        return;
+                    }
+                }
+            }
+        }
         saveNamedShot("model" + modelIndex + "_modelconfig_radio.png");
         GuiScreen screen = mc.currentScreen;
-        ysmu.LOG.info("[YSMU-DEBUG][FEATURE] radioProbe screen={} forms={}", screenName(), sizeOf(
-            screen instanceof ModelConfigScreen ? readField(screen, "visibleForms") : null));
-        if (screen instanceof ModelConfigScreen) {
-            // The second radio label: the first is the current/default selection, so clicking it would be a no-op.
-            ysmu.LOG.info("[YSMU-DEBUG][FEATURE] radioProbe click -> {}", clickNthFormWidget(screen, 1));
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][FEATURE] radioProbe screen={} forms={}",
+            screenName(),
+            sizeOf(screen instanceof ModelConfigScreen ? readField(screen, "visibleForms") : null));
+        if (radio != null) {
+            ysmu.LOG.info("[YSMU-DEBUG][FEATURE] radioProbe click -> {}", clickWidget(screen, radio, "radio"));
+        } else {
+            featureResult += " radio=skip(no-visible-radio)";
+            finishFeatures();
+            return;
         }
         screenHoldTicks = 120;
         featureStep = 13;
         ticks = 0;
     }
 
+    /** Find an actual unselected radio label, rather than assuming the second checkbox belongs to a radio. */
+    private GuiButton findRadioWidget() {
+        if (!(mc.currentScreen instanceof ModelConfigScreen)) return null;
+        Object routes = readField(mc.currentScreen, "formRoutes");
+        if (!(routes instanceof Map<?, ?>map)) return null;
+        for (GuiButton button : screenButtons(mc.currentScreen)) {
+            Object route = map.get(button.id);
+            if (route != null && readField(route, "label") != null
+                && button instanceof ConfigCheckBox checkbox
+                && !checkbox.isChecked()) return button;
+        }
+        return null;
+    }
+
     private void radioProbeAfterShot() {
+        if (!probeValueArrived() && ticks < 200) {
+            screenHoldTicks = 240;
+            return;
+        }
         saveNamedShot("model" + modelIndex + "_modelconfig_radio_after.png");
         logConfigSnapshot("after-radio-click");
         ysmu.LOG.info("[YSMU-DEBUG][FEATURE] radioProbe end: screen={}", screenName());
-        featureResult = featureResult + " radio=OK";
+        featureResult = featureResult + " radio=" + (probeValueArrived() ? "OK" : "FAIL");
+        logProbeValue("radio");
+        endItem();
         finishFeatures();
     }
 
@@ -1111,6 +1533,8 @@ public final class ModelDebugCapture {
 
     /** Delivers a real left click to the {@code wanted}-th checkbox widget (or the first slider when there is none). */
     private String clickNthFormWidget(GuiScreen screen, int wanted) {
+        probeReadButton = null;
+        probeReadIndex = -1;
         List<GuiButton> buttons = screenButtons(screen);
         if (buttons == null) {
             return "no GuiScreen#buttonList";
@@ -1135,9 +1559,51 @@ public final class ModelDebugCapture {
     }
 
     private String clickWidget(GuiScreen screen, GuiButton button, String kind) {
+        Object routes = readField(screen, "formRoutes");
+        Object route = routes instanceof Map<?, ?>map ? map.get(button.id) : null;
+        Object resolved = route == null ? null : readField(route, "form");
+        if (resolved != null) {
+            probeExpectedVariables.clear();
+            probeReadButton = (String) readField(resolved, "buttonId");
+            probeReadIndex = (Integer) readField(resolved, "formIndex");
+            Object label = readField(route, "label");
+            probeExpected = label != null ? ((Integer) readField(label, "index")).doubleValue()
+                : button instanceof ConfigCheckBox checkbox ? (checkbox.isChecked() ? 0 : 1) : Double.NaN;
+            RawYsmModel.ConfigForm declaration = (RawYsmModel.ConfigForm) readField(resolved, "form");
+            if (label != null && declaration != null
+                && (declaration.defaultValue == null || declaration.defaultValue.trim()
+                    .isEmpty())) {
+                // Action-only radios have a constant read program, not a stored selection (ModelInfoBuilder:154-166).
+                // These presets assign literal variables: verify the declared effects without re-executing the program.
+                String action = declaration.labels.get((String) readField(label, "name"));
+                if (action != null) for (String statement : action.split(";")) {
+                    String compact = statement.replace(" ", "")
+                        .toLowerCase(Locale.ROOT);
+                    String[] assignment = compact.split("=", -1);
+                    if (assignment.length != 2 || !assignment[0].matches("v\\.[a-z0-9_.]+")) {
+                        probeExpectedVariables.clear();
+                        break;
+                    }
+                    try {
+                        probeExpectedVariables.put(assignment[0], Double.parseDouble(assignment[1]));
+                    } catch (NumberFormatException unsupported) {
+                        probeExpectedVariables.clear();
+                        break;
+                    }
+                }
+                probeExpected = Double.NaN;
+            }
+            ysmu.LOG.info(
+                "[YSMU-DEBUG][CONFIG-VALUE] click button={} form={} before={} expected={}",
+                probeReadButton,
+                probeReadIndex,
+                probeCurrentValue(),
+                probeExpected);
+        }
         int x = button.xPosition + button.width / 2;
         int y = button.yPosition + button.height / 2;
-        // GuiScreen#mouseClicked / #mouseMovedOrUp are protected in 1.7.10, so the probe invokes the override the screen
+        // GuiScreen#mouseClicked / #mouseMovedOrUp are protected in 1.7.10, so the probe invokes the override the
+        // screen
         // actually has (the same two calls the real input pipeline makes through GuiScreen#handleMouseInput).
         Class<?>[] int3 = new Class<?>[] { int.class, int.class, int.class };
         invokeHierarchy(screen, "mouseClicked", int3, x, y, 0);
@@ -1145,7 +1611,48 @@ public final class ModelDebugCapture {
         return kind + "#" + button.id + " clicked at " + x + "," + y;
     }
 
-    /** Invokes a method on the target's class or the nearest superclass that declares it (protected GuiScreen hooks). */
+    private String probeReadButton;
+    private int probeReadIndex = -1;
+    private double probeExpected = Double.NaN;
+    private final Map<String, Double> probeExpectedVariables = new LinkedHashMap<>();
+
+    private double probeCurrentValue() {
+        return ConfigActionRuntime.read(modelId, probeReadButton, probeReadIndex);
+    }
+
+    private boolean probeValueArrived() {
+        if (!probeExpectedVariables.isEmpty()) {
+            Map<String, Double> actual = MolangPhysicsRuntime.snapshotVariables(mc.thePlayer, mainId);
+            for (Map.Entry<String, Double> entry : probeExpectedVariables.entrySet()) {
+                if (Math.abs(actual.getOrDefault(entry.getKey(), Double.NaN) - entry.getValue()) > 0.0001
+                    || !Double.isFinite(actual.getOrDefault(entry.getKey(), Double.NaN))) return false;
+            }
+            return true;
+        }
+        return probeReadButton != null && Double.isFinite(probeExpected)
+            && Math.abs(probeCurrentValue() - probeExpected) < 0.0001;
+    }
+
+    private void logProbeValue(String kind) {
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][CONFIG-VALUE] {} button={} form={} actual={} expected={} verdict={}",
+            kind,
+            probeReadButton,
+            probeReadIndex,
+            probeCurrentValue(),
+            probeExpected,
+            probeValueArrived() ? "PASS" : "FAIL");
+        if (!probeExpectedVariables.isEmpty()) {
+            Map<String, Double> actual = MolangPhysicsRuntime.snapshotVariables(mc.thePlayer, mainId);
+            Map<String, Double> effects = new LinkedHashMap<>();
+            for (String key : probeExpectedVariables.keySet()) effects.put(key, actual.get(key));
+            ysmu.LOG.info("[YSMU-DEBUG][CONFIG-VALUE] actionEffects={} expected={}", effects, probeExpectedVariables);
+        }
+    }
+
+    /**
+     * Invokes a method on the target's class or the nearest superclass that declares it (protected GuiScreen hooks).
+     */
     private static Object invokeHierarchy(Object target, String name, Class<?>[] types, Object... args) {
         if (target == null) {
             return null;
@@ -1196,8 +1703,9 @@ public final class ModelDebugCapture {
     }
 
     private String screenName() {
-        return mc.currentScreen == null ? "null" : mc.currentScreen.getClass()
-            .getSimpleName();
+        return mc.currentScreen == null ? "null"
+            : mc.currentScreen.getClass()
+                .getSimpleName();
     }
 
     private static Object invokePrivate(Object target, String name, Class<?>[] types, Object... args) {
@@ -1436,9 +1944,7 @@ public final class ModelDebugCapture {
             ClientModelManager.isModelReady(modelId),
             ClientModelManager.isModelAvailable(modelId));
         ysmu.LOG.info("[YSMU-DEBUG] textures={}", ClientModelManager.MODELS.get(modelId));
-        ysmu.LOG.info(
-            "[YSMU-DEBUG] applied={}",
-            com.fox.ysmu.client.render.AppliedModelRegistry.applied(mc.thePlayer));
+        ysmu.LOG.info("[YSMU-DEBUG] applied={}", com.fox.ysmu.client.render.AppliedModelRegistry.applied(mc.thePlayer));
         AnimationStore store = ClientModelManager.animationStoreFor(mainId);
         if (store == null) {
             ysmu.LOG.info("[YSMU-DEBUG] main animation store: <null>");
@@ -1463,6 +1969,16 @@ public final class ModelDebugCapture {
             ysmu.LOG.info("[YSMU-DEBUG] the geometry of {} is not in the engine cache", mainId);
             return;
         }
+        int nativeCubes = 0, javaQuads = 0;
+        for (GeoBone bone : flatten(model)) for (GeoCube cube : bone.childCubes) {
+            if (cube.nativeGeometry != 0L) nativeCubes++;
+            javaQuads += cube.quads.length;
+        }
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][NATIVE] geometry={} nativeCubes={} javaQuadSlots={}",
+            model.nativeHandle,
+            nativeCubes,
+            javaQuads);
         for (String boneName : bones) {
             GeoBone bone = model.getBone(boneName)
                 .orElse(null);
@@ -1488,6 +2004,443 @@ public final class ModelDebugCapture {
         }
     }
 
+    // ----------------------------------------------------------------------------------------------------------------
+    // 头部姿态截图与校验（见类注释）
+    // ----------------------------------------------------------------------------------------------------------------
+
+    /**
+     * Starts the head sweep of the current model: resolve the head bones once, then one pose per {@link #HEAD_SHOTS}.
+     */
+    private void enterHeadShots() {
+        headIndex = 0;
+        headPhase = 0;
+        ticks = 0;
+        headExpectedRad = new double[HEAD_SHOTS.length];
+        headObservedRad = new double[HEAD_SHOTS.length];
+        GeoModel model = geometry();
+        headBones = model == null ? new ArrayList<>() : resolveHeadBones(model);
+        List<String> names = new ArrayList<>();
+        for (GeoBone bone : headBones) {
+            names.add(bone.name);
+        }
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][HEAD] model={} display='{}' headBones={} names={} settleTicks={}",
+            modelId,
+            displayName(),
+            headBones.size(),
+            names,
+            HEAD_SETTLE_TICKS);
+        beginFixedHeadCamera();
+        state = 6;
+    }
+
+    /**
+     * One head pose: apply, hold {@link #HEAD_SETTLE_TICKS} while re-asserting each tick, then screenshot and verify.
+     */
+    private void headShots() {
+        EntityPlayer player = mc.thePlayer;
+        if (player == null) {
+            finishHeadSweep();
+            return;
+        }
+        if (headPhase == 0) {
+            float pitchDeg = HEAD_SHOTS[headIndex][0];
+            float yawOffsetDeg = HEAD_SHOTS[headIndex][1];
+            if (headIndex == 0) {
+                // Head yaw is measured against renderYawOffset, so pin the body facing once for the whole sweep.
+                player.rotationYaw = 0f;
+                player.prevRotationYaw = 0f;
+                player.renderYawOffset = 0f;
+                player.prevRenderYawOffset = 0f;
+            }
+            applyHeadPose(player, pitchDeg, yawOffsetDeg);
+            beginItem("head" + headIndex + "_" + HEAD_SHOT_NAMES[headIndex]);
+            headPhase = 1;
+            ticks = 0;
+            return;
+        }
+        if (headPhase == 1) {
+            keepFixedHeadCamera();
+            reassertHeadPose(player, HEAD_SHOTS[headIndex][0], HEAD_SHOTS[headIndex][1]);
+            return;
+        }
+        headIndex++;
+        headPhase = 0;
+        ticks = 0;
+        if (headIndex >= HEAD_SHOTS.length) {
+            finishHeadSweep();
+        }
+    }
+
+    private void applyHeadPose(EntityPlayer player, float pitchDeg, float yawOffsetDeg) {
+        mc.gameSettings.hideGUI = true;
+        mc.gameSettings.pauseOnLostFocus = false;
+        // Decoupled camera keeps the framing fixed; fall back to the front view if the dummy could not be created.
+        mc.gameSettings.thirdPersonView = fixedHeadCameraActive ? 1 : 2;
+        mc.gameSettings.fovSetting = 70f;
+        reassertHeadPose(player, pitchDeg, yawOffsetDeg);
+    }
+
+    /** Creates/activates the decoupled camera entity; on any failure the sweep simply uses the normal camera. */
+    private void beginFixedHeadCamera() {
+        EntityPlayer player = mc.thePlayer;
+        if (player == null || mc.theWorld == null) {
+            return;
+        }
+        try {
+            if (fixedHeadCamera == null) {
+                // Fixed identity, never rendered (it is not in the world's entity list); only the camera reads it.
+                fixedHeadCamera = new EntityOtherPlayerMP(
+                    mc.theWorld,
+                    new GameProfile(new UUID(0x59534D55_4C41_5545L, 0x4D454D4F44454CL), "ysmu_camera"));
+            }
+            fixedHeadCameraActive = true;
+            keepFixedHeadCamera();
+            ysmu.LOG.info(
+                "[YSMU-DEBUG][HEAD] camera decoupled from the head pose: renderViewEntity is a fixed entity at the player position");
+        } catch (Throwable failure) {
+            fixedHeadCameraActive = false;
+            ysmu.LOG.warn(
+                "[YSMU-DEBUG][HEAD] could not decouple the camera ({}); head shots use the vanilla third-person camera",
+                failure.toString());
+        }
+    }
+
+    /** Keeps the dummy at the player's position with a level, front-facing view while the head pose changes. */
+    private void keepFixedHeadCamera() {
+        EntityPlayer player = mc.thePlayer;
+        if (!fixedHeadCameraActive || fixedHeadCamera == null || player == null) {
+            return;
+        }
+        fixedHeadCamera.prevPosX = player.prevPosX;
+        fixedHeadCamera.prevPosY = player.prevPosY;
+        fixedHeadCamera.prevPosZ = player.prevPosZ;
+        fixedHeadCamera.lastTickPosX = player.posX;
+        fixedHeadCamera.lastTickPosY = player.posY;
+        fixedHeadCamera.lastTickPosZ = player.posZ;
+        fixedHeadCamera.setPosition(player.posX, player.posY, player.posZ);
+        // Front view: the camera sits behind the dummy, so the dummy faces away from the player's front.
+        fixedHeadCamera.rotationYaw = player.rotationYaw + 180f;
+        fixedHeadCamera.prevRotationYaw = fixedHeadCamera.rotationYaw;
+        fixedHeadCamera.rotationPitch = 0f;
+        fixedHeadCamera.prevRotationPitch = 0f;
+        fixedHeadCamera.rotationYawHead = fixedHeadCamera.rotationYaw;
+        fixedHeadCamera.prevRotationYawHead = fixedHeadCamera.rotationYaw;
+        mc.renderViewEntity = fixedHeadCamera;
+        mc.gameSettings.thirdPersonView = 1;
+    }
+
+    /** Restores the player camera and the front-view setting the normal shots use. */
+    private void endFixedHeadCamera() {
+        if (!fixedHeadCameraActive) {
+            return;
+        }
+        fixedHeadCameraActive = false;
+        mc.renderViewEntity = mc.thePlayer;
+        mc.gameSettings.thirdPersonView = 2;
+        mc.gameSettings.fovSetting = 70f;
+    }
+
+    /**
+     * Writes the pose every tick: 1.7.10 resets {@code rotationYawHead} in {@code onLivingUpdate}, and prev/current
+     * stay
+     * equal so partial-tick interpolation cannot mix poses.
+     */
+    private static void reassertHeadPose(EntityPlayer player, float pitchDeg, float yawOffsetDeg) {
+        // Keep the body fixed throughout the sweep, as enterHeadShots promises. Vanilla may turn
+        // renderYawOffset between ticks; updating only the head compares different inputs per frame.
+        player.renderYawOffset = player.rotationYaw;
+        player.prevRenderYawOffset = player.rotationYaw;
+        player.rotationPitch = pitchDeg;
+        player.prevRotationPitch = pitchDeg;
+        float headYaw = player.rotationYaw + yawOffsetDeg;
+        player.rotationYawHead = headYaw;
+        player.prevRotationYawHead = headYaw;
+    }
+
+    /** Screenshots one head pose and verifies the rotation the head bones actually received. */
+    private void captureHeadShot(int index) {
+        GeoModel model = geometry();
+        saveNamedShot("model" + modelIndex + "_head" + index + "_" + HEAD_SHOT_NAMES[index] + ".png");
+        if (model == null || headBones.isEmpty()) {
+            headSkip++;
+            headRows.add(modelLabel + "\t" + HEAD_SHOT_NAMES[index] + "\t\t\tSKIP");
+            ysmu.LOG.info(
+                "[YSMU-DEBUG][HEAD] model={} display='{}' item={} verdict=SKIP reason=no-head-bone",
+                modelId,
+                displayName(),
+                HEAD_SHOT_NAMES[index]);
+            return;
+        }
+        double[] rotationX = headRotations(model, true);
+        double[] rotationY = headRotations(model, false);
+        if (index == 0) {
+            headBaselineX = rotationX;
+            headBaselineY = rotationY;
+            headRows.add(modelLabel + "\tneutral\t0.00\t0.00\tBASELINE\traw=0.00");
+            ysmu.LOG.info(
+                "[YSMU-DEBUG][HEAD] model={} display='{}' item=neutral headBones={} verdict=BASELINE",
+                modelId,
+                displayName(),
+                headBones.size());
+            return;
+        }
+        float pitchDeg = HEAD_SHOTS[index][0];
+        float yawOffsetDeg = HEAD_SHOTS[index][1];
+        boolean pitchShot = pitchDeg != 0f;
+        double expected;
+        double observed;
+        if (pitchShot) {
+            // CustomPlayerModel#codeAnimation adds Math.toRadians(data.headPitch), and data.headPitch = -rotationPitch.
+            expected = Math.toRadians(-pitchDeg);
+            observed = pickLargestDelta(rotationX, headBaselineX);
+        } else {
+            // data.netHeadYaw = -wrap(rotationYawHead - renderYawOffset), clamped by RemotePlayerAnimationQueries.
+            EntityPlayer player = mc.thePlayer;
+            float netDeg = player == null ? yawOffsetDeg
+                : MathHelper.wrapAngleTo180_float(player.rotationYawHead - player.renderYawOffset);
+            netDeg = MathHelper.clamp_float(netDeg, -85f, 85f);
+            expected = Math.toRadians(-netDeg);
+            observed = pickLargestDelta(rotationY, headBaselineY);
+        }
+        double tolerance = Math.max(HEAD_TOLERANCE, Math.abs(expected) * 0.30d);
+        // The absolute delta can carry a constant idle-animation head term; it cancels in the pairwise range, so the
+        // verdict uses the range and the per-pose values are reported with that constant subtracted.
+        headExpectedRad[index] = expected;
+        headObservedRad[index] = observed;
+        // The report row is appended by finishHeadSweep(), once the animation offset of the pair is known.
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][HEAD] model={} display='{}' item={} pose=pitch{}_yaw{} expectedDeg={} rawObservedDeg={} headBones={} verdict=PENDING(range-checked-at-sweep-end)",
+            modelId,
+            displayName(),
+            HEAD_SHOT_NAMES[index],
+            pitchDeg,
+            yawOffsetDeg,
+            formatDegrees(expected),
+            formatDegrees(observed),
+            headBones.size());
+    }
+
+    /** Ends the head sweep of the current model: computes the animation-offset-corrected verdicts, then hands back. */
+    private void finishHeadSweep() {
+        EntityPlayer player = mc.thePlayer;
+        if (player != null) {
+            reassertHeadPose(player, 0f, 0f);
+            player.renderYawOffset = player.rotationYaw;
+            player.prevRenderYawOffset = player.rotationYaw;
+        }
+        endFixedHeadCamera();
+        mc.gameSettings.fovSetting = 70f;
+        headDone = true;
+        if (!headBones.isEmpty() && headExpectedRad != null) {
+            // Estimate the constant idle term from the pair so the table can show corrected and raw values.
+            double pitchOffset = (headObservedRad[1] - headExpectedRad[1] + headObservedRad[2] - headExpectedRad[2])
+                / 2.0d;
+            double yawOffset = (headObservedRad[3] - headExpectedRad[3] + headObservedRad[4] - headExpectedRad[4])
+                / 2.0d;
+            List<String> rows = new ArrayList<>();
+            for (int index = 1; index < HEAD_SHOTS.length; index++) {
+                boolean pitchShot = HEAD_SHOTS[index][0] != 0f;
+                double offset = pitchShot ? pitchOffset : yawOffset;
+                double corrected = headObservedRad[index] - offset;
+                double expected = headExpectedRad[index];
+                double tolerance = Math.max(HEAD_TOLERANCE, Math.abs(expected) * 0.30d);
+                boolean pass = Math.abs(corrected - expected) <= tolerance;
+                if (pass) {
+                    headPass++;
+                } else {
+                    headFail++;
+                }
+                String row = modelLabel + "\t"
+                    + HEAD_SHOT_NAMES[index]
+                    + "\t"
+                    + formatDegrees(expected)
+                    + "\t"
+                    + formatDegrees(corrected)
+                    + "\t"
+                    + (pass ? "PASS" : "FAIL")
+                    + "\traw="
+                    + formatDegrees(headObservedRad[index])
+                    + ",offset="
+                    + formatDegrees(offset);
+                headRows.add(row);
+                rows.add(row);
+                ysmu.LOG.info(
+                    "[YSMU-DEBUG][HEAD] model={} display='{}' item={} expectedDeg={} correctedDeg={} rawDeg={} constantOffsetDeg={} toleranceDeg={} verdict={}",
+                    modelId,
+                    displayName(),
+                    HEAD_SHOT_NAMES[index],
+                    formatDegrees(expected),
+                    formatDegrees(corrected),
+                    formatDegrees(headObservedRad[index]),
+                    formatDegrees(offset),
+                    formatDegrees(tolerance),
+                    pass ? "PASS" : "FAIL");
+            }
+            double pitchRange = headObservedRad[1] - headObservedRad[2];
+            double pitchRangeExpected = headExpectedRad[1] - headExpectedRad[2];
+            double yawRange = headObservedRad[3] - headObservedRad[4];
+            double yawRangeExpected = headExpectedRad[3] - headExpectedRad[4];
+            boolean pitchRangePass = Math.abs(pitchRange - pitchRangeExpected)
+                <= Math.max(HEAD_TOLERANCE, Math.abs(pitchRangeExpected) * 0.15d);
+            boolean yawRangePass = Math.abs(yawRange - yawRangeExpected)
+                <= Math.max(HEAD_TOLERANCE, Math.abs(yawRangeExpected) * 0.15d);
+            headRows.add(
+                modelLabel + "\t"
+                    + "PITCH_RANGE"
+                    + "\t"
+                    + formatDegrees(pitchRangeExpected)
+                    + "\t"
+                    + formatDegrees(pitchRange)
+                    + "\t"
+                    + (pitchRangePass ? "PASS" : "FAIL")
+                    + "\t(raw pair)");
+            headRows.add(
+                modelLabel + "\t"
+                    + "YAW_RANGE"
+                    + "\t"
+                    + formatDegrees(yawRangeExpected)
+                    + "\t"
+                    + formatDegrees(yawRange)
+                    + "\t"
+                    + (yawRangePass ? "PASS" : "FAIL")
+                    + "\t(raw pair)");
+            ysmu.LOG.info(
+                "[YSMU-DEBUG][HEAD-PAIR] model={} display='{}' pitchUpDown expectedDeg={} observedDeg={} verdict={} yawLeftRight expectedDeg={} observedDeg={} verdict={}",
+                modelId,
+                displayName(),
+                formatDegrees(pitchRangeExpected),
+                formatDegrees(pitchRange),
+                pitchRangePass ? "PASS" : "FAIL",
+                formatDegrees(yawRangeExpected),
+                formatDegrees(yawRange),
+                yawRangePass ? "PASS" : "FAIL");
+        }
+        headResult = "headPass=" + headPass + (headFail > 0 ? " headFail=" + headFail : "") + " headSkip=" + headSkip;
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][HEAD-SUMMARY] model={} display='{}' headBones={} pass={} fail={} skip={}",
+            modelId,
+            displayName(),
+            headBones.size(),
+            headPass,
+            headFail,
+            headSkip);
+        modelFinished();
+    }
+
+    /**
+     * Bones the renderer rotates for head look ({@code locatorGroupRoots("Head")}), falling back to bones containing
+     * "head".
+     */
+    private static List<GeoBone> resolveHeadBones(GeoModel model) {
+        List<GeoBone> roots = model.locatorGroupRoots("Head");
+        if (roots != null && !roots.isEmpty()) {
+            return new ArrayList<>(roots);
+        }
+        List<GeoBone> fallback = new ArrayList<>();
+        for (GeoBone bone : flatten(model)) {
+            if (bone.name != null && bone.name.toLowerCase(Locale.ROOT)
+                .contains("head")) {
+                fallback.add(bone);
+            }
+        }
+        return fallback;
+    }
+
+    /** One rotation channel of every head bone, in the order {@link #headBones} was resolved in. */
+    private double[] headRotations(GeoModel model, boolean xAxis) {
+        if (model == null) {
+            return new double[0];
+        }
+        double[] values = new double[headBones.size()];
+        for (int i = 0; i < values.length; i++) {
+            GeoBone bone = headBones.get(i);
+            values[i] = xAxis ? bone.getRotationX() : bone.getRotationY();
+        }
+        return values;
+    }
+
+    /** The signed delta with the largest magnitude; a multi-head model reports its most-moved head. */
+    private static double pickLargestDelta(double[] observed, double[] baseline) {
+        if (observed == null || baseline == null || observed.length != baseline.length) {
+            return 0d;
+        }
+        double best = 0d;
+        for (int i = 0; i < observed.length; i++) {
+            double delta = observed[i] - baseline[i];
+            if (Math.abs(delta) > Math.abs(best)) {
+                best = delta;
+            }
+        }
+        return best;
+    }
+
+    private static String formatDegrees(double radians) {
+        return String.format(Locale.ROOT, "%.2f", Math.toDegrees(radians));
+    }
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // 每一项测试的用时（见类注释）
+    // ----------------------------------------------------------------------------------------------------------------
+
+    /** Starts timing one capture item; an item left open by a skipped branch is recorded instead of lost. */
+    private void beginItem(String name) {
+        endItem();
+        itemName = name;
+        itemStartNanos = System.nanoTime();
+    }
+
+    /** Finishes the current item and logs one {@code [YSMU-DEBUG][TIME]} line with its wall-clock duration. */
+    private void endItem() {
+        if (itemName == null) {
+            return;
+        }
+        recordTiming(itemName, itemStartNanos);
+        itemName = null;
+    }
+
+    private void recordTiming(String name, long startNanos) {
+        if (startNanos <= 0L || name == null) {
+            return;
+        }
+        long millis = (System.nanoTime() - startNanos) / 1_000_000L;
+        timingRows.add(modelLabel + "\t" + name + "\t" + millis);
+        ysmu.LOG.info("[YSMU-DEBUG][TIME] model='{}' item={} ms={}", modelLabel, name, millis);
+    }
+
+    /**
+     * Prints the collected rows as a table and writes {@code timings.tsv} / {@code head_results.tsv} next to the PNGs.
+     */
+    private void logAndWriteTimings() {
+        if (timingsWritten) {
+            return;
+        }
+        timingsWritten = true;
+        recordTiming("run-total", runStartNanos);
+        ysmu.LOG.info("[YSMU-DEBUG][TIME] ===== per-item timings (model / item / ms) =====");
+        for (String row : timingRows) {
+            ysmu.LOG.info("[YSMU-DEBUG][TIME] {}", row.replace('\t', ' '));
+        }
+        writeReport("timings.tsv", "model\titem\tdurationMs", timingRows);
+        writeReport("head_results.tsv", "model\titem\texpectedDeg\tcorrectedOrRawDeg\tverdict\tdetail", headRows);
+    }
+
+    private void writeReport(String fileName, String header, List<String> rows) {
+        List<String> lines = new ArrayList<>(rows.size() + 1);
+        lines.add(header);
+        lines.addAll(rows);
+        try {
+            Files.write(new File(outputDir, fileName).toPath(), lines, StandardCharsets.UTF_8);
+            ysmu.LOG.info("[YSMU-DEBUG][TIME] wrote {}", new File(outputDir, fileName));
+        } catch (Throwable failure) {
+            ysmu.LOG.warn("[YSMU-DEBUG][TIME] could not write {}: {}", fileName, failure.toString());
+        }
+    }
+
+    private String displayName() {
+        return modelId == null ? "?" : ModelIdUtil.getModelDisplayName(modelId);
+    }
+
     private void deleteWorldFolder() {
         deleteRecursively(new File(new File(mc.mcDataDir, "saves"), WORLD_FOLDER));
     }
@@ -1506,15 +2459,46 @@ public final class ModelDebugCapture {
         file.delete();
     }
 
+    /**
+     * Shuts down via vanilla's save-and-quit ({@link Minecraft#shutdown()}) so the integrated server stops first;
+     * a 15 s watchdog falls back to the old forced exit.
+     */
     private void exitGame() {
+        if (performanceProbe != null) performanceProbe.close();
         // A timeout or failure can happen mid-shot, so give the input keys back before the process ends.
         releaseMoveKeys();
         try {
-            FMLCommonHandler.instance()
-                .exitJava(0, false);
+            endItem();
+            logAndWriteTimings();
         } catch (Throwable failure) {
-            ysmu.LOG.error("[YSMU-DEBUG] exitJava failed", failure);
+            ysmu.LOG.warn("[YSMU-DEBUG][TIME] could not flush the timing report: {}", failure.toString());
+        }
+        try {
+            ysmu.LOG.info(
+                "[YSMU-DEBUG] requesting the vanilla save-and-quit shutdown (world unload + integrated server stop)");
+            mc.shutdown();
+            Thread watchdog = new Thread(() -> {
+                try {
+                    Thread.sleep(15000L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread()
+                        .interrupt();
+                    return;
+                }
+                ysmu.LOG.warn("[YSMU-DEBUG] the graceful shutdown did not finish within 15 s, forcing the JVM exit");
+                FMLCommonHandler.instance()
+                    .exitJava(0, false);
+            }, "ysmu-debug-exit-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
+        } catch (Throwable failure) {
+            ysmu.LOG.error("[YSMU-DEBUG] graceful shutdown failed, falling back to exitJava", failure);
+            try {
+                FMLCommonHandler.instance()
+                    .exitJava(0, false);
+            } catch (Throwable forcedFailure) {
+                ysmu.LOG.error("[YSMU-DEBUG] exitJava failed", forcedFailure);
+            }
         }
     }
 }
-

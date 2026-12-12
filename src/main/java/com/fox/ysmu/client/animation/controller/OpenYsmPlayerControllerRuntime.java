@@ -361,7 +361,7 @@ public final class OpenYsmPlayerControllerRuntime {
             .reuse(runtimeState.evalContext, event, player, runtimeState);
         runtimeState.evalContext = context;
         event.getController().useBedrockCompletionBoundary(true);
-        prepareFrameVariables(geckoControllerName, player, runtimeState, context);
+        prepareFrameVariables(runtimeState);
         boolean initializing = !match.controller.states.containsKey(runtimeState.currentState);
         State state = ensureState(event, player, match.controller, runtimeState, context);
         if (state == null) {
@@ -673,112 +673,10 @@ public final class OpenYsmPlayerControllerRuntime {
             .setAnimation(builder);
     }
 
-    /**
-     * Publishes this frame's {@code v.*} state into the controller and detects a new swing. Port of SOURCE
-     * {@code OpenYsmPlayerControllerRuntime.java:1506-1603}.
-     *
-     * <p>
-     * 该成员每一帧对**每个**控制器都跑一遍（SOURCE 的注释：{@code parallel_2} 这类没有
-     * {@code post_swing} 控制器的并行槽位也必须能各自发现挥动），每个控制器用自己的
-     * {@code lastSwingActive} / {@code lastSwingProgress}，所以 {@code on_exit} 写的变量不会被别的
-     * 控制器覆盖。
-     *
-     * <p>
-     * 1.7.10 的 {@code swingProgressInt} <b>递减</b>（{@code getArmSwingAnimationEnd()} → 0），
-     * 与 Bedrock 的递增相反，而"挥到一半再次点击"会把计数重置为 {@code -1} 但
-     * {@code isSwingInProgress} 保持 true（{@code EntityLivingBase#swingItem}）。所以上升沿判定
-     * 收在 {@link com.fox.ysmu.util.SwingEdge#isNewSwing} 里，两条路径共用；只比较进度值会在整段
-     * 挥动里每帧都判成"新挥动"，{@code v.swing=1} 被反复写、状态机在子状态之间弹跳。
-     *
-     * <p>
-     * 同步必须在挥动检测<b>之前</b>（SOURCE 的注释）：挥动状态的 {@code on_entry} 语句
-     * （如 {@code v.swing=0;v.swing_end=1}）直接写引擎本帧作用域，那些值跨帧留在
-     * {@link MolangPhysicsRuntime} 里；若同步在检测之后跑，就会用上一段挥动的 {@code on_entry}
-     * 值把刚写下的 {@code v.swing=1} 覆盖掉，控制器永久锁在 default 状态。
-     *
-     * <p>
-     * 1.7.10 专属的格挡分支：剑/盾右键格挡会置起 {@code isSwingInProgress}，但不应让 OpenYSM
-     * 控制器播挥动动画（依据 SOURCE {@code :1557-1566}），所以格挡期间把 {@code swing} /
-     * {@code swing_sword} 归零、并记录本帧的挥动采样，让解格挡后的第一次挥动仍被认成新沿。
-     * 上游没有对应机制：1.20 的 {@code SwingPredicate} 只看 {@code entity.swinging}，而 1.20 的
-     * 盾牌格挡不会把它置起。
-     */
-    private static void prepareFrameVariables(String geckoControllerName, EntityPlayer player, RuntimeState state,
-        OpenYsmControllerExpressionEvaluator.Context context) {
-        // 关键帧 Molang 与时间轴写的是引擎本帧作用域；控制器条件读的是 RuntimeState。SOURCE 这一步
-        // （:1537）把作用域里的 v.* 同步进控制器侧的表。本仓的 RuntimeState#getVariable 已经先读作用域、
-        // 再回落这张表，所以这次同步对求值结果不构成改变（见 MolangPhysicsRuntime#syncToRuntimeState 的说明）。
+    // Upstream BedrockAnimationController.java:244-257 reads the entity variable table; attack flags belong
+    // to the pack's timeline (builtin/misc/4_default_controllers/animations/arm.animation.json:18), not the host.
+    private static void prepareFrameVariables(RuntimeState state) {
         MolangPhysicsRuntime.syncToRuntimeState(state.variables);
-        // post_swing 控制器上的取值诊断（SOURCE :1538-1555，限流 1s）。
-        if (Config.DEBUG_CONTROLLER && geckoControllerName.contains("post_swing")) {
-            double postSyncAttack = state.variables.getOrDefault("attack", -999.0);
-            double postSyncSwingEnd = state.variables.getOrDefault("swing_end", -999.0);
-            if ((postSyncAttack != -999.0 || postSyncSwingEnd != -999.0) && allowDebugLog("PS-SYNC")) {
-                ysmu.LOG.info(
-                    "[YSMU-PS-SYNC] after syncToRuntimeState: attack={} swing_end={}",
-                    postSyncAttack,
-                    postSyncSwingEnd);
-            }
-            // 驱动「默认挥剑」连段的 v.qh 变量（SOURCE :1546-1555，限流 1s）。
-            if (allowDebugLog("PS-QH")) {
-                double qh = state.variables.getOrDefault("qh", Double.NaN);
-                double qh2 = state.variables.getOrDefault("qh2", Double.NaN);
-                double jump = state.variables.getOrDefault("jump", Double.NaN);
-                double vrandom = state.variables.getOrDefault("random", Double.NaN);
-                ysmu.LOG.info("[YSMU-PS-QH] qh={} qh2={} jump={} random={}", qh, qh2, jump, vrandom);
-            }
-        }
-
-        if (player == null) {
-            // 预览实体没有玩家状态，也就没有挥动可测；SOURCE 在这里也只在 player != null 时继续。
-            return;
-        }
-        if (com.fox.ysmu.compat.BlockingCompat.isBlocking(player)) {
-            // 1.7.10: 格挡中把 swing / swing_sword 归零（依据 SOURCE :1557-1566）。
-            state.lastSwingActive = player.isSwingInProgress;
-            state.lastSwingProgress = player.isSwingInProgress ? player.swingProgressInt : -1;
-            state.setVariable("swing", 0.0d);
-            state.setVariable("swing_sword", 0.0d);
-            return;
-        }
-        if (isPostSwingController(geckoControllerName)) {
-            boolean newSwing = com.fox.ysmu.util.SwingEdge
-                .isNewSwing(player.isSwingInProgress, player.swingProgressInt, state.lastSwingProgress,
-                    state.lastSwingActive);
-            if (newSwing) {
-                state.setVariable("swing", 1.0d);
-                state.setVariable("swing_end", 0.0d);
-                boolean swordSwing = OpenYsmControllerExpressionEvaluator.evaluateBoolean(
-                    "ctrl.swing('mainhand', ':sword')||ctrl.swing('offhand', ':sword')",
-                    context);
-                if (swordSwing) {
-                    // A-03: written through the shared variable entry so the value lands in the same store the
-                    // animation file and its timeline instructions use (see RuntimeState#setVariable).
-                    state.setVariable("swing_sword", 1.0d);
-                    if (Config.DEBUG_CONTROLLER && allowDebugLog("CTRL-SWING-" + geckoControllerName)) {
-                        ysmu.LOG.info(
-                            "[YSMU-CTRL] {}: sword swing detected, set swing_sword=1",
-                            geckoControllerName);
-                    }
-                }
-                state.setVariable(
-                    "jump",
-                    OpenYsmControllerExpressionEvaluator.evaluateBoolean(
-                        "q.is_jumping&&(q.vertical_speed<0)",
-                        context) ? 1.0d : 0.0d);
-            } else {
-                // SOURCE :1595-1598：没有新挥动时把这两个脉冲变量收回 0，否则一次性触发会粘住。
-                state.setVariable("swing", 0.0d);
-                state.setVariable("swing_sword", 0.0d);
-            }
-            state.lastSwingActive = player.isSwingInProgress;
-            state.lastSwingProgress = player.isSwingInProgress ? player.swingProgressInt : -1;
-        }
-    }
-
-    private static boolean isPostSwingController(String geckoControllerName) {
-        return OPENYSM_POST_SWING_CONTROLLER.equals(geckoControllerName)
-            || SWING_CONTROLLER.equals(geckoControllerName);
     }
 
     /** 包内可见（单测直接断言"名字 → 匹配列表"）：{@link ControllerSet#routeCache} 缓存它。 */
@@ -1167,8 +1065,6 @@ public final class OpenYsmPlayerControllerRuntime {
         String lastSelectedAnimationState = "";
         String lastSelectedAnimation = "";
         double enteredTick;
-        boolean lastSwingActive;
-        int lastSwingProgress = -1;
         /**
          * Fallback store used only while no engine frame scope is open. Normally {@code v.*} reads and writes go to
          * the engine's per-frame scope ({@link MolangPhysicsRuntime}), which is the same store the animation file's

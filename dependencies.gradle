@@ -24,6 +24,16 @@ dependencies {
     shadowImplementation("com.fasterxml.jackson.core:jackson-databind:2.9.0")
     shadowImplementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.9.0")
     compileOnly("it.unimi.dsi:fastutil:8.5.18")
+    // Upstream NativeArchive's 7z reader, adapted to the port's bounded JVM staging path.
+    implementation("org.apache.commons:commons-compress:1.28.0")
+    shadowImplementation("org.apache.commons:commons-compress:1.28.0")
+    implementation("org.tukaani:xz:1.9")
+    shadowImplementation("org.tukaani:xz:1.9")
+    implementation("commons-codec:commons-codec:1.19.0")
+    shadowImplementation("commons-codec:commons-codec:1.19.0")
+    // Pure Java Opus; upstream's mono 48 kHz PCM contract is adapted through the host ICodec API.
+    implementation("io.github.jaredmdobson:concentus:1.0.2")
+    shadowImplementation("io.github.jaredmdobson:concentus:1.0.2")
 
     //Optional Addon
     devOnlyNonPublishable("com.github.czqwq:TacZ:1.0:dev") {transitive=false}

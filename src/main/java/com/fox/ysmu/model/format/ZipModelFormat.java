@@ -25,6 +25,8 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 import org.jetbrains.annotations.NotNull;
+import org.apache.commons.compress.archivers.sevenz.SevenZFile;
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
@@ -74,15 +76,10 @@ import com.fox.ysmu.ysmu;
  * be shipped as separate archives, not as one pack archive.</li>
  * </ul>
  *
- * <h2>What is intentionally not ported</h2>
- * <ul>
- * <li>{@code .7z}: upstream reads it through its bundled native 7z codec
- * ({@code archive.cc:124-125} -> {@code codec::SevenZip}). The port has no 7z decoder and adding one is a new
- * dependency/format engine, not a zip-parser variant; recorded as a divergence for the owner.</li>
- * <li>{@code .mxc}: upstream's current Asset Container ("direct container",
- * {@code ModelSourceDiscovery.java:168-170}); this port has no Asset Container format at all (its container is the
- * encrypted cache in {@code config/ysmu/cache/server}), so there is nothing to open.</li>
- * </ul>
+ * <h2>Other source formats</h2>
+ * <p>7z uses Commons Compress and XZ with the same staging/parser path and policy limits below. MXC is a direct
+ * container rather than an archive; OpenYsmFormat dispatches it to MxcModelReader (AssetContainerReader:43-210).
+ * See docs/PORT_REVIEW_VALIDATION.md for supported profiles and observed runtime evidence.
  *
  * <h2>Port-specific shape (not invented semantics)</h2>
  * <p>Upstream parses the archive in memory through its native VFS. This port's folder parser is a {@link Path}-based
@@ -128,6 +125,7 @@ public final class ZipModelFormat {
      * path-derived name).
      */
     public static final String SUFFIX = ".zip";
+    public static final String SEVEN_Z_SUFFIX = ".7z";
 
     /** Staging directory under the server cache root; see the class javadoc for the upstream staging shape. */
     private static final String STAGING_DIRECTORY_NAME = ".zip-tmp";
@@ -262,7 +260,7 @@ public final class ZipModelFormat {
                 @Override
                 public FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attributes) {
                     if (attributes.isRegularFile() && isZipFile(file)) {
-                        cacheArchive(rootPath, file);
+                        ModelScanWork.submit(file, () -> cacheArchive(rootPath, file));
                     }
                     return FileVisitResult.CONTINUE;
                 }
@@ -289,7 +287,11 @@ public final class ZipModelFormat {
         return file.getFileName()
             .toString()
             .toLowerCase(Locale.ROOT)
-            .endsWith(SUFFIX);
+            .matches(".*\\.(zip|7z)$");
+    }
+
+    public static boolean isSevenZArchive(byte[] data) {
+        return data != null && data.length >= 6 && SevenZFile.matches(data, data.length);
     }
 
     /** Whether the bytes start with a ZIP signature ({@code PK\003\004} or the empty-archive {@code PK\005\006}). */
@@ -370,7 +372,8 @@ public final class ZipModelFormat {
         }
         Path temporaryArchive = null;
         try {
-            temporaryArchive = Files.createTempFile(stagingRoot(), "upload-", SUFFIX);
+            temporaryArchive = Files.createTempFile(stagingRoot(), "upload-",
+                isSevenZArchive(data) ? SEVEN_Z_SUFFIX : SUFFIX);
             Files.write(temporaryArchive, data, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
             return materialize(temporaryArchive, true);
         } catch (RejectedException e) {
@@ -401,7 +404,15 @@ public final class ZipModelFormat {
                 e);
         }
         try {
-            extract(archive, destination);
+            byte[] signature;
+            try (InputStream input = Files.newInputStream(archive)) {
+                signature = input.readNBytes(6);
+            }
+            if (isSevenZArchive(signature)) {
+                extractSevenZ(archive, destination);
+            } else {
+                extract(archive, destination);
+            }
         } catch (RejectedException e) {
             deleteTree(destination);
             throw e;
@@ -592,6 +603,53 @@ public final class ZipModelFormat {
             throw new RejectedException(RejectKind.IO_FAILURE, "the archive file is missing: " + archive);
         }
         return new ZipFile(archive.toFile(), StandardCharsets.UTF_8);
+    }
+
+    /** Upstream NativeArchive.open -> codec::SevenZip; use the same bounded staging rules as ZIP. */
+    private static void extractSevenZ(Path archive, Path destination) throws IOException {
+        long budget = ModelFileValidator.maxDecompressedBytes();
+        try (SevenZFile seven = SevenZFile.builder().setPath(archive)
+            .setMaxMemoryLimitKiB((int) Math.min(Integer.MAX_VALUE, budget / 1024)).get()) {
+            List<SevenZArchiveEntry> entries = new ArrayList<>();
+            List<String> names = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            int count = 0;
+            long total = 0;
+            for (SevenZArchiveEntry entry : seven.getEntries()) {
+                if (++count > ModelFileValidator.MAX_ENTRIES) {
+                    throw new RejectedException(RejectKind.TOO_MANY_ENTRIES, "too many 7z entries");
+                }
+                if (entry.getName() == null || entry.isAntiItem()) {
+                    throw new RejectedException(RejectKind.UNSAFE_ENTRY, "unnamed or anti-item 7z entry");
+                }
+                String name = stripLeadingCurrentDirectory(entry.getName());
+                String problem = name.isEmpty() && entry.isDirectory() ? null : entryNameProblem(name);
+                if (problem != null) {
+                    throw new RejectedException(RejectKind.UNSAFE_ENTRY, name + ": " + problem);
+                }
+                if (entry.isDirectory()) continue;
+                if (!seen.add(name.toLowerCase(Locale.ROOT))) {
+                    throw new RejectedException(RejectKind.UNSAFE_ENTRY, "duplicate 7z path: " + name);
+                }
+                if (entry.getSize() < 0 || entry.getSize() > budget - total) {
+                    throw new RejectedException(RejectKind.TOO_LARGE, "7z expanded size exceeds model budget");
+                }
+                total += entry.getSize();
+                entries.add(entry);
+                names.add(name);
+            }
+            if (entries.isEmpty()) throw new RejectedException(RejectKind.NO_MODEL, "7z contains no files");
+            String prefix = singleTopLevelDirectoryPrefix(names);
+            long remaining = budget;
+            for (int i = 0; i < entries.size(); i++) {
+                Path target = destination.resolve(names.get(i).substring(prefix.length())).normalize();
+                if (!target.startsWith(destination) || target.getParent() == null) {
+                    throw new RejectedException(RejectKind.UNSAFE_ENTRY, "7z path escapes staging root");
+                }
+                Files.createDirectories(target.getParent());
+                remaining -= copyBounded(seven.getInputStream(entries.get(i)), target, remaining, names.get(i));
+            }
+        }
     }
 
     /**

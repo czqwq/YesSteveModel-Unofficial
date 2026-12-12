@@ -14,8 +14,11 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.texture.ITextureObject;
 import net.minecraft.util.ResourceLocation;
+
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
+
+import com.fox.ysmu.nativebridge.NativeFaces;
 
 import software.bernie.geckolib3.geo.IGeoRenderer;
 import software.bernie.geckolib3.geo.YsmRenderType;
@@ -24,7 +27,8 @@ import software.bernie.geckolib3.geo.render.built.GeoCube;
 /**
  * One uninterrupted model draw segment. Never sorts across layers, callbacks or nested render invocations.
  *
- * <p><b>When this runs at all.</b> The per-face work below is the Java form of the native renderer's baked
+ * <p>
+ * <b>When this runs at all.</b> The per-face work below is the Java form of the native renderer's baked
  * partitions ({@code render_state_impl.inc}, {@code baked_model.cc:685-734}): it classifies each face by the
  * texels its UV region samples, culls back-facing faces in the cutout partitions and sorts the translucent ones
  * far-to-near. Upstream pays for that inside the native renderer, where the bake already partitioned the geometry,
@@ -45,7 +49,13 @@ import software.bernie.geckolib3.geo.render.built.GeoCube;
  * double-sided (irregular geometry the bake classifies as {@code cutout_no_culling}) was already the render type's
  * own behaviour. The plain path is the behaviour every model had before this class existed.
  *
- * <p><b>Allocation discipline.</b> The segment is polled from a small pool and its per-face storage is reused,
+ * <p>
+ * Native-owned binary resources bake their material partitions and transform vertices inside NativeFaces.
+ * This segment copies only the current draw's transformed stream into reusable slots, retaining cross-bone
+ * ordering and host GL submission. Java-owned geometry continues through MaterialBake/MaterialFacing.
+ *
+ * <p>
+ * <b>Allocation discipline.</b> The segment is polled from a small pool and its per-face storage is reused,
  * because this runs once per model per frame. The previous revision allocated a {@link Matrix4f}, a
  * {@code float[4]} coefficient, one {@link Face} and one {@code float[12]} per cube of every drawn model, plus a
  * {@code glIsEnabled(GL_LIGHTING)} call per face. See .agent/perf-material-draw.md.
@@ -61,8 +71,8 @@ public final class MaterialDrawSession {
         .withInitial(() -> BufferUtils.createFloatBuffer(16));
 
     /** Translucent faces are drawn far-to-near, stable on insertion order, exactly like {@link MaterialSort}. */
-    private static final Comparator<Face> TRANSLUCENT_ORDER = (a, b) -> MaterialSort.compare(a.depth, a.index, b.depth,
-        b.index);
+    private static final Comparator<Face> TRANSLUCENT_ORDER = (a, b) -> MaterialSort
+        .compare(a.depth, a.index, b.depth, b.index);
 
     private static MaterialDrawSession active;
 
@@ -189,8 +199,7 @@ public final class MaterialDrawSession {
         this.lit = lit;
     }
 
-    public boolean collect(GeoCube cube, Matrix4f model, Matrix3f normalMatrix,
-        float r, float g, float b, float a) {
+    public boolean collect(GeoCube cube, Matrix4f model, Matrix3f normalMatrix, float r, float g, float b, float a) {
         if (!enabled) {
             return false;
         }
@@ -205,6 +214,28 @@ public final class MaterialDrawSession {
         // see MaterialFacing#mirrored), a pack can mirror a bone with a negative scale.
         boolean mirrored = outerMirrored != MaterialFacing.mirrored(model);
         boolean flat = !cube.mesh && (cube.size.x == 0 || cube.size.y == 0 || cube.size.z == 0);
+        if (cube.nativeGeometry != 0L) {
+            NativeFaces.Pixels pixels = material.nativeMaterial();
+            if (pixels == null) return false;
+            NativeFaces.Stream stream = NativeFaces
+                .transform(cube, model, normalMatrix, clip, coefficient, mirrored, pixels, forceCulling);
+            for (int i = 0; i < stream.count(); i++) {
+                Face slot = obtain(stream.get(i, 24) != 0);
+                slot.texture = texture;
+                slot.index = collected++;
+                slot.r = r;
+                slot.g = g;
+                slot.b = b;
+                slot.a = a;
+                slot.lit = lit;
+                slot.flat = flat;
+                slot.depth = stream.get(i, 23);
+                for (int v = 0; v < 12; v++) slot.position[v] = stream.get(i, v);
+                for (int v = 0; v < 8; v++) slot.uv[v] = stream.get(i, 12 + v);
+                for (int v = 0; v < 3; v++) slot.normal[v] = stream.get(i, 20 + v);
+            }
+            return true;
+        }
         List<BakedFace> baked = material.materialFaces(cube, forceCulling);
         for (int i = 0, size = baked.size(); i < size; i++) {
             BakedFace face = baked.get(i);
@@ -217,7 +248,10 @@ public final class MaterialDrawSession {
             boolean back = !mirrored && MaterialFacing.backFace(face, coefficient);
             boolean translucentFace = face.partition.translucent;
             Face slot = obtain(translucentFace);
-            slot.baked = face;
+            for (int v = 0; v < 4; v++) {
+                slot.uv[v * 2] = face.uv(v, 0);
+                slot.uv[v * 2 + 1] = face.uv(v, 1);
+            }
             slot.texture = texture;
             slot.index = collected++;
             slot.r = r;
@@ -336,13 +370,16 @@ public final class MaterialDrawSession {
         for (int i = 0; i < count; i++) {
             Face face = group[i];
             // GL state is sampled when the batch is drawn, so anything that affects the draw must be flushed first.
-            if (i == 0 || currentTexture != face.texture || currentLit != face.lit || currentFlat != face.flat
+            // The first face establishes every state, including false values, independently of the previous group.
+            if (i == 0 || currentTexture != face.texture
+                || currentLit != face.lit
+                || currentFlat != face.flat
                 || currentTranslucent != translucentGroup) {
                 IGeoRenderer.flushBatch(builder);
-                if (currentTexture != face.texture) {
+                if (i == 0 || currentTexture != face.texture) {
                     GlStateManager.bindTexture(face.texture);
                 }
-                if (currentTranslucent != translucentGroup) {
+                if (i == 0 || currentTranslucent != translucentGroup) {
                     if (translucentGroup) {
                         GlStateManager.enableBlend();
                         GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
@@ -353,14 +390,14 @@ public final class MaterialDrawSession {
                         GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
                     }
                 }
-                if (currentLit != face.lit) {
+                if (i == 0 || currentLit != face.lit) {
                     if (face.lit) {
                         GlStateManager.enableLighting();
                     } else {
                         GlStateManager.disableLighting();
                     }
                 }
-                if (currentFlat != face.flat) {
+                if (i == 0 || currentFlat != face.flat) {
                     if (face.flat) {
                         GlStateManager.enablePolygonOffset();
                         GlStateManager.doPolygonOffset(-1.0F, -10.0F);
@@ -377,10 +414,10 @@ public final class MaterialDrawSession {
             builder.setColorRGBA_F(face.r, face.g, face.b, face.a);
             builder.setNormal(face.normal[0], face.normal[1], face.normal[2]);
             float[] position = face.position;
-            builder.addVertexWithUV(position[0], position[1], position[2], face.baked.uv(0, 0), face.baked.uv(0, 1));
-            builder.addVertexWithUV(position[3], position[4], position[5], face.baked.uv(1, 0), face.baked.uv(1, 1));
-            builder.addVertexWithUV(position[6], position[7], position[8], face.baked.uv(2, 0), face.baked.uv(2, 1));
-            builder.addVertexWithUV(position[9], position[10], position[11], face.baked.uv(3, 0), face.baked.uv(3, 1));
+            builder.addVertexWithUV(position[0], position[1], position[2], face.uv[0], face.uv[1]);
+            builder.addVertexWithUV(position[3], position[4], position[5], face.uv[2], face.uv[3]);
+            builder.addVertexWithUV(position[6], position[7], position[8], face.uv[4], face.uv[5]);
+            builder.addVertexWithUV(position[9], position[10], position[11], face.uv[6], face.uv[7]);
         }
     }
 
@@ -412,9 +449,9 @@ public final class MaterialDrawSession {
 
     private static final class Face {
 
-        BakedFace baked;
         final float[] position = new float[12];
         final float[] normal = new float[3];
+        final float[] uv = new float[8];
         int texture;
         int index;
         float depth;

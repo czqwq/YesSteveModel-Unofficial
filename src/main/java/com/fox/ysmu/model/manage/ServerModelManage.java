@@ -186,8 +186,7 @@ public final class ServerModelManage {
         if (!Files.isDirectory(source)) {
             String sourceName = source.getFileName()
                 .toString();
-            String suffix = sourceName.toLowerCase(Locale.ROOT)
-                .endsWith(ZipModelFormat.SUFFIX) ? ZipModelFormat.SUFFIX : MODEL_FILE_SUFFIX;
+            String suffix = sourceName.substring(sourceName.lastIndexOf('.'));
             safeNewName = withModelSuffix(safeNewName, suffix);
         }
         if (safeNewName.equals(
@@ -213,6 +212,8 @@ public final class ServerModelManage {
             name = name.substring(0, name.length() - MODEL_FILE_SUFFIX.length());
         } else if (lower.endsWith(ZipModelFormat.SUFFIX)) {
             name = name.substring(0, name.length() - ZipModelFormat.SUFFIX.length());
+        } else if (lower.endsWith(".7z") || lower.endsWith(".mxc")) {
+            name = name.substring(0, name.lastIndexOf('.'));
         }
         return name + suffix;
     }
@@ -318,10 +319,10 @@ public final class ServerModelManage {
             return null;
         }
         String lower = name.toLowerCase(Locale.ROOT);
-        if (lower.endsWith(ZipModelFormat.SUFFIX)) {
+        if (lower.endsWith(ZipModelFormat.SUFFIX) || lower.endsWith(".7z")) {
             return Type.ZIP;
         }
-        if (lower.endsWith(MODEL_FILE_SUFFIX)) {
+        if (lower.endsWith(MODEL_FILE_SUFFIX) || lower.endsWith(".mxc")) {
             return Type.YSM;
         }
         return null;

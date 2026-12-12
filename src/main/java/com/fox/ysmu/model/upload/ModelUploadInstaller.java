@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.Set;
 
 import com.fox.ysmu.model.format.ZipModelFormat;
+import com.fox.ysmu.model.resource.mxc.MxcContainer;
 import com.fox.ysmu.ysmu;
 
 /**
@@ -154,7 +155,9 @@ public final class ModelUploadInstaller {
         }
         // 后缀由内容决定（ZIP 模型包必须叫 .zip 才会被 ZIP 扫描器接手；其余仍然写 .ysm），不让建议名把内容
         // 装进一个扫描器不会读取的扩展名里。
-        String suffix = ZipModelFormat.isZipArchive(data) ? ZipModelFormat.SUFFIX : MODEL_SUFFIX;
+        String suffix = ZipModelFormat.isZipArchive(data) ? ZipModelFormat.SUFFIX
+            : ZipModelFormat.isSevenZArchive(data) ? ZipModelFormat.SEVEN_Z_SUFFIX
+            : MxcContainer.matches(data) ? ".mxc" : MODEL_SUFFIX;
         String sanitized = sanitizeFileName(proposedFileName, suffix);
         synchronized (INSTALL_LOCK) {
             try {
@@ -251,6 +254,8 @@ public final class ModelUploadInstaller {
             result = trimDotsAndSpaces(result.substring(0, result.length() - MODEL_SUFFIX.length()));
         } else if (lower.endsWith(ZipModelFormat.SUFFIX)) {
             result = trimDotsAndSpaces(result.substring(0, result.length() - ZipModelFormat.SUFFIX.length()));
+        } else if (lower.endsWith(".7z") || lower.endsWith(".mxc")) {
+            result = trimDotsAndSpaces(result.substring(0, result.lastIndexOf('.')));
         }
         if (result.isEmpty()) {
             result = "model";
@@ -295,8 +300,7 @@ public final class ModelUploadInstaller {
         if (!Files.exists(dir.resolve(wanted))) {
             return wanted;
         }
-        String suffix = wanted.toLowerCase(Locale.ROOT)
-            .endsWith(ZipModelFormat.SUFFIX) ? ZipModelFormat.SUFFIX : MODEL_SUFFIX;
+        String suffix = wanted.substring(wanted.lastIndexOf('.'));
         String stem = wanted.substring(0, wanted.length() - suffix.length());
         for (int i = 1; i <= MAX_NAME_SUFFIX; i++) {
             String candidate = stem + "_" + i + suffix;

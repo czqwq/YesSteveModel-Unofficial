@@ -342,6 +342,7 @@ public class CommonEventHandler {
         if (server == null) {
             return;
         }
+        ServerModelManager.tickReloadProgress();
         // phase55: every 200 ticks (10 s) drop upload accumulators whose client stopped sending; the TTL itself is
         // two minutes, so this only bounds how long a dead accumulator is held.
         if (++uploadSweepTicker >= 200) {

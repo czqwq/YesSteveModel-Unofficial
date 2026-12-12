@@ -165,6 +165,15 @@ the part of it that is written against this snapshot.
   See `.agent/task30-animation-finished-deviation.md` for upstream sources, the port-specific same-tick HUD guard,
   and unverified runtime acceptance. No shortest-path consumer was invented.
 
+- **Active coded versus authored rotation blending (2026-12-06).**
+  `AnimationController.isAdditiveRotation` follows upstream `HybridAnimationController.java:30-36,112-113`,
+  `IAnimationController.java:86-87` and `CodedAnimationController.java:221-223`: the legacy coded parallel
+  path adds rotations only while RUNNING; the active authored Bedrock path replaces them. The port's
+  concurrentMode represents the active Bedrock branch. Previously the slot's additive flag applied to
+  both, doubling main-idle plus full-body sword-pose rotations. Actual-client before/after on the dragon
+  model measured about45 degrees of extra leg rotation before, and zero error over15 components after.
+  See `docs/DRAGON_SWORD_POSE_VALIDATION.md`; this scoped acceptance does not certify all concurrent behavior.
+
 
 - **`software/bernie/geckolib3/geo/raw/pojo/ModelProperties.java` — `forceCulling` documentation corrected.**
   The native consumer is available at `tmp/YesSteveModel-Native-dev/modules/gfx/src/bake/baked_model.cc:685-734`:
@@ -562,3 +571,116 @@ vendored GeckoLib 3 controller wrote the override onto the `Animation` instead.
 |---|---|
 | `core/controller/AnimationController.java` | Removed the three `animation.loop = ...` writes (`setAnimation`, `setAnimationPreservingTick`, phase75's re-apply in `refreshCurrentAnimation`). The played loop type is now per-controller state (`currentLoopType` + the two identities it is derived from, `currentLoopType()`), re-derived only when the current animation or the play request changes, and read by `processCurrentAnimation`'s PLAY_ONCE/HOLD/repeat decisions; `releaseAnimationResources` drops it with the animation it describes. This makes a shared definition read-only during playback, which is what lets the host share the built-in default model's clips by reference as a store fallback. Phase75's behaviour is strictly stronger, not regressed: nothing is written, and an explicit request still wins over the file's authored loop. Verified with `tmp/_probe/ImmutableLoopProbe.java` (definition keeps its authored loop, controller still plays PLAY_ONCE, Java-serialisation round trip unchanged) and `tmp/_probe/LoopCarryProbe.java` (both scenarios PASS). |
 | `core/builder/Animation.java` | Javadoc on `loop` only: parse-time authored value, never written by playback; records why it cannot be `final` here (the definition is Java-serialised by the host's `BakedAnimationCache`, which restores it without running the constructor) and points at the phase75 incident. No field, type or serialisation-stream change. |
+
+## Rust acceleration layer
+
+`rust/` is project-owned Rust source, not ported or vendored third-party code. `rust/ysmu_native` is written for this
+repository against the same module split as upstream's native layer
+(`tmp/YesSteveModel-Native-dev/modules/**`: geometry bake, per-frame vertex emission, zstd, PNG) and uses upstream's
+Java-side native contracts (`tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/natives/**`) as the shape
+reference. It is not a copy of upstream's C++ code: the behaviour it must reproduce is this port's Java
+implementation, and `rust/parity` asserts equality against it. See `.agent/phase78-rust-native-modules.md` and
+`AGENTS.md` "Rust 原生加速层".
+
+Dependencies (crates.io, statically linked into the shipped cdylib; `rust/Cargo.lock` pins the exact versions):
+
+| crate | licence | used for |
+|---|---|---|
+| `jni` 0.21 | MIT OR Apache-2.0 | JNI bindings |
+| `zstd` 0.13 / `zstd-safe` 7.4 / `zstd-sys` 2.1 (bundled zstd 1.5.7 C source) | Rust wrapper MIT OR BSD-3-Clause; zstd itself BSD-3-Clause OR GPL-2.0 (this project uses the BSD option) | standard zstd frames |
+| `png` 0.17 | MIT OR Apache-2.0 | model texture PNG decode/encode |
+| `serde` / `serde_json` 1 | MIT OR Apache-2.0 | geometry JSON parsing |
+
+Only the compiled artifact (`native/<platform>/`, packaged as `assets/ysmu/native/<platform>/` inside the jar and
+extracted at runtime) is distributed; no crate source is vendored into `src/`. The Windows DLL links the CRT statically
+(`rust/.cargo/config.toml`), so it depends only on Windows system DLLs.
+
+
+## 2026-12-06 model source compatibility
+
+`com/fox/ysmu/model/resource/LegacyArrow.java` follows upstream
+`tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/format/parser/LegacyManifestBuilder.java:22-76`:
+paired arrow geometry/texture, separate projectile target, optional animation, and no arrow skin in the player list.
+
+`com/fox/ysmu/model/resource/mxc/` is an adapter for the upstream CC0 Mixel protobuf schemas
+(`src/main/proto/{manifest,asset,common}`), the wire container in `format/container/AssetContainerReader.java:43-210`,
+`ChunkDecoding.java:19-65`, and named image metadata in `format/schema/file/ChunkImageSource.java:132-148`.
+The portable-program source reconstruction follows the active `expression/frontend/MolangSourceParser.java:235-356`
+and the portable bytecode wire layout used by the upstream bundled semaweave engine; that engine jar is not copied
+or added as a runtime dependency. The JVM 8 port continues using its existing interpreter and RawYsmModel renderer.
+The adapter supports the explicitly declared container 0.1.0-unstable / model schema 0.1.1-unstable profile.
+Unsupported schema versions and unrepresentable config write programs fail with a checked reason. This is not a
+claim of complete upstream media/runtime parity. The former G09 Opus playback gap was subsequently implemented
+with the bundled Java decoder described below; its validation is recorded separately.
+
+Added Maven dependencies (packaged and relocated by the existing shadow convention, not vendored source):
+
+| Dependency | License | Purpose |
+|---|---|---|
+| Apache Commons Compress 1.28.0 | Apache-2.0 | 7z decoding behind the existing bounded archive staging path |
+| XZ for Java 1.9 | Public domain | LZMA/LZMA2 codec used by 7z |
+| Apache Commons Codec 1.19.0 | Apache-2.0 | BLAKE3 preamble and payload verification for MXC |
+
+`tools/port-review/` creates independent schema fixtures from the bundled model assets and checks the production
+parsers and client sync codec through the repository Gradle task `portReviewCheck`. See `docs/PORT_REVIEW_VALIDATION.md`
+for the exact captured coverage and remaining limits.
+
+
+## 2026-12-06 G09 Opus playback
+
+`io.github.jaredmdobson:concentus:1.0.2` (Maven Central) is declared as implementation and shadowImplementation.
+It is a pure Java 8 Opus implementation, packaged and relocated by the existing shadow convention. No new
+platform-native library or external player is required. The exact release's Java source BSD-3-Clause notice is
+included as `META-INF/licenses/concentus.txt`. Sources and release metadata:
+https://central.sonatype.com/artifact/io.github.jaredmdobson/concentus/1.0.2 and
+https://repo.maven.apache.org/maven2/io/github/jaredmdobson/concentus/1.0.2/concentus-1.0.2-sources.jar.
+
+`com/fox/ysmu/model/resource/SupportedAudioProbe.java` is ported from upstream
+`format/media/SupportedAudioProbe.java:10-444` (covered by LICENSE-ORIGINAL.txt), retaining complete Ogg CRC,
+serial/sequence/continuation and codec timeline admission. The decoder contract follows upstream
+`client/sound/stream/OpusAudioStream.java:16-117` and native
+`tmp/YesSteveModel-Native-dev/modules/codec/src/codec/opus.cc:408-557`: mono signed s16le at 48 kHz,
+per-channel header gain, pre-skip, exact end trimming and ties-to-even stereo downmix. `OpusPcmStream` adapts
+Concentus packets to that contract. `CodecOpus` exposes it through the 1.7.10 host's existing ICodec streaming
+lifecycle instead of 1.20's AudioStream interface. `ModelAudio` registers a dedicated ysmuopus extension;
+Minecraft's global ogg codec is preserved. Encoded model audio stays in memory and only packet-sized PCM is held.
+
+The former in-memory and local-file Vorbis-only routes in YSMSoundManager and MolangSoundPlayback now share this
+codec routing, preserving their existing owner/id/stop behavior. MXC Sound descriptors are admitted against actual
+Opus metadata and assembled bytes, following `format/schema/model/views/SoundMedia.java:43-90`.
+Independent FFmpeg/libopus PCM fixtures and the real SoundSystem/OpenAL probe are documented in
+`docs/OPUS_VALIDATION.md`. The test waveform is generated sine audio, with no third-party recording distributed.
+
+### Attack completion parity (2026-12-06)
+
+The vendored GeckoLib `AnimationController` now keeps a completed sequential player stopped when its predicate
+returns CONTINUE without a new request/reload, and marks terminal playback finished. This follows upstream
+`tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/geckolib3/core/controller/AnimationPlayer.java:185-205`.
+The host predicate follows `SwingPredicate.java:50-70`, allowing the authored tail after the vanilla swing flag clears.
+Without the completion guard, the port revived the ended clip and dispatched its drained t=0 timeline repeatedly,
+causing an extra sword-combo trigger from one click. The controller runtime no longer synthesizes attack variables
+owned by model timelines. Evidence and remaining historical loop-version gap: `docs/ATTACK_ANIMATION_VALIDATION.md`.
+
+
+### 2026-12-06: model origin and hand-loop compatibility
+
+Port upstream `format/schema/model/ModelOriginVersion.java:10-57` and `client/animation/predicate/IAnimationPredicate.java:26-33` from `tmp/YesSteveModel-dev-1.20`.
+YSMU uses Forge's existing Maven version comparator and its geometry metadata carrier (including a streaming description read beside native blob v1), replacing upstream render-target info ownership.
+`ModelProperties.ysm_origin_version` is a host metadata addition to the embedded GeckoLib snapshot, not an engine loop change.
+Legacy origin comes from the native legacy decoder's trailing info field (decoder.cc:1205-1207); MXC uses properties.proto field 3.
+See `.agent/hand-loop-origin-execplan.md` for authority, transport and validation.
+
+The same port also removes RawYsmModelAdapter's eager copying of default files: upstream `ModelRenderTargetLoader:375-379` and `AnimationStore:223-228` retain fallback provenance. Embedded AnimationController now preserves a finished unchanged setAnimation request (upstream `AnimationPlayer:139-153`); interrupting active playback through STOP rearms it (`CodedAnimationController:80-85`). Existing explicit reload edges remain in use. These defects were exposed by the separate r1 real-client capture, not accepted from parser-only tests.
+
+
+### 2026-12-12: player rendering state review
+
+The embedded GlStateManager now forwards setters unconditionally because the 1.7.10 host also changes raw GL;
+its private state cannot suppress requests safely. Java and native bone traversals submit pending plain vertices
+on both sides of an emissive lighting change and restore the entry lighting. MaterialDrawSession initializes all
+state on the first face of a partition. GeoReplacedEntityRenderer retains one hurt pass inside its visibility
+gate; RenderHurtColor brackets actual GL attributes, preserving GUI lightmap and active texture state.
+These are fixed-function adaptations of upstream RenderType/packed overlay and native per-bone packed light,
+not changes to material partitioning or animation semantics. Exact authority, scope and regression coverage:
+.agent/render-state-review-fixes.md. The opt-in client RenderStateDebugProbe records real GL state at production
+vertex batch boundaries and tests the visibility, nested hurt and pending applied-arm call paths.

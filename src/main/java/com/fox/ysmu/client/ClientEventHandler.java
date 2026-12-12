@@ -5,6 +5,7 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import com.fox.ysmu.client.animation.controller.ProjectileTimelineRuntime;
+import com.fox.ysmu.model.ReloadProgress;
 import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.gui.ConfigScreen;
 import com.fox.ysmu.client.gui.DisclaimerScreen;
@@ -55,6 +56,7 @@ import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.event.api.SpecialPlayerRenderEvent;
 import com.fox.ysmu.event.api.UpdateRemoteStructEvent;
 import com.fox.ysmu.network.NetworkHandler;
+import com.fox.ysmu.network.ClientKeepAlive;
 import com.fox.ysmu.network.message.HandshakeMessage;
 import com.fox.ysmu.network.message.RequestLoadModel;
 import com.fox.ysmu.network.message.SetPlayAnimation;
@@ -72,6 +74,12 @@ import cpw.mods.fml.relauncher.Side;
 
 @EventBusSubscriber(side = Side.CLIENT)
 public class ClientEventHandler {
+
+    @SubscribeEvent
+    public static void onClientConnected(FMLNetworkEvent.ClientConnectedToServerEvent event) {
+        ClientReloadProgress.reset();
+        ClientKeepAlive.install(event.manager);
+    }
 
     private static boolean EXTRA_PLAYER = false;
     private static boolean pendingModelLoad;
@@ -591,32 +599,47 @@ public class ClientEventHandler {
      */
     private static void renderSyncProgress(RenderGameOverlayEvent.Post event) {
         if (!Config.SHOW_LOADING_PROGRESS) return;
+        ReloadProgress reload = ClientReloadProgress.current();
+        if (reload != null && reload.active()) {
+            String label = StatCollector.translateToLocal("gui.yes_steve_model.reload_model");
+            String detail = StatCollector.translateToLocal(reload.phaseKey());
+            if (reload.total() >= 0) detail += " " + reload.processed() + " / " + reload.total();
+            // Reload commands and status write into bottom-left chat; keep the scan clear of those messages.
+            renderLoadingProgress(event, label, detail, reload.processed(), reload.total(), 50);
+            if (OpenYsmModelSyncClient.isSyncInProgress()) {
+                renderLoadingProgress(event, StatCollector.translateToLocal("gui.yes_steve_model.sync_model"), null,
+                    OpenYsmModelSyncClient.syncLoaded(), OpenYsmModelSyncClient.syncTotal(), 110);
+            }
+            return;
+        }
         if (!OpenYsmModelSyncClient.isSyncInProgress()) return;
+
+        renderLoadingProgress(event, StatCollector.translateToLocal("gui.yes_steve_model.sync_model"), null,
+            OpenYsmModelSyncClient.syncLoaded(), OpenYsmModelSyncClient.syncTotal(),
+            reload == null ? event.resolution.getScaledHeight() - 40 : 50);
+    }
+
+    private static void renderLoadingProgress(RenderGameOverlayEvent.Post event, String label, String detail,
+        int loaded, int total, int barY) {
 
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.theWorld == null || mc.fontRenderer == null) return;
 
-        int total = OpenYsmModelSyncClient.syncTotal();
-        int loaded = OpenYsmModelSyncClient.syncLoaded();
-
         int screenWidth = event.resolution.getScaledWidth();
-        int screenHeight = event.resolution.getScaledHeight();
 
         // Reference :323-330 draws `label + currentModel` here; this port has no current-model state, so the label
         // stands alone (see the divergence list above).
-        String label = StatCollector.translateToLocal("gui.yes_steve_model.sync_model");
         int labelX = (screenWidth - mc.fontRenderer.getStringWidth(label)) / 2;
-        mc.fontRenderer.drawStringWithShadow(label, labelX, screenHeight - 60, 0xFFFFFF);
+        mc.fontRenderer.drawStringWithShadow(label, labelX, barY - 20, 0xFFFFFF);
 
         // Progress bar (determinate when the index has declared a total, indeterminate before that)
         int barWidth = 150;
         int barHeight = 8;
         int barX = (screenWidth - barWidth) / 2;
-        int barY = screenHeight - 40;
 
         Gui.drawRect(barX, barY, barX + barWidth, barY + barHeight, 0xAA222222);
         String text;
-        if (total > 0) {
+        if (total > 0 || total == 0 && detail != null) {
             int fillWidth = loaded >= total ? barWidth : (int) (barWidth * ((float) loaded / total));
             Gui.drawRect(barX, barY, barX + fillWidth, barY + barHeight, 0xFF44AA44);
             text = loaded + " / " + total;
@@ -631,6 +654,7 @@ public class ClientEventHandler {
                 0xFF44AA44);
             text = StatCollector.translateToLocal("gui.yes_steve_model.sync_waiting");
         }
+        if (detail != null) text = detail;
 
         int textX = (screenWidth - mc.fontRenderer.getStringWidth(text)) / 2;
         int textY = barY - mc.fontRenderer.FONT_HEIGHT - 2;
@@ -766,6 +790,7 @@ public class ClientEventHandler {
      */
     @SubscribeEvent
     public static void onClientDisconnect(FMLNetworkEvent.ClientDisconnectionFromServerEvent event) {
+        ClientReloadProgress.reset();
         // phase55: a /ysm upload in flight belongs to the connection that just ended; the background task notices
         // the missing net handler on its next chunk, and this clears the "uploading" lock right away (the R-02
         // requirement recorded on client/upload/UploadManager).

@@ -2,6 +2,8 @@ package com.fox.ysmu.client.audio;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.net.URL;
+import paulscode.sound.SoundSystem;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.audio.ISound;
 import net.minecraft.client.audio.MovingSound;
@@ -122,26 +124,18 @@ public final class MolangSoundPlayback {
 
     private static Direct direct(Entity owner, boolean ui, boolean loop, float volume, float pitch,
         byte[] bytes, String name) throws Exception {
-        // G09 intentionally remains Vorbis-only: do not hand Opus to CodecJOrbis.
-        if (!YSMSoundManager.isValidOgg(bytes)) return null;
+        ModelAudio.Source audio = ModelAudio.source(bytes);
         Object system = YSMSoundManager.resolveSndSystem();
         if (system == null) return null;
         String source = "ysm_molang_" + java.util.UUID.randomUUID();
         // 1.7.10 has no relative ISound flag; UI NONE attenuation follows the listener only for centering.
         Entity position = ui ? Minecraft.getMinecraft().thePlayer : owner;
-        java.net.URL url = new java.net.URL("file", "", -1, "/ysmu_sounds/" + source + ".ogg", new java.net.URLStreamHandler() {
-            @Override protected java.net.URLConnection openConnection(java.net.URL u) {
-                return new java.net.URLConnection(u) {
-                    @Override public void connect() {}
-                    @Override public java.io.InputStream getInputStream() { return new java.io.ByteArrayInputStream(bytes); }
-                };
-            }
-        });
+        URL url = audio.url();
         Direct instance = new Direct(system, source, owner, ui, volume);
         try {
-            system.getClass().getMethod("newStreamingSource", boolean.class, String.class, java.net.URL.class, String.class,
+            system.getClass().getMethod("newStreamingSource", boolean.class, String.class, URL.class, String.class,
                 boolean.class, float.class, float.class, float.class, int.class, float.class)
-                .invoke(system, false, source, url, url.toString(), loop,
+                .invoke(system, false, source, url, audio.filename(), loop,
                     position == null ? 0f : (float) position.posX, position == null ? 0f : (float) position.posY,
                     position == null ? 0f : (float) position.posZ,
                     ui ? 0 : 2, 16f * Math.max(1f, volume));
@@ -193,7 +187,11 @@ public final class MolangSoundPlayback {
         @Override public boolean isStopped() {
             if (stopped) return true;
             if (startupTicks > 0) return false;
-            try { return !(Boolean) system.getClass().getMethod("playing", String.class).invoke(system, source); }
+            // Host SoundManager.java:530-549 overrides playing in a non-public nested class.
+            // Reflecting on getClass() makes that public override inaccessible and falsely stops every long clip.
+            try {
+                return !YSMSoundManager.directSourceAlive((SoundSystem) system, source);
+            }
             catch (Exception ignored) { return true; }
         }
         @Override public void stop() {

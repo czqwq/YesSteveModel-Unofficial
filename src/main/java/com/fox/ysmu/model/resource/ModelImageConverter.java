@@ -10,6 +10,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import javax.imageio.ImageIO;
 
+import com.fox.ysmu.nativebridge.NativeImages;
 import com.fox.ysmu.ysmu;
 
 import rip.ysm.imagestream.avif.AvifDecoder;
@@ -36,10 +37,43 @@ public final class ModelImageConverter {
     /** Format id used by the model formats: 1=BMP, 2=PNG, 3=JPEG, 4=WEBP, 5=AVIF. */
     public static final int FORMAT_PNG = 2;
 
+    /**
+     * Deflate effort the Rust PNG encoder is asked for. The normalised image only has to decode to the same pixels,
+     * not match {@code ImageIO.write}'s bytes, so a middle-of-the-road level keeps the payload size in the same
+     * range; PNG inputs are passed through untouched and never reach the encoder.
+     */
+    private static final int PNG_DEFLATE_LEVEL = 6;
+
     private static final Set<Integer> WARNED_FORMATS = Collections
         .newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
 
     private ModelImageConverter() {}
+
+    /** Native legacy image.cc:59-98; codecs are the host publishing boundary on 1.7.10. */
+    public static void validateHistoricalImage(byte[] data, int width, int height, int encoding, int frames) {
+        if (data == null || width <= 0 || height <= 0 || width > 4096 || height > 4096 || frames != 1)
+            throw new IllegalArgumentException("Invalid historical image dimensions or frame count");
+        if (encoding == -1 || encoding == 1) {
+            if ((long) width * height * 4 != data.length)
+                throw new IllegalArgumentException("Inconsistent RGBA image length");
+            return;
+        }
+        if (YSMFolderDeserializer.detectFormat(data) != encoding)
+            throw new IllegalArgumentException("Inconsistent image encoding");
+        try {
+            BufferedImage image = switch (encoding) {
+                case 2 -> ImageIO.read(new ByteArrayInputStream(data));
+                case 3 -> new JpegDecoder().read(data);
+                case 4 -> new WebpDecoder().read(data);
+                case 5 -> new AvifDecoder().read(data);
+                default -> null;
+            };
+            if (image == null || image.getWidth() != width || image.getHeight() != height)
+                throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+        } catch (Exception failure) {
+            throw new IllegalArgumentException("Historical image cannot be decoded", failure);
+        }
+    }
 
     /** The image bytes to ship plus the size and format that go with them. */
     public static final class Result {
@@ -110,19 +144,85 @@ public final class ModelImageConverter {
             // Error) when the ImageStream providers are invisible to it - see PackFormat.readImageSize. A missing
             // ImageStream (or an image its decoders reject) must not fail the model: keep the original bytes,
             // exactly like before this class existed, and say so once per format.
-            warnOnce(format, e.getClass()
-                .getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+            warnOnce(
+                format,
+                e.getClass()
+                    .getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage()));
             return null;
         }
     }
 
     private static byte[] encodePng(BufferedImage image) {
+        byte[] nativePng = encodePngNative(image);
+        if (nativePng != null) {
+            return nativePng;
+        }
         try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             ImageIO.write(image, "PNG", out);
             return out.toByteArray();
         } catch (Throwable e) {
             // Same reason as decode: keep the original bytes rather than fail the model.
             warnOnce(FORMAT_PNG, "PNG re-encoding failed: " + e);
+            return null;
+        }
+    }
+
+    /**
+     * Losslessly packages non-premultiplied sRGB RGBA pixels for the legacy client bridge.
+     * Upstream Image.java:93-110,146-150 keeps raw RGBA distinct from encoded images; this is only the
+     * 1.7.10 bridge encoding, using the same optional PNG codec as normalisation above. No colour conversion.
+     * Declines invalid data with null; leaves I/O failures to each bridge's original fallback/diagnostic contract.
+     */
+    public static byte[] rgbaToPng(byte[] rgba, int width, int height) throws IOException {
+        long count = (long) width * height;
+        if (rgba == null || width <= 0 || height <= 0 || count > rgba.length / 4L) {
+            return null;
+        }
+        int[] pixels = new int[(int) count];
+        for (int i = 0, offset = 0; i < pixels.length; i++, offset += 4) {
+            pixels[i] = ((rgba[offset + 3] & 255) << 24) | ((rgba[offset] & 255) << 16)
+                | ((rgba[offset + 1] & 255) << 8)
+                | (rgba[offset + 2] & 255);
+        }
+        byte[] nativePng = NativeImages.encodePng(width, height, pixels, PNG_DEFLATE_LEVEL);
+        if (nativePng != null) {
+            return nativePng;
+        }
+        // Preserve the former ImageIO path (including its encoded bytes) when native is unavailable.
+        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        image.setRGB(0, 0, width, height, pixels, 0, width);
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            return ImageIO.write(image, "PNG", out) ? out.toByteArray() : null;
+        }
+    }
+
+    /**
+     * Re-encodes {@code image} through the Rust image module as an RGBA8 PNG, or returns {@code null} to keep the
+     * {@link ImageIO#write} fallback. PNG inputs never reach this method (they pass through untouched), so only the
+     * BMP/JPEG/WebP/AVIF-to-PNG normalisation can take the native path.
+     * <p>
+     * {@code getRGB} is exactly the 8-bit non-premultiplied pixel {@code ImageIO.write} would encode, and the native
+     * encoder is lossless, so the normalised PNG decodes back to the same pixels. It always writes RGBA8 where
+     * {@code ImageIO.write} may pick a smaller colour type, but nothing downstream looks at the bytes of a converted
+     * image - it is decoded again.
+     * <p>
+     * Images whose colour model is not sRGB (for example a grayscale JPEG decoded as {@code TYPE_BYTE_GRAY}) are left
+     * to ImageIO: there {@code getRGB} would apply a colour conversion while {@code ImageIO.write} keeps the raw
+     * samples, so the native path would change the normalised pixels.
+     */
+    private static byte[] encodePngNative(BufferedImage image) {
+        try {
+            if (!image.getColorModel()
+                .getColorSpace()
+                .isCS_sRGB()) {
+                return null;
+            }
+            int width = image.getWidth();
+            int height = image.getHeight();
+            int[] argb = image.getRGB(0, 0, width, height, null, 0, width);
+            return NativeImages.encodePng(width, height, argb, PNG_DEFLATE_LEVEL);
+        } catch (Throwable e) {
+            // "This image cannot be converted here": ImageIO.write below owns the conversion-failure reporting.
             return null;
         }
     }
@@ -136,9 +236,11 @@ public final class ModelImageConverter {
         if (data.length < 24) {
             return new int[] { 0, 0 };
         }
-        int width = ((data[16] & 0xFF) << 24) | ((data[17] & 0xFF) << 16) | ((data[18] & 0xFF) << 8)
+        int width = ((data[16] & 0xFF) << 24) | ((data[17] & 0xFF) << 16)
+            | ((data[18] & 0xFF) << 8)
             | (data[19] & 0xFF);
-        int height = ((data[20] & 0xFF) << 24) | ((data[21] & 0xFF) << 16) | ((data[22] & 0xFF) << 8)
+        int height = ((data[20] & 0xFF) << 24) | ((data[21] & 0xFF) << 16)
+            | ((data[22] & 0xFF) << 8)
             | (data[23] & 0xFF);
         return new int[] { width, height };
     }

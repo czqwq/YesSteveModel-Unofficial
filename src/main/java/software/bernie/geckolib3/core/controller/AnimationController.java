@@ -21,6 +21,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.tuple.Pair;
+import org.joml.Quaternionf;
 
 import com.eliotlash.mclib.math.IValue;
 
@@ -57,6 +58,7 @@ import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.model.provider.IAnimatableModelProvider;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 import software.bernie.geckolib3.core.util.Axis;
+import software.bernie.geckolib3.core.util.MathUtil;
 
 /**
  * The type Animation controller.
@@ -133,11 +135,16 @@ public class AnimationController<T extends IAnimatable> {
      * fresh {@code HashMap} plus a fresh {@code double[3][4]} per bone per child per frame; the arrays are reset
      * instead of reallocated. Keys are model bone names, so the map is bounded by the model.
      */
-    private final HashMap<String, double[][]> concurrentFolded = new HashMap<>();
+    private final HashMap<String, FoldedBone> concurrentFolded = new HashMap<>();
     /** Bone names touched by the current {@link #processConcurrent} call, in first-seen order (emission order). */
     private final ArrayList<String> concurrentFoldedOrder = new ArrayList<>();
-    /** Guards {@link #concurrentFoldedOrder} against a bone touched by two concurrent children. */
-    private final HashSet<String> concurrentFoldedSeen = new HashSet<>();
+    /** Controller-owned scratch, matching upstream BedrockAnimationController.java:433-475 active blend queues. */
+    private static final class FoldedBone {
+        final double[][] values = newConcurrentAccumulator();
+        boolean active;
+    }
+    private final Quaternionf blendFrom = new Quaternionf();
+    private final Quaternionf blendTo = new Quaternionf();
     /** Scratch per-channel fold result, reused for every queue in {@link #processConcurrent}. */
     private final double[][] concurrentRaw = newConcurrentAccumulator();
     /** Scratch child event, rebuilt only when the pass' event shape changes; see {@link #processConcurrent}. */
@@ -412,10 +419,10 @@ public class AnimationController<T extends IAnimatable> {
     // reused by both the transition and running branches to avoid a second
     // HashMap build and to enable lazy BoneAnimationQueue creation.
     private Map<String, IBone> boneNameToBone = new HashMap<>();
-    // YSMU: wiki「并行动画」——`parallel` 族是"特殊的混合动画"，旋转与低优先级层**相加**
+    // YSMU: legacy coded `parallel` 片段的旋转与低优先级层相加；作者 Bedrock 状态机仍覆盖。
     // （"这个混合仅会混合旋转，不会混合位移和缩放"；OpenYSM 对 parallel 注册 deprecatedMode=true，
     // 走 `vector3f.add(value)`）。由 CustomPlayerEntity 在注册 parallel 族控制器时打开，
-    // AnimationProcessor 据此决定写回 rotation 时是累加还是覆盖。
+    // AnimationProcessor 通过 isAdditiveRotation 查询当前活动分支，决定累加还是覆盖。
     // 注意 pre_parallel 族**不是**叠加语义（它优先级最低、被主动画覆盖），不要一起打开。
     private boolean additiveRotation;
     // YSMU: tickOffset for animation frame time tracking
@@ -514,7 +521,9 @@ public class AnimationController<T extends IAnimatable> {
                 // animation.  During an in-flight Transitioning the transition branch
                 // will dequeue the queued animation itself; re-arming here would make
                 // every same-builder setAnimation call restart the transition forever.
-                if (animationState == AnimationState.Stopped
+                // Upstream AnimationPlayer.java:139-153: unchanged stable requests preserve even finished playback.
+                // Explicit indicateReload/markNeedsReload still restarts a same-name swing or use request.
+                if (animationState == AnimationState.Stopped && !currentAnimationFinished
                     || (animationState != AnimationState.Transitioning
                         && builder.getRawAnimationList()
                             .get(builder.getRawAnimationList().size() - 1).loopType
@@ -794,9 +803,14 @@ public class AnimationController<T extends IAnimatable> {
         return this;
     }
 
-    /** YSMU: 该控制器的 rotation 是否与低优先级层相加（`parallel` 族）。 */
+    /**
+     * Upstream HybridAnimationController.java:30-36,112-113 delegates this to its active controller:
+     * Bedrock uses IAnimationController.java:86-87 (false), while CodedAnimationController.java:221-223
+     * enables the legacy parallel rotation addition only during RUNNING. The port's concurrent mode
+     * is that Bedrock branch; adding its full pose to the coded main pose doubles authored leg rotations.
+     */
     public boolean isAdditiveRotation() {
-        return this.additiveRotation;
+        return this.additiveRotation && !this.concurrentMode && this.animationState == AnimationState.Running;
     }
 
     /**
@@ -1081,8 +1095,20 @@ public class AnimationController<T extends IAnimatable> {
             processConcurrent(actualTick, event, boneByName, boneSnapshotCollection, parser, crashWhenCantFindBone);
             return;
         }
+        // Upstream AnimationPlayer.java:190-205 keeps an ended player idle until a new request/reload.
+        // CONTINUE from SwingPredicate lets the tail finish; it must not revive that finished clip and
+        // dispatch its already-drained timeline again (e.g. swing:sword's t=0 combo trigger).
+        if (animationState == AnimationState.Stopped && currentAnimationFinished
+            && animationQueue.isEmpty() && !needsAnimationReload) {
+            discardPendingPoints();
+            return;
+        }
         if (playState == PlayState.STOP || (currentAnimation == null && animationQueue.size() == 0)) {
-            if (animationState != AnimationState.Stopped) stopPlaybackScope();
+            if (animationState != AnimationState.Stopped) {
+                stopPlaybackScope();
+                // Upstream CodedAnimationController.java:80-85 rearms an interrupted, active request.
+                needsAnimationReload = true;
+            }
             // The animation should transition to the model's initial state
             animationState = AnimationState.Stopped;
             justStopped = true;
@@ -1400,14 +1426,16 @@ public class AnimationController<T extends IAnimatable> {
                         ignored -> newConcurrentAccumulator());
                     copyConcurrentAccumulator(stored, raw);
                 }
-                double[][] values = concurrentFolded.get(boneName);
-                if (values == null) {
-                    values = newConcurrentAccumulator();
-                    concurrentFolded.put(boneName, values);
+                FoldedBone folded = concurrentFolded.get(boneName);
+                if (folded == null) {
+                    folded = new FoldedBone();
+                    concurrentFolded.put(boneName, folded);
                 }
-                if (concurrentFoldedSeen.add(boneName)) {
+                if (!folded.active) {
+                    folded.active = true;
                     concurrentFoldedOrder.add(boneName);
                 }
+                double[][] values = folded.values;
                 // A child whose blend weight evaluates to zero contributes nothing: its pose must not be emitted at
                 // all, otherwise the fold would hand this controller an identity (rest) pose for every bone the clip
                 // touches and overwrite the pose the earlier controllers just produced. That is what a pack's
@@ -1435,7 +1463,7 @@ public class AnimationController<T extends IAnimatable> {
             if (bone == null) continue;
             BoneAnimationQueue queue = getOrCreateQueue(boneName);
             markActiveBoneAnimationQueue(queue);
-            double[][] v = concurrentFolded.get(boneName);
+            double[][] v = concurrentFolded.get(boneName).values;
             BoneSnapshot from = concurrentSnapshots.get(boneName);
             if (beginning && from != null) {
                 if (v[0][3] != 0) blendRotation(v[0], from, bone.getInitialSnapshot(), progress);
@@ -1482,11 +1510,13 @@ public class AnimationController<T extends IAnimatable> {
 
     /** Clears the reused {@link #processConcurrent} accumulators; see {@link #concurrentFolded}. */
     private void resetConcurrentFolded() {
-        for (double[][] values : concurrentFolded.values()) {
-            resetConcurrentAccumulator(values);
+        // Only last frame's touched bones can contain values. No HashSet nodes are recreated per frame.
+        for (int i = 0; i < concurrentFoldedOrder.size(); i++) {
+            FoldedBone folded = concurrentFolded.get(concurrentFoldedOrder.get(i));
+            resetConcurrentAccumulator(folded.values);
+            folded.active = false;
         }
         concurrentFoldedOrder.clear();
-        concurrentFoldedSeen.clear();
     }
 
     /**
@@ -1504,16 +1534,18 @@ public class AnimationController<T extends IAnimatable> {
 
     private static void foldChannel(double[] result, AnimationPointQueue x, AnimationPointQueue y,
         AnimationPointQueue z, double weight, boolean scale, boolean applies, AnimationController<?> child) {
-        AnimationPoint[] points = { x.poll(), y.poll(), z.poll() };
-        if (points[0] != null && points[1] != null && points[2] != null && applies) {
+        AnimationPoint px = x.poll(), py = y.poll(), pz = z.poll();
+        if (px != null && py != null && pz != null && applies) {
             for (int i = 0; i < 3; i++) {
-                double value = software.bernie.geckolib3.core.util.MathUtil.lerpValues(points[i],
+                double value = MathUtil.lerpValues(i == 0 ? px : i == 1 ? py : pz,
                     child.easingType, child.customEasingMethod);
                 result[i] = scale ? result[i] * (1 + (value - 1) * weight) : result[i] + value * weight;
             }
             result[3] = 1;
         }
-        for (AnimationPoint point : points) if (point != null) point.recycle();
+        if (px != null) px.recycle();
+        if (py != null) py.recycle();
+        if (pz != null) pz.recycle();
     }
 
     private static void emitFold(double[] values, AnimationPointQueue x, AnimationPointQueue y,
@@ -1525,10 +1557,10 @@ public class AnimationController<T extends IAnimatable> {
     }
 
     /** Upstream MathUtil:26-46: quaternion nlerp once after summing rotation targets. */
-    private static void blendRotation(double[] target, BoneSnapshot from, BoneSnapshot initial, double progress) {
-        org.joml.Quaternionf a = new org.joml.Quaternionf().rotateZYX(from.rotationValueZ,
+    private void blendRotation(double[] target, BoneSnapshot from, BoneSnapshot initial, double progress) {
+        Quaternionf a = blendFrom.identity().rotateZYX(from.rotationValueZ,
             from.rotationValueY, from.rotationValueX);
-        org.joml.Quaternionf b = new org.joml.Quaternionf().rotateZYX((float) target[2] + initial.rotationValueZ,
+        Quaternionf b = blendTo.identity().rotateZYX((float) target[2] + initial.rotationValueZ,
             (float) target[1] + initial.rotationValueY, (float) target[0] + initial.rotationValueX);
         a.nlerp(b, (float) progress, b);
         target[0] = Math.atan2(b.y * b.z + b.w * b.x, 0.5 - b.x * b.x - b.y * b.y) - initial.rotationValueX;
@@ -1666,6 +1698,7 @@ public class AnimationController<T extends IAnimatable> {
                 if (peek == null) {
                     // No more animations left, stop the animation controller
                     this.animationState = AnimationState.Stopped;
+                    this.currentAnimationFinished = true;
                     stopPlaybackScope();
                     this.lastSyncActualTick = -1.0d;
                     return;
