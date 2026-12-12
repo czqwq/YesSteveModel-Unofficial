@@ -148,6 +148,14 @@ public class YSMBinarySerializer {
     }
 
     private static void writeGeometry(YSMByteBuf buf, RawYsmModel.RawGeometry geo, int format) {
+        if (geo.nativeResource != null) {
+            byte[] bytes = geo.nativeResource.syncBytes(false);
+            if (bytes != null) {
+                buf.getRawBuf()
+                    .writeBytes(bytes);
+                return;
+            }
+        }
         buf.writeVarInt(geo.bones.size());
         for (RawYsmModel.RawBone bone : geo.bones) {
             buf.writeString(bone.parentName != null ? bone.parentName : "");
@@ -193,6 +201,14 @@ public class YSMBinarySerializer {
     }
 
     private static void writeAnimationFileContent(YSMByteBuf buf, RawYsmModel.RawAnimationFile animFile, int format) {
+        if (animFile.nativeResource != null) {
+            byte[] bytes = animFile.nativeResource.syncBytes(true);
+            if (bytes != null) {
+                buf.getRawBuf()
+                    .writeBytes(bytes);
+                return;
+            }
+        }
         buf.writeVarInt(animFile.animations.size());
         for (RawYsmModel.RawAnimation anim : animFile.animations.values()) {
             buf.writeString(anim.name);

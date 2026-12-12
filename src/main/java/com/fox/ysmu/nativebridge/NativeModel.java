@@ -2,10 +2,12 @@ package com.fox.ysmu.nativebridge;
 
 import java.lang.ref.Cleaner;
 import java.lang.reflect.Array;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.AbstractList;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
@@ -35,13 +37,36 @@ public final class NativeModel {
 
     private static final String MODULE = "model";
     private static final Cleaner CLEANER = Cleaner.create();
+
+    private record Member(Field field, Type type) {}
+
+    private record Shape(Constructor<?> constructor, Member[] members) {}
+
+    private static final ClassValue<Shape> SHAPES = new ClassValue<>() {
+
+        @Override
+        protected Shape computeValue(Class<?> type) {
+            try {
+                Field[] fields = type.getFields();
+                Member[] members = new Member[fields.length];
+                for (int i = 0; i < fields.length; i++) members[i] = new Member(fields[i], fields[i].getGenericType());
+                return new Shape(type.getConstructor(), members);
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException("Invalid native model projection class", failure);
+            }
+        }
+    };
     private final long handle;
+    private final boolean bulkTransfer;
     @SuppressWarnings("unused")
     private final Cleaner.Cleanable cleanup;
 
     private NativeModel(long handle) {
         this.handle = handle;
         this.cleanup = CLEANER.register(this, new Release(handle));
+        // Additive ABI-3 query: old libraries project the absent path as null. Existing modes and
+        // signatures are unchanged, so other platforms retain their native decoder and renderer.
+        this.bulkTransfer = Boolean.TRUE.equals(valueNative(handle, "/__ysmu_bulk_transfer__", 9));
     }
 
     /** null means native module unavailable; malformed content throws and must never silently retry. */
@@ -132,7 +157,49 @@ public final class NativeModel {
 
     @SuppressWarnings("unchecked")
     private <T> T read(String path, Class<T> type, boolean metadata) {
-        return (T) convert(value(path, metadata), type, path, metadata);
+        // Upstream native projector.cc:1216-1224 exports payloads in bulk. A temporary binary
+        // view avoids a JNI object/call per scalar; the resource owner and lazy views stay native.
+        Object source = !metadata && bulkTransfer ? unpack(ByteBuffer.wrap((byte[]) valueNative(handle, path, 6)))
+            : value(path, metadata);
+        return (T) convert(source, type, path, metadata);
+    }
+
+    private static Object unpack(ByteBuffer data) {
+        return switch (data.get()) {
+            case 0 -> null;
+            case 1 -> data.get() != 0;
+            case 2 -> data.getLong();
+            case 3 -> data.getFloat();
+            case 4 -> new String(unpackBytes(data), StandardCharsets.UTF_8);
+            case 5 -> unpackBytes(data);
+            case 6 -> {
+                float[] values = new float[data.getInt()];
+                for (int i = 0; i < values.length; i++) values[i] = data.getFloat();
+                yield values;
+            }
+            case 7 -> {
+                int size = data.getInt();
+                List<Object> values = new ArrayList<>(size);
+                for (int i = 0; i < size; i++) values.add(unpack(data));
+                yield values;
+            }
+            case 8 -> {
+                int size = data.getInt();
+                Map<String, Object> values = new LinkedHashMap<>();
+                for (int i = 0; i < size; i++) {
+                    String key = new String(unpackBytes(data), StandardCharsets.UTF_8);
+                    values.put(key, unpack(data));
+                }
+                yield values;
+            }
+            default -> throw new IllegalStateException("Invalid native resource transfer");
+        };
+    }
+
+    private static byte[] unpackBytes(ByteBuffer data) {
+        byte[] bytes = new byte[data.getInt()];
+        data.get(bytes);
+        return bytes;
     }
 
     private Object convert(Object source, Type type, String path, boolean metadata) {
@@ -142,8 +209,8 @@ public final class NativeModel {
             if (p.getRawType() == List.class) {
                 List<Object> result = new ArrayList<>();
                 List<?> input = (List<?>) source;
-                for (int i = 0; i < input.size(); i++)
-                    result.add(convert(input.get(i), args[0], child(path, String.valueOf(i)), metadata));
+                for (int i = 0; i < input.size(); i++) result
+                    .add(convert(input.get(i), args[0], metadata ? child(path, String.valueOf(i)) : "", metadata));
                 return result;
             }
             if (p.getRawType() == Map.class) {
@@ -158,10 +225,11 @@ public final class NativeModel {
                         convert(
                             entry.getValue(),
                             args[1],
-                            child(
+                            metadata ? child(
                                 path,
                                 entry.getKey()
-                                    .toString()),
+                                    .toString())
+                                : "",
                             metadata));
                 }
                 return result;
@@ -179,7 +247,11 @@ public final class NativeModel {
             for (int i = 0; i < values.size(); i++) Array.set(
                 array,
                 i,
-                convert(values.get(i), klass.getComponentType(), child(path, String.valueOf(i)), metadata));
+                convert(
+                    values.get(i),
+                    klass.getComponentType(),
+                    metadata ? child(path, String.valueOf(i)) : "",
+                    metadata));
             return array;
         }
         try {
@@ -187,15 +259,17 @@ public final class NativeModel {
                 Map<?, ?> entry = (Map<?, ?>) source;
                 return new RawYsmModel.RawEntry((String) entry.get("name"), (String) entry.get("value"));
             }
-            Object output = klass.getConstructor()
+            Shape shape = SHAPES.get(klass);
+            Object output = shape.constructor()
                 .newInstance();
             Map<?, ?> fields = (Map<?, ?>) source;
-            for (Field field : klass.getFields()) {
+            for (Member member : shape.members()) {
+                Field field = member.field();
                 if (!fields.containsKey(field.getName())) continue;
                 Object converted = convert(
                     fields.get(field.getName()),
-                    field.getGenericType(),
-                    child(path, field.getName()),
+                    member.type(),
+                    metadata ? child(path, field.getName()) : "",
                     metadata);
                 if (converted != null) field.set(output, converted);
             }
@@ -295,6 +369,12 @@ public final class NativeModel {
 
     /** Resource views keep their native owner reachable for pending builds and lazy animation binds. */
     public record Resource(NativeModel owner, String path) {
+
+        /** Same sync resource bytes as YSMBinarySerializer, without projecting the resource graph. */
+        public byte[] syncBytes(boolean animation) {
+            if (!owner.bulkTransfer) return null;
+            return (byte[]) owner.valueNative(owner.handle, path, animation ? 8 : 7);
+        }
 
         @SuppressWarnings("unchecked")
         public Map<String, String> animationScanTexts() {

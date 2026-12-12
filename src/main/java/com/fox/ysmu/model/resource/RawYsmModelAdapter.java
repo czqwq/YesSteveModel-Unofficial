@@ -1,6 +1,9 @@
 package com.fox.ysmu.model.resource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -14,6 +17,8 @@ import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -31,6 +36,21 @@ import software.bernie.geckolib3.geo.raw.pojo.PolysUnion;
 import software.bernie.geckolib3.geo.raw.pojo.RawGeoModel;
 
 public final class RawYsmModelAdapter {
+
+    // Upstream projector.cc:1216-1224 exports binary resources. Legacy 1.7.10 still needs JSON;
+    // keep it compact and stream UTF-8 instead of creating another whole UTF-16 string.
+    private static final Gson RESOURCE_GSON = new GsonBuilder().disableHtmlEscaping()
+        .create();
+
+    private static byte[] resourceJson(JsonObject root) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (Writer writer = new OutputStreamWriter(bytes, StandardCharsets.UTF_8)) {
+            RESOURCE_GSON.toJson(root, writer);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Failed to serialize model resource", failure);
+        }
+        return bytes.toByteArray();
+    }
 
     private static final byte[] EMPTY_ANIMATION = "{\"animations\":{}}".getBytes(StandardCharsets.UTF_8);
     private static final String ANIMATION_FORMAT_VERSION = "1.8.0";
@@ -620,8 +640,7 @@ public final class RawYsmModelAdapter {
         if (includeModelInfo) {
             applyOpenYsmModelInfo(raw, description);
         }
-        return ysmu.GSON.toJson(root)
-            .getBytes(StandardCharsets.UTF_8);
+        return resourceJson(root);
     }
 
     private static JsonObject parseJsonObject(byte[] bytes, String sourceName) throws IOException {
@@ -1199,10 +1218,7 @@ public final class RawYsmModelAdapter {
                         }
                     }
                 }
-                animations.put(
-                    key,
-                    ysmu.GSON.toJson(root)
-                        .getBytes(StandardCharsets.UTF_8));
+                animations.put(key, resourceJson(root));
             } catch (RuntimeException failure) {
                 throw new IOException("Could not normalize source animation timelines for " + key, failure);
             }
@@ -1232,8 +1248,7 @@ public final class RawYsmModelAdapter {
             animations.add(animation.name, createAnimationJson(animation));
         }
         root.add("animations", animations);
-        return ysmu.GSON.toJson(root)
-            .getBytes(StandardCharsets.UTF_8);
+        return resourceJson(root);
     }
 
     private static JsonObject createAnimationJson(RawYsmModel.RawAnimation animation) {
@@ -1464,8 +1479,7 @@ public final class RawYsmModelAdapter {
             controllers.add(controller.animationName, createControllerJson(controller));
         }
         root.add("animation_controllers", controllers);
-        return ysmu.GSON.toJson(root)
-            .getBytes(StandardCharsets.UTF_8);
+        return resourceJson(root);
     }
 
     private static JsonObject createControllerJson(RawYsmModel.RawAnimationController controller) {

@@ -129,6 +129,22 @@ public final class NativeModelCheck {
             && java.vehicles.values().stream().allMatch(s -> s.model != null && !s.textures.isEmpty());
         if (syncWritable) try (var wire=YSMBinarySerializer.serialize(java,32,true)) {
             byte[] sync=wire.toArray();
+            for (int format = 27; format <= 32; format++) {
+                try (var expected = YSMBinarySerializer.serialize(java, format, true);
+                    var actual = YSMBinarySerializer.serialize(nativeModel, format, true)) {
+                    byte[] expectedBytes = expected.toArray(), actualBytes = actual.toArray();
+                    if (!Arrays.equals(expectedBytes, actualBytes)) {
+                        Files.write(Path.of("tmp/native-model-migration/export-expected.bin"), expectedBytes);
+                        Files.write(Path.of("tmp/native-model-migration/export-actual.bin"), actualBytes);
+                        int first = 0;
+                        while (first < Math.min(expectedBytes.length, actualBytes.length)
+                            && expectedBytes[first] == actualBytes[first]) first++;
+                        throw new AssertionError(label+" native sync export format "+format+" first="+first
+                            +" expectedLength="+expectedBytes.length+" actualLength="+actualBytes.length);
+                    }
+                    require(true, label+" native sync export format "+format);
+                }
+            }
             RawYsmModel nativeSync=NativeModel.decode(sync,32);
             equal(decodeJava(sync,32),nativeSync,label+" sync");
             require(nativeSync.nativeOwner!=null,label+" sync Native owner");

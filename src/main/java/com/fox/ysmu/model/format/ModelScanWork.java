@@ -3,19 +3,27 @@ package com.fox.ysmu.model.format;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
+import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.ysmu;
 
 /**
- * Discover first, then process in the existing scanner order. Upstream ReloadableModelCatalog.java:422-458.
+ * Discover first, then process with bounded workers. Upstream ReloadableModelCatalog.java:347-355,433-458.
+ * Scanner completion tasks are barriers: modern registration must precede this port's legacy fallback.
  * Static scanners need a worker-local collector on 1.7.10; without one their public entry points still run directly.
  */
 public final class ModelScanWork {
+
     public record Counts(int processed, int total, int reused) {}
 
     private record Task(Path source, Runnable action) {}
@@ -23,11 +31,17 @@ public final class ModelScanWork {
     private static final ThreadLocal<ModelScanWork> CURRENT = new ThreadLocal<>();
     private final List<Task> tasks = new ArrayList<>();
     private final Map<Path, Integer> remaining = new HashMap<>();
-    private final Set<Path> reused = new HashSet<>();
+    private final Set<Path> reused;
     private Path currentSource;
     private boolean discovering = true;
 
-    private ModelScanWork() {}
+    private ModelScanWork() {
+        this(ConcurrentHashMap.newKeySet());
+    }
+
+    private ModelScanWork(Set<Path> reused) {
+        this.reused = reused;
+    }
 
     public static void submit(Path source, Runnable action) {
         ModelScanWork work = CURRENT.get();
@@ -35,7 +49,9 @@ public final class ModelScanWork {
             action.run();
             return;
         }
-        Path key = source == null ? null : source.toAbsolutePath().normalize();
+        Path key = source == null ? null
+            : source.toAbsolutePath()
+                .normalize();
         work.tasks.add(new Task(key, action));
         if (key != null) work.remaining.merge(key, 1, Integer::sum);
     }
@@ -55,19 +71,107 @@ public final class ModelScanWork {
             int total = work.remaining.size();
             int processed = 0;
             observer.accept(new Counts(0, total, 0));
-            for (Task task : work.tasks) {
-                work.currentSource = task.source();
-                try {
-                    task.action().run();
-                } catch (Exception | LinkageError failure) {
-                    // The original cache step isolates malformed sources; processing after discovery keeps that rule.
-                    ysmu.LOG.warn("Failed to process model source {}; continuing scan", task.source(), failure);
+            int cpuWorkers = Math.max(
+                2,
+                Math.min(
+                    8,
+                    Runtime.getRuntime()
+                        .availableProcessors() * 3
+                        / 4));
+            // Legacy JSON export is specific to this port. Limit concurrent decoded graphs on small heaps.
+            int memoryWorkers = (int) Math.max(
+                1,
+                Runtime.getRuntime()
+                    .maxMemory() / (512L * 1024 * 1024));
+            int workerCount = Math.min(cpuWorkers, memoryWorkers);
+            ExecutorService executor = Executors.newFixedThreadPool(workerCount, action -> {
+                Thread thread = new Thread(action, "YSMU catalog scan");
+                thread.setDaemon(true);
+                thread.setPriority(Thread.NORM_PRIORITY - 1);
+                return thread;
+            });
+            long started = System.nanoTime();
+            try {
+                for (int begin = 0; begin < work.tasks.size();) {
+                    Task first = work.tasks.get(begin);
+                    if (first.source() == null) {
+                        run(first);
+                        begin++;
+                        continue;
+                    }
+                    int end = begin;
+                    List<Future<?>> pending = new ArrayList<>();
+                    while (end < work.tasks.size() && work.tasks.get(end)
+                        .source() != null) {
+                        Task task = work.tasks.get(end++);
+                        pending.add(executor.submit(ServerModelManager.modelScanWorker(() -> {
+                            ModelScanWork child = new ModelScanWork(work.reused);
+                            child.discovering = false;
+                            child.currentSource = task.source();
+                            CURRENT.set(child);
+                            try {
+                                run(task);
+                            } finally {
+                                CURRENT.remove();
+                            }
+                        })));
+                    }
+                    for (int i = begin; i < end; i++) {
+                        await(pending.get(i - begin));
+                        Task task = work.tasks.get(i);
+                        if (work.remaining.merge(task.source(), -1, Integer::sum) == 0) processed++;
+                        observer.accept(new Counts(processed, total, work.reused.size()));
+                    }
+                    begin = end;
                 }
-                if (task.source() != null && work.remaining.merge(task.source(), -1, Integer::sum) == 0) processed++;
-                observer.accept(new Counts(processed, total, work.reused.size()));
+            } finally {
+                executor.shutdown();
+                boolean interrupted = false;
+                while (!executor.isTerminated()) {
+                    try {
+                        executor.awaitTermination(1, TimeUnit.SECONDS);
+                    } catch (InterruptedException failure) {
+                        interrupted = true;
+                    }
+                }
+                if (interrupted) Thread.currentThread()
+                    .interrupt();
             }
+            ysmu.LOG.info(
+                "[YSMU-SCAN] sources={} workers={} reused={} elapsedMs={}",
+                total,
+                workerCount,
+                work.reused.size(),
+                (System.nanoTime() - started) / 1_000_000L);
         } finally {
             CURRENT.remove();
+        }
+    }
+
+    private static void run(Task task) {
+        long started = System.nanoTime();
+        try {
+            task.action()
+                .run();
+        } catch (Exception | LinkageError failure) {
+            ysmu.LOG.warn("Failed to process model source {}; continuing scan", task.source(), failure);
+        } finally {
+            long millis = (System.nanoTime() - started) / 1_000_000L;
+            if (task.source() != null && millis >= 1000)
+                ysmu.LOG.info("[YSMU-SCAN] source={} elapsedMs={}", task.source(), millis);
+        }
+    }
+
+    private static void await(Future<?> task) {
+        try {
+            task.get();
+        } catch (InterruptedException failure) {
+            Thread.currentThread()
+                .interrupt();
+            throw new IllegalStateException("Interrupted model scan", failure);
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof Error error) throw error;
+            throw new IllegalStateException("Model scan worker failed", failure.getCause());
         }
     }
 }

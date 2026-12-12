@@ -3,6 +3,7 @@
 mod bake;
 mod decoder;
 mod reader;
+mod transfer;
 mod value;
 use crate::jni_util;
 use jni::objects::{JByteArray, JClass, JMethodID, JObject, JString, JValue};
@@ -80,7 +81,15 @@ pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeModel_valueNative<'a
         let owner = model(handle)?;
         let path: String = env.get_string(&path).map_err(|e| e.to_string())?.into();
         let value = owner.at(&path);
-        let object = if mode == 5 {
+        let object = if mode == 9 {
+            project(env, &V::Bool(true), false)?
+        } else if mode == 8 {
+            jni_util::new_bytes(env, &transfer::animations(value)?)?.into()
+        } else if mode == 7 {
+            jni_util::new_bytes(env, &transfer::geometry(value))?.into()
+        } else if mode == 6 {
+            jni_util::new_bytes(env, &transfer::packed(value))?.into()
+        } else if mode == 5 {
             project(env, &scan_texts(value), false)?
         } else if mode == 4 {
             let count: usize = value
