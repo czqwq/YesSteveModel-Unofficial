@@ -1,0 +1,192 @@
+# 2026-12-13 加载性能第一轮：评审 00–09 实施记录
+
+基线：`perf-optimize` / `6e4b158`（Windows x64、Zulu 21）。
+本轮目标：减少 init 阶段模型贴图解析的重复工作，减少进服缓存模型的重复读取/转码，
+并让当前玩家模型更早进入加载队列。
+
+所有改动都保留原 Java 回退路径；任何缓存命中失败、指纹失败、图片无法解码时仍走旧路径。
+本轮没有改协议版本、没有改磁盘缓存格式、没有接真实支付或公网。
+
+## 已实施项
+
+| 评审项 | 本轮状态 | 代码位置 | 行为 |
+| --- | --- | --- | --- |
+| 00 分段计时 | 部分完成 | `model/format/LoadingPerf.java`、`ModelIndexCache`、`LocalModelLoader`、`OpenYsmModelSyncClient` | 记录源文件整读数/字节、短头读、索引命中/未命中；reload 收尾输出 `[YSMU-PERF] reload ...`，本地注册输出 `cacheHits/serverReads/elapsedMs`，同步完成日志保留 loaded/downloaded/cacheHits |
+| 01 同内容多 ID | 已完成（客户端合并） | `OpenYsmModelSyncClient.handlePacket03`、`ServerModelContext.aliases`、`parseAndQueueModel`、`finishModelGroup` | 同一 `(hash1,hash2)` 只缓存/下载一份；每个逻辑 ID 都有独立完成计数，不再出现先出现的 ID 永远 pending、许可不归还 |
+| 02 旧轮归还许可不唤醒新轮 | 已完成 | `OpenYsmModelSyncClient` 的下载任务 finally | 归还 `DOWNLOAD_PARSE_SLOTS` 后推进 `currentProgress`，而不是已失效的旧 `progress` |
+| 03 声音开关未进入缓存身份 | 已完成 | `ModelCacheWriter.hashSourceFor` | `sound=true/false` 进入 OpenYSM 缓存哈希；切换 `ACCEPT_SOUND_FX` 后不会复用旧载荷 |
+| 04 现代 .ysm 重复整读 | 已完成 | `OpenYsmFormat` 短头分流、`YsmFormat` legacy 跳过、`MxcContainer.matchesPrefix` | 热启动有有效索引的现代 `.ysm`：1 次短头 + 1 次完整源读（指纹）；legacy 扫描器不再为它算指纹/解包 |
+| 05 索引锁覆盖整读 | 已完成 | `ModelIndexCache.hit/record/fingerprint` | 源指纹和缓存文件校验移出对象锁；锁内只查表、合并 `recorded` 与命中计数 |
+| 06a 本地缓存复用 | 已完成 | `LocalModelLoader`、`OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache` | 有效 `cache/client/0` 命中时零服务端缓存读取、零转码、零重写；本地命中路径不加类锁 |
+| 06b/06c 转码内存与锁粒度 | 未做 | — | 仍先转码再解密；本地重建路径仍持类锁。留待下一轮按测量决定 |
+| 07 头像/封面按需加载 | 已完成 | `ClientModelMetadataRegistry.ensureAvatar`、`ClientPackRegistry.icon`、`AuthorButton`、`PlayerModelScreen` | 同步/注册阶段只保留压缩字节；打开作者页/模型选择页时才解码上传，失败只尝试一次 |
+| 08 重复图片解码/编码 | 部分完成 | `RawYsmModel.RawTexture.convertedPngData`、`RawYsmModelAdapter`、`YSMBinarySerializer` | 同一解析对象内 RGBA/非 PNG 转 PNG 的结果被服务端信息、桥接和序列化共用，不再重复转换 |
+| 09 当前玩家优先 | 已完成（第一层） | `ClientEventHandler.onClientTick` 缓存选择、`OpenYsmModelSyncClient.prioritizeLocalPlayerModel` | packet 03 的缓存候选和下载请求把本地玩家当前模型稳定排到最前；选择未到达时顺序不变；未改服务端目录语义 |
+| 11a 透明分类像素复制 | 已完成 | `NativeFaces.samplesTranslucent(long, Pixels)`、`ClientModelManager.samplesTranslucentTexel` | 一张图的多几何透明采样共用一个 `Pixels`，不再每个 native 几何新建 4·w·h 副本 |
+
+## 关键实现说明
+
+### 04：热启动只让正确扫描器读源
+
+旧路径对一个小写现代 `.ysm` 的逻辑读取：
+
+1. OpenYSM 扫描器先 `readAllBytes` 识别格式；
+2. OpenYSM 源指纹整读；
+3. legacy 扫描器为同一文件再算一次源指纹；
+4. legacy 解包器再整读一次才发现不是 YSGP。
+
+现在：
+
+1. `OpenYsmFormat` 只读 16 字节短头识别 MXC/OpenYSM；
+2. `ModelIndexCache.restoreIfHit` 命中时只由指纹整读一次；
+3. `YsmFormat` 在读 legacy 源之前先问 `OpenYsmFormat.isModernBinaryFile`，现代容器直接跳过；
+4. 未命中才由解析器再整读一次（冷启动 2 次，热启动 1 次）。
+
+`LoadingPerfCheck` 的夹具断言热启动 `sourceFullReads == 1`、`sourceHeaderReads == 1`，
+并单独断言真正以 `YSGP` 开头的 legacy 文件仍会被 legacy 扫描器整读。
+
+### 05：索引锁外做 I/O
+
+`hit` 先算源指纹、再校验缓存文件，最后才在 `synchronized (this)` 内读取 `entries`、更新 `recorded/restored`。
+`record` 同样在锁外算指纹。`fingerprints` 改为 `ConcurrentHashMap`，`complete` 只保护完成集合。
+这样 3 个工作线程不会因为一个机械盘上的大模型把其他线程的指纹/校验串行化。
+
+### 06a：本地缓存只读命中
+
+`LocalModelLoader` 在读取 `cache/server` 前先调用
+`OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(info)`：
+
+- 用本地 server key 派生 `clientKey`，按 hash 对计算 `cache/client/0` 文件名；
+- `YSMClientCache.readVerifiedFileContent` 做有界读取和 CityHash 签名校验；
+- `YsmCrypt.read` 用本地 key 解密；
+- 解析/登记走原来的 `parseAndRegisterModel`，仍带 generation 栅栏。
+
+有效命中时 `serverReads` 不增加、不调用 `transcodeServerDataToClientCache`、不写盘。
+缓存缺失/损坏/解密失败才回退到旧路径。客户端缓存写入同时改为同目录临时文件 + 原子替换。
+
+### 07：头像/封面延迟上传
+
+`ClientModelMetadataRegistry.acceptStructuredAuthors` 现在只保存 `avatarData`，
+`AuthorButton.drawButton` 调 `ensureAvatar`；`ClientPackRegistry.accept` 只登记 pack，
+`PlayerModelScreen` 构造文件夹按钮时调 `icon(pack)`。
+
+不打开信息页/模型选择页时，这两类图片零解码、零 GL 上传。首次打开页面会支付一次解码/上传，
+这是把启动成本移到实际使用处，不是消除；下一轮需要单独测首次翻页耗时。
+
+### 09：当前玩家优先
+
+客户端 tick 把本地玩家 `ExtendedModelInfo.getModelId()` 的 path 写入
+`OpenYsmModelSyncClient.localPlayerModelPath`，包线程只读这个 volatile 字段，不直接访问
+`Minecraft`/EEP。`handlePacket03` 用稳定排序把匹配项排到缓存候选和下载请求最前。
+未选中、选择尚未到达或目录里没有该 ID 时，列表顺序与旧路径完全一致。
+
+### 11a：透明采样复用 Pixels
+
+`ClientModelManager.samplesTranslucentTexel(image, List<BuiltGeo>)` 先检查是否存在 native 几何；
+存在时只创建一个 `NativeFaces.Pixels`，所有 native 几何共用，Java 几何仍走原采样。
+旧路径每个 native 几何都新建并关闭一份纹理副本。
+
+## 验证证据
+
+### 自动检查
+
+命令（Git Bash，本机代理 127.0.0.1:12000 仅用于 Gradle 拉取 manifest）：
+
+```bash
+GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
+  -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=12000" \
+  ./gradlew.bat compileJava loadingPerfCheck reloadModesCheck catalogScanCheck \
+  reloadConnectionCheck performanceCheck portReviewCheck --console=plain --no-daemon
+```
+
+结果：
+
+| 任务 | 结果 |
+| --- | --- |
+| `compileJava` | BUILD SUCCESSFUL |
+| `loadingPerfCheck` | `LOADING_PERF_RESULT pass=17 fail=0` |
+| `reloadModesCheck` | `RELOAD_MODES_RESULT pass=40 fail=0 models=28` |
+| `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=211` |
+| `reloadConnectionCheck` | `ASYNC_RELOAD_RESULT pass=23 fail=0` |
+| `performanceCheck` | `PERFORMANCE_RESULT pass=1119 fail=0 corpus=154`，动画检查 48972 项通过 |
+| `portReviewCheck` | `PORT_REVIEW_RESULT pass=58 fail=0` |
+
+`loadingPerfCheck` 输出（节选）：
+
+```text
+PASS 03 sound policy participates in cache identity
+PASS 04 hot modern model took the index hit
+PASS 04 hot modern model read the source fully once, got 1
+PASS 04 hot modern model used one short header read
+PASS 04 full read was the fingerprint read
+PASS 04 legacy scanner skipped modern source without a full read
+PASS 04 legacy YSGP header is still read by the legacy scanner
+PASS 06a verified client/0 hit returns the clear payload without server IO
+PASS 06a corrupted client/0 entry is rejected
+PASS 08 metadata conversion produced a PNG
+PASS 08 serializer reuses the metadata conversion result
+PASS 07 author metadata registered
+PASS 07 avatar upload is deferred until the page asks
+PASS 07 pack cover upload is deferred until the selection page asks
+LOADING_PERF_RESULT pass=15 fail=0
+```
+
+`reloadModesCheck` 的扫描读数（本机、28 个来源、3 workers）：
+
+```text
+首次发现/处理 elapsedMs=2568（冷启动，文件系统未预热）
+FULL 重载 elapsedMs=1300
+连续 FAST 重载 elapsedMs=179 / 168 / 168 / 190 / 196 / 166 / 190
+FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
+```
+
+热启动日志新增：
+
+```text
+[YSMU-PERF] reload fullReads=589 fullReadBytes=59730557 headerReads=0 indexHits=28 ...
+```
+
+这组内置语料全是目录模型，没有 `.ysm`，所以 `headerReads=0` 是预期；现代 `.ysm`
+的 1 次整读由 `loadingPerfCheck` 的独立夹具断言，而不是由内置语料推断。
+
+### 已知未验证 / 环境限制
+
+- `nativeModelCheck` 在当前工作区跑到 64 个 fixture 全过后，因缺少
+  `run/client/config/ysmu/builtin/{default,wine_fox/...}` 夹具而失败；这是本地客户端运行目录
+  尚未生成，不是本轮改动的编译/行为失败。上述 fixture 已覆盖历史二进制解码与 native 投影。
+- 未启动真实 Forge 客户端/专服，未测 GPU 上传、实际模型库、多人同模型、断线重连压力。
+- 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
+- 06a 的本地命中路径有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
+- 07 首次打开作者页/模型选择页会支付解码上传，需单独测首次翻页耗时。
+- 09 当前玩家优先只覆盖 packet 03 的候选/下载顺序；没有实现上游的完整资源调度器
+  （构建、动画、发布层的抢占）。
+
+## 实机验收清单（集中一次跑完）
+
+1. **启动热缓存**：安装至少一个现代 `.ysm` 和一个目录模型，第一次启动后重启客户端；
+   日志应看到 `indexHits`、`headerReads > 0`，且源文件没有重复读取的 warn。
+2. **启动即进服**：主菜单出现后立刻进服；记录 `[YSMU-LOCAL]` 的 `cacheHits/serverReads/elapsedMs`
+   与进服同步完成日志。第二次启动应观察到本地 `cacheHits` 增加、`serverReads` 不增加。
+3. **当前玩家模型在目录末尾**：把当前模型放到服务端目录最后，进服后确认它先显示；
+   再验证目录其余模型最终仍全部完成、没有长时间饥饿。
+4. **同内容多 ID**：复制同一现代包为 A/B，进服后两个 ID 都能被选择/绘制，
+   同步完成消息只出现一次，断线重连不挂起。
+5. **声音开关**：同一模型在开/关音效之间切换，确认第二次不会复用旧声音载荷；
+   旧存档选择与设置身份不变。
+6. **头像/封面**：不打开信息页/模型选择页进服，确认没有头像/封面解码日志；
+   打开作者页和文件夹页，确认图片出现，关闭后不再重试坏图。
+7. **透明贴图**：用含平面贴花、PBR、子实体、多皮肤模型检查透明度分类和绘制；
+   对照修改前截图，确认没有新的透明/剔除差异。
+8. **断线与重连**：快速断线重连、切换服务器，确认旧轮任务不覆盖新轮，
+   下载许可恢复，内存无持续增长。
+
+## 回滚点
+
+- 04/05：`OpenYsmFormat`、`YsmFormat`、`MxcContainer`、`ModelIndexCache` 单文件可独立回滚；
+  回滚后仅恢复重复读取，缓存格式不变。
+- 06a：`LocalModelLoader` 回退到直接读 server cache；`tryRegisterLocalModelFromClientCache` 不影响旧路径。
+- 07：`acceptStructuredAuthors`/`accept` 恢复立即上传即可，缓存格式不变。
+- 09：删除 `prioritizeLocalPlayerModel` 调用即恢复目录顺序。
+- 11a：恢复逐几何 `NativeFaces.samplesTranslucent` 调用即可。
+- 03：删除 `hashSourceFor` 中的 `sound=` 后旧缓存名恢复，但会重新使用旧载荷；回滚时应同时清
+  `cache/server` 中旧 OpenYSM 缓存，避免声音开关再次串包。
