@@ -563,16 +563,18 @@ public final class OpenYsmModelSyncClient {
             return;
         }
         try {
-            byte[] clientCacheBytes = YsmCrypt.transcodeServerDataToClientCache(
+            YsmCrypt.TranscodeResult transcoded = YsmCrypt.transcodeServerDataToClientCacheWithClear(
                 serverCacheBytes,
                 sessionServerKey,
                 cacheContext.contextClientKey,
                 hash1,
                 hash2);
+            byte[] clientCacheBytes = transcoded.clientCache();
             String cacheFileName = YSMClientCache.generateCacheFileName(hash1, hash2, cacheContext.contextClientKey);
             File outFile = new File(cacheContext.cacheDir(), cacheFileName);
             writeCacheAtomically(outFile, clientCacheBytes);
-            byte[] clearBytes = YsmCrypt.read(clientCacheBytes, cacheContext.contextClientKey);
+            // 评审 06b：转码已经得到清楚载荷，不再重新解密刚写出的客户端密文。
+            byte[] clearBytes = transcoded.clearPayload();
             // Do not retain the encrypted copies while parsing the clear payload. The file is the durable copy;
             // retaining all three arrays multiplies the peak for every concurrent download.
             clientCacheBytes = null;
@@ -1452,8 +1454,13 @@ public final class OpenYsmModelSyncClient {
     /**
      * 注册单个本地模型（仅自己可见），由 {@link LocalModelLoader} 调用。
      * 复用真实同步的「服务端缓存 → transcode → 写客户端缓存 → 解密 → 解析 → apply」
-     * 路径，不经过网络。synchronized 与真实同步（processServerData 等）共用类锁，
-     * 避免本地注册与包处理交错；本地注册期间真实同步会等待，反之亦然（每个模型粒度）。
+     * 路径，不经过网络。
+     *
+     * <p>
+     * 评审 06c：方法不再持类锁。它只读 volatile 的本地密钥值并把它们冻结进 {@link CacheContext}，
+     * 文件 I/O 与解析都在锁外；真实同步的 packet 03/reset 不需要等本地重建，本地重建也不需要等握手。
+     * 发布时仍由 {@code parseAndRegisterModel} 的 generation 栅栏拒绝过期结果。
+     * </p>
      *
      * <p>
      * 本地注册取自己那一族状态**值**：目录 {@code "0"}、由本地 server_index 密钥派生的
@@ -1461,14 +1468,12 @@ public final class OpenYsmModelSyncClient {
      * 它们随 {@link CacheContext} 传给解析路径，**不改写** {@code clientKey}/
      * {@code currentCacheFolderName}：这两个字段是「最近一次同步发布的会话上下文」，懒加载重解密
      * （{@link #readClientCacheToClearBytes}）还要用；而模型真正的注册是在
-     * {@code Minecraft.func_152344_a} 里稍后于客户端线程执行的，类锁覆盖不到那一刻，临时改写
-     * 只会把本地目录/密钥混进真实同步的 {@code CACHED_MODEL_MD5} 记录里（跨同步后再读静态字段
-     * 更是已被 reset 成 null）。
+     * {@code Minecraft.func_152344_a} 里稍后于客户端线程执行的。
      * </p>
      *
      * @return 模型主体注册成功（不可桥接的模型也会注册投射物/轮盘，返回 false）
      */
-    public static synchronized boolean registerLocalModel(OpenYsmSyncInfo info, byte[] serverCacheBytes) {
+    public static boolean registerLocalModel(OpenYsmSyncInfo info, byte[] serverCacheBytes) {
         if (info == null || serverCacheBytes == null || serverCacheBytes.length == 0) {
             return false;
         }
@@ -1482,15 +1487,15 @@ public final class OpenYsmModelSyncClient {
         }
         final CacheContext ctx = new CacheContext("0", localKey);
         try {
-            byte[] clientCacheBytes = YsmCrypt.transcodeServerDataToClientCache(
+            YsmCrypt.TranscodeResult transcoded = YsmCrypt.transcodeServerDataToClientCacheWithClear(
                 serverCacheBytes,
                 localServerKey,
                 ctx.contextClientKey,
                 info.getHash1(),
                 info.getHash2());
             File outFile = new File(ctx.cacheDir(), ctx.cacheFileName(info.getHash1(), info.getHash2()));
-            writeCacheAtomically(outFile, clientCacheBytes);
-            byte[] clearBytes = YsmCrypt.read(clientCacheBytes, ctx.contextClientKey);
+            writeCacheAtomically(outFile, transcoded.clientCache());
+            byte[] clearBytes = transcoded.clearPayload();
             ServerModelContext context = new ServerModelContext(
                 info.getHash1(),
                 info.getHash2(),

@@ -151,7 +151,13 @@ public final class LoadingPerfCheck {
         long hash2 = 0x5555_6666_7777_8888L;
         byte[] clear = "local-cache-payload".getBytes(StandardCharsets.UTF_8);
         byte[] serverCache = YsmCrypt.encryptServerCache(clear, serverKey, hash1, hash2);
-        byte[] clientCache = YsmCrypt.transcodeServerDataToClientCache(serverCache, serverKey, clientKey, hash1, hash2);
+        YsmCrypt.TranscodeResult transcoded = YsmCrypt
+            .transcodeServerDataToClientCacheWithClear(serverCache, serverKey, clientKey, hash1, hash2);
+        byte[] clientCache = transcoded.clientCache();
+        check(Arrays.equals(clear, transcoded.clearPayload()), "06b transcode returns the clear payload directly");
+        check(
+            Arrays.equals(clear, YsmCrypt.read(clientCache, clientKey)),
+            "06b transcode clear payload matches the old decrypt-and-decompress path");
         String cacheFileName = YSMClientCache.generateCacheFileName(hash1, hash2, clientKey);
         Path cacheDir = Files.createDirectories(temp.resolve("client").resolve("0"));
         Path cacheFile = cacheDir.resolve(cacheFileName);

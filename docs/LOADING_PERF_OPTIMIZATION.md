@@ -18,7 +18,7 @@
 | 04 现代 .ysm 重复整读 | 已完成 | `OpenYsmFormat` 短头分流、`YsmFormat` legacy 跳过、`MxcContainer.matchesPrefix` | 热启动有有效索引的现代 `.ysm`：1 次短头 + 1 次完整源读（指纹）；legacy 扫描器不再为它算指纹/解包 |
 | 05 索引锁覆盖整读 | 已完成 | `ModelIndexCache.hit/record/fingerprint` | 源指纹和缓存文件校验移出对象锁；锁内只查表、合并 `recorded` 与命中计数 |
 | 06a 本地缓存复用 | 已完成 | `LocalModelLoader`、`OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache` | 有效 `cache/client/0` 命中时零服务端缓存读取、零转码、零重写；本地命中路径不加类锁 |
-| 06b/06c 转码内存与锁粒度 | 未做 | — | 仍先转码再解密；本地重建路径仍持类锁。留待下一轮按测量决定 |
+| 06b/06c 转码内存与锁粒度 | 已完成 | `YsmCrypt.transcodeServerDataToClientCacheWithClear`、`OpenYsmModelSyncClient.registerLocalModel` | 转码直接返回清楚载荷，下载/本地重建不再“刚加密又解密”；本地重建路径移出类锁，只保留 generation 发布栅栏 |
 | 07 头像/封面按需加载 | 已完成 | `ClientModelMetadataRegistry.ensureAvatar`、`ClientPackRegistry.icon`、`AuthorButton`、`PlayerModelScreen` | 同步/注册阶段只保留压缩字节；打开作者页/模型选择页时才解码上传，失败只尝试一次 |
 | 08 重复图片解码/编码 | 部分完成 | `RawYsmModel.RawTexture.convertedPngData`、`RawYsmModelAdapter`、`YSMBinarySerializer` | 同一解析对象内 RGBA/非 PNG 转 PNG 的结果被服务端信息、桥接和序列化共用，不再重复转换 |
 | 09 当前玩家优先 | 已完成（第一层） | `ClientEventHandler.onClientTick` 缓存选择、`OpenYsmModelSyncClient.prioritizeLocalPlayerModel` | packet 03 的缓存候选和下载请求把本地玩家当前模型稳定排到最前；选择未到达时顺序不变；未改服务端目录语义 |
@@ -104,7 +104,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | 任务 | 结果 |
 | --- | --- |
 | `compileJava` | BUILD SUCCESSFUL |
-| `loadingPerfCheck` | `LOADING_PERF_RESULT pass=17 fail=0` |
+| `loadingPerfCheck` | `LOADING_PERF_RESULT pass=19 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=40 fail=0 models=28` |
 | `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=221` |
 | `reloadConnectionCheck` | `ASYNC_RELOAD_RESULT pass=23 fail=0` |
@@ -121,6 +121,8 @@ PASS 04 hot modern model used one short header read
 PASS 04 full read was the fingerprint read
 PASS 04 legacy scanner skipped modern source without a full read
 PASS 04 legacy YSGP header is still read by the legacy scanner
+PASS 06b transcode returns the clear payload directly
+PASS 06b transcode clear payload matches the old decrypt-and-decompress path
 PASS 06a verified client/0 hit returns the clear payload without server IO
 PASS 06a corrupted client/0 entry is rejected
 PASS 08 metadata conversion produced a PNG
@@ -156,7 +158,7 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
   尚未生成，不是本轮改动的编译/行为失败。上述 fixture 已覆盖历史二进制解码与 native 投影。
 - 未启动真实 Forge 客户端/专服，未测 GPU 上传、实际模型库、多人同模型、断线重连压力。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
-- 06a 的本地命中路径有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
+- 06a/06b 的本地命中与转码清楚载荷有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
 - 07 首次打开作者页/模型选择页会支付解码上传，需单独测首次翻页耗时。
 - 09 当前玩家优先只覆盖 packet 03 的候选/下载顺序；没有实现上游的完整资源调度器
   （构建、动画、发布层的抢占）。

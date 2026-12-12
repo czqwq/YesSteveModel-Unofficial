@@ -1,5 +1,6 @@
 package rip.ysm.security;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -175,6 +176,16 @@ public class YsmCrypt {
 
     public static byte[] transcodeServerDataToClientCache(byte[] serverData, byte[] serverKey, byte[] clientKey,
         long hash1, long hash2) throws Exception {
+        return transcodeServerDataToClientCacheWithClear(serverData, serverKey, clientKey, hash1, hash2).clientCache;
+    }
+
+    /**
+     * 评审 06b：转码过程中本来就已经得到含填充的压缩明文（{@code plainText}）。旧路径把它加密成客户端缓存后，
+     * 调用方马上又用 {@link #read(byte[], byte[])} 解密同一份数据再解压，等于刚加密就解密。这里在返回客户端密文的
+     * 同一次调用里把清楚载荷一起交回，内存传递、磁盘仍是原密文，线格式不变。
+     */
+    public static TranscodeResult transcodeServerDataToClientCacheWithClear(byte[] serverData, byte[] serverKey,
+        byte[] clientKey, long hash1, long hash2) throws Exception {
 
         try (YSMByteBuf buf = new YSMByteBuf(Unpooled.wrappedBuffer(serverData))) {
             int headerStart = buf.getRawBuf()
@@ -230,8 +241,42 @@ public class YsmCrypt {
             long realHash = calculatedHash ^ hash1 ^ hash2;
 
             finalBuf.putLong(realHash);
-            return finalBuf.array();
+            return new TranscodeResult(finalBuf.array(), decompressClientPlaintext(plainText));
         }
+    }
+
+    /** 转码结果：客户端密文 + 同一载荷的清楚字节（评审 06b）。 */
+    public static final class TranscodeResult {
+
+        private final byte[] clientCache;
+        private final byte[] clearPayload;
+
+        private TranscodeResult(byte[] clientCache, byte[] clearPayload) {
+            this.clientCache = clientCache;
+            this.clearPayload = clearPayload;
+        }
+
+        public byte[] clientCache() {
+            return clientCache;
+        }
+
+        public byte[] clearPayload() {
+            return clearPayload;
+        }
+    }
+
+    /** {@link #read(byte[], byte[])} 在解密之后做的那一步，转码路径直接复用同一实现。 */
+    private static byte[] decompressClientPlaintext(byte[] plainText) throws IOException {
+        if (plainText == null || plainText.length < 2) {
+            throw new RuntimeException("Cache payload is too small or corrupted!");
+        }
+        int n = ((plainText[0] & 0xFF) | ((plainText[1] & 0xFF) << 8)) & 0x3FF;
+        int zstdOffset = 2 + n;
+        if (zstdOffset > plainText.length) {
+            throw new RuntimeException("Cache payload padding exceeds payload size!");
+        }
+        byte[] zstdData = Arrays.copyOfRange(plainText, zstdOffset, plainText.length);
+        return YsmZstd.decompress(zstdData);
     }
 
     private static byte[] modifiedChaChaEncrypt(byte[] plainText, byte[] key, byte[] iv, long seed) throws Exception {
@@ -453,13 +498,7 @@ public class YsmCrypt {
 
             byte[] chachaDec = modifiedChaChaDecrypt(encryptedPayload, chachaKeyC, chachaIvC, SEED_CACHE_DECRYPTION);
             byte[] plainText = mt19937Xor(chachaDec, clientKey, SEED_KEY_DERIVATION);
-
-            int n = ((plainText[0] & 0xFF) | ((plainText[1] & 0xFF) << 8)) & 0x3FF;
-            int zstdOffset = 2 + n;
-
-            byte[] zstdData = Arrays.copyOfRange(plainText, zstdOffset, plainText.length);
-
-            return YsmZstd.decompress(zstdData);
+            return decompressClientPlaintext(plainText);
         }
     }
 }
