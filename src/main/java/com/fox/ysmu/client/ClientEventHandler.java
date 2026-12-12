@@ -203,6 +203,9 @@ public class ClientEventHandler {
             : ExtendedModelInfo.get(Minecraft.getMinecraft().thePlayer);
         OpenYsmModelSyncClient
             .updateLocalPlayerSelection(localSelection == null ? null : localSelection.getModelId());
+        if (localSelection != null && localSelection.getModelId() != null) {
+            YSMSoundManager.prefetchModelSounds(ModelIdUtil.getMainId(localSelection.getModelId()));
+        }
         // Install at most a few models that finished building on the loader thread. This is the publish half of
         // on-demand model loading: the parse happens off this thread and only the cache write and the texture upload
         // happen here, a few per tick, so a catalog of models fills in without ever blocking a frame.

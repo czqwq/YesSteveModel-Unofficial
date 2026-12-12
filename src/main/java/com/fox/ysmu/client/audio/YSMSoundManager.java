@@ -5,6 +5,7 @@ import java.lang.reflect.Field;
 import java.net.URL;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import net.minecraft.client.Minecraft;
@@ -16,9 +17,11 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.compat.LocalAssetProvider;
 import com.fox.ysmu.compat.SoundNamespaceCompat;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
 
 import paulscode.sound.Library;
@@ -58,6 +61,8 @@ public final class YSMSoundManager {
 
     /** 模型自定义音效注册表：modelKey::name → 主模型 id（按需解密的来源）。 */
     private static final Map<String, ResourceLocation> SOUND_SOURCES = new ConcurrentHashMap<>();
+    /** 评审 15：已为当前连接预暖音效的模型，避免每次 tick 重复整包解密。 */
+    private static final Set<ResourceLocation> PREFETCHED = ConcurrentHashMap.newKeySet();
     /** 已按需解密的模型音效字节：modelKey::name → OGG bytes（内存驻留，不落盘明文）。 */
     private static final Map<String, byte[]> SOUND_FILES = new ConcurrentHashMap<>();
     /**
@@ -789,6 +794,27 @@ public final class YSMSoundManager {
      * 后台线程预暖（geo/anim 懒加载同源解密时调用）：把从加密客户端缓存解出的
      * 模型音效字节填入内存缓存，首次播放不再走主线程解密（消除 ~0.5s 首播卡顿）。
      */
+    /**
+     * 评审 15：只对已确认需要的模型（本地玩家当前选择）预暖音效。后台读取加密客户端缓存并解密一次，
+     * 首次播放不再在客户端线程上等待整包解密；同一连接同一模型只尝试一次，失败后下一次选择再试。
+     */
+    public static void prefetchModelSounds(ResourceLocation mainId) {
+        if (mainId == null || !ClientModelManager.hasReloadableClientCache(mainId) || !PREFETCHED.add(mainId)) {
+            return;
+        }
+        ThreadTools.THREAD_POOL.submit(() -> {
+            try {
+                RawYsmModel raw = ClientModelManager.loadRawModelFromCache(mainId);
+                if (raw == null) {
+                    PREFETCHED.remove(mainId);
+                }
+            } catch (Throwable failure) {
+                PREFETCHED.remove(mainId);
+                ysmu.LOG.warn("Failed to prefetch model sounds for {}", mainId, failure);
+            }
+        });
+    }
+
     public static void cacheModelSounds(ResourceLocation mainId, RawYsmModel raw) {
         if (raw == null || raw.soundFiles == null || raw.soundFiles.isEmpty()) return;
         String modelKey = mainId.toString();
@@ -812,7 +838,7 @@ public final class YSMSoundManager {
         if (bytes != null) return bytes;
         ResourceLocation mainId = SOUND_SOURCES.get(key);
         if (mainId == null) return null;
-        RawYsmModel raw = com.fox.ysmu.client.ClientModelManager.loadRawModelFromCache(mainId);
+        RawYsmModel raw = ClientModelManager.loadRawModelFromCache(mainId);
         if (raw == null || raw.soundFiles == null || raw.soundFiles.isEmpty()) return null;
         String prefix = key.contains("::") ? key.substring(0, key.indexOf("::") + 2) : key;
         for (Map.Entry<String, RawYsmModel.RawDataFile> e : raw.soundFiles.entrySet()) {
@@ -857,6 +883,7 @@ public final class YSMSoundManager {
         stopLevelPlayback();
         SOUND_SOURCES.clear();
         SOUND_FILES.clear();
+        PREFETCHED.clear();
         sndSystem = null;
         sndSystemSearched = false;
         sndManagerField = null;
