@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
+import java.nio.file.LinkOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
@@ -18,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -88,6 +90,8 @@ public final class BuiltinModelIndex {
     private static final String PACK_INFO = "ysm-pack.json";
 
     private static volatile Contract shipped;
+    /** 内容摘要缓存：stat 签名未变时跳过内置树的重复 sha256 读取（评审 13）。 */
+    private static final Map<String, CachedDigest> DIGESTS = new ConcurrentHashMap<>();
 
     private BuiltinModelIndex() {}
 
@@ -290,6 +294,14 @@ public final class BuiltinModelIndex {
                 .forEach(file -> relativePaths.add(normalizeRelative(modelDir.relativize(file))));
         }
         Collections.sort(relativePaths);
+        String signature = statSignature(modelDir, relativePaths);
+        String key = modelDir.toAbsolutePath()
+            .normalize()
+            .toString();
+        CachedDigest cached = DIGESTS.get(key);
+        if (cached != null && cached.signature.equals(signature)) {
+            return cached.sha256;
+        }
         StringBuilder canonical = new StringBuilder();
         for (String relative : relativePaths) {
             canonical.append(relative)
@@ -297,9 +309,44 @@ public final class BuiltinModelIndex {
                 .append(sha256Hex(Files.readAllBytes(modelDir.resolve(relative))))
                 .append('\n');
         }
-        return sha256Hex(
+        String sha256 = sha256Hex(
             canonical.toString()
                 .getBytes(StandardCharsets.UTF_8));
+        DIGESTS.put(key, new CachedDigest(signature, sha256));
+        return sha256;
+    }
+
+    /**
+     * 仅用于判断缓存是否还能复用：路径、文件大小、mtime。正常解压/替换会改 mtime；内置目录的
+     * 对抗性同 mtime 同大小改字节不在诊断缓存的威胁模型内，实际内容哈希仍是首次计算值。
+     */
+    private static String statSignature(Path modelDir, List<String> relativePaths) throws IOException {
+        StringBuilder signature = new StringBuilder(relativePaths.size() * 64);
+        for (String relative : relativePaths) {
+            BasicFileAttributes attributes = Files.readAttributes(
+                modelDir.resolve(relative),
+                BasicFileAttributes.class,
+                LinkOption.NOFOLLOW_LINKS);
+            signature.append(relative)
+                .append('\u0000')
+                .append(attributes.size())
+                .append('\u0000')
+                .append(attributes.lastModifiedTime()
+                    .toMillis())
+                .append('\n');
+        }
+        return signature.toString();
+    }
+
+    private static final class CachedDigest {
+
+        private final String signature;
+        private final String sha256;
+
+        private CachedDigest(String signature, String sha256) {
+            this.signature = signature;
+            this.sha256 = sha256;
+        }
     }
 
     /**

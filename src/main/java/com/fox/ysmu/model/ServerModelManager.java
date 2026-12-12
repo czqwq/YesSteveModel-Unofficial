@@ -523,16 +523,26 @@ public final class ServerModelManager {
             ysmu.LOG.info("[YSMU-MODEL] CUSTOM dir: {} (exists={})", CUSTOM, Files.isDirectory(CUSTOM));
             ysmu.LOG.info("[YSMU-MODEL] BUILT dir: {} (exists={})", BUILT, Files.isDirectory(BUILT));
         }
+        long phaseStart = System.nanoTime();
         clearModelCaches();
         createConfigDirectories();
         // M1：内置模型只有 assets/ysmu/builtin/ 一个来源根；契约指纹未变且契约路径齐全时跳过"清空 + 整树解压"
         // （决策 D7/D8，见 extractBuiltinModels 的 javadoc）。
         extractBuiltinModels();
+        long extracted = System.nanoTime();
         // 契约校验刻意放在解压**之后**、且不塞进 extractBuiltinModels 内部：将来"内容未变则跳过整树解压"的优化
         // 落进那个方法时，被跳过的那一轮照样有人报多余/缺失文件（见 verifyBuiltinModelIndex 的 javadoc）。
         verifyBuiltinModelIndex();
+        long verified = System.nanoTime();
         initBuiltNoticeFile(BUILT);
         rebuildModelCaches();
+        long rebuilt = System.nanoTime();
+        ysmu.LOG.info(
+            "[YSMU-PERF] reload phases builtinExtractMs={} verifyMs={} scanMs={} totalMs={}",
+            (extracted - phaseStart) / 1_000_000L,
+            (verified - extracted) / 1_000_000L,
+            (rebuilt - verified) / 1_000_000L,
+            (rebuilt - phaseStart) / 1_000_000L);
         // Live reloads retain old content-addressed files: existing transfers may still hold the old catalog.
         // Startup prunes them before any player can start a transfer. Never do disk pruning on the owner tick.
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
