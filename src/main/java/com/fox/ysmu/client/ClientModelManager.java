@@ -615,6 +615,14 @@ public class ClientModelManager {
      */
     private static final int MAX_COMPLETED_BUILDS = MAX_PUBLISH_PER_TICK * 4;
 
+    /**
+     * 评审 10：排队 + 正在构建的模型上限。旧路径只数已经完成的队列，排队中和正在解图的任务不在内，
+     * 一次大目录请求可以把所有载荷同时推进 loader 队列。取与完成队列相同的 16，总在途上限约 32 个模型；
+     * 被拒绝的请求不写 {@code GEOMETRY_REQUESTED}，渲染路径/界面下一帧会重新请求。
+     */
+    private static final int MAX_OUTSTANDING_BUILDS = MAX_COMPLETED_BUILDS;
+    private static final AtomicInteger OUTSTANDING_BUILDS = new AtomicInteger();
+
     /** Animation-install budget per tick, for the same reason as {@link #MAX_PUBLISH_PER_TICK}. */
     private static final int MAX_ANIMATION_INSTALL_PER_TICK = 4;
 
@@ -1083,15 +1091,34 @@ public class ClientModelManager {
         // The marker is written under the same lock as every other transition, so the generation drop below cannot
         // clear a marker another request has just set and cost a duplicate build.
         synchronized (GEOMETRY_STATE_LOCK) {
+            if (OUTSTANDING_BUILDS.get() >= MAX_OUTSTANDING_BUILDS) {
+                return;
+            }
             if (!GEOMETRY_REQUESTED.add(modelId)) {
                 return;
             }
+            OUTSTANDING_BUILDS.incrementAndGet();
         }
         // Remember which connection asked for this build. A build outlives the connection it was queued on - the
         // loader has a queue - so without this the next server could have its model replaced by the previous
         // server's geometry, simply because it happens to use the same model id.
         long generation = SYNC_GENERATION;
-        modelLoader().submit(() -> buildModel(modelId, data, generation));
+        try {
+            modelLoader().submit(() -> {
+                try {
+                    buildModel(modelId, data, generation);
+                } finally {
+                    OUTSTANDING_BUILDS.decrementAndGet();
+                }
+            });
+        } catch (RuntimeException rejected) {
+            synchronized (GEOMETRY_STATE_LOCK) {
+                GEOMETRY_REQUESTED.remove(modelId);
+                OUTSTANDING_BUILDS.decrementAndGet();
+            }
+            ysmu.LOG.warn("YSM client could not schedule geometry build for {}", modelId, rejected);
+            return;
+        }
         // The model is now actually wanted for drawing, so this is the moment its animations become worth preparing;
         // see requestAnimationPreparation. Submitted after the geometry build so the loader's other threads take the
         // parse that is on the critical path (the geometry the player is waiting for) before the animation graph,
