@@ -392,6 +392,12 @@ public class ClientModelManager {
      * 用户自己的 {@code custom/default} 不缓存，仍然每次重新读取。
      */
     private static volatile ModelData cachedBuiltinDefault;
+    /** 评审 14：资源重载的后台解析任务状态；tick 只负责安装已经解析/桥接好的 ModelData。 */
+    private static final AtomicBoolean DEFAULT_PREPARE_IN_FLIGHT = new AtomicBoolean();
+    private static volatile ModelData pendingDefaultData;
+    private static final AtomicInteger DEFAULT_PARSE_COUNT = new AtomicInteger();
+    private static final AtomicInteger DEFAULT_CACHE_REUSE_COUNT = new AtomicInteger();
+    private static final AtomicInteger DEFAULT_INSTALL_REQUEST_COUNT = new AtomicInteger();
 
     /**
      * True when {@code id} — a base id, a mainId, or any sub-model id such as
@@ -1157,6 +1163,14 @@ public class ClientModelManager {
     }
 
     private static void requestBuild(ModelData data) {
+        requestBuild(data, false);
+    }
+
+    /**
+     * @param urgent 评审 14：内置 default 必须抢在普通目录之前发布。urgent 请求绕过在途任务/字节/像素上限，
+     *               但仍登记实际预留量并在构建结束后归还；普通请求维持原来的瞬态拒绝语义。
+     */
+    private static void requestBuild(ModelData data, boolean urgent) {
         ResourceLocation modelId = getModelId(data);
         // Transient rejection, which is upstream's shape for the same problem: it caps how much work may be
         // outstanding and refuses to add more until the publisher catches up. It matters here because a finished build
@@ -1165,7 +1179,7 @@ public class ClientModelManager {
         // would hold decoded images for every model the loader ran ahead on. Four ticks of slack is enough that the
         // loader never idles waiting for the publisher, and a rejected request is not lost: the render path and the
         // GUI ask every frame, and the request marker is deliberately not set here so that they can.
-        if (COMPLETED_BUILDS.size() >= MAX_COMPLETED_BUILDS) {
+        if (!urgent && COMPLETED_BUILDS.size() >= MAX_COMPLETED_BUILDS) {
             return;
         }
         long estimatedCompressed = estimateCompressedBytes(data);
@@ -1175,17 +1189,17 @@ public class ClientModelManager {
         // The marker is written under the same lock as every other transition, so the generation drop below cannot
         // clear a marker another request has just set and cost a duplicate build.
         synchronized (GEOMETRY_STATE_LOCK) {
-            if (OUTSTANDING_BUILDS.get() >= MAX_OUTSTANDING_BUILDS) {
+            if (!urgent && OUTSTANDING_BUILDS.get() >= MAX_OUTSTANDING_BUILDS) {
                 return;
             }
             boolean oversized = estimatedCompressed > MAX_IN_FLIGHT_COMPRESSED_BYTES
                 || estimatedPixels > MAX_IN_FLIGHT_PIXELS;
-            if (oversized && OUTSTANDING_BUILDS.get() > 0) {
+            if (!urgent && oversized && OUTSTANDING_BUILDS.get() > 0) {
                 return;
             }
-            reserveCompressed = oversized ? MAX_IN_FLIGHT_COMPRESSED_BYTES : estimatedCompressed;
-            reservePixels = oversized ? MAX_IN_FLIGHT_PIXELS : estimatedPixels;
-            if (!oversized && (IN_FLIGHT_COMPRESSED_BYTES.get() + reserveCompressed
+            reserveCompressed = Math.min(estimatedCompressed, MAX_IN_FLIGHT_COMPRESSED_BYTES);
+            reservePixels = Math.min(estimatedPixels, MAX_IN_FLIGHT_PIXELS);
+            if (!urgent && !oversized && (IN_FLIGHT_COMPRESSED_BYTES.get() + reserveCompressed
                 > MAX_IN_FLIGHT_COMPRESSED_BYTES
                 || IN_FLIGHT_PIXELS.get() + reservePixels > MAX_IN_FLIGHT_PIXELS)) {
                 return;
@@ -1411,6 +1425,8 @@ public class ClientModelManager {
      * texture upload, animation merge) is spread over frames.
      */
     public static void tick() {
+        // 评审 14：默认模型的后台解析结果先转成客户端线程上的登记+urgent 构建请求，再由本 tick 的发布循环安装。
+        installPreparedDefaultModel();
         // Reference wiring: the reference drives AssetManager.tick() from its periodic cache sweep,
         // which runs every 60 s (reference ClientModelManager.java:1750, called from
         // unloadUnusedCaches). This port's client tick is the equivalent hook; AssetManager
@@ -1496,7 +1512,7 @@ public class ClientModelManager {
         // would install the wrong model *and*, because the id then looks installed, stop the right one from ever
         // being built on this connection. The generation is the only thing that can tell the two apart: the id alone
         // cannot, since the next server is free to reuse it.
-        if (built.generation != SYNC_GENERATION) {
+        if (!isDefaultModelId(built.modelId) && built.generation != SYNC_GENERATION) {
             // The build belonged to a connection that has ended. Dropping it is not enough: the request marker was set
             // for this build and nothing else clears it while the payload stays parked, so leaving it would make every
             // later frame ask for a build that can never be submitted again. Clearing it lets the id be requested
@@ -1557,6 +1573,10 @@ public class ClientModelManager {
         // (the texture's pixels). Assigned, not merely added, so a re-registration that changes the art corrects it.
         indexTranslucentTextures(built);
         markGeometryReady(built.modelId);
+        if (isDefaultModelId(built.modelId)) {
+            // 评审 14：默认模型的动画仍在安装半边补齐；有后台准备包时直接安装，否则走原来的 inline 回退。
+            ensureAnimationsImmediately(ModelIdUtil.getMainId(built.modelId));
+        }
         ysmu.LOG.info("YSM client built model {} on demand: pending={}", built.modelId, PENDING_GEOMETRY.size());
     }
 
@@ -3830,58 +3850,126 @@ public class ClientModelManager {
     }
 
     public static void loadDefaultModel() {
+        // 评审 14：资源拼接下来时只投递一次后台解析；几何/贴图上传、动画安装和失败回滚由客户端 tick 完成。
+        // 同一轮重复调用（资源重载/初始化各一次）合并，下一次 tick 拿到结果后 pending 自动清空。
+        if (!DEFAULT_PREPARE_IN_FLIGHT.compareAndSet(false, true)) {
+            ysmu.LOG.info("Default model preparation already in flight; reusing its result");
+            return;
+        }
+        ThreadTools.THREAD_POOL.submit(() -> {
+            try {
+                ModelData data = loadDefaultModelData();
+                if (data != null) {
+                    pendingDefaultData = data;
+                    ysmu.LOG.info("Default model prepared off-thread; waiting for the client tick to install it");
+                } else {
+                    ysmu.LOG.warn("Failed to load default model from any format");
+                }
+            } catch (Throwable failure) {
+                ysmu.LOG.warn("Failed to prepare the default model off-thread", failure);
+            } finally {
+                DEFAULT_PREPARE_IN_FLIGHT.set(false);
+            }
+        });
+    }
+
+    /**
+     * 评审 14：只读解析/桥接半边。运行在后台线程，不触碰引擎缓存、GL、纹理表或客户端线程状态。
+     * 内置 default 的解析结果按进程缓存；用户 {@code custom/default} 仍每次重新读取。
+     */
+    @Nullable
+    private static ModelData loadDefaultModelData() {
+        DEFAULT_PARSE_COUNT.incrementAndGet();
         // M1/D7:内置 default 现在是 config/ysmu/builtin/default 下的现代 ysm.json 包，config/ysmu/custom 只是用户
         // 自己的根目录，新装机器上并没有 custom/default；仅按旧位置读会让这个方法在全新安装上直接抛
         // FileNotFoundException，内置 default 于是完全不可用。形状照 SOURCE
         // ClientModelManager:1319-1348：先试旧布局，再回退到内置包。
-        ModelData data = null;
         try {
-            data = FolderFormat.getModelData(ServerModelManager.CUSTOM, "default");
-        } catch (IOException e) {
-            ysmu.LOG.info("Legacy default model not found at CUSTOM/default, trying the built-in OpenYSM pack...");
+            return FolderFormat.getModelData(ServerModelManager.CUSTOM, "default");
+        } catch (Exception | LinkageError e) {
+            ysmu.LOG.info(
+                "Legacy default model not found or invalid at CUSTOM/default, trying the built-in OpenYSM pack: {}",
+                e.getMessage());
         }
-        if (data == null) {
-            // 新装机器走的就是这一支。
-            data = cachedBuiltinDefault;
-            if (data != null) {
-                ysmu.LOG.info("Reusing cached built-in default model parse for this resource reload");
-            } else {
-                Path builtinDefault = ServerModelManager.BUILT.resolve("default");
-                if (Files.isDirectory(builtinDefault)) {
-                    try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(builtinDefault)) {
-                        RawYsmModel raw = deserializer.deserialize();
-                        raw.modelId = "default";
-                        // SOURCE 在 :1336-1340 手动把 default_texture 填进它自己的 DEFAULT_TEXTURE 表，因为它这条路径
-                        // 绕开了会登记该字段的 OpenYSM 同步路径。本端不需要这一步：RawYsmModelAdapter 把
-                        // default_texture 写进几何的 ysm_default_texture，下面的 registerAll(eager) -> publishGeo 会
-                        // 照常把它读进 DECLARED_DEFAULT_TEXTURES。
-                        if (RawYsmModelAdapter.isBridgeable(raw)) {
-                            data = RawYsmModelAdapter.toLegacyModelData(raw, "default");
-                            cachedBuiltinDefault = data;
-                        }
-                    } catch (Exception e2) {
-                        ysmu.LOG.warn("Failed to load default model from the built-in OpenYSM pack", e2);
-                    }
+        // 新装机器走的就是这一支。
+        ModelData cached = cachedBuiltinDefault;
+        if (cached != null) {
+            DEFAULT_CACHE_REUSE_COUNT.incrementAndGet();
+            ysmu.LOG.info("Reusing cached built-in default model parse for this resource reload");
+            return cached;
+        }
+        Path builtinDefault = ServerModelManager.BUILT.resolve("default");
+        if (Files.isDirectory(builtinDefault)) {
+            try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(builtinDefault)) {
+                RawYsmModel raw = deserializer.deserialize();
+                raw.modelId = "default";
+                // SOURCE 在 :1336-1340 手动把 default_texture 填进它自己的 DEFAULT_TEXTURE 表，因为它这条路径
+                // 绕开了会登记该字段的 OpenYSM 同步路径。本端不需要这一步：RawYsmModelAdapter 把
+                // default_texture 写进几何的 ysm_default_texture，下面的 registerAll(eager) -> publishGeo 会
+                // 照常把它读进 DECLARED_DEFAULT_TEXTURES。
+                if (RawYsmModelAdapter.isBridgeable(raw)) {
+                    ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, "default");
+                    cachedBuiltinDefault = data;
+                    return data;
                 }
+            } catch (Exception e2) {
+                ysmu.LOG.warn("Failed to load default model from the built-in OpenYSM pack", e2);
             }
         }
-        if (data != null) {
-            // Eager: this is the substitute every not-yet-built model is drawn with, so it has to exist before any
-            // other model asks for it. The identity is a constant: the content is the jar's own built-in default, so
-            // it cannot change without a mod update - which the baked-cache ABI tag already includes.
-            //
-            // The built-in default's clips are published as the pinned per-domain stores every other model's store
-            // falls back to (see installAnimationStores and DefaultAnimationStores); the eager install below is what
-            // creates them.
-            ClientModelManager.registerAll(data, "b:default", true);
-            // Eager, and the only eager animation set: every other model's store falls back to these pinned stores, so
-            // they have to exist before any model store is created (see animationStoreFor). Upstream's default target
-            // is likewise the one set that is fully bound up front (ModelRenderTargetLoader.java:370-374,
-            // .agent/perf-audit-memory.md:268-270); everything else binds per clip on demand.
-            ensureAnimationsImmediately(ModelIdUtil.getMainId(new ResourceLocation(ysmu.MODID, "default")));
-        } else {
-            ysmu.LOG.warn("Failed to load default model from any format");
+        return null;
+    }
+
+    /**
+     * 客户端 tick 的安装半边（评审 14）：把后台解析好的 default 重新登记、park，并请求一次 urgent 构建；
+     * 真正的 publish 仍由同一 tick 的 {@code COMPLETED_BUILDS} 队列完成。失败由 publish/refuse 路径回滚，
+     * 不会把坏 default 直接塞进引擎缓存。
+     */
+    private static void installPreparedDefaultModel() {
+        ModelData data = pendingDefaultData;
+        if (data == null) {
+            return;
         }
+        pendingDefaultData = null;
+        ResourceLocation modelId = getModelId(data);
+        // 资源重载要重新上传纹理并重建引擎几何；content signature 只用于同一连接内的去重，所以安装前显式清掉。
+        REGISTERED_MODEL_CONTENT.remove(modelId);
+        registerAll(data, "b:default", false);
+        requestBuild(data, true);
+        DEFAULT_INSTALL_REQUEST_COUNT.incrementAndGet();
+        ysmu.LOG.info("Queued built-in default model for client-tick installation");
+    }
+
+    /** Test hook: number of off-thread default parse attempts and tick install requests. */
+    static int defaultParseCount() {
+        return DEFAULT_PARSE_COUNT.get();
+    }
+
+    static int defaultInstallRequestCount() {
+        return DEFAULT_INSTALL_REQUEST_COUNT.get();
+    }
+
+    static int defaultCacheReuseCount() {
+        return DEFAULT_CACHE_REUSE_COUNT.get();
+    }
+
+    static boolean hasPendingDefaultModelForTest() {
+        return pendingDefaultData != null;
+    }
+
+    @Nullable
+    static ModelData takePendingDefaultModelForTest() {
+        ModelData data = pendingDefaultData;
+        pendingDefaultData = null;
+        return data;
+    }
+
+    /** Test isolation only: forget the process-wide default parse/install state. */
+    static void resetDefaultModelStateForTest() {
+        cachedBuiltinDefault = null;
+        pendingDefaultData = null;
+        DEFAULT_PARSE_COUNT.set(0);
+        DEFAULT_CACHE_REUSE_COUNT.set(0);
+        DEFAULT_INSTALL_REQUEST_COUNT.set(0);
     }
 
     /**

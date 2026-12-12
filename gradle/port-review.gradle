@@ -52,6 +52,42 @@ tasks.register('loadingPerfCheck', JavaExec) {
     workingDir = projectDir
 }
 
+tasks.register('defaultModelLoadCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks off-thread default parsing, resource reload reuse, bad default and disconnect reload.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.DefaultModelLoadCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/default-model-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('generateModernBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Generates modern .ysm fixtures for baseline/candidate scan timing.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.perf.ModernModelFixtureGenerator')
+    maxHeapSize = '1024m'
+    workingDir = projectDir
+    doFirst {
+        args file(providers.gradleProperty('benchDir').get()).absolutePath,
+            providers.gradleProperty('benchCount').orElse('64').get()
+    }
+}
+
+tasks.register('scanBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Measures cold/hot reloadPacks wall clock on the configured benchmark directory.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.perf.ScanBenchmark')
+    maxHeapSize = '1536m'
+    workingDir = file(providers.gradleProperty('benchWorkDir').orElse('tmp/scan-benchmark').get())
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('keepAliveCheck', JavaExec) {
     group = 'verification'
     dependsOn compileReview, 'processResources'
