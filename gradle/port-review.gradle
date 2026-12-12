@@ -42,6 +42,16 @@ tasks.register('reloadConnectionCheck', JavaExec) {
     workingDir = projectDir
 }
 
+tasks.register('loadingPerfCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks 03/04/06a/07 cache identity, source-read routing and lazy images.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.format.LoadingPerfCheck')
+    maxHeapSize = '1024m'
+    workingDir = projectDir
+}
+
 tasks.register('keepAliveCheck', JavaExec) {
     group = 'verification'
     dependsOn compileReview, 'processResources'

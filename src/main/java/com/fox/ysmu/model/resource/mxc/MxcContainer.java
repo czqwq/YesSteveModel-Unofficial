@@ -30,7 +30,12 @@ public final class MxcContainer {
     private long remaining = ModelFileValidator.maxDecompressedBytes();
 
     public static boolean matches(byte[] bytes) {
-        if (bytes == null || bytes.length < HEAD.length) return false;
+        return matchesPrefix(bytes, bytes == null ? 0 : bytes.length);
+    }
+
+    /** 短头分流用：{@code length} 可以小于完整魔数，只比较已读到的字节。 */
+    public static boolean matchesPrefix(byte[] bytes, int length) {
+        if (bytes == null || length < HEAD.length) return false;
         for (int i = 0; i < HEAD.length; i++) if (bytes[i] != HEAD[i]) return false;
         return true;
     }

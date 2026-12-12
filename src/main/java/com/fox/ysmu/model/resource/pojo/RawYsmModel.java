@@ -198,6 +198,11 @@ public class RawYsmModel {
         public byte[] data;
         public int unknownFlag = 1;
         public List<SubTexture> subTextures = new ArrayList<>();
+        /**
+         * 本次解析对象上已经转成 PNG 的字节（评审 08）。只活在这个不可变解析结果里，不写回 wire；
+         * {@code toServerModelInfo}、{@code toLegacyModelData} 与序列化器因此共用一次解码/编码。
+         */
+        public transient byte[] convertedPngData;
 
         public static class SubTexture {
 

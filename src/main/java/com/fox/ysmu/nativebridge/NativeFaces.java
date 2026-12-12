@@ -155,8 +155,16 @@ public final class NativeFaces {
     /** Same corner sampling as ClientModelManager's Java path, without materializing native quads. */
     public static boolean samplesTranslucent(long geometry, BufferedImage image) {
         try (Pixels pixels = new Pixels(image)) {
-            return samplesNative(geometry, pixels.handle(), pixels);
+            return samplesTranslucent(geometry, pixels);
         }
+    }
+
+    /**
+     * 评审 11a：调用方已经为一整轮多几何采样建立了 {@link Pixels} 时复用同一份纹理副本。
+     * 所有权仍属于调用方，本方法只借用，不关闭。
+     */
+    public static boolean samplesTranslucent(long geometry, Pixels pixels) {
+        return samplesNative(geometry, pixels.handle(), pixels);
     }
 
     private static native long textureNative(int width, int height, int[] argb);

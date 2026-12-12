@@ -25,6 +25,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
 import javax.annotation.Nullable;
@@ -116,12 +117,12 @@ public final class ModelIndexCache {
     private final Map<String, Entry> recorded = new LinkedHashMap<>();
     /** 本轮完整跑完的 (扫描器, 命名空间) 对：只有它们的旧条目才允许在 {@link #save()} 时被丢弃。 */
     private final Set<String> completedScans = new TreeSet<>();
-    /** 本轮算过的指纹，避免 lookup 与 remember 各算一遍。 */
-    private final Map<String, String> fingerprints = new LinkedHashMap<>();
+    /** 本轮算过的指纹，避免 lookup 与 remember 各算一遍。并发 worker 可同时读写。 */
+    private final Map<String, String> fingerprints = new ConcurrentHashMap<>();
 
     private int restored;
     private boolean allowRestore = true;
-    private String cachedDefaultAnimationsFingerprint;
+    private volatile String cachedDefaultAnimationsFingerprint;
 
     /**
      * @param cacheServerDir       缓存目录（生产是 {@link ServerModelManager#CACHE_SERVER}，测试用临时目录）
@@ -212,6 +213,7 @@ public final class ModelIndexCache {
         }
         Optional<Entry> hit = cache.hit(source, modelId);
         if (!hit.isPresent()) {
+            LoadingPerf.indexMiss();
             return false;
         }
         Entry entry = hit.get();
@@ -301,16 +303,24 @@ public final class ModelIndexCache {
      * @return 命中的条目；任何不确定的因素（源读不到、缓存文件没了、内容不符）都返回
      *         {@link Optional#empty()}，调用方走完整路径
      */
-    public synchronized Optional<Entry> hit(Source source, String modelId) {
+    public Optional<Entry> hit(Source source, String modelId) {
         if (source == null || modelId == null) {
             return Optional.empty();
         }
         try {
-            String fingerprint = fingerprint(source, modelId);
-            if (fingerprint == null || !allowRestore) {
+            // 评审 05：源指纹要整读文件，缓存校验要整读缓存文件，两者都不能放在索引的对象锁里。
+            // 先冻结本轮策略与条目身份，再做 I/O，最后回到锁内只合并命中计数和复用表。
+            if (!allowRestore) {
                 return Optional.empty();
             }
-            Entry entry = entries.get(source.key());
+            String fingerprint = fingerprint(source, modelId);
+            if (fingerprint == null) {
+                return Optional.empty();
+            }
+            Entry entry;
+            synchronized (this) {
+                entry = entries.get(source.key());
+            }
             if (entry == null || !modelId.equals(entry.getModelId())) {
                 return Optional.empty();
             }
@@ -342,9 +352,15 @@ public final class ModelIndexCache {
                 openYsm.getHash2())) {
                 return Optional.empty();
             }
-            restored++;
-            // A hit must survive scope replacement too, otherwise every second fast reload misses it.
-            recorded.put(source.key(), entry);
+            synchronized (this) {
+                if (!allowRestore) {
+                    return Optional.empty();
+                }
+                restored++;
+                // A hit must survive scope replacement too, otherwise every second fast reload misses it.
+                recorded.put(source.key(), entry);
+            }
+            LoadingPerf.indexHit();
             return Optional.of(entry);
         } catch (Exception | LinkageError failure) {
             ysmu.LOG.warn("Model index lookup failed for {}; rebuilding it", source.getAbsolute(), failure);
@@ -353,29 +369,31 @@ public final class ModelIndexCache {
     }
 
     /** 记下一次完整路径的结果。任何失败都只是"这条不入索引"，绝不打扰已经完成的登记。 */
-    public synchronized void record(Source source, String modelId, ServerModelInfo legacy, OpenYsmSyncInfo syncInfo,
+    public void record(Source source, String modelId, ServerModelInfo legacy, OpenYsmSyncInfo syncInfo,
         @Nullable ConfigDeclarations declarations) {
         if (source == null || modelId == null || legacy == null) {
             return;
         }
         try {
+            // 评审 05：与 hit 一样，指纹的整读在锁外完成；锁内只合并本轮记录。
             String fingerprint = fingerprint(source, modelId);
             if (fingerprint == null) {
                 return;
             }
-            recorded.put(
-                source.key(),
-                new Entry(
-                    source.getScanner(),
-                    source.getNamespace(),
-                    source.getRelativePath(),
-                    fingerprint,
-                    modelId,
-                    legacy.getType(),
-                    new ArrayList<>(legacy.getTextures()),
-                    legacy.getMd5(),
-                    syncInfo == null ? null : new OpenYsm(syncInfo),
-                    declarations == null ? null : declarations.encode()));
+            Entry entry = new Entry(
+                source.getScanner(),
+                source.getNamespace(),
+                source.getRelativePath(),
+                fingerprint,
+                modelId,
+                legacy.getType(),
+                new ArrayList<>(legacy.getTextures()),
+                legacy.getMd5(),
+                syncInfo == null ? null : new OpenYsm(syncInfo),
+                declarations == null ? null : declarations.encode());
+            synchronized (this) {
+                recorded.put(source.key(), entry);
+            }
         } catch (Exception | LinkageError failure) {
             ysmu.LOG
                 .warn("Cannot index model cache for {}; the next reload rebuilds it", source.getAbsolute(), failure);
@@ -388,7 +406,7 @@ public final class ModelIndexCache {
     }
 
     /** 标记某个 (扫描器, 命名空间) 本轮完整扫过。 */
-    public void complete(Scanner scanner, String namespace) {
+    public synchronized void complete(Scanner scanner, String namespace) {
         if (scanner != null && namespace != null && !namespace.isEmpty()) {
             completedScans.add(scanKey(scanner, namespace));
         }
@@ -423,6 +441,12 @@ public final class ModelIndexCache {
                 ysmu.LOG
                     .info("Model index cache: restored {} model cache registration(s) from {}", restored, indexFile);
             }
+            LoadingPerf.Snapshot perf = LoadingPerf.snapshotAndReset();
+            ysmu.LOG.info(
+                "[YSMU-PERF] reload {} indexEntries={} restored={}",
+                perf,
+                merged.size(),
+                restored);
             return true;
         } catch (Exception | LinkageError failure) {
             ysmu.LOG
@@ -495,8 +519,8 @@ public final class ModelIndexCache {
             updateText(digest, source.key());
             updateSourceTree(digest, source.getAbsolute());
             String fingerprint = Md5Utils.toHexString(digest.digest());
-            fingerprints.put(cacheKey, fingerprint);
-            return fingerprint;
+            String previous = fingerprints.putIfAbsent(cacheKey, fingerprint);
+            return previous == null ? fingerprint : previous;
         } catch (Exception | LinkageError failure) {
             ysmu.LOG.warn("Cannot fingerprint model source {}; it is rebuilt instead", source.getAbsolute(), failure);
             return null;
@@ -543,11 +567,19 @@ public final class ModelIndexCache {
             files.sort((left, right) -> relativeName(source, left).compareTo(relativeName(source, right)));
             for (Path file : files) {
                 updateText(digest, relativeName(source, file));
-                updateBytes(digest, Files.readAllBytes(file));
+                updateBytes(digest, readFingerprintBytes(file));
             }
             return;
         }
-        updateBytes(digest, Files.readAllBytes(source));
+        updateBytes(digest, readFingerprintBytes(source));
+    }
+
+    /** 源指纹的整读入口：只在这里统一计数，测试才能按文件统计逻辑读取量（评审 00/04）。 */
+    private static byte[] readFingerprintBytes(Path file) throws IOException {
+        byte[] bytes = Files.readAllBytes(file);
+        LoadingPerf.sourceFullRead(bytes.length);
+        LoadingPerf.indexSourceRead(bytes.length);
+        return bytes;
     }
 
     private static String relativeName(Path root, Path file) {

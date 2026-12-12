@@ -599,6 +599,12 @@ public final class RawYsmModelAdapter {
     }
 
     private static byte[] getLegacyTextureData(RawYsmModel.RawTexture texture) {
+        if (texture == null || texture.data == null) {
+            return null;
+        }
+        if (texture.convertedPngData != null) {
+            return texture.convertedPngData;
+        }
         if (texture.imageFormat == PNG_FORMAT) {
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG
                 .info("[YSMU-MODEL]   getLegacyTextureData: PNG, returning as-is ({} bytes)", texture.data.length);
@@ -607,7 +613,9 @@ public final class RawYsmModelAdapter {
         if (texture.imageFormat == RGBA_FORMAT && canConvertRgba(texture)) {
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE)
                 ysmu.LOG.info("[YSMU-MODEL]   getLegacyTextureData: RGBA->PNG ({}x{})", texture.width, texture.height);
-            return convertRgbaToPng(texture.data, texture.width, texture.height);
+            byte[] png = convertRgbaToPng(texture.data, texture.width, texture.height);
+            if (png != null) texture.convertedPngData = png;
+            return png;
         }
         if (!isConvertibleImageFormat(texture.imageFormat)) {
             return null;
@@ -622,6 +630,7 @@ public final class RawYsmModelAdapter {
         if (!converted.isPng()) {
             return null;
         }
+        texture.convertedPngData = converted.data;
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
             ysmu.LOG.info(
                 "[YSMU-MODEL]   getLegacyTextureData: format {} -> PNG ({} bytes)",
@@ -629,6 +638,11 @@ public final class RawYsmModelAdapter {
                 converted.data.length);
         }
         return converted.data;
+    }
+
+    /** 序列化器复用 {@link RawYsmModel.RawTexture#convertedPngData} 的只读入口；{@code null} 表示还没转过。 */
+    public static byte[] convertedPngFor(RawYsmModel.RawTexture texture) {
+        return texture == null ? null : texture.convertedPngData;
     }
 
     private static boolean canConvertRgba(RawYsmModel.RawTexture texture) {

@@ -388,7 +388,8 @@ public class YSMBinarySerializer {
             byte[] texData = tex.data;
             int texFormat = tex.imageFormat;
             if (texFormat == -1) {
-                texData = convertRgbaToPng(texData, tex.width, tex.height);
+                byte[] converted = RawYsmModelAdapter.convertedPngFor(tex);
+                texData = converted != null ? converted : convertRgbaToPng(texData, tex.width, tex.height);
                 texFormat = 2;
             }
             buf.writeByteArray(texData);

@@ -1462,12 +1462,37 @@ public class ClientModelManager {
         if (image == null || geometry == null) {
             return false;
         }
+        boolean hasNativeGeometry = false;
         for (BuiltGeo geo : geometry) {
-            if (geo != null && samplesTranslucentTexel(image, geo.model)) {
-                return true;
+            if (geo != null && geo.model != null && geo.model.nativeHandle != 0L) {
+                hasNativeGeometry = true;
+                break;
             }
         }
-        return false;
+        if (!hasNativeGeometry) {
+            for (BuiltGeo geo : geometry) {
+                if (geo != null && samplesTranslucentTexel(image, geo.model)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // 评审 11a：同一张图的 Pixels 在本次多几何采样中只建立一次。旧路径每个 native 几何都新建/关闭一份
+        // 4·w·h 的纹理副本；一张 4096² 图一次就是 64 MiB 的临时 ARGB。
+        try (NativeFaces.Pixels pixels = new NativeFaces.Pixels(image)) {
+            for (BuiltGeo geo : geometry) {
+                if (geo == null || geo.model == null) {
+                    continue;
+                }
+                boolean translucent = geo.model.nativeHandle != 0L
+                    ? NativeFaces.samplesTranslucent(geo.model.nativeHandle, pixels)
+                    : samplesTranslucentTexel(image, geo.model);
+                if (translucent) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /**

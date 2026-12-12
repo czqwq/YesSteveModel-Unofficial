@@ -4,6 +4,7 @@ import static com.fox.ysmu.model.ServerModelManager.removeExtension;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -33,6 +34,9 @@ public final class OpenYsmFormat {
 
     private static final byte[] OPEN_YSM_PREFIX = new byte[] { (byte) 0xEF, (byte) 0xBB, (byte) 0xBF, 'Y', 'S', 'G',
         'P' };
+
+    /** 识别容器只需要前缀；MXC 的头部比 OpenYSM 长，取两者最大值。 */
+    private static final int HEADER_PROBE_BYTES = 16;
 
     private OpenYsmFormat() {}
 
@@ -190,17 +194,19 @@ public final class OpenYsmFormat {
     private static void cacheBinaryModel(Path rootPath, Path file) {
         try {
             if (Files.size(file) > 128L * 1024 * 1024) throw new IOException("Model source exceeds 128 MiB");
-            byte[] encrypted = Files.readAllBytes(file);
-            if (MxcContainer.matches(encrypted)) {
+            // 评审 04：先用短头分流，再问索引。旧路径在这里无条件 Files.readAllBytes，热启动时这份完整读取
+            // 白白支付；命中索引后真正需要完整源字节的只有源指纹（且由 ModelIndexCache 自己读一次）。
+            byte[] header = readHeader(file);
+            if (MxcContainer.matchesPrefix(header, header.length)) {
                 cacheMxcModel(rootPath, file);
                 return;
             }
-            if (!isOpenYsmBinary(encrypted)) {
+            if (!isOpenYsmBinary(header)) {
                 return;
             }
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
                 ysmu.LOG
-                    .info("[YSMU-MODEL] Found OpenYSM .ysm file: {} (size={})", file.getFileName(), encrypted.length);
+                    .info("[YSMU-MODEL] Found OpenYSM .ysm file: {} (size={})", file.getFileName(), Files.size(file));
             }
             // 模型名只由路径决定，先算出来才能问索引（原来这行在反序列化之后）。命中则整段跳过
             // 解密→解压→反序列化→烘 ModelData→加密。
@@ -209,6 +215,7 @@ public final class OpenYsmFormat {
             if (ModelIndexCache.restoreIfHit(source, modelId)) {
                 return;
             }
+            byte[] encrypted = readSource(file);
             byte[] rawBytes = YsmCrypt.decryptYsmFile(encrypted);
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
                 ysmu.LOG.info(
@@ -323,7 +330,7 @@ public final class OpenYsmFormat {
         if (ModelIndexCache.restoreIfHit(source, id)) return;
         try {
             if (Files.size(file) > 128L * 1024 * 1024) throw new IOException("MXC source exceeds 128 MiB");
-            RawYsmModel raw = MxcModelReader.read(Files.readAllBytes(file));
+            RawYsmModel raw = MxcModelReader.read(readSource(file));
             raw.modelId = id;
             boolean binaryPayloadBridgeable = RawYsmModelAdapter.isBridgeable(raw)
                 && RawYsmModelAdapter.isBinaryPayloadBridgeable(raw);
@@ -378,6 +385,51 @@ public final class OpenYsmFormat {
             }
         }
         return true;
+    }
+
+    /**
+     * 这个文件是否由 OpenYSM/MXC 扫描器负责（评审 04）。
+     * <p>
+     * legacy 扫描器与 OpenYSM 扫描器都会收到小写 {@code .ysm}，旧路径让 legacy 扫描器先算一次完整源指纹、再整读
+     * 一次文件才发现容器根本不是 YSGP。这里只读短头；命中现代容器或 MXC 时 legacy 扫描器直接跳过，源文件热启动
+     * 的全读次数才会从约四次降到一次。
+     * </p>
+     */
+    public static boolean isModernBinaryFile(Path file) {
+        try {
+            if (file == null || !Files.isRegularFile(file) || Files.size(file) < OPEN_YSM_PREFIX.length) {
+                return false;
+            }
+            byte[] header = readHeader(file);
+            return MxcContainer.matchesPrefix(header, header.length) || isOpenYsmBinary(header);
+        } catch (IOException unreadable) {
+            return false;
+        }
+    }
+
+    private static byte[] readHeader(Path file) throws IOException {
+        byte[] header = new byte[HEADER_PROBE_BYTES];
+        int length = 0;
+        try (InputStream input = Files.newInputStream(file)) {
+            while (length < header.length) {
+                int read = input.read(header, length, header.length - length);
+                if (read < 0) break;
+                length += read;
+            }
+        }
+        LoadingPerf.sourceHeaderRead();
+        if (length == header.length) {
+            return header;
+        }
+        byte[] shortened = new byte[length];
+        System.arraycopy(header, 0, shortened, 0, length);
+        return shortened;
+    }
+
+    private static byte[] readSource(Path file) throws IOException {
+        byte[] bytes = Files.readAllBytes(file);
+        LoadingPerf.sourceFullRead(bytes.length);
+        return bytes;
     }
 
     /**

@@ -263,7 +263,9 @@ public final class ModelCacheWriter {
         } else {
             content = modelId;
         }
-        return OPEN_YSM_BAKE_VERSION + "|" + OPEN_YSM_SYNC_FORMAT + "|" + content;
+        // 评审 03：声音开关会改变最终载荷（serializeForOpenYsmSync 按它剥离 soundFiles），但它此前不在
+        // 缓存身份里。把策略值加进 hash source，开关切换后文件名随之变化，第二层缓存不会再返回旧包。
+        return OPEN_YSM_BAKE_VERSION + "|" + OPEN_YSM_SYNC_FORMAT + "|sound=" + Config.ACCEPT_SOUND_FX + '|' + content;
     }
 
     /** M-09:供 {@code ServerModelManager.reloadPacks()} 判断某个缓存文件本次是否仍被登记。 */

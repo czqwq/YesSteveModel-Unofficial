@@ -49,6 +49,11 @@ public final class YsmFormat {
                         .endsWith(".ysm")) {
                         return FileVisitResult.CONTINUE;
                     }
+                    // 评审 04：同一份小写现代 .ysm 也会走到这里。先读短头识别，现代容器/MXC 已由
+                    // OpenYsmFormat 负责，legacy 扫描器不再为它算一次完整源指纹、再整读一次才发现不是 YSGP。
+                    if (OpenYsmFormat.isModernBinaryFile(file)) {
+                        return FileVisitResult.CONTINUE;
+                    }
                     ModelScanWork.submit(file, () -> cacheFile(rootPath, file));
                     return FileVisitResult.CONTINUE;
                 }
@@ -66,6 +71,7 @@ public final class YsmFormat {
             return;
         }
         try {
+            LoadingPerf.sourceFullRead(Files.size(file));
             Map<String, byte[]> data = YesModelUtils.input(file.toFile());
             if (data.isEmpty()) {
                 return;
