@@ -1,4 +1,4 @@
-# 2026-12-13 加载性能第一轮：评审 00–15 实施记录
+# 2026-12-13 加载性能第一轮：评审 00–16 实施记录
 
 基线：`perf-optimize` / `6e4b158`（Windows x64、Zulu 21）。
 本轮目标：减少 init 阶段模型贴图解析的重复工作，减少进服缓存模型的重复读取/转码，
@@ -24,10 +24,11 @@
 | 09 当前玩家优先 | 已完成（第一层） | `ClientEventHandler.onClientTick` 缓存选择、`OpenYsmModelSyncClient.prioritizeLocalPlayerModel` | packet 03 的缓存候选和下载请求把本地玩家当前模型稳定排到最前；选择未到达时顺序不变；未改服务端目录语义 |
 | 11a 透明分类像素复制 | 已完成 | `NativeFaces.samplesTranslucent(long, Pixels)`、`ClientModelManager.samplesTranslucentTexel` | 一张图的多几何透明采样共用一个 `Pixels`，不再每个 native 几何新建 4·w·h 副本 |
 | 10 在途构建内存上限 | 基本完成 | `ClientModelManager` 的 `OUTSTANDING_BUILDS`、`IN_FLIGHT_COMPRESSED_BYTES`、`IN_FLIGHT_PIXELS` | 排队 + 构建中的模型数限制 16；压缩字节预算 64 MiB、解码像素预算 512 MiB（PNG 只读 IHDR 估算）；超预算请求下一帧重试，单个超大模型可在队列为空时独占前进 |
-| 13 扫描/冷烘焙 | 部分完成 | `ModelIndexCache.save`、`ModelCacheWriter.pruneUnregisteredCaches`、`FolderFormat.isNotBlankFile` | 侧车内容/作用域未变时跳过重写；陈旧缓存清理先建有效文件名集合；空白判定改为流式首字符，不再整读大 JSON。五个扫描器仍各走一次目录树 |
-| 14 default 准备/安装分离 | 部分完成 | `ClientModelManager.cachedBuiltinDefault` | 内置 default 的解析图在资源重载间复用，不再每次 recource reload 重读 ysm.json/几何/贴图；仍在内置目录解析完成后同步 eager 安装，未拆成后台准备/客户端 tick 安装 |
-| 15 次级路径 | 部分完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引。legacy 枚举、音效预取未做 |
-| 12 解密/解压临时分配 | 部分完成 | `YsmZstd.decompressOwned`、`YsmCrypt.decompressClientPlaintext` | 私有压缩帧直接解压，省掉公共 `decompress` 的整份克隆；公共入口仍保证不修改调用方数组。范围哈希/工作区复用未做 |
+| 13 扫描/冷烘焙 | 部分完成 | `ModelIndexCache.save`、`ModelCacheWriter.pruneUnregisteredCaches`、`FolderFormat.isNotBlankFile`、`ModelScanWork` | 侧车内容/作用域未变时跳过重写；陈旧缓存清理先建有效文件名集合；空白判定改为流式首字符；扫描进度改为完成顺序。五个扫描器仍各走一次目录树，未合并发现遍历 |
+| 14 default 准备/安装分离 | 部分完成 | `ClientModelManager.cachedBuiltinDefault` | 内置 default 的解析图在资源重载间复用，不再每次 resource reload 重读 ysm.json/几何/贴图；仍在内置目录解析完成后同步 eager 安装，未拆成后台准备/客户端 tick 安装 |
+| 15 次级路径 | 部分完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台验证任务。legacy 逐文件校验、音效预取未做 |
+| 16 目录/模型内容分离 | 未实施 | — | 需要新的持久化状态或改变“同步完成”的协议语义；本轮只在评审 01 合并同一轮内同内容任务，未跨连接复用投影 |
+| 12 解密/解压临时分配 | 基本完成 | `YsmZstd.decompressOwned`、`YsmCrypt` 区间哈希/区间解密 | 私有压缩帧直接解压；校验用 `CityHash.hash64WithSeed(data,start,len,seed)`；解密直接在源数组区间进行，省掉密文副本；公共入口仍保证不修改调用方数组。逐操作工作区复用未做 |
 
 ## 关键实现说明
 
@@ -149,9 +150,9 @@ LOADING_PERF_RESULT pass=27 fail=0
 `reloadModesCheck` 的扫描读数（本机、28 个来源、3 workers）：
 
 ```text
-首次发现/处理 elapsedMs=2107（冷启动，文件系统未预热）
-FULL 重载 elapsedMs=1283
-连续 FAST 重载 elapsedMs=166 / 163 / 187 / 165 / 193 / 165 / 190
+首次发现/处理 elapsedMs≈2000–2430（冷启动，文件系统未预热；不同轮次差异来自 OS 缓存）
+FULL 重载 elapsedMs≈1259–1283
+连续 FAST 重载 elapsedMs=170 / 165 / 189 / 163 / 190 / 185
 FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 ```
 

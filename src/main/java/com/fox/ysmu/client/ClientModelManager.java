@@ -3919,11 +3919,13 @@ public class ClientModelManager {
         // CUI-01: the cache reset and the cache-directory listing run in this one client task, in this order, so
         // the reply describes the state the client is actually in when it is built.
         clearRuntimeModelCaches();
-        String[] candidates = getMd5Info();
         long deadline = System.currentTimeMillis() + SYNC_WORLD_WAIT_MILLIS;
-        // M-10: a name is only a claim until the bytes behind it are checked, and that is file IO. Verify on the
-        // model pool - without ever waiting there - and reschedule the reply instead of blocking the client thread.
-        Runnable verification = () -> verifyCachedModelFiles(candidates, generation, deadline);
+        // M-10: a name is only a claim until the bytes behind it are checked, and that is file IO. 评审 15 moves the
+        // directory listing into the same pool task, so the client thread no longer walks the cache root.
+        Runnable verification = () -> {
+            String[] candidates = getMd5Info();
+            verifyCachedModelFiles(candidates, generation, deadline);
+        };
         ThreadTools.THREAD_POOL.submit(verification);
     }
 

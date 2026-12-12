@@ -7,7 +7,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletionService;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -92,6 +94,7 @@ public final class ModelScanWork {
                 return thread;
             });
             long started = System.nanoTime();
+            CompletionService<Task> completion = new ExecutorCompletionService<>(executor);
             try {
                 for (int begin = 0; begin < work.tasks.size();) {
                     Task first = work.tasks.get(begin);
@@ -101,11 +104,11 @@ public final class ModelScanWork {
                         continue;
                     }
                     int end = begin;
-                    List<Future<?>> pending = new ArrayList<>();
+                    int count = 0;
                     while (end < work.tasks.size() && work.tasks.get(end)
                         .source() != null) {
                         Task task = work.tasks.get(end++);
-                        pending.add(executor.submit(ServerModelManager.modelScanWorker(() -> {
+                        Runnable wrapped = ServerModelManager.modelScanWorker(() -> {
                             ModelScanWork child = new ModelScanWork(work.reused);
                             child.discovering = false;
                             child.currentSource = task.source();
@@ -115,11 +118,14 @@ public final class ModelScanWork {
                             } finally {
                                 CURRENT.remove();
                             }
-                        })));
+                        });
+                        completion.submit(wrapped, task);
+                        count++;
                     }
-                    for (int i = begin; i < end; i++) {
-                        await(pending.get(i - begin));
-                        Task task = work.tasks.get(i);
+                    // 评审 13：按完成顺序报告进度。任务仍先全部提交，组屏障仍等整组结束；只是慢包不再挡住
+                    // 已完成的快包进度反馈。
+                    for (int i = 0; i < count; i++) {
+                        Task task = awaitNext(completion);
                         if (work.remaining.merge(task.source(), -1, Integer::sum) == 0) processed++;
                         observer.accept(new Counts(processed, total, work.reused.size()));
                     }
@@ -163,9 +169,10 @@ public final class ModelScanWork {
         }
     }
 
-    private static void await(Future<?> task) {
+    private static Task awaitNext(CompletionService<Task> completion) {
         try {
-            task.get();
+            Future<Task> task = completion.take();
+            return task.get();
         } catch (InterruptedException failure) {
             Thread.currentThread()
                 .interrupt();

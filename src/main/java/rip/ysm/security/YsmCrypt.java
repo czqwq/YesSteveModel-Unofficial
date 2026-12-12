@@ -98,9 +98,9 @@ public class YsmCrypt {
             finalBuf.put(headers);
             finalBuf.put(encryptedPayload);
 
-            byte[] dataToHash = Arrays.copyOfRange(finalBuf.array(), 0, finalPayloadLen);
+            byte[] finalArray = finalBuf.array();
             CityHash ch = new CityHash();
-            long calculatedHash = ch.hash64WithSeed(dataToHash, SEED_CACHE_VERIFICATION);
+            long calculatedHash = ch.hash64WithSeed(finalArray, 0, finalPayloadLen, SEED_CACHE_VERIFICATION);
             long realHash = calculatedHash ^ hash1 ^ hash2; // 签名
 
             finalBuf.putLong(realHash);
@@ -112,12 +112,11 @@ public class YsmCrypt {
     public static boolean verifyServerCache(byte[] cacheData, long hash1, long hash2) {
         if (cacheData.length < 8) return false;
         int payloadEnd = cacheData.length - 8;
-        byte[] payload = Arrays.copyOfRange(cacheData, 0, payloadEnd);
         long fileSignature = ByteBuffer.wrap(cacheData, payloadEnd, 8)
             .order(ByteOrder.LITTLE_ENDIAN)
             .getLong();
         CityHash ch = new CityHash();
-        long calculatedHash = ch.hash64WithSeed(payload, SEED_CACHE_VERIFICATION);
+        long calculatedHash = ch.hash64WithSeed(cacheData, 0, payloadEnd, SEED_CACHE_VERIFICATION);
         long expectedSignature = calculatedHash ^ hash1 ^ hash2;
         return fileSignature == expectedSignature;
     }
@@ -209,14 +208,15 @@ public class YsmCrypt {
             }
 
             byte[] headers = Arrays.copyOfRange(serverData, headerStart, headerEnd);
-            byte[] serverEncryptedPayload = Arrays.copyOfRange(serverData, headerEnd, payloadEnd);
 
             // packet shell
             byte[] chachaKeyS = Arrays.copyOfRange(serverKey, 0, 32);
             byte[] chachaIvS = Arrays.copyOfRange(serverKey, 32, 56);
 
             byte[] chachaDecS = modifiedChaChaDecrypt(
-                serverEncryptedPayload,
+                serverData,
+                headerEnd,
+                payloadEnd - headerEnd,
                 chachaKeyS,
                 chachaIvS,
                 SEED_CACHE_DECRYPTION);
@@ -235,9 +235,9 @@ public class YsmCrypt {
             finalBuf.put(headers);
             finalBuf.put(clientEncryptedPayload);
 
-            byte[] dataToHash = Arrays.copyOfRange(finalBuf.array(), 0, finalPayloadLen);
+            byte[] finalArray = finalBuf.array();
             CityHash ch = new CityHash();
-            long calculatedHash = ch.hash64WithSeed(dataToHash, SEED_CACHE_VERIFICATION);
+            long calculatedHash = ch.hash64WithSeed(finalArray, 0, finalPayloadLen, SEED_CACHE_VERIFICATION);
             long realHash = calculatedHash ^ hash1 ^ hash2;
 
             finalBuf.putLong(realHash);
@@ -299,14 +299,15 @@ public class YsmCrypt {
                 nextRoundSize = plainText.length - blockPointer;
             }
 
-            byte[] plainChunk = Arrays.copyOfRange(plainText, blockPointer, blockPointer + nextRoundSize);
-            byte[] encChunk = ctx.processBytes(plainChunk, 0, nextRoundSize);
-            System.arraycopy(encChunk, 0, result, blockPointer, nextRoundSize);
+            int chunkStart = blockPointer;
+            int chunkLength = nextRoundSize;
+            byte[] encChunk = ctx.processBytes(plainText, chunkStart, chunkLength);
+            System.arraycopy(encChunk, 0, result, blockPointer, chunkLength);
 
-            blockPointer += nextRoundSize;
+            blockPointer += chunkLength;
 
             if (blockPointer < plainText.length) {
-                long resHash = ch.hash64WithSeed(plainChunk, seed);
+                long resHash = ch.hash64WithSeed(plainText, chunkStart, chunkLength, seed);
                 nextRoundSize = ctx.updateStateYSM(resHash);
             }
         }
@@ -340,7 +341,7 @@ public class YsmCrypt {
 
         CityHash ch = new CityHash();
         long calculatedHash = ch
-            .hash64WithSeed(Arrays.copyOfRange(fileData, 0, fileData.length - 8), SEED_FILE_VERIFICATION);
+            .hash64WithSeed(fileData, 0, fileData.length - 8, SEED_FILE_VERIFICATION);
         if (calculatedHash != fileHash) {
             throw new RuntimeException("Corrupted YSM file: File hash mismatch.");
         }
@@ -354,8 +355,13 @@ public class YsmCrypt {
         }
         ptrBinaryData += 4;
 
-        byte[] encryptedBinaryData = Arrays.copyOfRange(fileData, ptrBinaryData, tailOffset);
-        byte[] chachaDecrypted = modifiedChaChaDecrypt(encryptedBinaryData, key, iv, SEED_RES_VERIFICATION);
+        byte[] chachaDecrypted = modifiedChaChaDecrypt(
+            fileData,
+            ptrBinaryData,
+            tailOffset - ptrBinaryData,
+            key,
+            iv,
+            SEED_RES_VERIFICATION);
 
         byte[] keyIv = new byte[56];
         System.arraycopy(key, 0, keyIv, 0, 32);
@@ -372,6 +378,15 @@ public class YsmCrypt {
     }
 
     private static byte[] modifiedChaChaDecrypt(byte[] data, byte[] key, byte[] iv, long seed) throws Exception {
+        return modifiedChaChaDecrypt(data, 0, data.length, key, iv, seed);
+    }
+
+    /**
+     * 评审 12：直接在原数组的 [offset, offset+length) 上解密，结果仍是新数组；调用方不再为了解密先
+     * {@code Arrays.copyOfRange} 一份密文。XChaCha20 的 {@code processBytes} 本来就接受区间。
+     */
+    private static byte[] modifiedChaChaDecrypt(byte[] data, int offset, int length, byte[] key, byte[] iv, long seed)
+        throws Exception {
         byte[] keyIv = new byte[56];
         System.arraycopy(key, 0, keyIv, 0, 32);
         System.arraycopy(iv, 0, keyIv, 32, 24);
@@ -385,18 +400,18 @@ public class YsmCrypt {
 
         XChaCha20 ctx = new XChaCha20(key, iv, rounds);
 
-        byte[] result = new byte[data.length];
+        byte[] result = new byte[length];
         int blockPointer = 0;
 
-        while (blockPointer < data.length) {
-            if (blockPointer + nextRoundSize > data.length) {
-                nextRoundSize = data.length - blockPointer;
+        while (blockPointer < length) {
+            if (blockPointer + nextRoundSize > length) {
+                nextRoundSize = length - blockPointer;
             }
-            byte[] decChunk = ctx.processBytes(data, blockPointer, nextRoundSize);
+            byte[] decChunk = ctx.processBytes(data, offset + blockPointer, nextRoundSize);
             System.arraycopy(decChunk, 0, result, blockPointer, nextRoundSize);
             blockPointer += nextRoundSize;
 
-            if (blockPointer < data.length) {
+            if (blockPointer < length) {
                 long resHash = ch.hash64WithSeed(decChunk, seed);
                 nextRoundSize = ctx.updateStateYSM(resHash);
             }
@@ -409,16 +424,15 @@ public class YsmCrypt {
         if (packet.length <= 11) throw new RuntimeException("Packet too short!");
 
         int payloadLen = packet.length - 8;
-        byte[] payload = Arrays.copyOfRange(packet, 0, payloadLen);
         long packetHash = ByteBuffer.wrap(packet, payloadLen, 8)
             .order(ByteOrder.LITTLE_ENDIAN)
             .getLong();
 
         CityHash ch = new CityHash();
-        long calculatedHash = ch.hash64WithSeed(payload, SEED_PACKET_VERIFICATION);
+        long calculatedHash = ch.hash64WithSeed(packet, 0, payloadLen, SEED_PACKET_VERIFICATION);
         if (calculatedHash != packetHash) throw new RuntimeException("Integrity compromised");
 
-        byte[] xoredData = mt19937Xor(payload, key, SEED_KEY_DERIVATION);
+        byte[] xoredData = mt19937Xor(packet, 0, payloadLen, key, SEED_KEY_DERIVATION);
 
         byte[] chachaKey = Arrays.copyOfRange(key, 0, 32);
         byte[] chachaIv = Arrays.copyOfRange(key, 32, 56);
@@ -457,16 +471,20 @@ public class YsmCrypt {
     }
 
     private static byte[] mt19937Xor(byte[] data, byte[] currentKeyIv, long seedDerivation) {
+        return mt19937Xor(data, 0, data.length, currentKeyIv, seedDerivation);
+    }
+
+    private static byte[] mt19937Xor(byte[] data, int offset, int length, byte[] currentKeyIv, long seedDerivation) {
         long mtSeed = new CityHash().hash64WithSeed(currentKeyIv, seedDerivation);
         MT19937 mt = new MT19937(mtSeed);
-        byte[] result = new byte[data.length];
+        byte[] result = new byte[length];
 
         int i = 0;
-        while (i < data.length) {
+        while (i < length) {
             long rnd = mt.extract_number();
-            for (int j = 0; j < 8 && i < data.length; ++j) {
+            for (int j = 0; j < 8 && i < length; ++j) {
                 byte keystreamByte = (byte) ((rnd >>> (j * 8)) & 0xFF);
-                result[i] = (byte) (data[i] ^ keystreamByte);
+                result[i] = (byte) (data[offset + i] ^ keystreamByte);
                 i++;
             }
         }
@@ -491,12 +509,16 @@ public class YsmCrypt {
             if (payloadEnd <= headerEnd) {
                 throw new RuntimeException("Cache file is too small or corrupted!");
             }
-            byte[] encryptedPayload = Arrays.copyOfRange(cacheFileData, headerEnd, payloadEnd);
-
             byte[] chachaKeyC = Arrays.copyOfRange(clientKey, 0, 32);
             byte[] chachaIvC = Arrays.copyOfRange(clientKey, 32, 56);
 
-            byte[] chachaDec = modifiedChaChaDecrypt(encryptedPayload, chachaKeyC, chachaIvC, SEED_CACHE_DECRYPTION);
+            byte[] chachaDec = modifiedChaChaDecrypt(
+                cacheFileData,
+                headerEnd,
+                payloadEnd - headerEnd,
+                chachaKeyC,
+                chachaIvC,
+                SEED_CACHE_DECRYPTION);
             byte[] plainText = mt19937Xor(chachaDec, clientKey, SEED_KEY_DERIVATION);
             return decompressClientPlaintext(plainText);
         }
