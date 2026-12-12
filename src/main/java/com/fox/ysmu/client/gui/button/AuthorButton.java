@@ -105,13 +105,14 @@ public class AuthorButton extends GuiButton {
             background,
             background);
 
-        if (author != null && author.avatar != null) {
+        ResourceLocation avatar = ClientModelMetadataRegistry.ensureAvatar(author);
+        if (avatar != null) {
             boolean blending = GL11.glGetBoolean(GL11.GL_BLEND);
             GL11.glEnable(GL11.GL_BLEND);
             GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
             GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
             mc.getTextureManager()
-                .bindTexture(author.avatar);
+                .bindTexture(avatar);
             drawScaledAvatar(this.xPosition + 3, this.yPosition + 3);
             if (!blending) {
                 GL11.glDisable(GL11.GL_BLEND);

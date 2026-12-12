@@ -70,14 +70,12 @@ public final class ClientPackRegistry {
      */
     public static void accept(List<ClientPackInfo> packs) {
         // The previous round's covers belong to the previous round; release them (and their platform registrations)
-        // before publishing this round's, exactly as clear() does. A pack that survives the round keeps its id - it is
-        // derived from the hierarchy - so its cover is re-uploaded under the same id and the released registration is
-        // discarded by CustomTextureManager's identity check (see MinecraftHost#release).
+        // before publishing this round's, exactly as clear() does. This round publishes none: 评审 07 keeps the
+        // compressed cover bytes until a model-selection page actually asks for them.
         releaseIcons();
         PACKS.clear();
         if (packs != null) {
             for (ClientPackInfo pack : packs) {
-                registerIcon(pack);
                 PACKS.put(pack.hierarchy, pack);
             }
         }
@@ -124,6 +122,25 @@ public final class ClientPackRegistry {
     /** Texture id of a pack's cover; deterministic from the hierarchy so tiles can be built before the upload. */
     public static ResourceLocation iconId(String hierarchy) {
         return new ResourceLocation(ysmu.MODID, "pack_icon/" + Integer.toHexString(hierarchy.hashCode()));
+    }
+
+    /**
+     * The pack's cover texture, uploading it on first request. Client thread only (GUI drawing).
+     * <p>
+     * 评审 07：注册同步包时不再提前解码/上传封面；只有打开模型选择页、真正要画文件夹格子时才走这里。
+     * 失败/不可解码的结果会被记住，避免每帧重试同一条坏图片。
+     * </p>
+     */
+    public static ResourceLocation icon(ClientPackInfo pack) {
+        if (pack == null || pack.iconData == null) {
+            return null;
+        }
+        if (pack.icon != null || pack.iconAttempted) {
+            return pack.icon;
+        }
+        pack.iconAttempted = true;
+        registerIcon(pack);
+        return pack.icon;
     }
 
     private static void registerIcon(ClientPackInfo pack) {

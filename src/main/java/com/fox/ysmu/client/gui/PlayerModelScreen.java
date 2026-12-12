@@ -311,7 +311,7 @@ public class PlayerModelScreen extends GuiScreen {
                         yStart,
                         hierarchy,
                         this.browser.packName(hierarchy),
-                        pack == null ? null : pack.icon,
+                        pack == null ? null : ClientPackRegistry.icon(pack),
                         pack == null ? null : pack.description));
                 continue;
             }

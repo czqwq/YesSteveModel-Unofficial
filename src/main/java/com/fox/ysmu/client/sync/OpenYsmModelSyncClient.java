@@ -1,6 +1,10 @@
 package com.fox.ysmu.client.sync;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -20,6 +24,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
+
+import javax.annotation.Nullable;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.ChatComponentTranslation;
@@ -201,8 +208,8 @@ public final class OpenYsmModelSyncClient {
         // It is only cleared on disconnect (clearConnectionState). Same split as the
         // reference branch's resetConnectionState/clearConnectionState.
         currentCacheFolderName = null;
-        SERVER_MODELS.clear();
-    }
+        localPlayerModelPath = null;
+        SERVER_MODELS.clear();    }
 
     public static synchronized void clearConnectionState() {
         resetConnectionState();
@@ -396,6 +403,13 @@ public final class OpenYsmModelSyncClient {
             int customSkinModel = buf.readVarInt();
             int version = buf.readVarInt();
             ServerModelContext context = new ServerModelContext(hash1, hash2, modelId, customSkinModel, version);
+            ServerModelContext canonical = SERVER_MODELS.get(context.uuid);
+            if (canonical != null) {
+                // 评审 01：同一内容哈希在同一轮出现两个 ID。只下载/读取一份，登记时按每个 ID 各解析一次；
+                // 旧路径把后者覆盖进 SERVER_MODELS，先前的 context 永远等不到完成，许可也无法归还。
+                canonical.aliases.add(context);
+                continue;
+            }
             SERVER_MODELS.put(context.uuid, context);
 
             // The cache filename is a deterministic function of the advertised hash pair and client key. Looking it
@@ -410,6 +424,10 @@ public final class OpenYsmModelSyncClient {
             }
         }
 
+        // 评审 09：本地玩家已选中的模型排到本轮候选最前面。选择尚未到达时两种顺序都不变；
+        // 不取消已执行的任务、不改变服务端目录语义，只让最该先出现的模型先拿缓存 worker/下载许可。
+        prioritizeLocalPlayerModel(modelsToRequest, context -> context.modelId);
+        prioritizeLocalPlayerModel(cacheCandidates, candidate -> candidate.context.modelId);
         List<ClientPackInfo> packs = readPackData(buf);
         syncStep = 3;
         final SyncProgress roundProgress = currentProgress;
@@ -458,7 +476,7 @@ public final class OpenYsmModelSyncClient {
             context.totalSize = 0;
             context.bytesReceived = 0;
             releaseDownloadSlot(context);
-            finishModel(currentProgress, context, false, false, false);
+            finishModelGroup(currentProgress, context, false, false, false);
             pumpDownloadRequests(currentProgress);
             return;
         }
@@ -477,7 +495,7 @@ public final class OpenYsmModelSyncClient {
                 chunkOffset,
                 chunkLength);
             releaseDownloadSlot(context);
-            finishModel(currentProgress, context, false, false, true);
+            finishModelGroup(currentProgress, context, false, false, true);
             pumpDownloadRequests(currentProgress);
             return;
         }
@@ -514,7 +532,9 @@ public final class OpenYsmModelSyncClient {
                         cacheContext);
                 } finally {
                     releaseDownloadSlot(context);
-                    pumpDownloadRequests(progress);
+                    // 评审 02：旧轮任务归还许可后，必须唤醒"当前有效"的轮次。旧 progress 可能已经被新轮替换，
+                    // 而新轮正卡在取不到许可返回；只推进旧 progress 会让新轮没有额外事件就永远不再发请求。
+                    pumpDownloadRequests(currentProgress);
                 }
             };
             try {
@@ -551,7 +571,7 @@ public final class OpenYsmModelSyncClient {
                 hash2);
             String cacheFileName = YSMClientCache.generateCacheFileName(hash1, hash2, cacheContext.contextClientKey);
             File outFile = new File(cacheContext.cacheDir(), cacheFileName);
-            FileUtils.writeByteArrayToFile(outFile, clientCacheBytes);
+            writeCacheAtomically(outFile, clientCacheBytes);
             byte[] clearBytes = YsmCrypt.read(clientCacheBytes, cacheContext.contextClientKey);
             // Do not retain the encrypted copies while parsing the clear payload. The file is the durable copy;
             // retaining all three arrays multiplies the peak for every concurrent download.
@@ -559,7 +579,7 @@ public final class OpenYsmModelSyncClient {
             serverCacheBytes = null;
             boolean queued = parseAndQueueModel(clearBytes, context, cacheContext, generation, progress, false, true);
             if (!queued) {
-                finishModel(progress, context, false, false, true);
+                finishModelGroup(progress, context, false, false, true);
             }
             ysmu.LOG.info("OpenYSM client downloaded and cached {} to {}", context.modelId, outFile);
         } catch (Throwable e) {
@@ -677,7 +697,7 @@ public final class OpenYsmModelSyncClient {
         if (!queued) {
             // Parsing/bridging failures are content failures. The downloaded payload would be identical, so
             // count this slot as completed rather than retrying it indefinitely.
-            finishModel(progress, candidate.context, false, false, false);
+            finishModelGroup(progress, candidate.context, false, false, false);
             ysmu.LOG.warn("OpenYSM client cached model {} could not be registered", candidate.context.modelId);
         }
     }
@@ -725,6 +745,17 @@ public final class OpenYsmModelSyncClient {
         completeIfDrained(progress);
     }
 
+    /** 评审 01：同一物理载荷命中的每个逻辑 ID 都有独立终态，不能只结算规范 context。 */
+    private static void finishModelGroup(SyncProgress progress, ServerModelContext context, boolean loaded,
+        boolean cacheHit, boolean downloaded) {
+        finishModel(progress, context, loaded, cacheHit, downloaded);
+        if (context != null) {
+            for (ServerModelContext alias : context.aliases) {
+                finishModel(progress, alias, loaded, cacheHit, downloaded);
+            }
+        }
+    }
+
     private static void completeIfDrained(SyncProgress progress) {
         if (progress == null) {
             return;
@@ -761,6 +792,30 @@ public final class OpenYsmModelSyncClient {
      */
     private static boolean parseAndQueueModel(byte[] clearBytes, ServerModelContext context, CacheContext cacheContext,
         long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
+        if (progress == null) return false;
+        boolean queued = parseAndQueueModelSingle(
+            clearBytes,
+            context,
+            cacheContext,
+            generation,
+            progress,
+            cacheHit,
+            downloaded);
+        for (ServerModelContext alias : context.aliases) {
+            queued &= parseAndQueueModelSingle(
+                clearBytes,
+                alias,
+                cacheContext,
+                generation,
+                progress,
+                cacheHit,
+                downloaded);
+        }
+        return queued;
+    }
+
+    private static boolean parseAndQueueModelSingle(byte[] clearBytes, ServerModelContext context,
+        CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
         if (progress == null) return false;
         boolean acquired = false;
         try {
@@ -878,6 +933,43 @@ public final class OpenYsmModelSyncClient {
             size++;
         }
         return size;
+    }
+
+    /** 当前玩家模型 id 的 {@code ResourceLocation} path（内部 id），由客户端 tick 写入，包线程只读。 */
+    private static volatile String localPlayerModelPath;
+
+    /** 客户端 tick 在本地玩家选择变化后调用；包线程不直接读 Minecraft/EEP。 */
+    public static void updateLocalPlayerSelection(@Nullable ResourceLocation modelId) {
+        localPlayerModelPath = modelId == null ? null : modelId.getResourcePath();
+    }
+
+    private static String localPlayerModelPath() {
+        return localPlayerModelPath;
+    }
+
+    /**
+     * 把本地玩家当前选择稳定地排到列表前面（评审 09）。列表来自服务端目录，顺序本身不是协议语义；
+     * 用稳定排序保留其余条目的原有相对顺序，因而未选中时的行为与旧路径完全一致。
+     */
+    private static <T> void prioritizeLocalPlayerModel(List<T> models, Function<T, String> idOf) {
+        String selected = localPlayerModelPath();
+        if (selected == null || selected.isEmpty() || models.size() < 2) {
+            return;
+        }
+        boolean anyMatch = false;
+        for (T model : models) {
+            if (selected.equals(idOf.apply(model))) {
+                anyMatch = true;
+                break;
+            }
+        }
+        if (!anyMatch) {
+            return;
+        }
+        models.sort((left, right) -> Boolean.compare(
+            !selected.equals(idOf.apply(left)),
+            !selected.equals(idOf.apply(right))));
+        ysmu.LOG.info("[YSMU-PERF] prioritized current player model {} in this sync round", selected);
     }
 
     private static void sendPacket04(List<ModelHash> modelsToRequest, int sessionId, byte[] requestKey)
@@ -1285,6 +1377,79 @@ public final class OpenYsmModelSyncClient {
     }
 
     /**
+     * 评审 06a：本地注册先尝试已验证的 {@code cache/client/0} 命中。
+     * <p>
+     * 命中时零服务端缓存读取、零转码、零重写，直接从客户端密文解密并解析；只有缓存缺失/签名不符/解密失败才返回
+     * {@code false}，调用方再走原来的"读服务端缓存 → 转码 → 写客户端缓存"路径。方法故意不加类锁：它不读写任何
+     * 同步会话字段，真实同步的 packet 03/reset 不必等本地注册，本地注册也不必等握手。
+     * </p>
+     *
+     * @return 客户端缓存有效且模型注册路径已受理；{@code false} 表示需要回退到服务端缓存重建
+     */
+    public static boolean tryRegisterLocalModelFromClientCache(OpenYsmSyncInfo info) {
+        if (info == null) {
+            return false;
+        }
+        byte[] localKey = localClientKey();
+        if (localKey == null) {
+            return false;
+        }
+        CacheContext ctx = new CacheContext("0", localKey);
+        byte[] clearBytes = readVerifiedLocalClientCache(info, localKey, ctx.cacheDir());
+        if (clearBytes == null) {
+            return false;
+        }
+        try {
+            ServerModelContext context = new ServerModelContext(
+                info.getHash1(),
+                info.getHash2(),
+                info.getModelId(),
+                info.isCustomSkinModel() ? 1 : 0,
+                info.getFormat());
+            boolean registered = parseAndRegisterModel(clearBytes, context, ctx);
+            if (registered) {
+                ysmu.LOG.info(
+                    "[YSMU-LOCAL] Reused verified client cache for {} ({})",
+                    info.getModelId(),
+                    ctx.cacheFileName(info.getHash1(), info.getHash2()));
+            }
+            return registered;
+        } catch (Exception failure) {
+            ysmu.LOG.warn(
+                "[YSMU-LOCAL] Verified client cache for {} could not be parsed; rebuilding from server cache: {}",
+                info.getModelId(),
+                failure.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 06a 的纯读取半边（包内可见，便于独立夹具验证）：按 hash 对算出文件名，验签并解密，返回干净载荷。
+     * 不读服务端缓存、不写盘、不碰 Minecraft；失败统一返回 {@code null} 让调用方回退。
+     */
+    public static byte[] readVerifiedLocalClientCache(OpenYsmSyncInfo info, byte[] localKey, File cacheDir) {
+        if (info == null || localKey == null || localKey.length != 56 || cacheDir == null) {
+            return null;
+        }
+        String cacheFileName = YSMClientCache.generateCacheFileName(info.getHash1(), info.getHash2(), localKey);
+        if (cacheFileName == null) {
+            return null;
+        }
+        byte[] cachedBytes = YSMClientCache
+            .readVerifiedFileContent(new File(cacheDir, cacheFileName), info.getHash1(), info.getHash2());
+        if (cachedBytes == null) {
+            return null;
+        }
+        try {
+            return YsmCrypt.read(cachedBytes, localKey);
+        } catch (Exception unreadable) {
+            ysmu.LOG.warn("[YSMU-LOCAL] Verified client cache {} could not be decrypted: {}", cacheFileName,
+                unreadable.getMessage());
+            return null;
+        }
+    }
+
+    /**
      * 注册单个本地模型（仅自己可见），由 {@link LocalModelLoader} 调用。
      * 复用真实同步的「服务端缓存 → transcode → 写客户端缓存 → 解密 → 解析 → apply」
      * 路径，不经过网络。synchronized 与真实同步（processServerData 等）共用类锁，
@@ -1324,7 +1489,7 @@ public final class OpenYsmModelSyncClient {
                 info.getHash1(),
                 info.getHash2());
             File outFile = new File(ctx.cacheDir(), ctx.cacheFileName(info.getHash1(), info.getHash2()));
-            FileUtils.writeByteArrayToFile(outFile, clientCacheBytes);
+            writeCacheAtomically(outFile, clientCacheBytes);
             byte[] clearBytes = YsmCrypt.read(clientCacheBytes, ctx.contextClientKey);
             ServerModelContext context = new ServerModelContext(
                 info.getHash1(),
@@ -1341,6 +1506,50 @@ public final class OpenYsmModelSyncClient {
 
     private static void sendPayload(byte[] payload) {
         NetworkHandler.CHANNEL.sendToServer(new C2SModelSyncPayload17(currentSessionId, payload));
+    }
+
+    /**
+     * 客户端缓存写入：同目录唯一临时文件 → 原子替换。旧路径直接写目标文件，崩溃/断电会留下半截密文；
+     * 下一次 join 会先把它当候选做签名校验并失败，再补传，虽然能恢复但白读一份坏文件。Windows 上文件被占用
+     * （杀毒/索引器）时短暂重试，最终失败仍抛给调用方，行为与旧路径一致。
+     */
+    private static void writeCacheAtomically(File target, byte[] bytes) throws IOException {
+        Path directory = target.toPath()
+            .toAbsolutePath()
+            .getParent();
+        if (directory == null) {
+            throw new IOException("Client cache target has no parent: " + target);
+        }
+        Files.createDirectories(directory);
+        Path temporary = Files.createTempFile(directory, target.getName(), ".tmp");
+        try {
+            Files.write(temporary, bytes);
+            for (int attempt = 0;; attempt++) {
+                try {
+                    try {
+                        Files.move(
+                            temporary,
+                            target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                    } catch (IOException atomicUnsupported) {
+                        Files.move(temporary, target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    return;
+                } catch (IOException occupied) {
+                    if (attempt >= 3) throw occupied;
+                    try {
+                        Thread.sleep(20L << attempt);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread()
+                            .interrupt();
+                        throw new IOException("Interrupted while replacing client cache " + target, interrupted);
+                    }
+                }
+            }
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
     }
 
     private static void sendPayload(int sessionId, byte[] payload) {
@@ -1506,6 +1715,8 @@ public final class OpenYsmModelSyncClient {
         private final AtomicBoolean completed = new AtomicBoolean();
         private final AtomicBoolean downloadRequestQueued = new AtomicBoolean();
         private final AtomicBoolean downloadSlotReserved = new AtomicBoolean();
+        /** Same content hash, different advertised model IDs (评审 01); completed from the canonical payload. */
+        private final List<ServerModelContext> aliases = new ArrayList<>();
         private volatile boolean downloadParseTaskSubmitted;
         private byte[] fileBuffer;
         private int totalSize;

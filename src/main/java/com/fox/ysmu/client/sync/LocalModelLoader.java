@@ -56,6 +56,8 @@ public final class LocalModelLoader {
      */
     public static int[] registerLocalModels() {
         int registered = 0, skipped = 0, failed = 0;
+        int cacheHits = 0, serverReads = 0;
+        long started = System.nanoTime();
         Map<String, OpenYsmSyncInfo> index = ServerModelManager.OPEN_YSM_SYNC_INFO;
         if (index == null || index.isEmpty()) {
             ysmu.LOG.info("[YSMU-LOCAL] No locally scanned models to register");
@@ -69,6 +71,12 @@ public final class LocalModelLoader {
                 skipped++;
                 continue;
             }
+            // 评审 06a：先试已经验签的 cache/client/0。有效命中时不再读服务端缓存、不再转码、不再写盘。
+            if (OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(info)) {
+                cacheHits++;
+                registered++;
+                continue;
+            }
             File serverCache = ServerModelManager.CACHE_SERVER.resolve(info.getCacheFileName())
                 .toFile();
             if (!serverCache.isFile()) {
@@ -76,6 +84,7 @@ public final class LocalModelLoader {
                 continue;
             }
             try {
+                serverReads++;
                 byte[] serverBytes = FileUtils.readFileToByteArray(serverCache);
                 if (OpenYsmModelSyncClient.registerLocalModel(info, serverBytes)) {
                     registered++;
@@ -88,10 +97,13 @@ public final class LocalModelLoader {
             }
         }
         ysmu.LOG.info(
-            "[YSMU-LOCAL] Local model load complete: registered={}, skipped={}, failed={}",
+            "[YSMU-LOCAL] Local model load complete: registered={}, skipped={}, failed={} cacheHits={}, serverReads={}, elapsedMs={}",
             registered,
             skipped,
-            failed);
+            failed,
+            cacheHits,
+            serverReads,
+            (System.nanoTime() - started) / 1_000_000L);
         return new int[] { registered, skipped, failed };
     }
 }
