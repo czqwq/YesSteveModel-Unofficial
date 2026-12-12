@@ -276,7 +276,7 @@ public class YsmCrypt {
             throw new RuntimeException("Cache payload padding exceeds payload size!");
         }
         byte[] zstdData = Arrays.copyOfRange(plainText, zstdOffset, plainText.length);
-        return YsmZstd.decompress(zstdData);
+        return YsmZstd.decompressOwned(zstdData, Long.MAX_VALUE);
     }
 
     private static byte[] modifiedChaChaEncrypt(byte[] plainText, byte[] key, byte[] iv, long seed) throws Exception {
@@ -368,7 +368,7 @@ public class YsmCrypt {
         int zstdOffset = 2 + n;
         byte[] bytes = Arrays.copyOfRange(xorredData, zstdOffset, xorredData.length);
 
-        return YsmZstd.decompress(bytes, maxDecompressedBytes);
+        return YsmZstd.decompressOwned(bytes, maxDecompressedBytes);
     }
 
     private static byte[] modifiedChaChaDecrypt(byte[] data, byte[] key, byte[] iv, long seed) throws Exception {

@@ -23,6 +23,7 @@
 | 08 重复图片解码/编码 | 部分完成 | `RawYsmModel.RawTexture.convertedPngData`、`RawYsmModelAdapter`、`YSMBinarySerializer` | 同一解析对象内 RGBA/非 PNG 转 PNG 的结果被服务端信息、桥接和序列化共用，不再重复转换 |
 | 09 当前玩家优先 | 已完成（第一层） | `ClientEventHandler.onClientTick` 缓存选择、`OpenYsmModelSyncClient.prioritizeLocalPlayerModel` | packet 03 的缓存候选和下载请求把本地玩家当前模型稳定排到最前；选择未到达时顺序不变；未改服务端目录语义 |
 | 11a 透明分类像素复制 | 已完成 | `NativeFaces.samplesTranslucent(long, Pixels)`、`ClientModelManager.samplesTranslucentTexel` | 一张图的多几何透明采样共用一个 `Pixels`，不再每个 native 几何新建 4·w·h 副本 |
+| 12 解密/解压临时分配 | 部分完成 | `YsmZstd.decompressOwned`、`YsmCrypt.decompressClientPlaintext` | 私有压缩帧直接解压，省掉公共 `decompress` 的整份克隆；公共入口仍保证不修改调用方数组。范围哈希/工作区复用未做 |
 
 ## 关键实现说明
 
@@ -104,7 +105,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | 任务 | 结果 |
 | --- | --- |
 | `compileJava` | BUILD SUCCESSFUL |
-| `loadingPerfCheck` | `LOADING_PERF_RESULT pass=19 fail=0` |
+| `loadingPerfCheck` | `LOADING_PERF_RESULT pass=22 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=40 fail=0 models=28` |
 | `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=221` |
 | `reloadConnectionCheck` | `ASYNC_RELOAD_RESULT pass=23 fail=0` |
@@ -125,6 +126,9 @@ PASS 06b transcode returns the clear payload directly
 PASS 06b transcode clear payload matches the old decrypt-and-decompress path
 PASS 06a verified client/0 hit returns the clear payload without server IO
 PASS 06a corrupted client/0 entry is rejected
+PASS 12 owned zstd path returns the original bytes
+PASS 12 public zstd path returns the original bytes
+PASS 12 public zstd path leaves the caller array untouched
 PASS 08 metadata conversion produced a PNG
 PASS 08 serializer reuses the metadata conversion result
 PASS 07 author metadata registered
@@ -158,6 +162,7 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
   尚未生成，不是本轮改动的编译/行为失败。上述 fixture 已覆盖历史二进制解码与 native 投影。
 - 未启动真实 Forge 客户端/专服，未测 GPU 上传、实际模型库、多人同模型、断线重连压力。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
+- 12 只做了 owned 解压路径，未实现范围哈希/复用工作区；没有 63/64/65 字节边界的独立计时。
 - 06a/06b 的本地命中与转码清楚载荷有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
 - 07 首次打开作者页/模型选择页会支付解码上传，需单独测首次翻页耗时。
 - 09 当前玩家优先只覆盖 packet 03 的候选/下载顺序；没有实现上游的完整资源调度器

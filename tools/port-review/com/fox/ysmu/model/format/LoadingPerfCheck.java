@@ -20,6 +20,7 @@ import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 
+import rip.ysm.algorithms.YsmZstd;
 import rip.ysm.security.YSMClientCache;
 import rip.ysm.security.YsmCrypt;
 
@@ -44,6 +45,7 @@ public final class LoadingPerfCheck {
             checkLegacyScannerSkipsModernHeader(root);
             checkLegacyHeaderStillScanned(root);
             checkVerifiedLocalClientCacheHit(temp);
+            checkZstdOwnedPathPreservesPublicSemantics();
             checkTextureConversionMemo();
             checkImagesAreLazy();
             System.out.println("LOADING_PERF_RESULT pass=" + passed + " fail=0");
@@ -206,6 +208,24 @@ public final class LoadingPerfCheck {
         byte[] converted = RawYsmModelAdapter.convertedPngFor(texture);
         check(converted != null, "08 metadata conversion produced a PNG");
         check(converted == texture.convertedPngData, "08 serializer reuses the metadata conversion result");
+    }
+
+    /** 12：私有数组走 owned 解压，省掉公共 API 的整份克隆；公共入口仍不修改调用方数组。 */
+    private static void checkZstdOwnedPathPreservesPublicSemantics() throws Exception {
+        byte[] clear = new byte[257];
+        for (int i = 0; i < clear.length; i++) {
+            clear[i] = (byte) (i * 37);
+        }
+        byte[] compressed = YsmZstd.compress(clear);
+        byte[] ownedInput = compressed.clone();
+        check(
+            Arrays.equals(clear, YsmZstd.decompressOwned(ownedInput, Long.MAX_VALUE)),
+            "12 owned zstd path returns the original bytes");
+        byte[] sharedInput = compressed.clone();
+        check(
+            Arrays.equals(clear, YsmZstd.decompress(sharedInput, Long.MAX_VALUE)),
+            "12 public zstd path returns the original bytes");
+        check(Arrays.equals(compressed, sharedInput), "12 public zstd path leaves the caller array untouched");
     }
 
     private static byte[] modernHeaderBytes(int size) {
