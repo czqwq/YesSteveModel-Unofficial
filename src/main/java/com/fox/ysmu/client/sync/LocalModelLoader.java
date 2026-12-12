@@ -3,9 +3,9 @@ package com.fox.ysmu.client.sync;
 import java.io.File;
 import java.util.Map;
 
-import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.util.ResourceLocation;
+
+import org.apache.commons.io.FileUtils;
 
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.model.ServerModelManager;
@@ -13,7 +13,8 @@ import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
-import org.apache.commons.io.FileUtils;
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 
 /**
  * 客户端本地模型加载（仅自己可见）。
@@ -26,12 +27,13 @@ import org.apache.commons.io.FileUtils;
  *
  * 隔离性：
  * - 完全复用真实同步的「转码/解密/解析/apply」路径
- *   （{@link OpenYsmModelSyncClient#registerLocalModel(OpenYsmSyncInfo, byte[])}），不经过网络；
+ * （{@link OpenYsmModelSyncClient#registerLocalModel(OpenYsmSyncInfo, byte[])}），不经过网络；
  * - 已经有**可构建内容**的模型（已发布或已停放）跳过不覆盖，避免本地/服务端同名版本混淆；
  * - 本地注册与真实同步通过 OpenYsmModelSyncClient 的类锁隔离，绝不污染同步状态；
  * - 懒加载通过 {@code readClientCacheToClearBytes} 的本地密钥回退保持可用（不白模）。
  *
- * <p><b>跳过条件问的是「这个客户端手上还有没有可构建的负载」，不是「这个 id 在不在
+ * <p>
+ * <b>跳过条件问的是「这个客户端手上还有没有可构建的负载」，不是「这个 id 在不在
  * {@link ClientModelManager#MODELS} 里」。</b>两者在正常路径上等价，但在一个方向上不等价，而那个方向正是本方法
  * 唯一有用的地方：连接边界（{@code ClientModelManager#clearConnectionState}）会把对端投递的负载状态丢掉，而
  * {@code MODELS} 是渲染线程读的普通 HashMap、由下一次同步在客户端线程上整体清掉——所以「还在列表里、但已经没有
@@ -82,12 +84,14 @@ public final class LocalModelLoader {
                 }
             } catch (Exception e) {
                 failed++;
-                ysmu.LOG.warn("[YSMU-LOCAL] Failed to register local model {}: {}",
-                    info.getModelId(), e.getMessage());
+                ysmu.LOG.warn("[YSMU-LOCAL] Failed to register local model {}: {}", info.getModelId(), e.getMessage());
             }
         }
-        ysmu.LOG.info("[YSMU-LOCAL] Local model load complete: registered={}, skipped={}, failed={}",
-            registered, skipped, failed);
+        ysmu.LOG.info(
+            "[YSMU-LOCAL] Local model load complete: registered={}, skipped={}, failed={}",
+            registered,
+            skipped,
+            failed);
         return new int[] { registered, skipped, failed };
     }
 }

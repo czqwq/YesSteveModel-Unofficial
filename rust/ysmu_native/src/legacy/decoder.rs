@@ -178,6 +178,15 @@ impl<'a> Decoder<'a> {
             footer.set("version", origin as i32);
             model.set("footer", footer);
         }
+        // YSMU's sync envelope extends historical numeric origin with the upstream semantic
+        // version and stable identity. The marker leaves old sync payloads readable; historical
+        // .ysm never consumes this host-only extension.
+        if self.sync && self.r.starts_with(b"YMU2") {
+            self.r.bytes(4)?;
+            props.set("originVer", self.r.string()?);
+            props.set("stableModelId", self.r.string()?);
+            props.set("exactOriginVersion", true);
+        }
         model.set("properties", props);
         Ok(())
     }
@@ -519,7 +528,11 @@ impl<'a> Decoder<'a> {
             ("metadata", V::object()),
             (
                 "properties",
-                object([("originVer", "0.0.0".into()), ("defaultTexture", "".into())]),
+                object([
+                    ("originVer", "0.0.0".into()),
+                    ("stableModelId", "".into()),
+                    ("defaultTexture", "".into()),
+                ]),
             ),
             ("footer", V::object()),
         ]);

@@ -1,17 +1,8 @@
 package com.fox.ysmu.client.gui.button;
 
-import com.fox.ysmu.Config;
-import com.fox.ysmu.client.ClientModelAccess;
-import com.fox.ysmu.client.ClientModelManager;
-import com.fox.ysmu.client.ClientModelMetadataRegistry;
-import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
-import com.fox.ysmu.client.model.CustomPlayerModel;
-import com.fox.ysmu.ysmu;
-import com.fox.ysmu.client.gui.ModelSelectionTarget;
-import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
-import com.fox.ysmu.util.FboCache;
-import com.fox.ysmu.util.ModelIdUtil;
-import com.fox.ysmu.util.RenderUtil;
+import java.util.ArrayList;
+import java.util.List;
+
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.GuiButton;
@@ -20,21 +11,34 @@ import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.IChatComponent;
 import net.minecraft.util.ResourceLocation;
+
 import org.apache.commons.lang3.tuple.Pair;
 import org.jetbrains.annotations.Nullable;
 import org.lwjgl.opengl.GL11;
 
-import java.util.ArrayList;
-import java.util.List;
-
+import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelAccess;
+import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientModelMetadataRegistry;
+import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
+import com.fox.ysmu.client.gui.ModelSelectionTarget;
+import com.fox.ysmu.client.model.CustomPlayerModel;
+import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
 import com.fox.ysmu.model.format.BuiltinModelIndex;
+import com.fox.ysmu.util.FboCache;
+import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.RenderUtil;
+import com.fox.ysmu.ysmu;
 
 public class ModelButton extends GuiButton {
+
     private final static ResourceLocation ICON = new ResourceLocation(ysmu.MODID, "texture/icon.png");
     private final Pair<ResourceLocation, List<ResourceLocation>> modelInfo;
     private final ModelSelectionTarget target;
-    /** CU-16: 缩放因子在构造时缓存（按钮每次 initGui 重建），避免每帧重建 ScaledResolution。FBO 的物理像素
-     *  尺寸也用它(width × scaleFactor),替换掉原来给 scissor 用的显示高度(离屏路径不需要 scissor)。 */
+    /**
+     * CU-16: 缩放因子在构造时缓存（按钮每次 initGui 重建），避免每帧重建 ScaledResolution。FBO 的物理像素
+     * 尺寸也用它(width × scaleFactor),替换掉原来给 scissor 用的显示高度(离屏路径不需要 scissor)。
+     */
     private final int guiScale;
 
     // ── 行 43 GUI_MODEL_PREVIEW_REFRESH 的落点:这个 tile 自己的离屏 FBO 缓存 ──────────
@@ -73,7 +77,7 @@ public class ModelButton extends GuiButton {
     private CustomGuiPlayerEntity preview;
 
     public ModelButton(int id, int pX, int pY, Pair<ResourceLocation, List<ResourceLocation>> modelInfo,
-                       ModelSelectionTarget target) {
+        ModelSelectionTarget target) {
         super(id, pX, pY, 52, 90, "");
         this.modelInfo = modelInfo;
         this.target = target;
@@ -87,7 +91,8 @@ public class ModelButton extends GuiButton {
      * Whether this tile is locked: the model is restricted on the server and this client holds no grant for it.
      * <p>
      * Upstream computes that fact when it builds the card
-     * ({@code client/gui/PlayerModelScreen.java:255-257} -> {@code client/gui/button/CatalogModelButton.java:42,48-56}),
+     * ({@code client/gui/PlayerModelScreen.java:255-257} ->
+     * {@code client/gui/button/CatalogModelButton.java:42,48-56}),
      * which uses it in four places: the fill colour ({@code CatalogModelButton.java:100}), refusing the press
      * ({@code :80-85}), refusing the hit test ({@code :141-144}) and, in {@code renderState}, dropping the hover frame
      * and adding the dark overlay ({@code :194-206}).
@@ -121,8 +126,8 @@ public class ModelButton extends GuiButton {
         if (textures == null || textures.isEmpty()) {
             return null;
         }
-        return CustomPlayerModel.resolveTexture(
-            modelId, textures, null, ClientModelManager.DECLARED_DEFAULT_TEXTURES.get(modelId));
+        return CustomPlayerModel
+            .resolveTexture(modelId, textures, null, ClientModelManager.DECLARED_DEFAULT_TEXTURES.get(modelId));
     }
 
     /**
@@ -179,10 +184,8 @@ public class ModelButton extends GuiButton {
      * ({@code ModelInfoView.translateOr:91-93}).
      */
     private String declaredName() {
-        return ClientModelMetadataRegistry.displayName(
-            this.modelInfo.getLeft(),
-            ClientModelMetadataRegistry.currentLocale(),
-            this.displayString);
+        return ClientModelMetadataRegistry
+            .displayName(this.modelInfo.getLeft(), ClientModelMetadataRegistry.currentLocale(), this.displayString);
     }
 
     public void doPress() {
@@ -246,12 +249,20 @@ public class ModelButton extends GuiButton {
         }
         FontRenderer font = mc.fontRenderer;
         // Hover状态
-        this.field_146123_n = mouseX >= this.xPosition && mouseY >= this.yPosition && mouseX < this.xPosition + this.width && mouseY < this.yPosition + this.height;
+        this.field_146123_n = mouseX >= this.xPosition && mouseY >= this.yPosition
+            && mouseX < this.xPosition + this.width
+            && mouseY < this.yPosition + this.height;
         // 绘制背景（原graphics.fillGradient）
         // Upstream CatalogModelButton.java:100: a locked card fills with translucent black instead of the flat opaque
         // grey, so the preview behind it reads as darkened rather than replaced.
         int backgroundColor = needAuth() ? 0x7F000000 : 0xFF434242;
-        this.drawGradientRect(this.xPosition, this.yPosition, this.xPosition + this.width, this.yPosition + this.height, backgroundColor, backgroundColor);
+        this.drawGradientRect(
+            this.xPosition,
+            this.yPosition,
+            this.xPosition + this.width,
+            this.yPosition + this.height,
+            backgroundColor,
+            backgroundColor);
         ResourceLocation texture = this.defaultTexture();
         // CU-08: 没有贴图时跳过实体预览（原来会在 get(0) 处越界崩溃）。
         // The tile is drawn only once this model has been published on this connection. Asking is separate from
@@ -299,36 +310,82 @@ public class ModelButton extends GuiButton {
         String title = Config.SHOW_MODEL_ID_FIRST ? this.displayString : declaredName();
         List<String> split = font.listFormattedStringToWidth(title, 45);
         if (split.size() > 1) {
-            this.drawCenteredString(font, split.get(0), this.xPosition + this.width / 2, this.yPosition + this.height - 19, 0xF3EFE0);
+            this.drawCenteredString(
+                font,
+                split.get(0),
+                this.xPosition + this.width / 2,
+                this.yPosition + this.height - 19,
+                0xF3EFE0);
             // CU-17: 模型名超过两行时在第二行末尾补省略号，提示被截断（按 45px 宽裁剪后再追加）。
             String secondLine = split.get(1);
             if (split.size() > 2) {
                 secondLine = font.trimStringToWidth(secondLine, 45 - font.getStringWidth("...")) + "...";
             }
-            this.drawCenteredString(font, secondLine, this.xPosition + this.width / 2, this.yPosition + this.height - 10, 0xF3EFE0);
+            this.drawCenteredString(
+                font,
+                secondLine,
+                this.xPosition + this.width / 2,
+                this.yPosition + this.height - 10,
+                0xF3EFE0);
         } else {
-            this.drawCenteredString(font, title, this.xPosition + this.width / 2, this.yPosition + this.height - 15, 0xF3EFE0);
+            this.drawCenteredString(
+                font,
+                title,
+                this.xPosition + this.width / 2,
+                this.yPosition + this.height - 15,
+                0xF3EFE0);
         }
         // 悬停时的高亮边框
         // Upstream CatalogModelButton.java:194 draws the frame only on a card that is not locked
         // (`!needAuth && isHoveredOrFocused()`), while its tooltip still shows (:119-121), which is how the player
         // reads that the model is "Authorized".
         if (!needAuth() && this.field_146123_n) {
-            this.drawGradientRect(this.xPosition, this.yPosition + 1, this.xPosition + 1, this.yPosition + this.height - 1, 0xff_F3EFE0, 0xff_F3EFE0);
-            this.drawGradientRect(this.xPosition, this.yPosition, this.xPosition + this.width, this.yPosition + 1, 0xff_F3EFE0, 0xff_F3EFE0);
-            this.drawGradientRect(this.xPosition + this.width - 1, this.yPosition + 1, this.xPosition + this.width, this.yPosition + this.height - 1, 0xff_F3EFE0, 0xff_F3EFE0);
-            this.drawGradientRect(this.xPosition, this.yPosition + this.height - 1, this.xPosition + this.width, this.yPosition + this.height, 0xff_F3EFE0, 0xff_F3EFE0);
+            this.drawGradientRect(
+                this.xPosition,
+                this.yPosition + 1,
+                this.xPosition + 1,
+                this.yPosition + this.height - 1,
+                0xff_F3EFE0,
+                0xff_F3EFE0);
+            this.drawGradientRect(
+                this.xPosition,
+                this.yPosition,
+                this.xPosition + this.width,
+                this.yPosition + 1,
+                0xff_F3EFE0,
+                0xff_F3EFE0);
+            this.drawGradientRect(
+                this.xPosition + this.width - 1,
+                this.yPosition + 1,
+                this.xPosition + this.width,
+                this.yPosition + this.height - 1,
+                0xff_F3EFE0,
+                0xff_F3EFE0);
+            this.drawGradientRect(
+                this.xPosition,
+                this.yPosition + this.height - 1,
+                this.xPosition + this.width,
+                this.yPosition + this.height,
+                0xff_F3EFE0,
+                0xff_F3EFE0);
         }
         // Upstream CatalogModelButton.renderState (:203-206) then darkens a locked card over everything drawn so far -
         // its title included - and before the star badge. The 1.7.10 equivalent layers by call order (drawGradientRect
         // has no z argument; Gui.java:87-114), so this goes after the text and the border, before the star below.
         if (needAuth()) {
-            this.drawGradientRect(this.xPosition, this.yPosition, this.xPosition + this.width, this.yPosition + this.height, 0x9F222222, 0x9F222222);
+            this.drawGradientRect(
+                this.xPosition,
+                this.yPosition,
+                this.xPosition + this.width,
+                this.yPosition + this.height,
+                0x9F222222,
+                0x9F222222);
         }
         // 收藏图标
         if (target.isStarred(modelInfo.getLeft())) {
             // graphics.blit
-            mc.getTextureManager().bindTexture(ICON);
+            mc.getTextureManager()
+                .bindTexture(ICON);
             GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
             this.drawTexturedModalRect(this.xPosition + this.width - 14, this.yPosition, 16, 0, 16, 16);
         }
@@ -360,7 +417,8 @@ public class ModelButton extends GuiButton {
         GL11.glMatrixMode(GL11.GL_TEXTURE);
         GL11.glLoadIdentity();
         GL11.glMatrixMode(GL11.GL_MODELVIEW);
-        mc.getTextureManager().bindTexture(imageTexture);
+        mc.getTextureManager()
+            .bindTexture(imageTexture);
         GL11.glEnable(GL11.GL_TEXTURE_2D);
         Tessellator tessellator = Tessellator.instance;
         tessellator.startDrawingQuads();
@@ -375,32 +433,37 @@ public class ModelButton extends GuiButton {
     /**
      * 行 43: 到点就把这个 tile 重画进它的离屏 FBO,然后把缓存贴图 blit 到按钮的模型区域。
      *
-     * <p>逐处对照参考 {@code client/gui/button/ModelButton.java:263-366},四处按本仓结构改写:</p>
+     * <p>
+     * 逐处对照参考 {@code client/gui/button/ModelButton.java:263-366},四处按本仓结构改写:
+     * </p>
      * <ul>
-     *   <li>参考在烘焙前按自己的 {@code modelCacheFbW/FbH} 字段判断"FBO 尺寸变了"并调
-     *       {@code RenderUtil.invalidatePreviewPose(mainModelId)},再读
-     *       {@code RenderUtil.renderEntityInInventory(...)} 的布尔返回值(姿态没变时跳过几何提交)。
-     *       本仓没有那两个字段,用的是 {@link FboCache#checkAndResize} 的返回值 —— 它恰好就是
-     *       "FBO 被(重)建、画面已经没了"(interval 传 0,所以周期刷新不会让它返回 true),
-     *       语义与参考的尺寸比较相同且更少状态。姿态跳过链已在 {@code util/RenderUtil.java} 接上。</li>
-     *   <li>参考用 {@code ClientModelManager.SYNC_IN_PROGRESS} 在同步期间暂停烘焙;本仓的对应门是
-     *       {@code isModelPublished}(调用方已经问过),所以这里不再重复判断。</li>
-     *   <li>参考的悬停/焦点动画由它自己算动画名并写进实体;本仓把 {@code hovered}/{@code focused} 交给
-     *       {@code RenderUtil.renderEntityInInventory} 的 {@code hovered}/{@code focused}/{@code preview}
-     *       重载,由 {@code ModelPreviewAnimationState} 决定通道 —— 所以"动画名变了"这个重烘焙触发条件在这里就是
-     *       悬停/选中状态的变化。</li>
-     *   <li>FBO 的清除从"烘焙前直接清"改成回调:姿态命中时不会走到清除,否则先清后跳过就是一张空白缩略图
-     *       (参考 {@code :313-314})。</li>
+     * <li>参考在烘焙前按自己的 {@code modelCacheFbW/FbH} 字段判断"FBO 尺寸变了"并调
+     * {@code RenderUtil.invalidatePreviewPose(mainModelId)},再读
+     * {@code RenderUtil.renderEntityInInventory(...)} 的布尔返回值(姿态没变时跳过几何提交)。
+     * 本仓没有那两个字段,用的是 {@link FboCache#checkAndResize} 的返回值 —— 它恰好就是
+     * "FBO 被(重)建、画面已经没了"(interval 传 0,所以周期刷新不会让它返回 true),
+     * 语义与参考的尺寸比较相同且更少状态。姿态跳过链已在 {@code util/RenderUtil.java} 接上。</li>
+     * <li>参考用 {@code ClientModelManager.SYNC_IN_PROGRESS} 在同步期间暂停烘焙;本仓的对应门是
+     * {@code isModelPublished}(调用方已经问过),所以这里不再重复判断。</li>
+     * <li>参考的悬停/焦点动画由它自己算动画名并写进实体;本仓把 {@code hovered}/{@code focused} 交给
+     * {@code RenderUtil.renderEntityInInventory} 的 {@code hovered}/{@code focused}/{@code preview}
+     * 重载,由 {@code ModelPreviewAnimationState} 决定通道 —— 所以"动画名变了"这个重烘焙触发条件在这里就是
+     * 悬停/选中状态的变化。</li>
+     * <li>FBO 的清除从"烘焙前直接清"改成回调:姿态命中时不会走到清除,否则先清后跳过就是一张空白缩略图
+     * (参考 {@code :313-314})。</li>
      * </ul>
-     * <p>投影只换 x/y:z 沿用屏幕 GUI 的那一段(1000..3000)。1.7.10 的 GUI 投影是
+     * <p>
+     * 投影只换 x/y:z 沿用屏幕 GUI 的那一段(1000..3000)。1.7.10 的 GUI 投影是
      * {@code glOrtho(0,w,h,0,1000,3000)} 加 {@code modelview translate(0,0,-2000)}
      * ({@code build/rfg/minecraft-src/java/net/minecraft/client/renderer/EntityRenderer.java:1745-1748}),
      * 而 {@code RenderUtil.renderModel} 把模型放在 z=+100,所以这里**不能**把 modelview 归零 ——
-     * 眼睛坐标 z=-1900 落在 [−3000,−1000] 内,和没开缓存时那次直接绘制落在同一个深度段里(参考同形)。</p>
+     * 眼睛坐标 z=-1900 落在 [−3000,−1000] 内,和没开缓存时那次直接绘制落在同一个深度段里(参考同形)。
+     * </p>
      */
     private void bakePreviewIfDue(Minecraft mc, ResourceLocation texture) {
         boolean hovered = this.func_146115_a();
-        boolean focused = this.modelInfo.getLeft().equals(this.target.getModelId());
+        boolean focused = this.modelInfo.getLeft()
+            .equals(this.target.getModelId());
         // 刷新策略:-1 = 自动(整页共享预算,见 PreviewRefreshPolicy);0 = 静态(仅交互时重烘焙);
         // 1-4 = 每 N 帧。GUI_ENHANCEMENTS 关闭时退化成静态(参考 ModelButton.java:264-266)。
         int refreshMode = Config.GUI_ENHANCEMENTS ? Config.GUI_MODEL_PREVIEW_REFRESH : 0;
@@ -439,9 +502,9 @@ public class ModelButton extends GuiButton {
         boolean fboRebuilt = this.fboCache.checkAndResize(fbW, fbH, 0);
         // 姿态签名作废(见 RenderUtil.invalidatePreviewPose):下面每一种情况都会让 FBO 里的画面失效,而模型
         // 可能静止不动 —— 姿态签名不变,不在这里作废就会跳过几何提交,留下**空白或过期**的缩略图:
-        //   1. fboRebuilt:FBO 被重建,画面物理上已经没了(唯一"内容消失但姿态不变"的情况);
-        //   2. 悬停/选中变化:切的是预览动画通道,骨骼姿态可能这一帧还没变;
-        //   3. modelCacheDirty:构造后的第一次、dispose() 之后、模型重新发布(画面可能整块换了)。
+        // 1. fboRebuilt:FBO 被重建,画面物理上已经没了(唯一"内容消失但姿态不变"的情况);
+        // 2. 悬停/选中变化:切的是预览动画通道,骨骼姿态可能这一帧还没变;
+        // 3. modelCacheDirty:构造后的第一次、dispose() 之后、模型重新发布(画面可能整块换了)。
         if (fboRebuilt || hoverChanged || focusChanged || wasDirty) {
             RenderUtil.invalidatePreviewPose(ModelIdUtil.getMainId(this.modelInfo.getLeft()));
         }
@@ -453,9 +516,13 @@ public class ModelButton extends GuiButton {
         GL11.glMatrixMode(GL11.GL_PROJECTION);
         GL11.glPushMatrix();
         GL11.glLoadIdentity();
-        GL11.glOrtho(this.xPosition, this.xPosition + this.width,
-            this.yPosition + this.height - 20, this.yPosition,
-            1000.0, 3000.0);
+        GL11.glOrtho(
+            this.xPosition,
+            this.xPosition + this.width,
+            this.yPosition + this.height - 20,
+            this.yPosition,
+            1000.0,
+            3000.0);
         GL11.glMatrixMode(GL11.GL_MODELVIEW);
         try {
             // 悬停/选中照旧交给 RenderUtil 驱动该 tile 的预览动画通道(与上游 catalog 卡片一致)。

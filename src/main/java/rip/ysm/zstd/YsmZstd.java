@@ -4,18 +4,19 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 public class YsmZstd {
+
     private static final int STD_BT_RAW = 0;
     private static final int STD_BT_RLE = 1;
     private static final int STD_BT_COMPRESSED = 2;
     private static final int STD_BT_RESERVED = 3;
-
 
     public static byte[] wash(byte[] data) {
         if (data == null || data.length < 5) {
             throw new IllegalArgumentException("Invalid data length");
         }
 
-        ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer buffer = ByteBuffer.wrap(data)
+            .order(ByteOrder.LITTLE_ENDIAN);
 
         // 1. 验证 ZSTD Magic Number (0xFD2FB528)
         int magic = buffer.getInt(0);
@@ -57,11 +58,20 @@ public class YsmZstd {
             // YSM: 0=compressed, 1=rle, 2=reserved, 3=raw
             int blockTypeStd;
             switch (blockTypeYSM) {
-                case 0: blockTypeStd = STD_BT_COMPRESSED; break;
-                case 1: blockTypeStd = STD_BT_RLE; break;
-                case 2: blockTypeStd = STD_BT_RESERVED; break;
-                case 3: blockTypeStd = STD_BT_RAW; break;
-                default: throw new IllegalStateException("Unknown block type");
+                case 0:
+                    blockTypeStd = STD_BT_COMPRESSED;
+                    break;
+                case 1:
+                    blockTypeStd = STD_BT_RLE;
+                    break;
+                case 2:
+                    blockTypeStd = STD_BT_RESERVED;
+                    break;
+                case 3:
+                    blockTypeStd = STD_BT_RAW;
+                    break;
+                default:
+                    throw new IllegalStateException("Unknown block type");
             }
 
             // --- 重新组装为官方 Standard Block Header ---
@@ -84,8 +94,10 @@ public class YsmZstd {
 
         return data; // 数据已在原数组中洗白
     }
+
     /**
      * 将标准 ZSTD 数据“弄脏”为 YSM 魔改格式
+     * 
      * @param data 标准 ZSTD 压缩数据
      * @return 混淆后的数据（原地修改）
      */
@@ -94,7 +106,8 @@ public class YsmZstd {
             throw new IllegalArgumentException("Invalid data length");
         }
 
-        ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer buffer = ByteBuffer.wrap(data)
+            .order(ByteOrder.LITTLE_ENDIAN);
 
         // 1. 验证是否为标准 ZSTD Magic Number (0xFD2FB528)
         int magic = buffer.getInt(0);
@@ -125,14 +138,23 @@ public class YsmZstd {
 
             // --- 映射为 YSM Block Type ---
             // 官方: 0=raw, 1=rle, 2=compressed, 3=reserved
-            // YSM:  0=compressed, 1=rle, 2=reserved, 3=raw
+            // YSM: 0=compressed, 1=rle, 2=reserved, 3=raw
             int blockTypeYSM;
             switch (blockTypeStd) {
-                case STD_BT_RAW: blockTypeYSM = 3; break;
-                case STD_BT_RLE: blockTypeYSM = 1; break;
-                case STD_BT_COMPRESSED: blockTypeYSM = 0; break;
-                case STD_BT_RESERVED: blockTypeYSM = 2; break;
-                default: throw new IllegalStateException("Unknown block type");
+                case STD_BT_RAW:
+                    blockTypeYSM = 3;
+                    break;
+                case STD_BT_RLE:
+                    blockTypeYSM = 1;
+                    break;
+                case STD_BT_COMPRESSED:
+                    blockTypeYSM = 0;
+                    break;
+                case STD_BT_RESERVED:
+                    blockTypeYSM = 2;
+                    break;
+                default:
+                    throw new IllegalStateException("Unknown block type");
             }
 
             // --- YSM Size 异或加密 ---

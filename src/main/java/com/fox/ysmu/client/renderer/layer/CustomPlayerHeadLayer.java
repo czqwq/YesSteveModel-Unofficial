@@ -13,8 +13,8 @@ import net.minecraft.init.Items;
 import net.minecraft.item.ItemArmor;
 import net.minecraft.item.ItemBlock;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTUtil;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTUtil;
 import net.minecraftforge.client.IItemRenderer;
 import net.minecraftforge.client.MinecraftForgeClient;
 
@@ -143,7 +143,9 @@ public class CustomPlayerHeadLayer<T extends EntityLivingBase & IAnimatable> ext
                 IItemRenderer.ItemRenderType.EQUIPPED,
                 head,
                 IItemRenderer.ItemRendererHelper.BLOCK_3D);
-            if (is3D || RenderBlocks.renderItemIn3d(Block.getBlockFromItem(head.getItem()).getRenderType())) {
+            if (is3D || RenderBlocks.renderItemIn3d(
+                Block.getBlockFromItem(head.getItem())
+                    .getRenderType())) {
                 float scale = 0.625F;
                 GL11.glTranslatef(0.0F, -0.25F, 0.0F);
                 GL11.glRotatef(90.0F, 0.0F, 1.0F, 0.0F);

@@ -62,8 +62,8 @@ public final class ConfigAction {
     @Nullable
     public final String labelName;
 
-    private ConfigAction(String buttonId, int formIndex, byte kind, boolean boolValue, float floatValue,
-        int labelIndex, @Nullable String labelName) {
+    private ConfigAction(String buttonId, int formIndex, byte kind, boolean boolValue, float floatValue, int labelIndex,
+        @Nullable String labelName) {
         this.buttonId = buttonId;
         this.formIndex = formIndex;
         this.kind = kind;
@@ -109,7 +109,9 @@ public final class ConfigAction {
             case KIND_F32:
                 return (labelName == null || labelName.isEmpty()) && Float.isFinite(floatValue);
             case KIND_LABEL:
-                return labelIndex >= 0 && labelIndex <= MAX_FORM_INDEX && labelName != null && !labelName.isEmpty()
+                return labelIndex >= 0 && labelIndex <= MAX_FORM_INDEX
+                    && labelName != null
+                    && !labelName.isEmpty()
                     && labelName.length() <= MAX_LABEL_NAME_LENGTH;
             default:
                 return false;
@@ -138,8 +140,9 @@ public final class ConfigAction {
                     return false;
                 }
                 List<String> names = new ArrayList<>(form.labels.keySet());
-                return labelIndex >= 0 && labelIndex < names.size() && names.get(labelIndex)
-                    .equals(labelName);
+                return labelIndex >= 0 && labelIndex < names.size()
+                    && names.get(labelIndex)
+                        .equals(labelName);
             }
             default:
                 return false;

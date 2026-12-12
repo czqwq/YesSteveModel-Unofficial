@@ -1,14 +1,15 @@
 package rip.ysm.algorithms;
 
-import com.fox.ysmu.nativebridge.NativeCodecs;
-
-import rip.ysm.zstd.ZstdUtil;
-
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
+import com.fox.ysmu.nativebridge.NativeCodecs;
+
+import rip.ysm.zstd.ZstdUtil;
+
 public class YsmZstd {
+
     /**
      * 解压 YSM 魔改过的 zstd 帧。
      *
@@ -51,7 +52,8 @@ public class YsmZstd {
             throw new IllegalArgumentException("Invalid data length");
         }
 
-        ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer buffer = ByteBuffer.wrap(data)
+            .order(ByteOrder.LITTLE_ENDIAN);
 
         int magic = buffer.getInt(0);
         if (magic != 0xFD2FB528) {
@@ -113,7 +115,8 @@ public class YsmZstd {
             throw new IllegalArgumentException("Invalid data length");
         }
 
-        ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer buffer = ByteBuffer.wrap(data)
+            .order(ByteOrder.LITTLE_ENDIAN);
         int magic = buffer.getInt(0);
         if (magic != 0xFD2FB528) {
             throw new IllegalArgumentException("Not a standard ZSTD frame.");

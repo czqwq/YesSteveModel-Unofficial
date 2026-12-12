@@ -1,7 +1,5 @@
 package com.fox.ysmu.model.format;
 
-import com.fox.ysmu.model.resource.LegacyArrow;
-
 import static com.fox.ysmu.model.ServerModelManager.*;
 
 import java.io.File;
@@ -22,6 +20,7 @@ import org.jetbrains.annotations.NotNull;
 
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.resource.LegacyArrow;
 import com.fox.ysmu.model.resource.LegacyInfo;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
@@ -68,8 +67,8 @@ public final class FolderFormat {
                         return FileVisitResult.CONTINUE;
                     }
                     String modelId = ModelIdUtil.getInternalModelId(OpenYsmFormat.toModelName(rootPath, dir));
-                    ModelIndexCache.Source source = ModelIndexCache
-                        .Source.of(ModelIndexCache.Scanner.LEGACY_FOLDER, rootPath, dir);
+                    ModelIndexCache.Source source = ModelIndexCache.Source
+                        .of(ModelIndexCache.Scanner.LEGACY_FOLDER, rootPath, dir);
                     ModelScanWork.submit(dir, () -> cacheDiscoveredFolder(rootPath, dir, modelId, source));
                     return FileVisitResult.SKIP_SUBTREE;
                 }
@@ -101,7 +100,8 @@ public final class FolderFormat {
 
     /**
      * dev 基线的判定条件原样保留:非空 main.json + 非空 arm.json + 至少一个 png。
-     * <p>包内可见是为了让 {@link ZipModelFormat} 用同一份规则判断 {@code .zip} 解出来的暂存目录是不是 legacy 平铺模型
+     * <p>
+     * 包内可见是为了让 {@link ZipModelFormat} 用同一份规则判断 {@code .zip} 解出来的暂存目录是不是 legacy 平铺模型
      * ——"怎么算一个平铺文件夹模型"只有这一处定义。
      */
     static boolean isModelDirectory(Path dir) {
@@ -146,7 +146,11 @@ public final class FolderFormat {
             ServerModelInfo info = ModelCacheWriter.write(data);
             // 声明快照与登记来自同一个 ModelData；legacy 平铺模型没有 ysm.json，所以这里通常是空声明
             // （无 button，sha256 为空），roaming key 于是回落到 id 派生的那一个，与客户端一致。
-            return new BakedModel(info, ConfigDeclarations.from(data.getWheelDeclarations().values()));
+            return new BakedModel(
+                info,
+                ConfigDeclarations.from(
+                    data.getWheelDeclarations()
+                        .values()));
         } catch (Exception | LinkageError e) {
             // M-16/M-18:统一日志,且单个模型失败不影响其余模型。
             ysmu.LOG.warn("Failed to cache legacy folder model {}", displayPath, e);
@@ -155,7 +159,8 @@ public final class FolderFormat {
     }
 
     /**
-     * Read-only twin of {@link #cacheExtractedFolderModel}: parses a legacy flat model directory and throws if it cannot
+     * Read-only twin of {@link #cacheExtractedFolderModel}: parses a legacy flat model directory and throws if it
+     * cannot
      * be parsed, without writing the server cache. Used by {@link ZipModelFormat.Archive#validate()} for
      * {@code /ysm upload}, whose contract is that the uploaded content passes the complete model parse; the scan itself
      * never uses this.
@@ -178,9 +183,7 @@ public final class FolderFormat {
         // metadata field, so the manifest is folded into the geometry's `ysm_extra_info` block - the carrier the client
         // already reads for name/tips/authors/license/extra labels (see model/resource/LegacyInfo). A model without
         // info.json keeps its bytes untouched.
-        model.put(
-            "main",
-            LegacyInfo.mergeIntoGeometry(mainModel, LegacyInfo.readFile(modelPath)));
+        model.put("main", LegacyInfo.mergeIntoGeometry(mainModel, LegacyInfo.readFile(modelPath)));
         model.put("arm", getBytes(modelPath, ARM_MODEL_FILE_NAME));
 
         Map<String, byte[]> texture = Maps.newHashMap();
@@ -205,8 +208,12 @@ public final class FolderFormat {
         animation.put("arm", getBytes(modelPath, ARM_ANIMATION_FILE_NAME));
         animation.put("extra", getBytes(modelPath, EXTRA_ANIMATION_FILE_NAME));
 
-        LegacyArrow.append(model, texture, animation,
-            readOptional(modelPath, LegacyArrow.MODEL_FILE), readOptional(modelPath, LegacyArrow.TEXTURE_FILE),
+        LegacyArrow.append(
+            model,
+            texture,
+            animation,
+            readOptional(modelPath, LegacyArrow.MODEL_FILE),
+            readOptional(modelPath, LegacyArrow.TEXTURE_FILE),
             readOptional(modelPath, LegacyArrow.ANIMATION_FILE));
 
         return new ModelData(modelId, Type.FOLDER, model, texture, animation);

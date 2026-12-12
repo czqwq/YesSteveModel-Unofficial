@@ -6,12 +6,16 @@ import com.eliotlash.mclib.math.functions.Function;
 /**
  * {@code ysm.perlin_noise(seed, x, y, z)}：返回 0-1 之间的 3D 柏林噪声浮点数。
  *
- * <p>OpenYSM 用 LWJGL3 的 {@code STBPerlin.stb_perlin_noise3_seed} 实现；
+ * <p>
+ * OpenYSM 用 LWJGL3 的 {@code STBPerlin.stb_perlin_noise3_seed} 实现；
  * 1.7.10 是 LWJGL2 没有 STB，这里自实现 Ken Perlin improved noise（返回
- * {@code [-1,1]}）并映射到 {@code [0,1]}（与 YSM wiki 文档一致）。</p>
+ * {@code [-1,1]}）并映射到 {@code [0,1]}（与 YSM wiki 文档一致）。
+ * </p>
  *
- * <p>{@code seed} 决定噪声场：同一 seed 下相同坐标返回相同值，不同 seed
- * 产生不同场。内部按 seed 洗牌置换表并缓存（客户端渲染单线程，一个缓存即可）。</p>
+ * <p>
+ * {@code seed} 决定噪声场：同一 seed 下相同坐标返回相同值，不同 seed
+ * 产生不同场。内部按 seed 洗牌置换表并缓存（客户端渲染单线程，一个缓存即可）。
+ * </p>
  */
 public class PerlinNoiseFunction extends Function {
 
@@ -84,11 +88,14 @@ public class PerlinNoiseFunction extends Function {
             int ba = perm[b] + zi;
             int bb = perm[b + 1] + zi;
 
-            double n = lerp(w,
-                lerp(v,
+            double n = lerp(
+                w,
+                lerp(
+                    v,
                     lerp(u, grad(perm[aa], xf, yf, zf), grad(perm[ba], xf - 1, yf, zf)),
                     lerp(u, grad(perm[ab], xf, yf - 1, zf), grad(perm[bb], xf - 1, yf - 1, zf))),
-                lerp(v,
+                lerp(
+                    v,
                     lerp(u, grad(perm[aa + 1], xf, yf, zf - 1), grad(perm[ba + 1], xf - 1, yf, zf - 1)),
                     lerp(u, grad(perm[ab + 1], xf, yf - 1, zf - 1), grad(perm[bb + 1], xf - 1, yf - 1, zf - 1))));
             // [-1,1] → [0,1]
@@ -105,22 +112,38 @@ public class PerlinNoiseFunction extends Function {
 
         private static double grad(int hash, double x, double y, double z) {
             switch (hash & 15) {
-                case 0:  return x + y;
-                case 1:  return -x + y;
-                case 2:  return x - y;
-                case 3:  return -x - y;
-                case 4:  return x + z;
-                case 5:  return -x + z;
-                case 6:  return x - z;
-                case 7:  return -x - z;
-                case 8:  return y + z;
-                case 9:  return -y + z;
-                case 10: return y - z;
-                case 11: return -y - z;
-                case 12: return x + y;
-                case 13: return -x + y;
-                case 14: return -y + z;
-                default: return -y - z;
+                case 0:
+                    return x + y;
+                case 1:
+                    return -x + y;
+                case 2:
+                    return x - y;
+                case 3:
+                    return -x - y;
+                case 4:
+                    return x + z;
+                case 5:
+                    return -x + z;
+                case 6:
+                    return x - z;
+                case 7:
+                    return -x - z;
+                case 8:
+                    return y + z;
+                case 9:
+                    return -y + z;
+                case 10:
+                    return y - z;
+                case 11:
+                    return -y - z;
+                case 12:
+                    return x + y;
+                case 13:
+                    return -x + y;
+                case 14:
+                    return -y + z;
+                default:
+                    return -y - z;
             }
         }
     }

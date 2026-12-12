@@ -11,10 +11,11 @@ import software.bernie.geckolib3.molang.util.MolangEquipmentUtil;
 import software.bernie.geckolib3.molang.util.MolangUtils;
 
 public class ItemMaxDurability extends LivingEntityFunction {
+
     @Override
     protected Object eval(ExecutionContext<IContext<EntityLivingBase>> context, ArgumentCollection arguments) {
-        MolangEquipmentSlot equipmentSlot = MolangUtils.parseSlotType(context.entity(),
-            arguments.getAsString(context, 0));
+        MolangEquipmentSlot equipmentSlot = MolangUtils
+            .parseSlotType(context.entity(), arguments.getAsString(context, 0));
         EntityLivingBase entity = context.entity()
             .entity();
         ItemStack itemBySlot = MolangEquipmentUtil.getEquippedItem(entity, equipmentSlot);

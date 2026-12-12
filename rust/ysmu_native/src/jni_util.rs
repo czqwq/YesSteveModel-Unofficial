@@ -2,8 +2,17 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use jni::objects::{JByteArray, JFloatArray, JIntArray, ReleaseMode};
+use jni::objects::{JByteArray, JFloatArray, JIntArray, JString, ReleaseMode};
 use jni::JNIEnv;
+
+/// Reject malformed UTF-16 instead of silently replacing an unpaired surrogate in a business key.
+/// JNI's modified UTF-8 conversion is strict (upstream string_cvt.cc + storage/database.cc).
+pub fn strict_string(env: &mut JNIEnv, value: &JString) -> Result<String, String> {
+    let text = env.get_string(value).map_err(|error| error.to_string())?;
+    cesu8::from_java_cesu8(text.to_bytes())
+        .map(|value| value.into_owned())
+        .map_err(|_| "invalid UTF-16 string".into())
+}
 
 /// Copies a Java `byte[]` into Rust memory.
 pub fn read_bytes(env: &mut JNIEnv, array: &JByteArray) -> Result<Vec<u8>, String> {
@@ -12,16 +21,19 @@ pub fn read_bytes(env: &mut JNIEnv, array: &JByteArray) -> Result<Vec<u8>, Strin
 }
 
 /// Creates a new Java `byte[]` from Rust memory (one copy, unavoidable: the Java side owns the result).
-pub fn new_bytes<'local>(env: &mut JNIEnv<'local>, data: &[u8]) -> Result<JByteArray<'local>, String> {
+pub fn new_bytes<'local>(
+    env: &mut JNIEnv<'local>,
+    data: &[u8],
+) -> Result<JByteArray<'local>, String> {
     env.byte_array_from_slice(data)
         .map_err(|error| format!("failed to create byte[]: {error}"))
 }
 
 /// Copies a Java `int[]` into Rust memory.
 pub fn read_ints(env: &mut JNIEnv, array: &JIntArray) -> Result<Vec<i32>, String> {
-    let length = env
-        .get_array_length(array)
-        .map_err(|error| format!("failed to read int[] length: {error}"))? as usize;
+    let length =
+        env.get_array_length(array)
+            .map_err(|error| format!("failed to read int[] length: {error}"))? as usize;
     let mut values = vec![0i32; length];
     env.get_int_array_region(array, 0, &mut values)
         .map_err(|error| format!("failed to read int[]: {error}"))?;
@@ -30,9 +42,9 @@ pub fn read_ints(env: &mut JNIEnv, array: &JIntArray) -> Result<Vec<i32>, String
 
 /// Copies a Java `float[]` into Rust memory.
 pub fn read_floats(env: &mut JNIEnv, array: &JFloatArray) -> Result<Vec<f32>, String> {
-    let length = env
-        .get_array_length(array)
-        .map_err(|error| format!("failed to read float[] length: {error}"))? as usize;
+    let length =
+        env.get_array_length(array)
+            .map_err(|error| format!("failed to read float[] length: {error}"))? as usize;
     let mut values = vec![0f32; length];
     env.get_float_array_region(array, 0, &mut values)
         .map_err(|error| format!("failed to read float[]: {error}"))?;

@@ -154,7 +154,9 @@ public class SetPlayAnimation implements IMessage {
                 }
                 if (!isPlausibleAnimationName(name)) {
                     if (!name.isEmpty()) {
-                        ysmu.LOG.warn("Ignoring YSM play-animation request with an unusable name (length={})", name.length());
+                        ysmu.LOG.warn(
+                            "Ignoring YSM play-animation request with an unusable name (length={})",
+                            name.length());
                     }
                     return;
                 }

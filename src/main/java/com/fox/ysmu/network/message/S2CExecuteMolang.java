@@ -16,7 +16,8 @@ import io.netty.buffer.ByteBuf;
  * Server to client: run a Molang expression against the named entities' model scopes. Sent by
  * {@code /ysm molang execute <targets> <expression>}.
  *
- * <p>Ported from upstream's {@code ExecuteMolangEvent} and its two halves:
+ * <p>
+ * Ported from upstream's {@code ExecuteMolangEvent} and its two halves:
  * {@code command/sub/MolangCommand.java:38-50} builds the message from the command's target list and
  * {@code NetworkHandler.broadcastToAllPlayers}s it - <b>every</b> client, not only the targets' own clients, because
  * each viewer's client then executes the expression against the entity ids it can see; the consumer is
@@ -24,7 +25,8 @@ import io.netty.buffer.ByteBuf;
  * expression no longer than {@code MAX_EXPRESSION_LENGTH}) and finally
  * {@code ControlHandler.executeMolang:253-272}, which resolves each id in the client's current level, parses the
  * expression and hands it to that player's animatable with {@code allowEmitting = true}, ignoring ids that are not
- * players.</p>
+ * players.
+ * </p>
  *
  * <h3>Bounds and codec</h3>
  * {@link #MAX_TARGETS} and {@link #MAX_EXPRESSION_LENGTH} are upstream's two limits
@@ -42,7 +44,8 @@ import io.netty.buffer.ByteBuf;
  * consumed only by the real world animatable (never by a GUI preview with the same owner+model, which is a port-only
  * shape - phase78 removed the settings screen from that class). {@code PacketEvalMolang} is <em>not</em> reused for it:
  * that one prints the result into the local player's chat and evaluates outside any entity scope, which is what
- * {@code /ysm debug eval} wants and what this command must not do. Both paths share the one {@code GeckoLibCache.parser},
+ * {@code /ysm debug eval} wants and what this command must not do. Both paths share the one
+ * {@code GeckoLibCache.parser},
  * and nothing here is gated on {@code Config.DEBUG_MOLANG_OVERLAY} - upstream's command is ordinary administration, not
  * debug tooling.
  */
@@ -51,7 +54,9 @@ public class S2CExecuteMolang implements IMessage {
     /** Upstream's {@code ControlHandler.MAX_MOLANG_TARGETS} ({@code network/forge/ControlHandler.java:51}). */
     public static final int MAX_TARGETS = 1024;
 
-    /** Upstream's {@code ControlHandler.MAX_EXPRESSION_LENGTH} ({@code network/forge/ControlHandler.java:53}), in chars. */
+    /**
+     * Upstream's {@code ControlHandler.MAX_EXPRESSION_LENGTH} ({@code network/forge/ControlHandler.java:53}), in chars.
+     */
     public static final int MAX_EXPRESSION_LENGTH = 4096;
 
     /** Allocation bound for the decoder: a Java char is at most four UTF-8 bytes. */

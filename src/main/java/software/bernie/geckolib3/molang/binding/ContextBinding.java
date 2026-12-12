@@ -1,6 +1,26 @@
 package software.bernie.geckolib3.molang.binding;
 
+import java.util.Set;
+
+import net.minecraft.block.Block;
+import net.minecraft.client.entity.AbstractClientPlayer;
+import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLiving;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.passive.EntityTameable;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.projectile.EntityArrow;
+import net.minecraft.entity.projectile.EntityFishHook;
+import net.minecraft.entity.projectile.EntityThrowable;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+
+import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
 import software.bernie.geckolib3.molang.context.IContext;
+import software.bernie.geckolib3.molang.parser.ast.StringExpression;
+import software.bernie.geckolib3.molang.runtime.Function;
+import software.bernie.geckolib3.molang.runtime.binding.ObjectBinding;
 import software.bernie.geckolib3.molang.variable.IValueEvaluator;
 import software.bernie.geckolib3.molang.variable.LambdaVariable;
 import software.bernie.geckolib3.molang.variable.block.AbstractBlockVariable;
@@ -9,27 +29,9 @@ import software.bernie.geckolib3.molang.variable.block.BlockVariable;
 import software.bernie.geckolib3.molang.variable.entity.*;
 import software.bernie.geckolib3.molang.variable.item.ItemStackVariable;
 import software.bernie.geckolib3.molang.variable.item.ItemVariable;
-import software.bernie.geckolib3.molang.parser.ast.StringExpression;
-import software.bernie.geckolib3.molang.runtime.Function;
-import software.bernie.geckolib3.molang.runtime.binding.ObjectBinding;
-import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
-import net.minecraft.client.entity.AbstractClientPlayer;
-import net.minecraft.client.entity.EntityPlayerSP;
-import net.minecraft.entity.Entity;
-import net.minecraft.entity.EntityLivingBase;
-import net.minecraft.entity.EntityLiving;
-import net.minecraft.entity.passive.EntityTameable;
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.entity.projectile.EntityArrow;
-import net.minecraft.entity.projectile.EntityFishHook;
-import net.minecraft.entity.projectile.EntityThrowable;
-import net.minecraft.item.Item;
-import net.minecraft.item.ItemStack;
-import net.minecraft.block.Block;
-
-import java.util.Set;
 
 public class ContextBinding implements ObjectBinding {
+
     protected final Object2ReferenceOpenHashMap<String, Object> bindings = new Object2ReferenceOpenHashMap<>();
 
     @Override

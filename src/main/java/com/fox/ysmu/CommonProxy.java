@@ -27,7 +27,8 @@ public class CommonProxy {
         NativeLoader.ensureLoaded();
         ysmu.LOG.info("I am ysmu at version " + Tags.VERSION);
         if (Loader.isModLoaded("geckolib")) {
-            ysmu.LOG.warn("Old geckolib-*.jar found: this build embeds the engine itself, so DELETE that jar or the two copies will conflict.");
+            ysmu.LOG.warn(
+                "Old geckolib-*.jar found: this build embeds the engine itself, so DELETE that jar or the two copies will conflict.");
         }
     }
 
@@ -42,10 +43,12 @@ public class CommonProxy {
     /**
      * 注册服务端命令，并在同一事件里把 {@code /ysm} 的各子命令权限节点登记给 ServerUtilities（若已安装）。
      *
-     * <p>{@code FMLServerStartingEvent} 是合法的登记点：ServerUtilities 的 {@code PermissionAPI.registerNode}
+     * <p>
+     * {@code FMLServerStartingEvent} 是合法的登记点：ServerUtilities 的 {@code PermissionAPI.registerNode}
      * 要求 loader state 严格晚于 PREINITIALIZATION（{@code PermissionAPI.java:49-51}），而该事件分发时 state 仍
      * 是 AVAILABLE、分发完才 transition 到 SERVER_STARTING（{@code Loader.java:789-790}）；ServerUtilities 自己
-     * 也在这个事件里给已注册命令生成根节点，所以两者重合。细节与节点表见 {@link ServerUtilitiesCompat} 类注释。</p>
+     * 也在这个事件里给已注册命令生成根节点，所以两者重合。细节与节点表见 {@link ServerUtilitiesCompat} 类注释。
+     * </p>
      */
     // register server commands in this event handler (Remove if not needed)
     public void serverStarting(FMLServerStartingEvent event) {

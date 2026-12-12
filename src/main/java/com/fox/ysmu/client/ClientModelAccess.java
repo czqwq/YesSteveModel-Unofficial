@@ -24,10 +24,10 @@ import com.fox.ysmu.util.ModelIdUtil;
  * question this class does:
  *
  * <pre>
+ * 
  * // client/gui/PlayerModelScreen.java:255-257
- * var needAuth = entry.authorizationRequired()
- *         &amp;&amp; sessionGrants.map(grants -&gt; !grants.contains(entry.modelHash()))
- *         .orElseGet(() -&gt; auth == null || !auth.containModel(entry.modelHash()));
+ * var needAuth = entry.authorizationRequired() &amp;&amp; sessionGrants.map(grants -&gt; !grants.contains(entry.modelHash()))
+ *     .orElseGet(() -&gt; auth == null || !auth.containModel(entry.modelHash()));
  * </pre>
  *
  * with {@code authorizationRequired()} being {@code entry.access() == CatalogAccess.AUTHORIZED}
@@ -41,7 +41,8 @@ import com.fox.ysmu.util.ModelIdUtil;
  * every model. The GUI therefore draws no lock on a vanilla server, on a server without this mod's channel, or in the
  * window before the login packet arrives; the server is still the authority that refuses the selection.
  * <p>
- * <b>Identity.</b> The wire strings are the server's internal model ids - the {@code ServerModelManager.CACHE_NAME_INFO}
+ * <b>Identity.</b> The wire strings are the server's internal model ids - the
+ * {@code ServerModelManager.CACHE_NAME_INFO}
  * keys, which is also the path half of the {@code ysmu:<internal id>} ids the client registers
  * ({@code client/ClientModelManager.java:1855-1860} keys {@code MODELS} by the synced model id). A caller may hand
  * this class any of the spellings the server itself accepts, so the lookup repeats the four steps of

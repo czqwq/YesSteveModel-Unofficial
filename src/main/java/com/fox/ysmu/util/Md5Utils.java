@@ -38,7 +38,8 @@ public final class Md5Utils {
     /**
      * 摘要/字节序列的十六进制文本：小写，每字节固定两位。
      *
-     * <p>用 {@link HexFormat}（Java 17）而不是手写循环，与 upstream 的同一操作一致
+     * <p>
+     * 用 {@link HexFormat}（Java 17）而不是手写循环，与 upstream 的同一操作一致
      * （{@code model/domain/Hash256.java:10,99}、{@code model/catalog/content/DefaultAnimationKey.java:43-44}）。
      * {@code HexFormat.of()} 的默认就是小写、定长，因此输出与替换前的循环逐字相同 —— 这个字符串同时是缓存
      * 文件名与内容校验口径（{@code network/message/SendModelFile}、{@code model/format/ModelCacheWriter}、

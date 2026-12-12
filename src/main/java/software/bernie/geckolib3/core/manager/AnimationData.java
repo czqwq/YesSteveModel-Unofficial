@@ -18,8 +18,8 @@ import software.bernie.geckolib3.geo.ImmutableFramePose;
 public class AnimationData {
 
     // Weak membership lets resource eviction find consumers without owning their entities.
-    private static final java.util.Set<AnimationData> LIVE = java.util.Collections.newSetFromMap(
-        new java.util.WeakHashMap<AnimationData, Boolean>());
+    private static final java.util.Set<AnimationData> LIVE = java.util.Collections
+        .newSetFromMap(new java.util.WeakHashMap<AnimationData, Boolean>());
     private net.minecraft.util.ResourceLocation animationFile;
     private HashMap<String, Pair<IBone, BoneSnapshot>> boneSnapshotCollection;
     private HashMap<String, AnimationController> animationControllers = new LinkedHashMap<>();
@@ -33,11 +33,13 @@ public class AnimationData {
     /**
      * 本帧已经产出过的不可变姿势（{@link ImmutableFramePose}），{@code null} 表示还没产出过。
      *
-     * <p>按 animatable 存放：{@code AnimationData} 就是 animatable 的逐实例状态（一个 animatable 一个
+     * <p>
+     * 按 animatable 存放：{@code AnimationData} 就是 animatable 的逐实例状态（一个 animatable 一个
      * uniqueID），而 {@code AnimatedGeoModel} 是所有 animatable 共用的一份模型。上游把这份状态直接放在
      * animatable 自己身上（{@code tmp/YesSteveModel-dev-1.20 .../geckolib3/model/AnimatableEntity.java:52} 的
      * {@code mainRenderData}，配合 {@code :55-58} 的帧标志），本仓的 animatable 是宿主类、只实现
-     * {@code IAnimatable}，所以唯一能放它的地方就是这里。</p>
+     * {@code IAnimatable}，所以唯一能放它的地方就是这里。
+     * </p>
      */
     public ImmutableFramePose immutableFrame;
 
@@ -81,7 +83,11 @@ public class AnimationData {
 
     /** Geometry eviction keeps playback clocks, but releases every bone binding to that geometry. */
     public void releaseGeometry(java.util.Set<IBone> bones, java.util.Map<String, IBone> index) {
-        boneSnapshotCollection.entrySet().removeIf(entry -> bones.contains(entry.getValue().getLeft()));
+        boneSnapshotCollection.entrySet()
+            .removeIf(
+                entry -> bones.contains(
+                    entry.getValue()
+                        .getLeft()));
         for (AnimationController controller : animationControllers.values()) {
             controller.releaseBoneReferences(index);
         }

@@ -3,93 +3,94 @@ package rip.ysm.imagestream.webp.enc;
 import java.util.ArrayList;
 
 class FullGenArrPointer<T> {
-   final ArrayList<T> arr;
-   int pos;
-   private int savedPos;
 
-   public FullGenArrPointer(int size) {
-      this.arr = new ArrayList<>(size);
+    final ArrayList<T> arr;
+    int pos;
+    private int savedPos;
 
-      for (int i = 0; i < size; i++) {
-         this.arr.add(null);
-      }
-   }
+    public FullGenArrPointer(int size) {
+        this.arr = new ArrayList<>(size);
 
-   public FullGenArrPointer(FullGenArrPointer<T> other) {
-      this.arr = other.arr;
-      this.pos = other.pos;
-      this.savedPos = other.savedPos;
-   }
+        for (int i = 0; i < size; i++) {
+            this.arr.add(null);
+        }
+    }
 
-   public T get() {
-      return this.arr.get(this.pos);
-   }
+    public FullGenArrPointer(FullGenArrPointer<T> other) {
+        this.arr = other.arr;
+        this.pos = other.pos;
+        this.savedPos = other.savedPos;
+    }
 
-   public T getRel(int r) {
-      return this.arr.get(this.pos + r);
-   }
+    public T get() {
+        return this.arr.get(this.pos);
+    }
 
-   public int size() {
-      return this.arr.size();
-   }
+    public T getRel(int r) {
+        return this.arr.get(this.pos + r);
+    }
 
-   public T getAndInc() {
-      return this.arr.get(this.pos++);
-   }
+    public int size() {
+        return this.arr.size();
+    }
 
-   public void inc() {
-      this.pos++;
-   }
+    public T getAndInc() {
+        return this.arr.get(this.pos++);
+    }
 
-   public void incBy(int r) {
-      this.pos += r;
-   }
+    public void inc() {
+        this.pos++;
+    }
 
-   public void rewind() {
-      this.pos = 0;
-   }
+    public void incBy(int r) {
+        this.pos += r;
+    }
 
-   public int getPos() {
-      return this.pos;
-   }
+    public void rewind() {
+        this.pos = 0;
+    }
 
-   public void setPos(int p) {
-      this.pos = p;
-   }
+    public int getPos() {
+        return this.pos;
+    }
 
-   public void set(T v) {
-      this.arr.set(this.pos, v);
-   }
+    public void setPos(int p) {
+        this.pos = p;
+    }
 
-   public void setAndInc(T v) {
-      this.arr.set(this.pos++, v);
-   }
+    public void set(T v) {
+        this.arr.set(this.pos, v);
+    }
 
-   public void setRel(int r, T v) {
-      this.arr.set(this.pos + r, v);
-   }
+    public void setAndInc(T v) {
+        this.arr.set(this.pos++, v);
+    }
 
-   public FullGenArrPointer<T> shallowCopy() {
-      return new FullGenArrPointer<>(this);
-   }
+    public void setRel(int r, T v) {
+        this.arr.set(this.pos + r, v);
+    }
 
-   public FullGenArrPointer<T> shallowCopyWithPosInc(int by) {
-      FullGenArrPointer<T> ret = this.shallowCopy();
-      ret.incBy(by);
-      return ret;
-   }
+    public FullGenArrPointer<T> shallowCopy() {
+        return new FullGenArrPointer<>(this);
+    }
 
-   public int pointerDiff(FullGenArrPointer<T> other) {
-      return other.pos - this.pos;
-   }
+    public FullGenArrPointer<T> shallowCopyWithPosInc(int by) {
+        FullGenArrPointer<T> ret = this.shallowCopy();
+        ret.incBy(by);
+        return ret;
+    }
 
-   @Override
-   public boolean equals(Object obj) {
-      return !(obj instanceof FullGenArrPointer<?> other) ? false : other.arr == this.arr && other.pos == this.pos;
-   }
+    public int pointerDiff(FullGenArrPointer<T> other) {
+        return other.pos - this.pos;
+    }
 
-   @Override
-   public int hashCode() {
-      return 0;
-   }
+    @Override
+    public boolean equals(Object obj) {
+        return !(obj instanceof FullGenArrPointer<?>other) ? false : other.arr == this.arr && other.pos == this.pos;
+    }
+
+    @Override
+    public int hashCode() {
+        return 0;
+    }
 }

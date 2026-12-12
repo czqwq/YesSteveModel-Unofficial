@@ -40,7 +40,8 @@ public final class ClientPackRegistry {
      * They are registered through {@link CustomTextureManager}, not straight into the platform's texture map, so that
      * {@link #clear()} can release them: 1.7.10's {@code TextureManager.mapTextureObjects} holds the texture object -
      * and with it the decoded {@code BufferedImage} - for the rest of the session, so dropping the
-     * {@code ResourceLocation} from {@link ClientPackInfo#icon} alone frees neither the GL texture nor the heap. This is
+     * {@code ResourceLocation} from {@link ClientPackInfo#icon} alone frees neither the GL texture nor the heap. This
+     * is
      * the same lifecycle {@code ClientModelMetadataRegistry} gives its author avatars; upstream's GUI textures use the
      * same owner (its {@code CustomTextureManager} registers them and its pages release them when they close).
      * <p>

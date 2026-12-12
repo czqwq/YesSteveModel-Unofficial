@@ -15,16 +15,17 @@ import com.fox.ysmu.ysmu;
  *
  * 供 {@code particle()}/{@code abs_particle()} Molang 函数使用，参数语义对齐
  * OpenYSM 的 {@code ParticleEffectUtil}：
+ * 
  * <pre>
- *   particle(id, ox, oy, oz, dx, dy, dz, speed, count, lifetime)
+ * particle(id, ox, oy, oz, dx, dy, dz, speed, count, lifetime)
  * </pre>
  * <ul>
- *   <li>{@code count == 0}：单粒子。位置 = 实体 + offset（相对模式按实体朝向旋转）；
- *       速度 = {@code speed × delta}。</li>
- *   <li>{@code count > 0}：{@code count} 个粒子。位置 = 实体 + offset + 高斯散布
- *       （{@code delta} 为 σ）；速度 = 高斯分布 × {@code speed}。</li>
- *   <li>{@code isAbsolute == true}（abs_particle）：offset 直接作为世界坐标偏移，
- *       不按实体朝向旋转。</li>
+ * <li>{@code count == 0}：单粒子。位置 = 实体 + offset（相对模式按实体朝向旋转）；
+ * 速度 = {@code speed × delta}。</li>
+ * <li>{@code count > 0}：{@code count} 个粒子。位置 = 实体 + offset + 高斯散布
+ * （{@code delta} 为 σ）；速度 = 高斯分布 × {@code speed}。</li>
+ * <li>{@code isAbsolute == true}（abs_particle）：offset 直接作为世界坐标偏移，
+ * 不按实体朝向旋转。</li>
  * </ul>
  *
  * 1.7.10 没有"按任意注册粒子 id 生成"的通用 API，这里用
@@ -83,7 +84,8 @@ public final class ParticleEffectUtil {
      * {@link #VANILLA_FALLBACK} 的查表结果：{@code particleName} 在 1.7.10 里对应的内置粒子名，
      * 表里没有（或名字为 null）返回 {@code null}。
      *
-     * <p>包内可见的纯访问器：这张表决定"一个高版本粒子名最终生成成什么"，而它的唯一消费者
+     * <p>
+     * 包内可见的纯访问器：这张表决定"一个高版本粒子名最终生成成什么"，而它的唯一消费者
      * {@link #resolve} 是 private，所以单测只能通过这里核对表内容（见
      * {@code ParticleEffectUtilFallbackTest}）。返回 {@code null} 就是 {@code resolve} 里
      * "保持原样、走原路径"的那一支，所以这个访问器同时钉住了两个方向。
@@ -92,8 +94,10 @@ public final class ParticleEffectUtil {
         return VANILLA_FALLBACK.get(particleName);
     }
 
-    /** 当前渲染帧的实体上下文（由 {@code AnimationRegister.setParserValue} 每帧写入），
-     *  供无实体上下文的 mclib Function 在 get() 时刻读取。 */
+    /**
+     * 当前渲染帧的实体上下文（由 {@code AnimationRegister.setParserValue} 每帧写入），
+     * 供无实体上下文的 mclib Function 在 get() 时刻读取。
+     */
     private static volatile Entity currentEntity;
 
     private ParticleEffectUtil() {}
@@ -111,15 +115,19 @@ public final class ParticleEffectUtil {
     /**
      * 弹射物（子模型）粒子生成用的渲染变换覆盖。
      *
-     * <p>玩家模型的偏移基准是"脚底 + 身体偏航"，而弹射物的模型原点就是实体的渲染坐标、
+     * <p>
+     * 玩家模型的偏移基准是"脚底 + 身体偏航"，而弹射物的模型原点就是实体的渲染坐标、
      * 并且模型还额外绕 Y 转了 {@code yaw - 90}、绕 Z 转了 {@code pitch}（见
      * {@code ArrowProjectileRenderer} 的 {@code glRotatef} 调用）。模型的时间轴里写的是
      * <b>模型空间</b>的偏移（{@code ysm.bone_pivot_abs('Arrow')/16*0.7}），所以这里用
-     * 渲染插值坐标 + 同一套旋转把它换算到世界坐标，而不是复用玩家那套 {@link #rotateOffset}。</p>
+     * 渲染插值坐标 + 同一套旋转把它换算到世界坐标，而不是复用玩家那套 {@link #rotateOffset}。
+     * </p>
      *
-     * <p>只在弹射物时间轴派发期间生效（{@code begin}/{@code end} 成对，finally 里收尾），
+     * <p>
+     * 只在弹射物时间轴派发期间生效（{@code begin}/{@code end} 成对，finally 里收尾），
      * 玩家路径不受影响。角度符号沿用 {@link #rotateOffset} 的约定：{@code glRotatef(θ)}
-     * 对应本处用 {@code -θ} 构造的旋转。</p>
+     * 对应本处用 {@code -θ} 构造的旋转。
+     * </p>
      */
     private static boolean projectileTransformActive;
     private static double projectileX;
@@ -198,11 +206,11 @@ public final class ParticleEffectUtil {
      *
      * @return 是否成功（id 为空 / GUI 预览 / 世界无效 → false）
      */
-    public static boolean handleParticle(Entity entity, String id,
-        double ox, double oy, double oz,
-        double dx, double dy, double dz,
-        double speed, int count, int lifetime, boolean isAbsolute) {
-        if (entity == null || id == null || id.trim().isEmpty()) {
+    public static boolean handleParticle(Entity entity, String id, double ox, double oy, double oz, double dx,
+        double dy, double dz, double speed, int count, int lifetime, boolean isAbsolute) {
+        if (entity == null || id == null
+            || id.trim()
+                .isEmpty()) {
             if (Config.DEBUG_PARTICLE) {
                 ysmu.LOG.info("[YSMU-PARTICLE] EARLY RETURN: entity={} id='{}'", entity, id);
             }
@@ -215,8 +223,11 @@ public final class ParticleEffectUtil {
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.theWorld == null || !mc.theWorld.isRemote) {
             if (Config.DEBUG_PARTICLE) {
-                ysmu.LOG.info("[YSMU-PARTICLE] EARLY RETURN: mc={} world={} remote={}",
-                    mc, mc == null ? null : mc.theWorld, mc == null ? null : mc.theWorld.isRemote);
+                ysmu.LOG.info(
+                    "[YSMU-PARTICLE] EARLY RETURN: mc={} world={} remote={}",
+                    mc,
+                    mc == null ? null : mc.theWorld,
+                    mc == null ? null : mc.theWorld.isRemote);
             }
             return false;
         }
@@ -230,8 +241,8 @@ public final class ParticleEffectUtil {
         String emitName = res.emitName;
         if (Config.DEBUG_PARTICLE && !emitName.equals(particleName)
             && ParticleTextureManager.firstFallbackWarning(particleName)) {
-            ysmu.LOG.info("[YSMU-PARTICLE] '{}' no high-version texture -> vanilla fallback '{}'",
-                particleName, emitName);
+            ysmu.LOG
+                .info("[YSMU-PARTICLE] '{}' no high-version texture -> vanilla fallback '{}'", particleName, emitName);
         }
         if (count < 0) {
             count = 0;
@@ -251,8 +262,20 @@ public final class ParticleEffectUtil {
             oz = 0.0;
         }
         if (Config.DEBUG_PARTICLE) {
-            ysmu.LOG.info("[YSMU-PARTICLE] id='{}' name='{}' abs={} offset=({},{},{}) delta=({},{},{}) speed={} count={} lifetime={}",
-                id, particleName, isAbsolute, ox, oy, oz, dx, dy, dz, speed, count, lifetime);
+            ysmu.LOG.info(
+                "[YSMU-PARTICLE] id='{}' name='{}' abs={} offset=({},{},{}) delta=({},{},{}) speed={} count={} lifetime={}",
+                id,
+                particleName,
+                isAbsolute,
+                ox,
+                oy,
+                oz,
+                dx,
+                dy,
+                dz,
+                speed,
+                count,
+                lifetime);
         }
         if (count == 0) {
             double[] spawn = spawnOffset(entity, ox, oy, oz, isAbsolute);
@@ -263,13 +286,20 @@ public final class ParticleEffectUtil {
             final double vy = speed * dy;
             final double vz = speed * dz;
             if (Config.DEBUG_PARTICLE) {
-                float dbgYaw = entity instanceof EntityLivingBase
-                    ? ((EntityLivingBase) entity).renderYawOffset : entity.rotationYaw;
-                ysmu.LOG.info("[YSMU-PARTICLE] spawn {} -> world=({},{},{}) yaw={} entityPos=({},{},{})",
-                    isAbsolute ? "abs" : "rel", x, y, z, dbgYaw, entity.posX, entity.posY, entity.posZ);
+                float dbgYaw = entity instanceof EntityLivingBase ? ((EntityLivingBase) entity).renderYawOffset
+                    : entity.rotationYaw;
+                ysmu.LOG.info(
+                    "[YSMU-PARTICLE] spawn {} -> world=({},{},{}) yaw={} entityPos=({},{},{})",
+                    isAbsolute ? "abs" : "rel",
+                    x,
+                    y,
+                    z,
+                    dbgYaw,
+                    entity.posX,
+                    entity.posY,
+                    entity.posZ);
             }
-            emit(mc, emitName, customTexId, beh, x, y, z, vx, vy, vz,
-                effectiveLifetime(beh, lifetime));
+            emit(mc, emitName, customTexId, beh, x, y, z, vx, vy, vz, effectiveLifetime(beh, lifetime));
             return true;
         }
         // count > 0：OpenYSM 不设置寿命（emitParticle 里没有 setLifetime），粒子用
@@ -277,8 +307,9 @@ public final class ParticleEffectUtil {
         // 8~40 tick），vanilla 粒子由类型自带。
         Random random = entity.worldObj.rand;
         int life = beh == null ? lifetime
-            : effectiveLifetime(beh, beh.defaultLifetime
-                + (beh.lifetimeVariance > 0 ? random.nextInt(beh.lifetimeVariance + 1) : 0));
+            : effectiveLifetime(
+                beh,
+                beh.defaultLifetime + (beh.lifetimeVariance > 0 ? random.nextInt(beh.lifetimeVariance + 1) : 0));
         for (int i = 0; i < count; i++) {
             double spreadX = random.nextGaussian() * dx;
             double spreadY = random.nextGaussian() * dy;
@@ -300,8 +331,7 @@ public final class ParticleEffectUtil {
      * 否则走 1.7.10 vanilla {@code spawnParticle}（未知名静默跳过）。
      * 全部经 {@code func_152344_a} 提交到客户端主线程。
      */
-    private static void emit(Minecraft mc, String particleName, int customTexId,
-        ParticleBehaviors.Behavior beh,
+    private static void emit(Minecraft mc, String particleName, int customTexId, ParticleBehaviors.Behavior beh,
         double x, double y, double z, double vx, double vy, double vz, int lifetime) {
         if (customTexId >= 0 && beh != null) {
             // 序列粒子（如 bubble_pop_0..4）：把整串帧纹理交给粒子，由它按 age 换帧。
@@ -323,9 +353,25 @@ public final class ParticleEffectUtil {
             final int[] frames = frameTextureIds;
             mc.func_152344_a(() -> {
                 if (mc.theWorld != null) {
-                    CustomParticleManager.add(new CustomParticleFX(
-                        mc.theWorld, x, y, z, mx, my, mz, tid, frames,
-                        scale, lifetime, gravity, tr, tg, tb, fade, dieGround));
+                    CustomParticleManager.add(
+                        new CustomParticleFX(
+                            mc.theWorld,
+                            x,
+                            y,
+                            z,
+                            mx,
+                            my,
+                            mz,
+                            tid,
+                            frames,
+                            scale,
+                            lifetime,
+                            gravity,
+                            tr,
+                            tg,
+                            tb,
+                            fade,
+                            dieGround));
                 }
             });
         } else {
@@ -346,8 +392,7 @@ public final class ParticleEffectUtil {
         if (isAbsolute) {
             return new double[] { ox, oy, oz };
         }
-        float yaw = entity instanceof EntityLivingBase
-            ? ((EntityLivingBase) entity).renderYawOffset
+        float yaw = entity instanceof EntityLivingBase ? ((EntityLivingBase) entity).renderYawOffset
             : entity.rotationYaw;
         double a = Math.toRadians(-yaw);
         double cos = Math.cos(a);
@@ -390,6 +435,7 @@ public final class ParticleEffectUtil {
 
     /** 解析结果：行为 + 自定义纹理 GL id + 最终发射名。 */
     private static final class Resolution {
+
         final ParticleBehaviors.Behavior beh;
         final int customTexId;
         final String emitName;
@@ -404,27 +450,39 @@ public final class ParticleEffectUtil {
     /**
      * /particle 指令入口：在绝对世界坐标生成粒子（无实体上下文，世界系高斯散布）。
      *
-     * <p>参数语义与原版 /particle 命令一致：count==0 时单粒子、速度 = delta×speed
+     * <p>
+     * 参数语义与原版 /particle 命令一致：count==0 时单粒子、速度 = delta×speed
      * （方向向量）；count&gt;0 时位置 = pos + 高斯×delta（σ）、速度 = 高斯×speed。
      * 分发/纹理/fallback 与 {@link #handleParticle} 完全一致（复用 {@link #resolve}
-     * 与 {@link #emit}）。应在客户端主线程调用（网络 handler 需先 func_152344_a 回主线程）。</p>
+     * 与 {@link #emit}）。应在客户端主线程调用（网络 handler 需先 func_152344_a 回主线程）。
+     * </p>
      */
-    public static void spawnAt(World world, String id,
-        double x, double y, double z,
-        double dx, double dy, double dz,
+    public static void spawnAt(World world, String id, double x, double y, double z, double dx, double dy, double dz,
         double speed, int count, int lifetime) {
         if (world == null || !world.isRemote) {
             return;
         }
-        if (id == null || id.trim().isEmpty()) {
+        if (id == null || id.trim()
+            .isEmpty()) {
             return;
         }
         String particleName = normalizeParticleId(id);
         Resolution res = resolve(particleName);
         if (Config.DEBUG_PARTICLE) {
-            ysmu.LOG.info("[YSMU-PARTICLE] /particle id='{}' name='{}' pos=({},{},{}) "
-                + "delta=({},{},{}) speed={} count={} lifetime={}",
-                id, particleName, x, y, z, dx, dy, dz, speed, count, lifetime);
+            ysmu.LOG.info(
+                "[YSMU-PARTICLE] /particle id='{}' name='{}' pos=({},{},{}) "
+                    + "delta=({},{},{}) speed={} count={} lifetime={}",
+                id,
+                particleName,
+                x,
+                y,
+                z,
+                dx,
+                dy,
+                dz,
+                speed,
+                count,
+                lifetime);
         }
         if (count < 0) {
             count = 0;
@@ -437,13 +495,13 @@ public final class ParticleEffectUtil {
         }
         Minecraft mc = Minecraft.getMinecraft();
         if (count == 0) {
-            emit(mc, res.emitName, res.customTexId, res.beh,
-                x, y, z, speed * dx, speed * dy, speed * dz, lifetime);
+            emit(mc, res.emitName, res.customTexId, res.beh, x, y, z, speed * dx, speed * dy, speed * dz, lifetime);
             return;
         }
         Random random = world.rand;
-        int life = res.beh != null ? res.beh.defaultLifetime
-            + (res.beh.lifetimeVariance > 0 ? random.nextInt(res.beh.lifetimeVariance + 1) : 0)
+        int life = res.beh != null
+            ? res.beh.defaultLifetime
+                + (res.beh.lifetimeVariance > 0 ? random.nextInt(res.beh.lifetimeVariance + 1) : 0)
             : lifetime;
         for (int i = 0; i < count; i++) {
             double sx = x + random.nextGaussian() * dx;

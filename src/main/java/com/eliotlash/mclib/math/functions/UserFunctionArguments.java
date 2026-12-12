@@ -3,6 +3,7 @@ package com.eliotlash.mclib.math.functions;
 import java.util.ArrayDeque;
 import java.util.Deque;
 
+import com.eliotlash.mclib.math.Constant;
 import com.eliotlash.mclib.math.IValue;
 
 /**
@@ -28,8 +29,12 @@ public final class UserFunctionArguments {
     private UserFunctionArguments() {}
 
     public static void push(IValue[] arguments) {
+        // Evaluate in the caller before installing the callee frame. Otherwise fn.next(args[0])
+        // resolves args[0] against its own unevaluated argument and recurses indefinitely.
+        IValue[] values = arguments == null ? NONE : new IValue[arguments.length];
+        for (int i = 0; i < values.length; i++) values[i] = new Constant(arguments[i].get());
         FRAMES.get()
-            .push(arguments == null ? NONE : arguments);
+            .push(values);
     }
 
     /** Pops the innermost frame; safe to call when the stack is empty. */

@@ -270,6 +270,8 @@ public class RawYsmModel {
         // RawModelAssembler.java:82-85,119-125: source folders default to the current release.
         public String originVer = "3.0.0";
         public String sha256 = "";
+        /** Upstream Properties.model_id, distinct from the source/container digest. */
+        public String stableModelId = "";
         public float widthScale = 0.7f;
         public float heightScale = 0.7f;
         public String defaultTexture = "default";
@@ -313,6 +315,8 @@ public class RawYsmModel {
         public Map<String, String> extraAnimations = new LinkedHashMap<>();
         public List<ExtraAnimationClassify> extraAnimationClassifies = new ArrayList<>();
         public List<ExtraAnimationButton> extraAnimationButtons = new ArrayList<>();
+        /** MXC manifest's validated player render-target roaming declaration when the source has one. */
+        public List<String> roamingFields = new ArrayList<>();
     }
 
     public static class ExtraAnimationClassify {

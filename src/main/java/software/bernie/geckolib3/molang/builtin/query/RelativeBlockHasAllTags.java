@@ -13,6 +13,7 @@ import software.bernie.geckolib3.molang.util.MolangUtils;
  * 1.7.10 has no block tags; names are matched against the OreDictionary instead.
  */
 public class RelativeBlockHasAllTags extends EntityFunction {
+
     @Override
     protected Object eval(ExecutionContext<IContext<Entity>> ctx, ArgumentCollection arguments) {
         Block block = MolangUtils.getRelativeBlock(ctx, arguments);

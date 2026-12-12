@@ -17,6 +17,7 @@ public final class CatalogReload<T> {
     private final AtomicReference<Job> active = new AtomicReference<>();
 
     private static final class Job {
+
         volatile Runnable completion;
     }
 

@@ -1,18 +1,14 @@
 /*
  * This file is part of molang, licensed under the MIT license
- *
  * Copyright (c) 2021-2023 Unnamed Team
- *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
  * furnished to do so, subject to the following conditions:
- *
  * The above copyright notice and this permission notice shall be included in all
  * copies or substantial portions of the Software.
- *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -24,18 +20,22 @@
 
 package software.bernie.geckolib3.molang.lexer;
 
-import org.jetbrains.annotations.NotNull;
-
 import java.util.*;
+
+import org.jetbrains.annotations.NotNull;
 
 /**
  * An enum of token kinds. Represents a single token kind.
  *
- * <p>Tokens are, commonly, a sequence of one or more continuous
- * characters, like "??", "->", "!", "true", "1.0", "2.0", ...</p>
+ * <p>
+ * Tokens are, commonly, a sequence of one or more continuous
+ * characters, like "??", "->", "!", "true", "1.0", "2.0", ...
+ * </p>
  *
- * <p>Tokens do not have an specific behavior, they just group
- * certain characters that can be used by the parser.</p>
+ * <p>
+ * Tokens do not have an specific behavior, they just group
+ * certain characters that can be used by the parser.
+ * </p>
  *
  * @since 3.0.0
  */
@@ -157,7 +157,7 @@ public enum TokenKind {
 
     private final Set<Tag> tags;
 
-    TokenKind(final Tag...tags) {
+    TokenKind(final Tag... tags) {
         this.tags = EnumSet.copyOf(Arrays.asList(tags));
     }
 
@@ -171,7 +171,7 @@ public enum TokenKind {
      *
      * @param tag The tag to check.
      * @return True if this token kind is tagged with
-     * the given tag
+     *         the given tag
      * @since 3.0.0
      */
     public boolean hasTag(final @NotNull Tag tag) {

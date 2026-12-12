@@ -38,8 +38,7 @@ public final class EtFuturumCompat {
     private static final String ELYTRA_PLAYER = "ganymedes01.etfuturum.api.elytra.IElytraPlayer";
     private static final String CLIENT_ELYTRA_PLAYER = "ganymedes01.etfuturum.elytra.IClientElytraPlayer";
     private static final String ELYTRA_ITEM = "ganymedes01.etfuturum.items.equipment.ItemArmorElytra";
-    private static final String ELYTRA_LAYER =
-        "ganymedes01.etfuturum.client.renderer.entity.elytra.LayerBetterElytra";
+    private static final String ELYTRA_LAYER = "ganymedes01.etfuturum.client.renderer.entity.elytra.LayerBetterElytra";
 
     private static final boolean LOADED = isModPresent();
 
@@ -74,7 +73,8 @@ public final class EtFuturumCompat {
      * by ETFR itself, so it does not depend on any renderer running.
      */
     public static boolean isElytraFlying(EntityPlayer player) {
-        if (!resolve() || elytraPlayerClass == null || isElytraFlyingMethod == null
+        if (!resolve() || elytraPlayerClass == null
+            || isElytraFlyingMethod == null
             || !elytraPlayerClass.isInstance(player)) {
             return false;
         }
@@ -116,8 +116,8 @@ public final class EtFuturumCompat {
      * update exactly once per render pass - the same cadence ETFR itself has - and {@code ysm.elytra_rot_*} read the
      * values of the previous pass, which is invisible at a 0.1 lerp.
      */
-    public static void renderWings(EntityLivingBase entity, float limbSwing, float limbSwingAmount,
-        float partialTicks, float ageInTicks, float scale) {
+    public static void renderWings(EntityLivingBase entity, float limbSwing, float limbSwingAmount, float partialTicks,
+        float ageInTicks, float scale) {
         if (!resolve() || doRenderLayerMethod == null) {
             return;
         }
@@ -128,7 +128,10 @@ public final class EtFuturumCompat {
         }
     }
 
-    /** The wing's X angle in degrees. ETFR stores radians; upstream converts the same way at {@code YSMBinding.java:173}. */
+    /**
+     * The wing's X angle in degrees. ETFR stores radians; upstream converts the same way at
+     * {@code YSMBinding.java:173}.
+     */
     public static double elytraRotX(EntityPlayer player) {
         return Math.toDegrees(rotation(player, rotateXMethod, "getRotateElytraX"));
     }
@@ -146,7 +149,9 @@ public final class EtFuturumCompat {
     /**
      * 判断玩家是否在胸甲槽装备了鞘翅
      *
-     * <p>不依赖 Et-Futurum，通过物品注册名中是否包含 "elytra" 来判断。</p>
+     * <p>
+     * 不依赖 Et-Futurum，通过物品注册名中是否包含 "elytra" 来判断。
+     * </p>
      *
      * @param player 玩家实体
      * @return 是否装备了鞘翅
@@ -156,14 +161,17 @@ public final class EtFuturumCompat {
         ItemStack chest = player.getEquipmentInSlot(3); // 胸甲槽
         if (chest == null || chest.getItem() == null) return false;
         Object rawName = net.minecraft.item.Item.itemRegistry.getNameForObject(chest.getItem());
-        return rawName != null && rawName.toString().contains("elytra");
+        return rawName != null && rawName.toString()
+            .contains("elytra");
     }
 
     /**
      * 获取玩家鞘翅飞行的进度分数（用于 Molang 变量）
      *
-     * <p>基于垂直速度归一化到 [0, 1] 范围，方便动画混合。
-     * 当 Et-Futurum 加载时根据其飞行状态计算，否则按运动推断。</p>
+     * <p>
+     * 基于垂直速度归一化到 [0, 1] 范围，方便动画混合。
+     * 当 Et-Futurum 加载时根据其飞行状态计算，否则按运动推断。
+     * </p>
      *
      * @param player 玩家实体
      * @return 飞行进度 (0=未飞行, 0~1=飞行中)
@@ -172,14 +180,13 @@ public final class EtFuturumCompat {
         if (player == null || !isElytraFlying(player)) return 0.0d;
         // 基于下落速度估算飞行强度
         double speed = MathHelper.sqrt_double(
-            player.motionX * player.motionX +
-            player.motionY * player.motionY +
-            player.motionZ * player.motionZ);
+            player.motionX * player.motionX + player.motionY * player.motionY + player.motionZ * player.motionZ);
         return MathHelper.clamp_double(speed * 0.5, 0.0, 1.0);
     }
 
     private static float rotation(EntityPlayer player, Method method, String name) {
-        if (!resolve() || clientElytraPlayerClass == null || method == null
+        if (!resolve() || clientElytraPlayerClass == null
+            || method == null
             || !clientElytraPlayerClass.isInstance(player)) {
             return 0F;
         }

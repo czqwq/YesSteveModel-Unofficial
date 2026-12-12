@@ -7,20 +7,26 @@ import java.util.Locale;
  * 动画控制脚本（{@code @player_ctrl_<slot>.molang}）的作用域：包住宿主真正的作用域
  * （游戏侧是 {@code OpenYsmScriptScope}），只截获动画控制相关的名字，其余原样转发。
  *
- * <p>被截获的名字（wiki: molang/script「动画控制」）：</p>
+ * <p>
+ * 被截获的名字（wiki: molang/script「动画控制」）：
+ * </p>
  * <ul>
- *   <li>函数 {@code ctrl.set_animation(名字[, 循环类型])}、{@code ctrl.set_beginning_transition_length(秒)}、
- *       {@code ctrl.indicate_reload}、{@code ctrl.reset}；</li>
- *   <li>谓词变量 {@code ctrl.state_continue} / {@code ctrl.state_pause} / {@code ctrl.state_stop} /
- *       {@code ctrl.state_bypass}；</li>
- *   <li>循环类型常量 {@code ctrl.loop} / {@code ctrl.play_once} / {@code ctrl.hold_on_last_frame}。</li>
+ * <li>函数 {@code ctrl.set_animation(名字[, 循环类型])}、{@code ctrl.set_beginning_transition_length(秒)}、
+ * {@code ctrl.indicate_reload}、{@code ctrl.reset}；</li>
+ * <li>谓词变量 {@code ctrl.state_continue} / {@code ctrl.state_pause} / {@code ctrl.state_stop} /
+ * {@code ctrl.state_bypass}；</li>
+ * <li>循环类型常量 {@code ctrl.loop} / {@code ctrl.play_once} / {@code ctrl.hold_on_last_frame}。</li>
  * </ul>
  *
- * <p>{@code ctrl.indicate_reload} 与 {@code ctrl.reset} 在 wiki 里写作无参数调用，
- * 脚本里加不加小括号都可能出现，所以**变量与函数两种形态都支持**。</p>
+ * <p>
+ * {@code ctrl.indicate_reload} 与 {@code ctrl.reset} 在 wiki 里写作无参数调用，
+ * 脚本里加不加小括号都可能出现，所以**变量与函数两种形态都支持**。
+ * </p>
  *
- * <p>谓词值编码（供 {@link #actionOf(double)} 还原）：continue=1、pause=2、stop=3、bypass=4。
- * 这些名字在宿主作用域里本来是未知变量（求值为 0），所以截获它们不会与任何既有语义冲突。</p>
+ * <p>
+ * 谓词值编码（供 {@link #actionOf(double)} 还原）：continue=1、pause=2、stop=3、bypass=4。
+ * 这些名字在宿主作用域里本来是未知变量（求值为 0），所以截获它们不会与任何既有语义冲突。
+ * </p>
  */
 public final class AnimationControlScope implements MolangScriptInterpreter.MolangScriptScope {
 
@@ -100,16 +106,19 @@ public final class AnimationControlScope implements MolangScriptInterpreter.Mola
                     MolangScriptInterpreter.Argument first = arguments.get(0);
                     this.result.setAnimation(first.isString() ? first.asString() : null);
                     if (arguments.size() >= 2) {
-                        this.result.setLoopType(loopTypeOf(arguments.get(1)
-                            .asNumber()));
+                        this.result.setLoopType(
+                            loopTypeOf(
+                                arguments.get(1)
+                                    .asNumber()));
                     }
                 }
                 // 返回 0：脚本结尾忘了写 return 时不能被误读成某个谓词。
                 return 0.0d;
             case CTRL_SET_TRANSITION:
                 if (arguments != null && !arguments.isEmpty()) {
-                    this.result.setTransitionSeconds(arguments.get(0)
-                        .asNumber());
+                    this.result.setTransitionSeconds(
+                        arguments.get(0)
+                            .asNumber());
                 }
                 return 0.0d;
             case CTRL_INDICATE_RELOAD:

@@ -5,18 +5,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.IntPredicate;
 
-import com.fox.ysmu.Config;
-import com.fox.ysmu.client.animation.controller.ProjectileControllerRuntime;
-import com.fox.ysmu.client.animation.controller.ProjectileTimelineRuntime;
-import com.fox.ysmu.client.animation.controller.VehicleControllerRuntime;
-import com.fox.ysmu.client.audio.YSMSoundManager;
-import com.fox.ysmu.client.particle.CustomParticleManager;
-import com.fox.ysmu.client.renderer.ArrowProjectileRenderer;
-import com.fox.ysmu.compat.LocalAssetProvider;
-import com.fox.ysmu.data.VehicleModelStates;
-import com.fox.ysmu.network.message.S2CVehicleModelState;
-import cpw.mods.fml.common.gameevent.TickEvent;
-import cpw.mods.fml.common.network.NetworkRegistry;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.entity.player.EntityPlayer;
@@ -30,12 +18,22 @@ import net.minecraftforge.event.entity.EntityJoinWorldEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.world.WorldEvent;
+
+import com.fox.ysmu.Config;
 import com.fox.ysmu.api.ModelAuthorization;
 import com.fox.ysmu.api.ModelGuiApi;
+import com.fox.ysmu.client.animation.controller.ProjectileControllerRuntime;
+import com.fox.ysmu.client.animation.controller.ProjectileTimelineRuntime;
+import com.fox.ysmu.client.animation.controller.VehicleControllerRuntime;
+import com.fox.ysmu.client.audio.YSMSoundManager;
+import com.fox.ysmu.client.particle.CustomParticleManager;
+import com.fox.ysmu.client.renderer.ArrowProjectileRenderer;
+import com.fox.ysmu.compat.LocalAssetProvider;
 import com.fox.ysmu.data.EntityClips;
 import com.fox.ysmu.data.EntityModelData;
 import com.fox.ysmu.data.NPCData;
 import com.fox.ysmu.data.PlayerMotionState;
+import com.fox.ysmu.data.VehicleModelStates;
 import com.fox.ysmu.eep.ExtendedAuthModels;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.eep.ExtendedRoamingVariables;
@@ -43,8 +41,9 @@ import com.fox.ysmu.eep.ExtendedStarModels;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.network.ModelGrantSync;
 import com.fox.ysmu.network.NetworkHandler;
-import com.fox.ysmu.network.message.SetModelAndTexture;
 import com.fox.ysmu.network.message.S2CRoamingState;
+import com.fox.ysmu.network.message.S2CVehicleModelState;
+import com.fox.ysmu.network.message.SetModelAndTexture;
 import com.fox.ysmu.network.message.SyncModelInfo;
 import com.fox.ysmu.network.message.SyncNpcDataMessage;
 import com.fox.ysmu.network.message.SyncPlayerMotionState;
@@ -54,6 +53,8 @@ import com.fox.ysmu.util.ModelIdUtil;
 import com.gtnewhorizon.gtnhlib.eventbus.EventBusSubscriber;
 
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
+import cpw.mods.fml.common.gameevent.TickEvent;
+import cpw.mods.fml.common.network.NetworkRegistry;
 
 @EventBusSubscriber
 public class CommonEventHandler {
@@ -98,9 +99,10 @@ public class CommonEventHandler {
             // 所以默认不会每个玩家登录都刷一条。
             long loadTimeMs = ServerModelManager.LAST_LOAD_TIME_MS;
             if (loadTimeMs > 0 && Config.SHOW_MODEL_LOAD_CHAT) {
-                event.player.addChatMessage(new net.minecraft.util.ChatComponentTranslation(
-                    "message.yes_steve_model.model.reload.ready",
-                    String.format(java.util.Locale.ROOT, "%.2f", (double) loadTimeMs)));
+                event.player.addChatMessage(
+                    new net.minecraft.util.ChatComponentTranslation(
+                        "message.yes_steve_model.model.reload.ready",
+                        String.format(java.util.Locale.ROOT, "%.2f", (double) loadTimeMs)));
             }
             // phase78：登录是本连接的 roaming baseline 起点。上游在会话接受时发自身 FULL
             // （network/forge/SessionProtocolHandler.java:468-513），客户端据此建立"可以上报 DELTA"的资格；本仓没有
@@ -188,10 +190,8 @@ public class CommonEventHandler {
             // clears it (see the javadoc above), so an absent world is not a reason to drop every clip.
             return;
         }
-        EntityClips.retainAll(
-            System.currentTimeMillis(),
-            id -> world.getEntityByID(id) != null,
-            ENTITY_STATE_GRACE_MILLIS);
+        EntityClips
+            .retainAll(System.currentTimeMillis(), id -> world.getEntityByID(id) != null, ENTITY_STATE_GRACE_MILLIS);
     }
 
     @SubscribeEvent
@@ -270,8 +270,7 @@ public class CommonEventHandler {
             // 上游在开始追踪实体时补发该实体的当前状态（event/CapabilityEvent.java:144-158；服务端驱动属性 tracker
             // 也在 tracking start 推当前值），所以这里对 subject 补发一次只给 tracker 的 FULL（不动 tracker 自己的
             // DELTA baseline）。SendModelInfo 之类的模型状态先发，roaming FULL 后到，观察端按同一顺序应用。
-            if (event.entityPlayer instanceof EntityPlayerMP tracker
-                && trackPlayer instanceof EntityPlayerMP tracked) {
+            if (event.entityPlayer instanceof EntityPlayerMP tracker && trackPlayer instanceof EntityPlayerMP tracked) {
                 S2CRoamingState.sendFullTo(tracker, tracked);
             }
         } else if (event.entityPlayer instanceof EntityPlayerMP viewer && NPCData.contains(event.target)) {
@@ -279,11 +278,7 @@ public class CommonEventHandler {
             // starts tracking the entity, otherwise it only applies on the next login.
             EntityModelData data = NPCData.getData(event.target);
             if (data != null) {
-                NetworkHandler.sendNpcData(
-                    viewer,
-                    event.target.getEntityId(),
-                    data.getModelId(),
-                    data.getTextureId());
+                NetworkHandler.sendNpcData(viewer, event.target.getEntityId(), data.getModelId(), data.getTextureId());
             }
         }
         // The same gap exists for vehicles, and upstream closes it on this very event
@@ -436,15 +431,11 @@ public class CommonEventHandler {
             return;
         }
         ResourceLocation current = info.getModelId();
-        if (current == null || ModelAuthorization.maySelect(serverPlayer, current)
-            || info.ignoresGrantsFor(current)) {
+        if (current == null || ModelAuthorization.maySelect(serverPlayer, current) || info.ignoresGrantsFor(current)) {
             return;
         }
         ResourceLocation defaultModel = ExtendedModelInfo.defaultModelId();
-        SetModelAndTexture.applySelection(
-            serverPlayer,
-            defaultModel,
-            ExtendedModelInfo.defaultTextureId(defaultModel));
+        SetModelAndTexture.applySelection(serverPlayer, defaultModel, ExtendedModelInfo.defaultTextureId(defaultModel));
         // Upstream's selectIntrinsicDefault writes ignoreGrants false (ServerModelSession.java:338-341) and its
         // authority refuses to hold an intrinsic default that ignores grants (:388-391); the EEP's own keep-rule
         // would drop it here anyway because the model id changes, but the reset must not depend on that coincidence
@@ -561,7 +552,8 @@ public class CommonEventHandler {
         if (player instanceof EntityPlayerMP serverPlayer) {
             ExtendedModelInfo modelInfo = ExtendedModelInfo.get(serverPlayer);
             if (modelInfo != null) {
-                NetworkHandler.sendToClientPlayer(new SyncModelInfo(serverPlayer.getEntityId(), modelInfo), serverPlayer);
+                NetworkHandler
+                    .sendToClientPlayer(new SyncModelInfo(serverPlayer.getEntityId(), modelInfo), serverPlayer);
             }
         }
         syncStarModels(player);
@@ -595,8 +587,7 @@ public class CommonEventHandler {
             player.posZ,
             // CU-07: 必须与 1.7.10 的玩家实体追踪半径一致（EntityTracker.java:73 用 512），
             // 原值 64 会让 64~512 格之间的观察者一直显示旧模型（StartTracking 只在进入追踪范围时补发一次）。
-            PLAYER_TRACKING_RANGE
-        );
+            PLAYER_TRACKING_RANGE);
     }
 
     private static void syncDirtyMotionState(EntityPlayer player) {
@@ -616,8 +607,11 @@ public class CommonEventHandler {
      * 255 would look like a change on every tick while the packet would carry the same saturated byte.
      */
     private static long motionStateKey(EntityPlayer player) {
-        int foodLevel = Math.clamp(player.getFoodStats()
-            .getFoodLevel(), 0, SyncPlayerMotionState.MAX_FOOD_LEVEL);
+        int foodLevel = Math.clamp(
+            player.getFoodStats()
+                .getFoodLevel(),
+            0,
+            SyncPlayerMotionState.MAX_FOOD_LEVEL);
         return ((long) PlayerMotionState.pack(player) & 0xFFL) | ((long) foodLevel << 8)
             | ((long) player.experienceLevel << 32);
     }

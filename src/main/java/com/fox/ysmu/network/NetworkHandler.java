@@ -110,7 +110,8 @@ public final class NetworkHandler {
      */
     // 14 preserves source-origin semantics in baked model info; older peers ignore this compatibility level.
     // 15 adds clientbound reload progress (42); older clients must fail the handshake before receiving it.
-    public static final int NETWORK_PROTOCOL = 15;
+    // 16 scopes model selection and roaming reports to one producer intent; roaming supports 128 fields.
+    public static final int NETWORK_PROTOCOL = 16;
 
     public static final String CHANNEL_NAME = "ysmu_network";
     public static final SimpleNetworkWrapper CHANNEL = NetworkRegistry.INSTANCE.newSimpleChannel(CHANNEL_NAME);
@@ -119,21 +120,21 @@ public final class NetworkHandler {
     // Packet ids are part of the wire protocol. Add new ids; do not renumber existing ones.
     //
     // N-10 note (read before touching any packet):
-    //  * A packet whose fromBytes()/onMessage() throws is NOT ignored. FMLProxyPacket.processPacket catches
-    //    Throwable and calls NetworkDispatcher.rejectHandshake -> kickWithMessage, so a malformed payload or an
-    //    unknown discriminator disconnects the player. Every decoder therefore validates lengths against
-    //    readableBytes() and soft-fails (drop the packet + warn) instead of throwing, and every handler body is
-    //    wrapped in try/catch. SimpleNetworkWrapper does no version negotiation (see NETWORK_PROTOCOL above).
-    //  * 1.7.10's cpw.mods.fml.common.network.ByteBufUtils#writeUTF8String writes a **VarInt** length
-    //    (build/rfg/minecraft-src/java/.../ByteBufUtils.java:130-136), not the short 1.8+ uses. Hand-written decoders
-    //    must read `readVarInt(..., 2)` (C2SConfigAction#readString); a getUnsignedShort reader silently fails every
-    //    packet on the first string field and the handler then drops it as "undecodable" - that exact mismatch made
-    //    every model-settings click a no-op in the phase78 first build. Pair every writeUTF8String with
-    //    readUTF8String, or with a reader shaped like the same VarInt.
-    //  * DeferredWork only protects the body of a handler that explicitly hops to the game thread
-    //    (HandshakeMessage / OpenModelGuiMessage / SetModelAndTexture / SetNpcModelAndTexture); it does not cover
-    //    fromBytes() and it does not cover handlers that run inline, so it is not a substitute for the soft-fail
-    //    and try/catch rules.
+    // * A packet whose fromBytes()/onMessage() throws is NOT ignored. FMLProxyPacket.processPacket catches
+    // Throwable and calls NetworkDispatcher.rejectHandshake -> kickWithMessage, so a malformed payload or an
+    // unknown discriminator disconnects the player. Every decoder therefore validates lengths against
+    // readableBytes() and soft-fails (drop the packet + warn) instead of throwing, and every handler body is
+    // wrapped in try/catch. SimpleNetworkWrapper does no version negotiation (see NETWORK_PROTOCOL above).
+    // * 1.7.10's cpw.mods.fml.common.network.ByteBufUtils#writeUTF8String writes a **VarInt** length
+    // (build/rfg/minecraft-src/java/.../ByteBufUtils.java:130-136), not the short 1.8+ uses. Hand-written decoders
+    // must read `readVarInt(..., 2)` (C2SConfigAction#readString); a getUnsignedShort reader silently fails every
+    // packet on the first string field and the handler then drops it as "undecodable" - that exact mismatch made
+    // every model-settings click a no-op in the phase78 first build. Pair every writeUTF8String with
+    // readUTF8String, or with a reader shaped like the same VarInt.
+    // * DeferredWork only protects the body of a handler that explicitly hops to the game thread
+    // (HandshakeMessage / OpenModelGuiMessage / SetModelAndTexture / SetNpcModelAndTexture); it does not cover
+    // fromBytes() and it does not cover handlers that run inline, so it is not a substitute for the soft-fail
+    // and try/catch rules.
     private static final int SERVERBOUND_SYNC_MODEL_FILES = 0;
     private static final int SERVERBOUND_SET_MODEL_AND_TEXTURE = 5;
     private static final int SERVERBOUND_SET_PLAY_ANIMATION = 7;
@@ -340,11 +341,8 @@ public final class NetworkHandler {
             SetPlayAnimation.class,
             SERVERBOUND_SET_PLAY_ANIMATION,
             Side.SERVER);
-        CHANNEL.registerMessage(
-            SetStarModel.Handler.class,
-            SetStarModel.class,
-            SERVERBOUND_SET_STAR_MODEL,
-            Side.SERVER);
+        CHANNEL
+            .registerMessage(SetStarModel.Handler.class, SetStarModel.class, SERVERBOUND_SET_STAR_MODEL, Side.SERVER);
         CHANNEL.registerMessage(
             C2SModelSyncPayload17.Handler.class,
             C2SModelSyncPayload17.class,
@@ -396,11 +394,7 @@ public final class NetworkHandler {
             RefreshModelManage.class,
             SERVERBOUND_REFRESH_MODEL_MANAGE,
             Side.SERVER);
-        CHANNEL.registerMessage(
-            HandleFile.Handler.class,
-            HandleFile.class,
-            SERVERBOUND_HANDLE_FILE,
-            Side.SERVER);
+        CHANNEL.registerMessage(HandleFile.Handler.class, HandleFile.class, SERVERBOUND_HANDLE_FILE, Side.SERVER);
     }
 
     private static void registerClientboundMessages() {
@@ -481,11 +475,7 @@ public final class NetworkHandler {
             CLIENTBOUND_ROAMING_STATE,
             Side.CLIENT);
         // A-17: the client half of /ysm playsound. See CLIENTBOUND_PLAY_SOUND above for why the server forwards.
-        CHANNEL.registerMessage(
-            S2CPlaySound.Handler.class,
-            S2CPlaySound.class,
-            CLIENTBOUND_PLAY_SOUND,
-            Side.CLIENT);
+        CHANNEL.registerMessage(S2CPlaySound.Handler.class, S2CPlaySound.class, CLIENTBOUND_PLAY_SOUND, Side.CLIENT);
         // The Molang debug-overlay cluster. See the id constants above for the reference branch they come from and
         // why the ids were free; each handler is a no-op while Config.DEBUG_MOLANG_OVERLAY is off.
         CHANNEL.registerMessage(
@@ -509,11 +499,8 @@ public final class NetworkHandler {
             CLIENTBOUND_SET_DEBUG_OVERLAY,
             Side.CLIENT);
         // The /ysm subcommand packets. See CLIENTBOUND_SYNC_GAME_PATH above for the ids and why they are appended.
-        CHANNEL.registerMessage(
-            SyncGamePath.Handler.class,
-            SyncGamePath.class,
-            CLIENTBOUND_SYNC_GAME_PATH,
-            Side.CLIENT);
+        CHANNEL
+            .registerMessage(SyncGamePath.Handler.class, SyncGamePath.class, CLIENTBOUND_SYNC_GAME_PATH, Side.CLIENT);
         CHANNEL.registerMessage(
             SetWelcomeConfig.Handler.class,
             SetWelcomeConfig.class,
@@ -531,11 +518,8 @@ public final class NetworkHandler {
             CLIENTBOUND_VEHICLE_MODEL_STATE,
             Side.CLIENT);
         // The authorization facts. See CLIENTBOUND_MODEL_GRANTS above for the id and the protocol bump.
-        CHANNEL.registerMessage(
-            S2CModelGrants.Handler.class,
-            S2CModelGrants.class,
-            CLIENTBOUND_MODEL_GRANTS,
-            Side.CLIENT);
+        CHANNEL
+            .registerMessage(S2CModelGrants.Handler.class, S2CModelGrants.class, CLIENTBOUND_MODEL_GRANTS, Side.CLIENT);
         // phase55: the /ysm upload request. See CLIENTBOUND_REQUEST_MODEL_UPLOAD above.
         CHANNEL.registerMessage(
             S2CRequestModelUpload.Handler.class,
@@ -572,23 +556,18 @@ public final class NetworkHandler {
             C2SMolangSync.class,
             SERVERBOUND_EMIT_MOLANG_SYNC,
             Side.SERVER);
-        CHANNEL.registerMessage(
-            SyncNpcDataMessage.Handler.class,
-            SyncNpcDataMessage.class,
-            SYNC_NPC_DATA,
-            Side.CLIENT);
+        CHANNEL.registerMessage(SyncNpcDataMessage.Handler.class, SyncNpcDataMessage.class, SYNC_NPC_DATA, Side.CLIENT);
         CHANNEL.registerMessage(
             UpdateNpcDataMessage.Handler.class,
             UpdateNpcDataMessage.class,
             UPDATE_NPC_DATA,
             Side.CLIENT);
+        CHANNEL.registerMessage(S2CMolangSync.Handler.class, S2CMolangSync.class, CLIENTBOUND_MOLANG_SYNC, Side.CLIENT);
         CHANNEL.registerMessage(
-            S2CMolangSync.Handler.class,
-            S2CMolangSync.class,
-            CLIENTBOUND_MOLANG_SYNC,
+            S2CReloadProgress.Handler.class,
+            S2CReloadProgress.class,
+            CLIENTBOUND_RELOAD_PROGRESS,
             Side.CLIENT);
-        CHANNEL.registerMessage(S2CReloadProgress.Handler.class, S2CReloadProgress.class,
-            CLIENTBOUND_RELOAD_PROGRESS, Side.CLIENT);
     }
 
     public static void sendToClientPlayer(IMessage message, EntityPlayer player) {
@@ -620,7 +599,8 @@ public final class NetworkHandler {
      * The same broadcast as {@link #sendToTrackingPlayers}, minus one player - the sender of a request whose own
      * client has already applied the same change locally.
      *
-     * <p><b>Why this cannot be {@code sendToAllAround}.</b> 1.7.10's FML has no exclusion: the target type has five
+     * <p>
+     * <b>Why this cannot be {@code sendToAllAround}.</b> 1.7.10's FML has no exclusion: the target type has five
      * fields and no "except" field ({@code NetworkRegistry.TargetPoint}, {@code NetworkRegistry.java:82-104}), and
      * {@code FMLOutboundHandler.ALLAROUNDPOINT.selectNetworks} walks the whole {@code playerEntityList} with no
      * exclusion branch ({@code FMLOutboundHandler.java:189-209}). The sender's own squared distance to its own
@@ -630,7 +610,8 @@ public final class NetworkHandler {
      * {@link #sendToTrackingPlayers} is deliberately left untouched: the roaming, NPC and vehicle broadcasts rely on
      * including the entity's own player, which is what the reference does.
      *
-     * <p><b>First use was the roulette-expression echo</b> ({@code C2SSubmitRouletteExpression.Handler}), where the
+     * <p>
+     * <b>First use was the roulette-expression echo</b> ({@code C2SSubmitRouletteExpression.Handler}), where the
      * sender's client must not execute the program twice. phase78 deleted that packet (the wire no longer carries
      * MoLang source; see {@link #NETWORK_PROTOCOL} version 13), so this helper currently has no production caller. It
      * is kept with its measured FML behaviour for the next broadcast that genuinely needs an exclusion - a future
@@ -695,12 +676,7 @@ public final class NetworkHandler {
         if (entity != null && entity.worldObj != null) {
             CHANNEL.sendToAllAround(
                 message,
-                new NetworkRegistry.TargetPoint(
-                    entity.dimension,
-                    entity.posX,
-                    entity.posY,
-                    entity.posZ,
-                    128.0D));
+                new NetworkRegistry.TargetPoint(entity.dimension, entity.posX, entity.posY, entity.posZ, 128.0D));
             return;
         }
         CHANNEL.sendToAll(message);
@@ -723,7 +699,8 @@ public final class NetworkHandler {
         if (manager.isLocalChannel()) {
             return true;
         }
-        return manager.channel() != null && manager.channel().isWritable();
+        return manager.channel() != null && manager.channel()
+            .isWritable();
     }
 
     /** N-08: whether the connection is still open, used to tell "buffer full" from "player gone". */

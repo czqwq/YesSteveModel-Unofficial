@@ -9,27 +9,35 @@ import net.minecraft.util.MathHelper;
 /**
  * {@code query.distance_from_camera} —— **相机**到实体的距离（格）。
  *
- * <p>语义按参考实现（{@code OpenYSM/.../molang/builtin/QueryBinding.java}）：
+ * <p>
+ * 语义按参考实现（{@code OpenYSM/.../molang/builtin/QueryBinding.java}）：
  * {@code gameRenderer.getMainCamera().getPosition().distanceTo(entity.position())}，
  * 也就是相机**真实位置**到实体原点的距离。1.20.1 的 {@code Camera.getPosition()} 在第三人称下
  * 位于玩家身后（还要再经方块裁剪），所以默认视距 4 格时这个值约 4.3，只有把镜头挤到贴脸才会掉到
- * 1.x —— 模型正是用这个量做"镜头凑近才显示某某部件"的效果。</p>
+ * 1.x —— 模型正是用这个量做"镜头凑近才显示某某部件"的效果。
+ * </p>
  *
- * <p><b>原来的实现是 {@code mc.renderViewEntity.getDistanceToEntity(player)}，对本机玩家恒等于 0</b>：
+ * <p>
+ * <b>原来的实现是 {@code mc.renderViewEntity.getDistanceToEntity(player)}，对本机玩家恒等于 0</b>：
  * {@code renderViewEntity} 就是玩家自己，第三人称的镜头偏移只存在于
  * {@code EntityRenderer.orientCamera()} 的 GL 变换里，从不写回任何实体。于是所有"按相机距离做条件"
  * 的模型在第三人称下都会走"镜头贴在脸上"的分支。实测症状：一个用
  * {@code !q.is_first_person && q.distance_from_camera < 1.75} 实现"镜头贴近才脸红"的模型，
  * 第三人称下永远显示害羞的脸红部件（用户报的遗留 bug），而第一人称因为
- * {@code !q.is_first_person} 为假所以看着正常。</p>
+ * {@code !q.is_first_person} 为假所以看着正常。
+ * </p>
  *
- * <p>远程玩家保持既有的 {@code getDistanceToEntity} 路径（兼容已有玩家行为）；这仍是相机实体原点的距离，
- * 不是第三人称偏移后的真实相机距离。子实体走 {@link #forEntity}，使用 renderViewEntity 重建相机位置。</p>
+ * <p>
+ * 远程玩家保持既有的 {@code getDistanceToEntity} 路径（兼容已有玩家行为）；这仍是相机实体原点的距离，
+ * 不是第三人称偏移后的真实相机距离。子实体走 {@link #forEntity}，使用 renderViewEntity 重建相机位置。
+ * </p>
  *
- * <p><b>已知差距</b>：原版 {@code orientCamera()} 会用 8 条射线按"身后有没有方块"把第三人称距离
+ * <p>
+ * <b>已知差距</b>：原版 {@code orientCamera()} 会用 8 条射线按"身后有没有方块"把第三人称距离
  * 缩短，而缩短后的值在 1.7.10 里只是局部变量、不写回字段。这里用的是字段
  * {@code thirdPersonDistance}（未缩短值），所以"背贴墙把镜头挤进来"那种情形会报得偏大 ——
- * 模型看不到"镜头极近"分支。要补齐需要在 {@code orientCamera} 里 Mixin 捕获 d7。</p>
+ * 模型看不到"镜头极近"分支。要补齐需要在 {@code orientCamera} 里 Mixin 捕获 d7。
+ * </p>
  */
 public final class CameraDistanceQuery {
 
@@ -58,12 +66,19 @@ public final class CameraDistanceQuery {
                 + (renderer.thirdPersonDistance - renderer.thirdPersonDistanceTemp) * partialTicks;
         }
         double eyeX = player.prevPosX + (player.posX - player.prevPosX) * partialTicks;
-        double eyeY = player.prevPosY + (player.posY - player.prevPosY) * partialTicks
-            - (player.yOffset - EYE_HEIGHT);
+        double eyeY = player.prevPosY + (player.posY - player.prevPosY) * partialTicks - (player.yOffset - EYE_HEIGHT);
         double eyeZ = player.prevPosZ + (player.posZ - player.prevPosZ) * partialTicks;
-        return distance(eyeX, eyeY, eyeZ,
-            player.posX, player.posY, player.posZ,
-            back, player.rotationYaw, player.rotationPitch, thirdPersonView);
+        return distance(
+            eyeX,
+            eyeY,
+            eyeZ,
+            player.posX,
+            player.posY,
+            player.posZ,
+            back,
+            player.rotationYaw,
+            player.rotationPitch,
+            thirdPersonView);
     }
 
     /**
@@ -86,10 +101,8 @@ public final class CameraDistanceQuery {
         }
         int thirdPersonView = mc.gameSettings.thirdPersonView;
         EntityRenderer renderer = mc.entityRenderer;
-        double back = thirdPersonView > 0 && renderer != null
-            ? renderer.thirdPersonDistanceTemp
-                + (renderer.thirdPersonDistance - renderer.thirdPersonDistanceTemp) * partialTicks
-            : 0.0D;
+        double back = thirdPersonView > 0 && renderer != null ? renderer.thirdPersonDistanceTemp
+            + (renderer.thirdPersonDistance - renderer.thirdPersonDistanceTemp) * partialTicks : 0.0D;
         return forView(entity, mc.renderViewEntity, partialTicks, back, thirdPersonView);
     }
 
@@ -101,29 +114,39 @@ public final class CameraDistanceQuery {
         double eyeX = view.prevPosX + (view.posX - view.prevPosX) * partialTicks;
         double eyeY = view.prevPosY + (view.posY - view.prevPosY) * partialTicks - (view.yOffset - EYE_HEIGHT);
         double eyeZ = view.prevPosZ + (view.posZ - view.prevPosZ) * partialTicks;
-        return distance(eyeX, eyeY, eyeZ, entity.posX, entity.posY, entity.posZ,
-            back, view.rotationYaw, view.rotationPitch, thirdPersonView);
+        return distance(
+            eyeX,
+            eyeY,
+            eyeZ,
+            entity.posX,
+            entity.posY,
+            entity.posZ,
+            back,
+            view.rotationYaw,
+            view.rotationPitch,
+            thirdPersonView);
     }
 
-    /** 纯计算部分（拆出来便于单测）：先按原版 {@code orientCamera} 求相机位置，再取到实体原点的距离。
+    /**
+     * 纯计算部分（拆出来便于单测）：先按原版 {@code orientCamera} 求相机位置，再取到实体原点的距离。
      *
-     *  @param eyeX/eyeY/eyeZ 插值后的眼睛位置
-     *  @param entityX/Y/Z    实体原点（玩家在脚下，与 {@code getDistanceToEntity} 同一口径）
-     *  @param back           第三人称镜头后退距离（第一人称传 0）
-     *  @param thirdPersonView 0=第一人称，1=背后，2=面前 */
-    static double distance(double eyeX, double eyeY, double eyeZ,
-                           double entityX, double entityY, double entityZ,
-                           double back, float yaw, float pitch, int thirdPersonView) {
+     * @param eyeX/eyeY/eyeZ  插值后的眼睛位置
+     * @param entityX/Y/Z     实体原点（玩家在脚下，与 {@code getDistanceToEntity} 同一口径）
+     * @param back            第三人称镜头后退距离（第一人称传 0）
+     * @param thirdPersonView 0=第一人称，1=背后，2=面前
+     */
+    static double distance(double eyeX, double eyeY, double eyeZ, double entityX, double entityY, double entityZ,
+        double back, float yaw, float pitch, int thirdPersonView) {
         if (thirdPersonView > 0 && back > 0.0D) {
             float f2 = pitch;
             if (thirdPersonView == 2) {
                 // 原版：前视（F5 两次）把 pitch 翻 180°，镜头落到身前。
                 f2 += 180.0F;
             }
-            double d3 = -MathHelper.sin(yaw / 180.0F * (float) Math.PI)
-                * MathHelper.cos(f2 / 180.0F * (float) Math.PI) * back;
-            double d4 = MathHelper.cos(yaw / 180.0F * (float) Math.PI)
-                * MathHelper.cos(f2 / 180.0F * (float) Math.PI) * back;
+            double d3 = -MathHelper.sin(yaw / 180.0F * (float) Math.PI) * MathHelper.cos(f2 / 180.0F * (float) Math.PI)
+                * back;
+            double d4 = MathHelper.cos(yaw / 180.0F * (float) Math.PI) * MathHelper.cos(f2 / 180.0F * (float) Math.PI)
+                * back;
             double d5 = -MathHelper.sin(f2 / 180.0F * (float) Math.PI) * back;
             eyeX -= d3;
             eyeY -= d5;

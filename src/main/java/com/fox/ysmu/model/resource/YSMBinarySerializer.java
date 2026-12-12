@@ -602,6 +602,11 @@ public class YSMBinarySerializer {
         }
         // Same historical field as upstream legacy decoder.cc:1205-1207. Sync must preserve source semantics.
         if (format >= 27) buf.writeVarInt(ModelOriginVersion.fromModVersion(props.originVer));
+        // The host sync protocol needs the exact source version and logical identity; historical files do not.
+        buf.getRawBuf()
+            .writeBytes(new byte[] { 89, 77, 85, 50 });
+        buf.writeString(props.originVer == null ? ModelOriginVersion.CURRENT_RELEASE : props.originVer);
+        buf.writeString(props.stableModelId == null ? "" : props.stableModelId);
     }
 
     private static byte[] convertRgbaToPng(byte[] rgbaData, int width, int height) {

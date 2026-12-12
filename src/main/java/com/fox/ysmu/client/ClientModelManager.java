@@ -71,6 +71,7 @@ import com.fox.ysmu.client.texture.OuterFileTexture;
 import com.fox.ysmu.client.texture.TextureHolder;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.FolderFormat;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.resource.ModelOriginVersion;
@@ -742,6 +743,7 @@ public class ClientModelManager {
         indexGuiImages(modelId, data.getGuiImages());
         com.fox.ysmu.data.WheelDeclarations.Values declarations = data.getWheelDeclarations()
             .values();
+        ModelIdentities.accept(modelId, declarations, data);
         com.fox.ysmu.client.gui.ModelConfigRegistry
             .accept(modelId, declarations.buttons, declarations.classifies, declarations.animations);
         com.fox.ysmu.client.roaming.ClientRoamingKeys.accept(modelId, declarations.sha256);
@@ -4095,6 +4097,7 @@ public class ClientModelManager {
             EXTRA_INFO.size(),
             EXTRA_ANIMATION_NAME.size());
         MODELS.clear();
+        ModelIdentities.clear();
         // The geometry state and the tables it produces are serialised against the loader thread, which can be inside
         // a refusal while this runs; a refusal landing after the clear would leave GEOMETRY_FAILED entries describing
         // a connection that has ended.

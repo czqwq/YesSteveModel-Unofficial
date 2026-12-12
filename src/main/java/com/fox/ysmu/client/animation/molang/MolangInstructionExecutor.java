@@ -1,7 +1,6 @@
 package com.fox.ysmu.client.animation.molang;
 
 import java.util.Collections;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -57,12 +56,12 @@ public final class MolangInstructionExecutor {
      * projectile timeline (whose only observable effect is a spawned particle) so hard to confirm.
      */
     public static void noteTimelineExecution(String controllerName, MolangExpression program) {
-        if (!com.fox.ysmu.Config.DEBUG_CONTROLLER || controllerName == null
-            || !LOGGED_TIMELINE.add(controllerName)) {
+        if (!com.fox.ysmu.Config.DEBUG_CONTROLLER || controllerName == null || !LOGGED_TIMELINE.add(controllerName)) {
             return;
         }
-        int chars = program == null ? 0 : program.toString()
-            .length();
+        int chars = program == null ? 0
+            : program.toString()
+                .length();
         ysmu.LOG.info("[YSMU-TL] controller '{}' fired a timeline instruction ({} chars)", controllerName, chars);
     }
 
@@ -122,7 +121,8 @@ public final class MolangInstructionExecutor {
     /**
      * Records which model's timeline last wrote a global {@code v.*} name, so the debug overlay's {@code @model}
      * column can show where a value that outlives its frame came from. This is the one producer for that column in
-     * the reference branch ({@code tmp/YesSteveModel-Unofficial-perf-previewUI/.../MolangInstructionExecutor.java:340}).
+     * the reference branch
+     * ({@code tmp/YesSteveModel-Unofficial-perf-previewUI/.../MolangInstructionExecutor.java:340}).
      * <p>
      * Called only after the program really evaluated, and the engine ignores the call unless the debug feature has
      * asked for captures, so a normal frame pays nothing for it. A timeline entry is one multi-statement program, so
@@ -164,8 +164,7 @@ public final class MolangInstructionExecutor {
      * A runtime failure can repeat every frame, so building the text with {@link MolangExpression#toString()} on each
      * one would replace one per-frame cost with another. Keyed by identity, which is what the parsed program is.
      */
-    private static final java.util.Map<MolangExpression, String> FAILURE_KEYS =
-        new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<MolangExpression, String> FAILURE_KEYS = new java.util.concurrent.ConcurrentHashMap<>();
     private static long failureLogAt;
     private static long executedCount;
 
@@ -174,9 +173,11 @@ public final class MolangInstructionExecutor {
         long[] counter = FAILURE_COUNTS.computeIfAbsent(instruction, ignored -> new long[1]);
         counter[0]++;
         if (WARNED_INSTRUCTIONS.add(instruction)) {
-            ysmu.LOG
-                .warn("Failed to execute OpenYSM timeline Molang instruction '{}' from [{}]: {}", instruction,
-                    attribution == null ? "?" : attribution, e.getMessage());
+            ysmu.LOG.warn(
+                "Failed to execute OpenYSM timeline Molang instruction '{}' from [{}]: {}",
+                instruction,
+                attribution == null ? "?" : attribution,
+                e.getMessage());
         }
         long now = System.currentTimeMillis();
         if (now - failureLogAt >= 1000L) {

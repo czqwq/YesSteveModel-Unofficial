@@ -1,33 +1,30 @@
 package com.fox.ysmu.client.audio;
 
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.net.URL;
 import java.lang.reflect.Field;
-import paulscode.sound.Library;
-import paulscode.sound.Source;
-import paulscode.sound.SoundSystemConfig;
-import paulscode.sound.SoundSystem;
-import net.minecraft.entity.Entity;
-import java.util.HashSet;
+import java.net.URL;
+import java.nio.file.Path;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.audio.PositionedSoundRecord;
 import net.minecraft.client.audio.SoundHandler;
 import net.minecraft.client.audio.SoundManager;
+import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.compat.LocalAssetProvider;
 import com.fox.ysmu.compat.SoundNamespaceCompat;
-import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
+
+import paulscode.sound.Library;
+import paulscode.sound.SoundSystem;
+import paulscode.sound.SoundSystemConfig;
+import paulscode.sound.Source;
 
 /**
  * YSM 模型自定义音效管理器。
@@ -35,6 +32,7 @@ import com.fox.ysmu.ysmu;
  * 支持音源追踪和自动清理。
  */
 public final class YSMSoundManager {
+
     private static Field soundLibraryField;
     private static Field sourceCodecField;
 
@@ -48,11 +46,13 @@ public final class YSMSoundManager {
         }
         synchronized (SoundSystemConfig.THREAD_SYNC) {
             Library library = (Library) soundLibraryField.get(system);
-            Source source = library == null ? null : library.getSources().get(name);
+            Source source = library == null ? null
+                : library.getSources()
+                    .get(name);
             if (source != null && sourceCodecField.get(source) instanceof CodecOpus opus
-                && opus.endOfStream() && !opus.initialized()) return false;
-            return source != null && (source.toLoop && source.active() && !source.stopped()
-                || system.playing(name));
+                && opus.endOfStream()
+                && !opus.initialized()) return false;
+            return source != null && (source.toLoop && source.active() && !source.stopped() || system.playing(name));
         }
     }
 
@@ -63,26 +63,31 @@ public final class YSMSoundManager {
     /**
      * 播放归属 → (soundName → SoundSystem source name)。
      *
-     * <p>**为什么必须按归属分层**：控制器名和音效名都会在不同玩家之间重名 —— 每个玩家都有
+     * <p>
+     * **为什么必须按归属分层**：控制器名和音效名都会在不同玩家之间重名 —— 每个玩家都有
      * {@code cap_controller}、{@code main_controller}，两个玩家用同一个模型时音效名也相同。
      * 原先 {@code ACTIVE_SOURCES} 只按 soundName 索引、{@code CONTROLLER_SOUNDS} 只按
      * controllerName 索引，于是：A 的关键帧音效被 B 的同名播放"替换"掉（playSound 先停同名再播，
      * 停的其实是 A 的源），B 的控制器停止又会把 A 正在播的音效一起停掉。归属键由
      * {@link #ownerKey} 给出（模型持有者的 UUID；预览/无主调用用本地槽位），
-     * 使"每个演员各自持有自己的控制器-音效映射"成立。</p>
+     * 使"每个演员各自持有自己的控制器-音效映射"成立。
+     * </p>
      */
     private static final Map<String, Map<String, String>> ACTIVE_SOURCES = new ConcurrentHashMap<>();
     /** 播放归属 → (GeckoLib controller name → 该控制器最近触发的音效名)。 */
     private static final Map<String, Map<String, String>> CONTROLLER_SOUNDS = new ConcurrentHashMap<>();
     /** 无主/预览槽位：GUI 预览实体没有 player，刻意保持"本地一个槽位"的既有行为。 */
     static final String LOCAL_OWNER = "local";
-    private static final java.util.concurrent.atomic.AtomicInteger sourceCounter = new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicInteger sourceCounter = new java.util.concurrent.atomic.AtomicInteger(
+        0);
     /** Lazily cached SoundSystem reflection handle */
     private static Object sndSystem = null;
     private static boolean sndSystemSearched = false;
-    /** Reflection handles for SoundHandler's SoundManager and SoundManager's
-     *  SoundSystem field, cached once so resolveSndSystem() can re-read the value
-     *  cheaply (vanilla swaps the SoundSystem instance on every resource reload). */
+    /**
+     * Reflection handles for SoundHandler's SoundManager and SoundManager's
+     * SoundSystem field, cached once so resolveSndSystem() can re-read the value
+     * cheaply (vanilla swaps the SoundSystem instance on every resource reload).
+     */
     private static java.lang.reflect.Field sndManagerField = null;
     private static java.lang.reflect.Field sndSystemField = null;
     /** Lazily cached setPosition reflection handle (per-tick position updates). */
@@ -151,6 +156,22 @@ public final class YSMSoundManager {
     }
 
     /**
+     * Registers only sound names captured for a client-thread model publication, without retaining the parsed model.
+     */
+    public static void registerModelSoundNames(ResourceLocation modelId, Map<String, Integer> soundNamesAndSizes) {
+        if (modelId == null || soundNamesAndSizes == null || soundNamesAndSizes.isEmpty()) return;
+        String modelKey = modelId.toString();
+        for (Map.Entry<String, Integer> sound : soundNamesAndSizes.entrySet()) {
+            Integer size = sound.getValue();
+            if (sound.getKey() == null || size == null || size <= 0) continue;
+            SOUND_SOURCES.put(modelKey + "::" + sound.getKey(), modelId);
+            if (Config.DEBUG_SOUND) {
+                ysmu.LOG.info("[YSMU-SOUND] registered '{}'::'{}' (lazy, {} bytes)", modelKey, sound.getKey(), size);
+            }
+        }
+    }
+
+    /**
      * 播放模型音效。如果同名音效已在播放，先停止旧的再播新的。
      * 会先停止所有活跃的 YSM 音源（防止音源泛滥）。
      */
@@ -179,14 +200,16 @@ public final class YSMSoundManager {
             // vanilla handler and made it log "Unable to play unknown
             // soundEvent" for high-version names that 1.7.10 does not have.
             java.lang.reflect.Field regFd = null;
-            for (java.lang.reflect.Field f : sndMgr.getClass().getDeclaredFields()) {
+            for (java.lang.reflect.Field f : sndMgr.getClass()
+                .getDeclaredFields()) {
                 if (!java.util.Map.class.isAssignableFrom(f.getType())) continue;
                 java.lang.reflect.Type generic = f.getGenericType();
                 if (generic instanceof java.lang.reflect.ParameterizedType) {
-                    java.lang.reflect.Type[] args =
-                        ((java.lang.reflect.ParameterizedType) generic).getActualTypeArguments();
+                    java.lang.reflect.Type[] args = ((java.lang.reflect.ParameterizedType) generic)
+                        .getActualTypeArguments();
                     if (args.length == 2 && args[0] == String.class
-                        && args[1].getTypeName().contains("SoundList")) {
+                        && args[1].getTypeName()
+                            .contains("SoundList")) {
                         regFd = f;
                         break;
                     }
@@ -212,14 +235,17 @@ public final class YSMSoundManager {
      * 4. LocalAssetProvider（高版本游戏本地资产）
      * 5. 全部失败 → 输出一条最终 WARN
      */
-    public static void playSound(EntityPlayer player, String soundName, ResourceLocation modelId, float volume, float pitch) {
+    public static void playSound(EntityPlayer player, String soundName, ResourceLocation modelId, float volume,
+        float pitch) {
         // 直接播放（命令 / ysm.play_sound / 调试）里"触发者"就是传入的玩家。
         playSound(ownerKey(player), player, soundName, modelId, volume, pitch);
     }
 
     /** 播放归属键：模型持有者（触发者）的 UUID；null → 本地槽位（GUI 预览等无主场景）。 */
     public static String ownerKey(EntityPlayer owner) {
-        return owner == null ? LOCAL_OWNER : owner.getUniqueID().toString();
+        return owner == null ? LOCAL_OWNER
+            : owner.getUniqueID()
+                .toString();
     }
 
     /** Resolve the owner through the world that owns it, never through the listener position. */
@@ -230,7 +256,9 @@ public final class YSMSoundManager {
         if (mc.theWorld == null) return null;
         for (Object value : mc.theWorld.loadedEntityList) {
             net.minecraft.entity.Entity entity = (net.minecraft.entity.Entity) value;
-            if (entity.getUniqueID().toString().equals(ownerSlot)) return entity;
+            if (entity.getUniqueID()
+                .toString()
+                .equals(ownerSlot)) return entity;
         }
         return null;
     }
@@ -245,8 +273,13 @@ public final class YSMSoundManager {
         if (soundName == null || soundName.isEmpty()) return;
 
         if (Config.DEBUG_SOUND) {
-            ysmu.LOG.info("[YSMU-SOUND] playSound: '{}' vol={} pitch={} model={} owner={}",
-                soundName, volume, pitch, modelId, owner);
+            ysmu.LOG.info(
+                "[YSMU-SOUND] playSound: '{}' vol={} pitch={} model={} owner={}",
+                soundName,
+                volume,
+                pitch,
+                modelId,
+                owner);
         }
 
         // Step 1 — 模型自定义音效（按 modelId::name 隔离，避免跨模型同名冲突；
@@ -293,8 +326,11 @@ public final class YSMSoundManager {
             // 查找链上**唯一完全静默**的出口——登记表被错误边界清掉时正是这个症状（见 stopLevelPlayback）。
             // 加了门的诊断行：只在 DebugSound 打开时输出，与上方入口行同一开关。
             if (Config.DEBUG_SOUND) {
-                ysmu.LOG.info("[YSMU-SOUND] no model sound for '{}::{}' (registered model sounds: {})", modelKey,
-                    soundName, SOUND_SOURCES.size());
+                ysmu.LOG.info(
+                    "[YSMU-SOUND] no model sound for '{}::{}' (registered model sounds: {})",
+                    modelKey,
+                    soundName,
+                    SOUND_SOURCES.size());
             }
             return;
         }
@@ -306,8 +342,14 @@ public final class YSMSoundManager {
         // Step 2 — 原始音效名（如 minecraft:entity.arrow.shoot，1.7.10 原生）
         if (soundExistsInHandler(soundName)) {
             net.minecraft.entity.Entity source = sourceOwner(owner);
-            if (source != null) handler.playSound(new PositionedSoundRecord(new ResourceLocation(soundName),
-                volume * volumeScale(), pitch, (float) source.posX, (float) source.posY, (float) source.posZ));
+            if (source != null) handler.playSound(
+                new PositionedSoundRecord(
+                    new ResourceLocation(soundName),
+                    volume * volumeScale(),
+                    pitch,
+                    (float) source.posX,
+                    (float) source.posY,
+                    (float) source.posZ));
             foundAny = true;
         }
 
@@ -318,8 +360,14 @@ public final class YSMSoundManager {
                 ysmu.LOG.info("[YSMU-SOUND] namespace translation: '{}' → '{}'", soundName, translated);
             }
             net.minecraft.entity.Entity source = sourceOwner(owner);
-            if (source != null) handler.playSound(new PositionedSoundRecord(translated,
-                volume * volumeScale(), pitch, (float) source.posX, (float) source.posY, (float) source.posZ));
+            if (source != null) handler.playSound(
+                new PositionedSoundRecord(
+                    translated,
+                    volume * volumeScale(),
+                    pitch,
+                    (float) source.posX,
+                    (float) source.posY,
+                    (float) source.posZ));
             foundAny = true;
         }
 
@@ -355,7 +403,8 @@ public final class YSMSoundManager {
     /**
      * 服务端转发的 {@code /ysm playsound} 的客户端执行体:{@code soundName} 为空表示列出本客户端已解密的音效。
      *
-     * <p>它之所以在这里而不是在 {@code S2CPlaySound.Handler} 里:那个类在**专用服务器**注册数据包时会被
+     * <p>
+     * 它之所以在这里而不是在 {@code S2CPlaySound.Handler} 里:那个类在**专用服务器**注册数据包时会被
      * FML 反射实例化({@code SimpleNetworkWrapper.instantiate} → {@code Class.newInstance}),验证器于是要解析
      * 该类里出现的客户端类型。1.7.10 的 {@code Minecraft.thePlayer} 类型是
      * {@code net.minecraft.client.entity.EntityClientPlayerMP},FML 的 {@code SideTransformer} 在服务端拒绝它,
@@ -390,12 +439,15 @@ public final class YSMSoundManager {
                 .addChatMessage(new net.minecraft.util.ChatComponentText("§6§l[§aYSM§6§l]§r No cached sounds."));
             return;
         }
-        mc.thePlayer.addChatMessage(new net.minecraft.util.ChatComponentText("§6§l[§aYSM§6§l]§r Cached sounds (in-memory):"));
+        mc.thePlayer
+            .addChatMessage(new net.minecraft.util.ChatComponentText("§6§l[§aYSM§6§l]§r Cached sounds (in-memory):"));
         for (Map.Entry<String, byte[]> e : sounds.entrySet()) {
-            mc.thePlayer.addChatMessage(new net.minecraft.util.ChatComponentText(
-                "  §e" + e.getKey() + "§r → §7" + e.getValue().length + " bytes"));
+            mc.thePlayer.addChatMessage(
+                new net.minecraft.util.ChatComponentText(
+                    "  §e" + e.getKey() + "§r → §7" + e.getValue().length + " bytes"));
         }
-        mc.thePlayer.addChatMessage(new net.minecraft.util.ChatComponentText("§6Use §e/ysm playsound <name>§6 to play one."));
+        mc.thePlayer
+            .addChatMessage(new net.minecraft.util.ChatComponentText("§6Use §e/ysm playsound <name>§6 to play one."));
     }
 
     /**
@@ -411,12 +463,12 @@ public final class YSMSoundManager {
     /**
      * 由关键帧音效监听器调用。记录该音效来自**哪个持有者的哪个控制器**，以及模型上下文。
      *
-     * @param owner 触发这条音效的模型持有者（即被渲染的玩家）。同一时刻可能有多个玩家各自
-     *        的 {@code cap_controller} 在播不同的音效，只有带上持有者才能把它们分开；
-     *        预览实体没有 player，此时用本地槽位（刻意保持"预览音效只占本机一格"的既有行为）。
+     * @param owner          触发这条音效的模型持有者（即被渲染的玩家）。同一时刻可能有多个玩家各自
+     *                       的 {@code cap_controller} 在播不同的音效，只有带上持有者才能把它们分开；
+     *                       预览实体没有 player，此时用本地槽位（刻意保持"预览音效只占本机一格"的既有行为）。
      * @param controllerName GeckoLib 控制器名称
-     * @param soundName 音效名称（动画 keyframe 中定义的名称）
-     * @param modelId 当前模型的 ResourceLocation，用于隔离同名音效
+     * @param soundName      音效名称（动画 keyframe 中定义的名称）
+     * @param modelId        当前模型的 ResourceLocation，用于隔离同名音效
      */
     public static void onSoundKeyframe(EntityPlayer owner, String controllerName, String soundName,
         ResourceLocation modelId) {
@@ -426,8 +478,10 @@ public final class YSMSoundManager {
     /**
      * 按归属槽位记录一次关键帧音效（内部/测试用的规范形式；{@link #ownerKey} 给出槽位键）。
      *
-     * <p>归属槽位与控制器名共同构成播放身份：不同玩家可以有同名控制器（{@code cap_controller}）、
-     * 同一模型的两个玩家可以有同名音效，只有槽位参与键才能把两者分开。</p>
+     * <p>
+     * 归属槽位与控制器名共同构成播放身份：不同玩家可以有同名控制器（{@code cap_controller}）、
+     * 同一模型的两个玩家可以有同名音效，只有槽位参与键才能把两者分开。
+     * </p>
      */
     public static void onSoundKeyframe(String ownerSlot, String controllerName, String soundName,
         ResourceLocation modelId) {
@@ -435,8 +489,8 @@ public final class YSMSoundManager {
         MolangSoundContext context = MolangSoundContext.current();
         if (context != null) {
             // Upstream keyframes are anonymous instances owned by their playback context, not by asset name.
-            if (context.allowsEmitting()) MolangSoundPlayback.play(context.manager(false), context.entity(),
-                context.isUI(), 0, soundName, modelId, 0, 1f, 1f);
+            if (context.allowsEmitting()) MolangSoundPlayback
+                .play(context.manager(false), context.entity(), context.isUI(), 0, soundName, modelId, 0, 1f, 1f);
             return;
         }
         if (previewRendering) {
@@ -450,8 +504,12 @@ public final class YSMSoundManager {
             }
         }
         if (Config.DEBUG_SOUND) {
-            ysmu.LOG.info("[YSMU-SOUND] onSoundKeyframe: owner={} ctrl='{}' sound='{}' model={}",
-                ownerSlot, controllerName, soundName, modelId);
+            ysmu.LOG.info(
+                "[YSMU-SOUND] onSoundKeyframe: owner={} ctrl='{}' sound='{}' model={}",
+                ownerSlot,
+                controllerName,
+                soundName,
+                modelId);
         }
         // 防抖：同一「持有者 + controller + sound」在短时间内重复触发则忽略。
         // 这解决了动画子条件变化（如站立攻击→奔跑攻击）时
@@ -463,8 +521,12 @@ public final class YSMSoundManager {
         Long last = SOUND_KEYFRAME_LAST_TIME.get(debounceKey);
         if (last != null && now - last < SOUND_KEYFRAME_COOLDOWN_MS) {
             if (Config.DEBUG_SOUND) {
-                ysmu.LOG.info("[YSMU-SOUND] debounced: owner={} ctrl='{}' sound='{}' ({}ms since last)",
-                    ownerSlot, controllerName, soundName, now - last);
+                ysmu.LOG.info(
+                    "[YSMU-SOUND] debounced: owner={} ctrl='{}' sound='{}' ({}ms since last)",
+                    ownerSlot,
+                    controllerName,
+                    soundName,
+                    now - last);
             }
             return;
         }
@@ -483,10 +545,12 @@ public final class YSMSoundManager {
     /**
      * 关键帧音效的实际播放（source = 模型持有者，GUI = 显式 UI scope）。
      *
-     * <p>这一步是**副作用**，它跑在 GeckoLib 动画 tick 的监听器里：任何失败（客户端还没起来、
+     * <p>
+     * 这一步是**副作用**，它跑在 GeckoLib 动画 tick 的监听器里：任何失败（客户端还没起来、
      * 类解析不了）都只允许退化成"这次没声音"，绝不允许把动画 tick 或渲染帧带崩。
      * 记账（控制器 → 音效、音效 → 音源）在调用它之前就已经完成，所以播放失败也不会留下
-     * 悬空引用。</p>
+     * 悬空引用。
+     * </p>
      */
     private static void playOwnerSound(String ownerSlot, String soundName, ResourceLocation modelId) {
         try {
@@ -496,7 +560,8 @@ public final class YSMSoundManager {
             }
         } catch (Throwable t) {
             if (playbackFailureLogged.compareAndSet(false, true)) {
-                ysmu.LOG.warn("[YSMU-SOUND] keyframe playback unavailable ({}); sounds are skipped: {}",
+                ysmu.LOG.warn(
+                    "[YSMU-SOUND] keyframe playback unavailable ({}); sounds are skipped: {}",
                     t.getClass()
                         .getSimpleName(),
                     String.valueOf(t.getMessage()));
@@ -504,8 +569,8 @@ public final class YSMSoundManager {
         }
     }
 
-    private static final java.util.concurrent.atomic.AtomicBoolean playbackFailureLogged =
-        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicBoolean playbackFailureLogged = new java.util.concurrent.atomic.AtomicBoolean(
+        false);
 
     /** 停止指定控制器触发的音效（动画停止时调用）。{@code owner} 见 {@link #ownerKey}。 */
     public static void stopController(String controllerName) {
@@ -524,8 +589,12 @@ public final class YSMSoundManager {
         String soundName = controllers == null ? null : controllers.remove(controllerName);
         if (soundName != null) {
             if (Config.DEBUG_SOUND) {
-                ysmu.LOG.info("[YSMU-SOUND-PROBE] {} stopController owner={} '{}' -> '{}'", probeStamp(), ownerSlot,
-                    controllerName, soundName);
+                ysmu.LOG.info(
+                    "[YSMU-SOUND-PROBE] {} stopController owner={} '{}' -> '{}'",
+                    probeStamp(),
+                    ownerSlot,
+                    controllerName,
+                    soundName);
             }
             stopSound(ownerSlot, soundName);
         }
@@ -559,8 +628,12 @@ public final class YSMSoundManager {
         String src = bySound.remove(soundName);
         if (src != null) {
             if (Config.DEBUG_SOUND) {
-                ysmu.LOG.info("[YSMU-SOUND-PROBE] {} stopSound owner={} '{}' (src={})", probeStamp(), ownerSlot,
-                    soundName, src);
+                ysmu.LOG.info(
+                    "[YSMU-SOUND-PROBE] {} stopSound owner={} '{}' (src={})",
+                    probeStamp(),
+                    ownerSlot,
+                    soundName,
+                    src);
             }
             stopSource(src);
         }
@@ -571,7 +644,10 @@ public final class YSMSoundManager {
         Map<String, String> bySound = ACTIVE_SOURCES.remove(ownerSlot);
         if (bySound != null) {
             if (Config.DEBUG_SOUND) {
-                ysmu.LOG.info("[YSMU-SOUND-PROBE] {} stopAll owner={} ({} active)", probeStamp(), ownerSlot,
+                ysmu.LOG.info(
+                    "[YSMU-SOUND-PROBE] {} stopAll owner={} ({} active)",
+                    probeStamp(),
+                    ownerSlot,
                     bySound.size());
             }
             for (String src : bySound.values()) {
@@ -585,7 +661,10 @@ public final class YSMSoundManager {
     public static void stopAll() {
         MolangSoundPlayback.clear();
         if (Config.DEBUG_SOUND && activeSourceCount() > 0) {
-            ysmu.LOG.info("[YSMU-SOUND-PROBE] {} stopAll ({} owner(s), {} active)", probeStamp(), ACTIVE_SOURCES.size(),
+            ysmu.LOG.info(
+                "[YSMU-SOUND-PROBE] {} stopAll ({} owner(s), {} active)",
+                probeStamp(),
+                ACTIVE_SOURCES.size(),
                 activeSourceCount());
         }
         for (Map<String, String> bySound : ACTIVE_SOURCES.values()) {
@@ -599,7 +678,8 @@ public final class YSMSoundManager {
 
     /** 清掉某个持有者的全部音效状态（玩家登出/模型切换时用），不影响其他持有者。 */
     public static void clearOwner(EntityPlayer owner) {
-        if (owner != null) Minecraft.getMinecraft().func_152344_a(() -> MolangSoundPlayback.releaseOwner(owner));
+        if (owner != null) Minecraft.getMinecraft()
+            .func_152344_a(() -> MolangSoundPlayback.releaseOwner(owner));
         clearOwnerSlot(ownerKey(owner));
     }
 
@@ -608,8 +688,8 @@ public final class YSMSoundManager {
         Map<String, String> bySound = ACTIVE_SOURCES.remove(ownerSlot);
         if (bySound != null && !bySound.isEmpty()) {
             if (Config.DEBUG_SOUND) {
-                ysmu.LOG.info("[YSMU-SOUND-PROBE] {} clearOwner {} ({} active)", probeStamp(), ownerSlot,
-                    bySound.size());
+                ysmu.LOG
+                    .info("[YSMU-SOUND-PROBE] {} clearOwner {} ({} active)", probeStamp(), ownerSlot, bySound.size());
             }
             for (String src : bySound.values()) {
                 stopSource(src);
@@ -660,8 +740,8 @@ public final class YSMSoundManager {
         probeActiveSources(ss);
         if (sndSetPosition == null) {
             try {
-                sndSetPosition = ss.getClass().getMethod(
-                    "setPosition", String.class, float.class, float.class, float.class);
+                sndSetPosition = ss.getClass()
+                    .getMethod("setPosition", String.class, float.class, float.class, float.class);
             } catch (NoSuchMethodException e) {
                 ysmu.LOG.warn("[YSMU-SOUND] setPosition not available");
                 return;
@@ -676,7 +756,8 @@ public final class YSMSoundManager {
             float px = (float) owner.posX;
             float py = (float) owner.posY;
             float pz = (float) owner.posZ;
-            for (String src : entry.getValue().values()) {
+            for (String src : entry.getValue()
+                .values()) {
                 try {
                     sndSetPosition.invoke(ss, src, px, py, pz);
                 } catch (Exception ignored) {}
@@ -746,7 +827,8 @@ public final class YSMSoundManager {
      * 世界边界（换维度 / 退出世界）：停掉正在播的声音并丢掉与实体绑定的播放记账，**保留**按模型登记的音效表
      * （{@link #SOUND_SOURCES} / {@link #SOUND_FILES}）。
      *
-     * <p><b>为什么这里不能清登记表。</b>1.7.10 的换维度在客户端就是一次世界卸载：
+     * <p>
+     * <b>为什么这里不能清登记表。</b>1.7.10 的换维度在客户端就是一次世界卸载：
      * {@code NetHandlerPlayClient.handleRespawn:988-1000} 建新 {@code WorldClient} 并调
      * {@code Minecraft.loadWorld}，后者给旧世界 post {@code WorldEvent.Unload}（{@code Minecraft.java:2249-2253}），
      * 于是 {@code CommonEventHandler#onWorldUnload} 在<em>每次换维度</em>都会跑。而登记表的生命周期是
@@ -756,7 +838,8 @@ public final class YSMSoundManager {
      * 上游同样把模型音效资源挂在渲染目标上，世界卸载只退役这个世界里的 animatable
      * （{@code client/event/EntityLoadEvent.java:63-74}），资源本身不动。
      *
-     * <p><b>播放记账必须清</b>：音源属于旧世界的实体，{@code SOUND_KEYFRAME_LAST_TIME} 记的是
+     * <p>
+     * <b>播放记账必须清</b>：音源属于旧世界的实体，{@code SOUND_KEYFRAME_LAST_TIME} 记的是
      * 「这个持有者的这个控制器已经放过这条音效」，两者都随旧世界一起作废。
      */
     public static void stopLevelPlayback() {
@@ -784,7 +867,8 @@ public final class YSMSoundManager {
     // ── Internal ──────────────────────────────────────────
 
     private static String sanitize(String n) {
-        return n.replaceAll("[^a-zA-Z0-9._-]", "_").toLowerCase(java.util.Locale.ROOT);
+        return n.replaceAll("[^a-zA-Z0-9._-]", "_")
+            .toLowerCase(java.util.Locale.ROOT);
     }
 
     private static void stopSource(String srcName) {
@@ -793,10 +877,14 @@ public final class YSMSoundManager {
             Object ss = resolveSndSystem();
             if (ss == null) return;
             try {
-                ss.getClass().getMethod("stop", String.class).invoke(ss, srcName);
+                ss.getClass()
+                    .getMethod("stop", String.class)
+                    .invoke(ss, srcName);
             } catch (NoSuchMethodException ignored) {}
             try {
-                ss.getClass().getMethod("removeSource", String.class).invoke(ss, srcName);
+                ss.getClass()
+                    .getMethod("removeSource", String.class)
+                    .invoke(ss, srcName);
             } catch (NoSuchMethodException ignored) {}
         } catch (Exception e) {
             ysmu.LOG.warn("[YSMU-SOUND] Failed to stop source '{}': {}", srcName, e.getMessage());
@@ -806,7 +894,8 @@ public final class YSMSoundManager {
     /**
      * Returns the SoundSystem to drive, re-reading the field vanilla owns on every
      * call.
-     * <p>This must not be cached blindly: {@code SoundManager.loadSoundSystem()}
+     * <p>
+     * This must not be cached blindly: {@code SoundManager.loadSoundSystem()}
      * assigns a brand new {@code SoundSystemStarterThread} on every resource reload
      * while {@code unloadSoundSystem()} only calls {@code cleanup()} and leaves the
      * field pointing at the old object. A handle cached before a reload (F3+T, a
@@ -830,9 +919,11 @@ public final class YSMSoundManager {
         return sndSystem;
     }
 
-    /** Reads the SoundSystem instance vanilla's SoundManager currently holds, or
-     *  {@code null} when the reflecting fields cannot be located/read. The two
-     *  fields are cached on first success. */
+    /**
+     * Reads the SoundSystem instance vanilla's SoundManager currently holds, or
+     * {@code null} when the reflecting fields cannot be located/read. The two
+     * fields are cached on first success.
+     */
     private static Object readVanillaSndSystem() {
         try {
             if (sndManagerField == null) {
@@ -871,18 +962,22 @@ public final class YSMSoundManager {
         }
     }
 
-    /** Locates SoundManager's SoundSystem field: known MCP/SRG names first, then any
-     *  field whose declared type is a SoundSystem (class names are not obfuscated in
-     *  1.7.10, so this works under either naming scheme). */
+    /**
+     * Locates SoundManager's SoundSystem field: known MCP/SRG names first, then any
+     * field whose declared type is a SoundSystem (class names are not obfuscated in
+     * 1.7.10, so this works under either naming scheme).
+     */
     private static java.lang.reflect.Field findSoundSystemField(Class<?> soundManagerClass) {
-        String[] names = {"field_148620_e", "sndSystem", "field_148617_c", "field_148614_b", "sndManager"};
+        String[] names = { "field_148620_e", "sndSystem", "field_148617_c", "field_148614_b", "sndManager" };
         for (String name : names) {
             try {
                 return soundManagerClass.getDeclaredField(name);
             } catch (NoSuchFieldException ignored) {}
         }
         for (java.lang.reflect.Field f : soundManagerClass.getDeclaredFields()) {
-            if (f.getType().getName().contains("SoundSystem")) {
+            if (f.getType()
+                .getName()
+                .contains("SoundSystem")) {
                 return f;
             }
         }
@@ -893,13 +988,15 @@ public final class YSMSoundManager {
     // Kept (unlike the temporary animation probes): paulscode's SoundSystem is the
     // only place in 1.7.10 that can answer "is this source actually playing?", and
     // the lookup chain in docs/analysis/sound-playback.md is exactly the one that
-    // needed it.  Both gates must be on to produce output: DebugSound (off by
+    // needed it. Both gates must be on to produce output: DebugSound (off by
     // default) and, for the active-source dump, once per 20 ticks.
     private static int probeTickCounter;
     private static final long PROBE_T0 = System.currentTimeMillis();
 
-    /** Minecraft log lines only carry second resolution, so probe lines carry
-     *  elapsed milliseconds and the client tick to keep intra-second ordering readable. */
+    /**
+     * Minecraft log lines only carry second resolution, so probe lines carry
+     * elapsed milliseconds and the client tick to keep intra-second ordering readable.
+     */
     private static String probeStamp() {
         Minecraft mc = Minecraft.getMinecraft();
         int tick = mc != null && mc.thePlayer != null ? mc.thePlayer.ticksExisted : -1;
@@ -916,8 +1013,7 @@ public final class YSMSoundManager {
                 .entrySet()) {
                 String state = "?";
                 try {
-                    state = String.valueOf(
-                        ((SoundSystem) ss).playing(e.getValue()));
+                    state = String.valueOf(((SoundSystem) ss).playing(e.getValue()));
                 } catch (Exception ignored) {}
                 sb.append(owner.getKey())
                     .append('/')
@@ -929,44 +1025,85 @@ public final class YSMSoundManager {
                     .append(") ");
             }
         }
-        ysmu.LOG.info("[YSMU-SOUND-PROBE] {} owners={} active={} {}", probeStamp(),
-            ACTIVE_SOURCES.size(), activeSourceCount(), sb.toString().trim());
+        ysmu.LOG.info(
+            "[YSMU-SOUND-PROBE] {} owners={} active={} {}",
+            probeStamp(),
+            ACTIVE_SOURCES.size(),
+            activeSourceCount(),
+            sb.toString()
+                .trim());
     }
     // ---- end DebugSound diagnostics -----------------------------------------
 
     /** Local assets and in-memory model audio share the same explicit codec routing. */
     private static void playOggDirect(String ownerSlot, Path path, String soundName, float volume, float pitch) {
-        try { playAudioDirect(ownerSlot, ModelAudio.source(path), soundName, volume, pitch); }
-        catch (IOException failure) { ysmu.LOG.warn("[YSMU-SOUND] rejected local audio {}: {}", path, failure.getMessage()); }
+        try {
+            playAudioDirect(ownerSlot, ModelAudio.source(path), soundName, volume, pitch);
+        } catch (IOException failure) {
+            ysmu.LOG.warn("[YSMU-SOUND] rejected local audio {}: {}", path, failure.getMessage());
+        }
     }
 
     private static void playOggDirect(String ownerSlot, byte[] data, String soundName, float volume, float pitch) {
-        try { playAudioDirect(ownerSlot, ModelAudio.source(data), soundName, volume, pitch); }
-        catch (IOException failure) { ysmu.LOG.warn("[YSMU-SOUND] rejected model audio '{}': {}", soundName, failure.getMessage()); }
+        try {
+            playAudioDirect(ownerSlot, ModelAudio.source(data), soundName, volume, pitch);
+        } catch (IOException failure) {
+            ysmu.LOG.warn("[YSMU-SOUND] rejected model audio '{}': {}", soundName, failure.getMessage());
+        }
     }
 
     /** Upstream CustomSoundInstance uses the selected decoder stream; ICodec is the 1.7.10 host equivalent. */
-    private static void playAudioDirect(String ownerSlot, ModelAudio.Source audio, String soundName,
-        float volume, float pitch) {
+    private static void playAudioDirect(String ownerSlot, ModelAudio.Source audio, String soundName, float volume,
+        float pitch) {
         Object system = resolveSndSystem();
         Entity owner = sourceOwner(ownerSlot);
         if (system == null || owner == null || owner.isDead) return;
         if (soundName != null) stopSound(ownerSlot, soundName);
         String source = "ysm_" + sourceCounter.incrementAndGet();
         try {
-            system.getClass().getMethod("newStreamingSource", boolean.class, String.class, URL.class, String.class,
-                boolean.class, float.class, float.class, float.class, int.class, float.class)
-                .invoke(system, false, source, audio.url(), audio.filename(), false,
-                    (float) owner.posX, (float) owner.posY, (float) owner.posZ, 2, 16f);
-            system.getClass().getMethod("setPitch", String.class, float.class).invoke(system, source, pitch);
-            system.getClass().getMethod("setVolume", String.class, float.class)
+            system.getClass()
+                .getMethod(
+                    "newStreamingSource",
+                    boolean.class,
+                    String.class,
+                    URL.class,
+                    String.class,
+                    boolean.class,
+                    float.class,
+                    float.class,
+                    float.class,
+                    int.class,
+                    float.class)
+                .invoke(
+                    system,
+                    false,
+                    source,
+                    audio.url(),
+                    audio.filename(),
+                    false,
+                    (float) owner.posX,
+                    (float) owner.posY,
+                    (float) owner.posZ,
+                    2,
+                    16f);
+            system.getClass()
+                .getMethod("setPitch", String.class, float.class)
+                .invoke(system, source, pitch);
+            system.getClass()
+                .getMethod("setVolume", String.class, float.class)
                 .invoke(system, source, volume * volumeScale());
-            system.getClass().getMethod("play", String.class).invoke(system, source);
+            system.getClass()
+                .getMethod("play", String.class)
+                .invoke(system, source);
             if (soundName != null) activeSourcesOf(ownerSlot).put(soundName, source);
-            if (Config.DEBUG_SOUND) ysmu.LOG.info("[YSMU-SOUND] playing '{}' as {} codec={}", soundName, source, audio.filename());
+            if (Config.DEBUG_SOUND)
+                ysmu.LOG.info("[YSMU-SOUND] playing '{}' as {} codec={}", soundName, source, audio.filename());
         } catch (Exception failure) {
-            try { system.getClass().getMethod("removeSource", String.class).invoke(system, source); }
-            catch (Exception ignored) {}
+            try {
+                system.getClass()
+                    .getMethod("removeSource", String.class)
+                    .invoke(system, source);
+            } catch (Exception ignored) {}
             ysmu.LOG.warn("[YSMU-SOUND] Failed to play '{}': {}", soundName, failure.getMessage());
         }
     }

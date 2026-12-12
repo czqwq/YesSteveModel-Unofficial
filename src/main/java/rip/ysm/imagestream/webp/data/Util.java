@@ -1,30 +1,30 @@
 package rip.ysm.imagestream.webp.data;
 
 final class Util {
-   private Util() {
-   }
 
-   static int clip(int val) {
-      return val < -128 ? -128 : Math.min(val, 127);
-   }
+    private Util() {}
 
-   static int sumByte(byte[] array) {
-      int result = 0;
+    static int clip(int val) {
+        return val < -128 ? -128 : Math.min(val, 127);
+    }
 
-      for (byte b : array) {
-         result += b;
-      }
+    static int sumByte(byte[] array) {
+        int result = 0;
 
-      return result;
-   }
+        for (byte b : array) {
+            result += b;
+        }
 
-   static int sumByte3(byte[] array, int from) {
-      int result = 0;
+        return result;
+    }
 
-      for (int i = from; i < from + 16; i++) {
-         result += array[i];
-      }
+    static int sumByte3(byte[] array, int from) {
+        int result = 0;
 
-      return result;
-   }
+        for (int i = from; i < from + 16; i++) {
+            result += array[i];
+        }
+
+        return result;
+    }
 }

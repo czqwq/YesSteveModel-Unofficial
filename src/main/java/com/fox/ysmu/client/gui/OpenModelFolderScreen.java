@@ -1,15 +1,17 @@
 package com.fox.ysmu.client.gui;
 
-import com.fox.ysmu.model.ServerModelManager;
-import net.minecraft.client.gui.GuiButton;
-import net.minecraft.client.gui.GuiScreen;
-import net.minecraft.client.resources.I18n;
-
 import java.awt.Desktop;
 import java.io.File;
 import java.util.List;
 
+import net.minecraft.client.gui.GuiButton;
+import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.resources.I18n;
+
+import com.fox.ysmu.model.ServerModelManager;
+
 public class OpenModelFolderScreen extends GuiScreen {
+
     private final PlayerModelScreen screen;
 
     protected OpenModelFolderScreen(PlayerModelScreen screen) {
@@ -32,7 +34,8 @@ public class OpenModelFolderScreen extends GuiScreen {
                 try {
                     File modelFolder = ServerModelManager.CUSTOM.toFile();
                     if (Desktop.isDesktopSupported()) {
-                        Desktop.getDesktop().open(modelFolder);
+                        Desktop.getDesktop()
+                            .open(modelFolder);
                     }
                 } catch (Exception e) {
                     e.printStackTrace();
@@ -47,7 +50,8 @@ public class OpenModelFolderScreen extends GuiScreen {
     @Override
     public void drawScreen(int pMouseX, int pMouseY, float pPartialTick) {
         this.drawDefaultBackground();
-        String mainText = I18n.format("gui.yes_steve_model.open_model_folder.tips").replace("\\n", "\n");
+        String mainText = I18n.format("gui.yes_steve_model.open_model_folder.tips")
+            .replace("\\n", "\n");
         List<String> textLines = this.fontRendererObj.listFormattedStringToWidth(mainText, 400);
         int currentY = this.height / 2 - 80;
         for (String line : textLines) {

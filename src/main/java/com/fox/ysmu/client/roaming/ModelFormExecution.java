@@ -48,6 +48,7 @@ public final class ModelFormExecution {
 
     /** 一次请求允许被哪种 animatable 消费；见类注释"目标"一节。 */
     public enum Target {
+
         /** 只允许真实世界 animatable（{@code getPlayer() != null}）。 */
         WORLD,
         /** 只允许 GUI 预览 animatable。 */
@@ -74,8 +75,8 @@ public final class ModelFormExecution {
 
     private ModelFormExecution() {}
 
-    public static boolean submit(EntityPlayer owner, ResourceLocation modelId, String source,
-        Consumer<Double> result, BooleanSupplier stillCurrent) {
+    public static boolean submit(EntityPlayer owner, ResourceLocation modelId, String source, Consumer<Double> result,
+        BooleanSupplier stillCurrent) {
         return submit(owner, modelId, source, Target.WORLD, result, stillCurrent);
     }
 
@@ -107,8 +108,8 @@ public final class ModelFormExecution {
      * 按目标类别匹配 animatable（见 {@link Target}），匹配上才在它的作用域里求值。
      */
     public static void drain(CustomPlayerEntity animatable) {
-        EntityPlayer owner = animatable instanceof CustomGuiPlayerEntity preview
-            ? preview.getExecutionOwner() : animatable.getPlayer();
+        EntityPlayer owner = animatable instanceof CustomGuiPlayerEntity preview ? preview.getExecutionOwner()
+            : animatable.getPlayer();
         if (owner == null) return;
         ResourceLocation modelId = ModelIdUtil.getModelIdFromMainId(animatable.getMolangModelId());
         boolean preview = animatable instanceof CustomGuiPlayerEntity;
@@ -116,7 +117,8 @@ public final class ModelFormExecution {
         List<Request> ready = new ArrayList<>();
         for (Iterator<Request> iterator = PENDING.iterator(); iterator.hasNext();) {
             Request request = iterator.next();
-            if (!request.stillCurrent.getAsBoolean() || request.ownerEntity.worldObj != Minecraft.getMinecraft().theWorld
+            if (!request.stillCurrent.getAsBoolean()
+                || request.ownerEntity.worldObj != Minecraft.getMinecraft().theWorld
                 || request.ownerEntity.isDead) {
                 iterator.remove();
             } else if (request.owner.equals(owner.getUniqueID()) && request.modelId.equals(modelId)
@@ -127,13 +129,20 @@ public final class ModelFormExecution {
         }
         for (Request request : ready) {
             boolean ui = animatable instanceof CustomGuiPlayerEntity;
-            try (MolangSoundContext sound = MolangSoundContext
-                .push(ui ? animatable : animatable.getMolangEntity(), ui ? null : animatable.getMolangEntity(),
-                    animatable.getMolangModelId(), null, ui, true)) {
+            try (MolangSoundContext sound = MolangSoundContext.push(
+                ui ? animatable : animatable.getMolangEntity(),
+                ui ? null : animatable.getMolangEntity(),
+                animatable.getMolangModelId(),
+                null,
+                ui,
+                true)) {
                 double value = request.program.evaluate();
                 if (request.result != null && request.stillCurrent.getAsBoolean()) request.result.accept(value);
             } catch (Exception failure) {
-                ysmu.LOG.warn("Failed to execute model form Molang '{}': {}", request.program.source(), failure.getMessage());
+                ysmu.LOG.warn(
+                    "Failed to execute model form Molang '{}': {}",
+                    request.program.source(),
+                    failure.getMessage());
             }
         }
     }
@@ -143,9 +152,12 @@ public final class ModelFormExecution {
         PENDING.removeIf(request -> !request.stillCurrent.getAsBoolean());
     }
 
-    public static void clear() { PENDING.clear(); }
+    public static void clear() {
+        PENDING.clear();
+    }
 
     private static final class Request {
+
         final UUID owner;
         final EntityPlayer ownerEntity;
         final ResourceLocation modelId;

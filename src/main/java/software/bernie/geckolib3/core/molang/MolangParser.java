@@ -21,7 +21,6 @@ import com.eliotlash.mclib.math.functions.classic.MinAngle;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonPrimitive;
 
-import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import software.bernie.geckolib3.GeckoLib;
 import software.bernie.geckolib3.core.molang.expressions.MolangAssignment;
 import software.bernie.geckolib3.core.molang.expressions.MolangExpression;
@@ -72,6 +71,7 @@ public class MolangParser extends MathBuilder {
      */
     @FunctionalInterface
     public interface MolangFunctionRegistrar {
+
         void register(Map<String, Class<? extends Function>> functions);
     }
 
@@ -86,6 +86,7 @@ public class MolangParser extends MathBuilder {
      */
     @FunctionalInterface
     public interface ExplicitVariableLookup {
+
         boolean isExplicitlySet(String fullVariableName);
     }
 
@@ -298,6 +299,13 @@ public class MolangParser extends MathBuilder {
      */
     public static String canonicalVariableName(String name) {
         String canonical = name.toLowerCase(Locale.ROOT);
+        // Upstream expression/frontend/MolangSourceParser.java:414-423: all roaming spellings share storage.
+        if (canonical.startsWith("r.")) {
+            return "v.roaming." + canonical.substring(2);
+        }
+        if (canonical.startsWith("roaming.")) {
+            return "v." + canonical;
+        }
         if (canonical.startsWith("q.")) {
             return "query." + canonical.substring(2);
         }
@@ -360,12 +368,14 @@ public class MolangParser extends MathBuilder {
     /**
      * 按顶层 {@code ;} 切分语句。
      *
-     * <p>顶层 = 不在字符串字面量里、也不在花括号执行作用域里。upstream 的左花括号是一个执行作用域
+     * <p>
+     * 顶层 = 不在字符串字面量里、也不在花括号执行作用域里。upstream 的左花括号是一个执行作用域
      * （{@code molang/parser/MolangParserImpl.java:90-118}），块内的 {@code ;} 是块内语句的分隔符，
      * 不是表达式之间的分隔符；在块内按 {@code ;} 切开会把一个块切成以右花括号开头、或由右花括号加冒号
      * 开头、或以问号加左花括号开头的碎片，每一片都解析失败。
      *
-     * <p>深度钳在 0：多出来的右花括号只是一条解析错误的语句，不能让深度变负而把后面所有
+     * <p>
+     * 深度钳在 0：多出来的右花括号只是一条解析错误的语句，不能让深度变负而把后面所有
      * {@code ;} 都吞掉（那会把整条 timeline 变成一句）。
      */
     public static List<String> splitStatements(String expression) throws MolangException {
@@ -413,7 +423,8 @@ public class MolangParser extends MathBuilder {
      * OpenYSM/Bedrock 的花括号执行作用域（{@code {a;b;}}），以及以作用域为分支的三元表达式
      * （{@code cond?{a;b}:{c}}，含无冒号的 {@code cond?{a;b;}}）。
      *
-     * <p>upstream 的 Molang 前端有真正的作用域语法：{@code '{'} 在
+     * <p>
+     * upstream 的 Molang 前端有真正的作用域语法：{@code '{'} 在
      * {@code molang/parser/MolangParserImpl.java:90-118} 被读成 {@code ExecutionScopeExpression}
      * （{@code molang/parser/ast/ExecutionScopeExpression.java:42-56}），求值时块内表达式按顺序执行、
      * 块的值为最后一条（{@code molang/runtime/ExpressionEvaluatorImpl.java:241-257}）；三元只执行被选中的
@@ -425,7 +436,8 @@ public class MolangParser extends MathBuilder {
      * {@link IValue}。端口自己的 {@code PackFunctionScript}（{@code com/fox/ysmu/client/animation/molang/
      * PackFunctionScript.java:229-309}）对 {@code .molang} 函数文件用的就是这套形状。
      *
-     * <p>不处理、保持原样的两种情况：作用域嵌在更大的算式中（如 {@code 1+{a;b}}）；以及 {@code {data3}}
+     * <p>
+     * 不处理、保持原样的两种情况：作用域嵌在更大的算式中（如 {@code 1+{a;b}}）；以及 {@code {data3}}
      * 这类占位符 —— 它由 {@link #replaceBracePlaceholders} 取 0（艾莲·乔1.4.0 的 302 条通道依赖它），
      * 这里不能把它当成"块里只有一条语句"。
      *
@@ -450,10 +462,7 @@ public class MolangParser extends MathBuilder {
             if (value == null) {
                 return null;
             }
-            return new MolangAssignment(
-                this,
-                getVariable(normalizeVariableName(name), currentStatement),
-                value);
+            return new MolangAssignment(this, getVariable(normalizeVariableName(name), currentStatement), value);
         }
         String body = enclosedScopeBody(trimmed);
         if (body != null) {
@@ -468,8 +477,9 @@ public class MolangParser extends MathBuilder {
         String rest = trimmed.substring(question + 1);
         int colon = findTernaryColon(rest);
         String whenTrue = (colon < 0 ? rest : rest.substring(0, colon)).trim();
-        String whenFalse = colon < 0 ? null : rest.substring(colon + 1)
-            .trim();
+        String whenFalse = colon < 0 ? null
+            : rest.substring(colon + 1)
+                .trim();
         String trueBody = enclosedScopeBody(whenTrue);
         String falseBody = whenFalse == null ? null : enclosedScopeBody(whenFalse);
         if (trueBody == null && falseBody == null) {
@@ -580,8 +590,7 @@ public class MolangParser extends MathBuilder {
                 if (depth > 0) {
                     depth--;
                 }
-            } else if (c == '?' && depth == 0
-                && !(i + 1 < expression.length() && expression.charAt(i + 1) == '?')) {
+            } else if (c == '?' && depth == 0 && !(i + 1 < expression.length() && expression.charAt(i + 1) == '?')) {
                 return i;
             }
         }
@@ -685,12 +694,14 @@ public class MolangParser extends MathBuilder {
 
         // Handle null-coalescing operator: a ?? b
         // Intended semantics: use a if it was explicitly set (even to 0),
-        // otherwise fall back to b.  The original implementation checked
+        // otherwise fall back to b. The original implementation checked
         // l != 0, which treated explicit 0 the same as "never set".
         int ncIdx = findNullCoalesce(expression);
         if (ncIdx > 0) {
-            String leftExpr = expression.substring(0, ncIdx).trim();
-            String rightExpr = expression.substring(ncIdx + 2).trim();
+            String leftExpr = expression.substring(0, ncIdx)
+                .trim();
+            String rightExpr = expression.substring(ncIdx + 2)
+                .trim();
             MolangExpression leftVal = parseOneLine(leftExpr, currentStatement);
             MolangExpression rightVal = parseOneLine(rightExpr, currentStatement);
             return new MolangValue(this, new NullCoalesce(leftVal, rightVal, leftExpr, explicitVariableLookup));
@@ -707,8 +718,7 @@ public class MolangParser extends MathBuilder {
                 symbols = symbols.subList(2, symbols.size());
                 name = normalizeVariableName(name);
                 LazyVariable variable;
-                if (!name.startsWith("v.")
-                    && !VARIABLES.containsKey(name)
+                if (!name.startsWith("v.") && !VARIABLES.containsKey(name)
                     && !currentStatement.locals.containsKey(name)) {
                     currentStatement.locals.put(name, (variable = new LazyVariable(name, 0)));
                 } else {
@@ -743,8 +753,7 @@ public class MolangParser extends MathBuilder {
      */
     @Override
     public IValue parseSymbols(List<Object> symbols) throws Exception {
-        if (symbols.size() >= 3
-            && symbols.get(0) instanceof String
+        if (symbols.size() >= 3 && symbols.get(0) instanceof String
             && symbols.get(1) instanceof String
             && "=".equals(symbols.get(1))
             && isVariable(symbols.get(0))) {
@@ -784,8 +793,14 @@ public class MolangParser extends MathBuilder {
                 continue;
             }
             if (inString) continue;
-            if (c == '(') { depth++; continue; }
-            if (c == ')') { depth--; continue; }
+            if (c == '(') {
+                depth++;
+                continue;
+            }
+            if (c == ')') {
+                depth--;
+                continue;
+            }
             if (depth == 0 && c == '?' && expression.charAt(i + 1) == '?') {
                 return i;
             }
@@ -809,10 +824,7 @@ public class MolangParser extends MathBuilder {
         }
         // The expression itself rides along (first occurrence of this reason only, so the line count is unchanged):
         // pack authors and this repository both need to know WHICH expression produced the reason.
-        LOG.warn(
-            "Molang expression could not be parsed: {} — first occurrence: {}",
-            reason,
-            this.parsingExpression);
+        LOG.warn("Molang expression could not be parsed: {} — first occurrence: {}", reason, this.parsingExpression);
         LOG.debug("Molang parse failure detail", failure);
     }
 
@@ -896,11 +908,12 @@ public class MolangParser extends MathBuilder {
      * 且要求前面不是标识符字符或 {@code .}，这样 {@code v.q}、{@code v.aq} 不会被误改
      * （变量缩写已由 {@link #normalizeVariableName} 处理）。
      *
-     * <p>调用点在 {@code replaceStringLiterals} 之后，表达式里已无字符串字面量，
-     * 因此不必再担心改到引号内容。</p>
+     * <p>
+     * 调用点在 {@code replaceStringLiterals} 之后，表达式里已无字符串字面量，
+     * 因此不必再担心改到引号内容。
+     * </p>
      */
-    private static final Pattern QUERY_ABBREVIATION_CALL =
-        Pattern.compile("(?<![\\w.])q\\.([a-z_][a-z0-9_]*)\\s*\\(");
+    private static final Pattern QUERY_ABBREVIATION_CALL = Pattern.compile("(?<![\\w.])q\\.([a-z_][a-z0-9_]*)\\s*\\(");
 
     private static String rewriteQueryAbbreviation(String expression) {
         if (expression.indexOf("q.") < 0) {
@@ -911,7 +924,9 @@ public class MolangParser extends MathBuilder {
         int last = 0;
         while (matcher.find()) {
             out.append(expression, last, matcher.start());
-            out.append("query.").append(matcher.group(1)).append('(');
+            out.append("query.")
+                .append(matcher.group(1))
+                .append('(');
             last = matcher.end();
         }
         if (last == 0) {
@@ -922,8 +937,8 @@ public class MolangParser extends MathBuilder {
     }
 
     /** Placeholder names already reported, so a channel evaluated every frame warns once. */
-    private static final java.util.Set<String> REPORTED_BRACE_PLACEHOLDERS =
-        java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final java.util.Set<String> REPORTED_BRACE_PLACEHOLDERS = java.util.concurrent.ConcurrentHashMap
+        .newKeySet();
 
     /**
      * Replaces a brace placeholder such as {@code {data3}} with {@code 0}.
@@ -1069,8 +1084,7 @@ public class MolangParser extends MathBuilder {
         private final MolangExpression whenTrue;
         private final MolangExpression whenFalse;
 
-        private ConditionalSelect(MolangExpression condition, MolangExpression whenTrue,
-            MolangExpression whenFalse) {
+        private ConditionalSelect(MolangExpression condition, MolangExpression whenTrue, MolangExpression whenFalse) {
             this.condition = condition;
             this.whenTrue = whenTrue;
             this.whenFalse = whenFalse;
@@ -1114,4 +1128,5 @@ public class MolangParser extends MathBuilder {
             }
             return value != 0 ? value : this.right.get();
         }
-    }}
+    }
+}

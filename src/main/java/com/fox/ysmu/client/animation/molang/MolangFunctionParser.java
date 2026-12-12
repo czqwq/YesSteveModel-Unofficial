@@ -15,6 +15,7 @@ import org.apache.commons.lang3.tuple.Pair;
  * 解析高版本 YSM 模型的 .molang 函数文件，提取 ctrl.<state> → 动画名 的映射。
  * <p>
  * .molang 函数文件作为主动画控制器使用，结构如下：
+ * 
  * <pre>
  * ctrl.idle ? {
  *     ctrl.set_animation('正常_待命');
@@ -25,20 +26,21 @@ import org.apache.commons.lang3.tuple.Pair;
  *     v.show_car  ? { ctrl.set_animation('开车_行走'); };
  * };
  * </pre>
+ * 
  * 解析器从这些块中提取出 "idle" → "正常_待命" 等映射，
  * 并识别有条件分支的替代动画（如 v.show_car 时的开车动画）。
  * <p>
  * 三条容易漏掉的规则（见 wiki「自定义函数」页）：
  * <ul>
- *   <li><b>注释</b>：脚本支持 C 风格注释，而且注释里常带 {@code ? } ;} 之类的字符。
- *       不先剥掉注释，条件里就会混进 {@code // 某说明}，表达式求值必然失败。</li>
- *   <li><b>复合条件守卫</b>：{@code (ctrl.walk && ysm.input_vertical < 0.1) ? { ... }} 既不是
- *       纯 {@code ctrl.<state>} 条件（进不了状态映射），块内通常也没有嵌套三元（条件提取也抓不到）。
- *       它应该成为该状态的**条件替代动画**，且比状态本身更窄、要先判。</li>
- *   <li><b>{@code ctrl.state_bypass}</b>："当前控制逻辑无操作，交回内置控制逻辑"。写在某个
- *       {@code ctrl.<state>} 块**自己那一层**时，表示这个状态不由脚本接管 → 不出默认映射
- *       （块内条件分支里的替代动画仍然有效）。脚本**结尾**的 bypass 是整段脚本的兜底，
- *       含义就是"没提到的状态用内置逻辑"，而这一点已经由"没有映射条目"表达了，不需要额外处理。</li>
+ * <li><b>注释</b>：脚本支持 C 风格注释，而且注释里常带 {@code ? } ;} 之类的字符。
+ * 不先剥掉注释，条件里就会混进 {@code // 某说明}，表达式求值必然失败。</li>
+ * <li><b>复合条件守卫</b>：{@code (ctrl.walk && ysm.input_vertical < 0.1) ? { ... }} 既不是
+ * 纯 {@code ctrl.<state>} 条件（进不了状态映射），块内通常也没有嵌套三元（条件提取也抓不到）。
+ * 它应该成为该状态的**条件替代动画**，且比状态本身更窄、要先判。</li>
+ * <li><b>{@code ctrl.state_bypass}</b>："当前控制逻辑无操作，交回内置控制逻辑"。写在某个
+ * {@code ctrl.<state>} 块**自己那一层**时，表示这个状态不由脚本接管 → 不出默认映射
+ * （块内条件分支里的替代动画仍然有效）。脚本**结尾**的 bypass 是整段脚本的兜底，
+ * 含义就是"没提到的状态用内置逻辑"，而这一点已经由"没有映射条目"表达了，不需要额外处理。</li>
  * </ul>
  */
 public final class MolangFunctionParser {
@@ -46,28 +48,26 @@ public final class MolangFunctionParser {
     private MolangFunctionParser() {}
 
     /** 匹配 ctrl.<state> 后跟可选的参数列表，用于定位控制块起始位置 */
-    private static final Pattern CTRL_STATE_PATTERN =
-        Pattern.compile("ctrl\\.(\\w+)(?:\\([^)]*\\))?");
+    private static final Pattern CTRL_STATE_PATTERN = Pattern.compile("ctrl\\.(\\w+)(?:\\([^)]*\\))?");
 
     /** 匹配 ctrl.set_animation('<name>')（也接受第二个参数，如 ctrl.loop，见 wiki 自定义函数页） */
-    private static final Pattern SET_ANIM_PATTERN =
-        Pattern.compile("ctrl\\.set_animation\\s*\\(\\s*['\"]([^'\"]+)['\"](?:\\s*,[^)]*)?\\s*\\)");
+    private static final Pattern SET_ANIM_PATTERN = Pattern
+        .compile("ctrl\\.set_animation\\s*\\(\\s*['\"]([^'\"]+)['\"](?:\\s*,[^)]*)?\\s*\\)");
 
     /** 匹配条件守卫后的 set_animation: 如 v.show_car ? { ctrl.set_animation('开车_待命'); } */
-    private static final Pattern CONDITIONAL_SET_ANIM_PATTERN =
-        Pattern.compile("([^;{]+)\\s*\\?\\s*\\{[^}]*ctrl\\.set_animation\\s*\\(\\s*['\"]([^'\"]+)['\"](?:\\s*,[^)]*)?\\s*\\)[^}]*\\}");
+    private static final Pattern CONDITIONAL_SET_ANIM_PATTERN = Pattern.compile(
+        "([^;{]+)\\s*\\?\\s*\\{[^}]*ctrl\\.set_animation\\s*\\(\\s*['\"]([^'\"]+)['\"](?:\\s*,[^)]*)?\\s*\\)[^}]*\\}");
 
     /** 依次匹配每个 ctrl.set_animation('name')，用于提取它前后的其他 ctrl.* 调用。 */
-    private static final Pattern ANY_SET_ANIM_PATTERN =
-        Pattern.compile("ctrl\\.set_animation\\s*\\(\\s*['\"]([^'\"]+)['\"]");
+    private static final Pattern ANY_SET_ANIM_PATTERN = Pattern
+        .compile("ctrl\\.set_animation\\s*\\(\\s*['\"]([^'\"]+)['\"]");
 
     /** 匹配 ctrl.set_beginning_transition_length(<秒>) */
-    private static final Pattern SET_TRANSITION_PATTERN =
-        Pattern.compile("ctrl\\.set_beginning_transition_length\\s*\\(\\s*([0-9]*\\.?[0-9]+)\\s*\\)");
+    private static final Pattern SET_TRANSITION_PATTERN = Pattern
+        .compile("ctrl\\.set_beginning_transition_length\\s*\\(\\s*([0-9]*\\.?[0-9]+)\\s*\\)");
 
     /** 匹配 ctrl.indicate_reload（无参数，允许空括号） */
-    private static final Pattern INDICATE_RELOAD_PATTERN =
-        Pattern.compile("ctrl\\.indicate_reload\\s*(?:\\(\\s*\\))?");
+    private static final Pattern INDICATE_RELOAD_PATTERN = Pattern.compile("ctrl\\.indicate_reload\\s*(?:\\(\\s*\\))?");
 
     /** 状态级"交回内置逻辑"标记（wiki：ctrl.state_bypass）。只认名字，允许 return 后的空格写法差异。 */
     private static final String STATE_BYPASS = "state_bypass";
@@ -79,9 +79,8 @@ public final class MolangFunctionParser {
             if (!stateMatcher.find(searchFrom)) return null;
             int stateEnd = stateMatcher.end();
             // 在 stateEnd 到下一个 ';'（语句结束符）或下一个 '}'（块结束符）之间找 '?'
-            int minBound = Math.min(
-                indexOfSkipStrings(script, ';', stateEnd),
-                indexOfSkipStrings(script, '}', stateEnd));
+            int minBound = Math
+                .min(indexOfSkipStrings(script, ';', stateEnd), indexOfSkipStrings(script, '}', stateEnd));
             if (minBound < 0) minBound = script.length();
             int qmark = script.indexOf('?', stateEnd);
             if (qmark < 0 || qmark >= minBound) {
@@ -92,7 +91,10 @@ public final class MolangFunctionParser {
             int blockOpen = -1;
             for (int i = qmark + 1; i < script.length(); i++) {
                 char c = script.charAt(i);
-                if (c == '{') { blockOpen = i; break; }
+                if (c == '{') {
+                    blockOpen = i;
+                    break;
+                }
                 if (!Character.isWhitespace(c)) break;
             }
             if (blockOpen < 0) {
@@ -106,7 +108,7 @@ public final class MolangFunctionParser {
                 if (c == '{') depth++;
                 else if (c == '}') {
                     depth--;
-                    if (depth == 0) return new int[]{blockOpen, i, stateEnd, qmark};
+                    if (depth == 0) return new int[] { blockOpen, i, stateEnd, qmark };
                 }
             }
             return null;
@@ -136,7 +138,8 @@ public final class MolangFunctionParser {
             if (c == '(' || c == '?' || Character.isWhitespace(c)) break;
             stateName.append(c);
         }
-        String state = stateName.toString().trim();
+        String state = stateName.toString()
+            .trim();
         return state.isEmpty() ? null : state;
     }
 
@@ -285,9 +288,9 @@ public final class MolangFunctionParser {
      * <p>
      * 两类守卫都会收集，并且**块自己的守卫排在前面**（它比状态本身更窄，脚本也是先判它）：
      * <ol>
-     *   <li>块自己那一层的守卫，但只在它不是纯 {@code ctrl.<state>} 时收集，例如
-     *       {@code (ctrl.walk && ysm.input_vertical < 0.1) ? { ctrl.set_animation('walkBack'); }}；</li>
-     *   <li>块内部嵌套的条件分支，例如 {@code v.show_car ? { ctrl.set_animation('开车_行走'); }}。</li>
+     * <li>块自己那一层的守卫，但只在它不是纯 {@code ctrl.<state>} 时收集，例如
+     * {@code (ctrl.walk && ysm.input_vertical < 0.1) ? { ctrl.set_animation('walkBack'); }}；</li>
+     * <li>块内部嵌套的条件分支，例如 {@code v.show_car ? { ctrl.set_animation('开车_行走'); }}。</li>
      * </ol>
      *
      * @param data .molang 文件原始字节
@@ -316,7 +319,8 @@ public final class MolangFunctionParser {
             List<Pair<String, String>> inner = new ArrayList<>();
             Matcher condMatcher = CONDITIONAL_SET_ANIM_PATTERN.matcher(blockContent);
             while (condMatcher.find()) {
-                String condition = condMatcher.group(1).trim();
+                String condition = condMatcher.group(1)
+                    .trim();
                 String animName = condMatcher.group(2);
                 if (StringUtils.isNoneBlank(condition) && StringUtils.isNoneBlank(animName)) {
                     inner.add(Pair.of(condition, animName));
@@ -325,12 +329,13 @@ public final class MolangFunctionParser {
             // 2) 只有当块里**没有**内层条件动画时，才把"外层复合守卫 + 块里第一个 set_animation"
             // 当成一条替代动画。
             // 否则外层守卫会顶替掉内层的真判定：例如
-            //   ctrl.run || ctrl.walk ? { (v.east==false && facing==5) ? { set_animation('defWall') … } … }
+            // ctrl.run || ctrl.walk ? { (v.east==false && facing==5) ? { set_animation('defWall') … } … }
             // 曾被登记成 walk -> [("ctrl.run||ctrl.walk", "defWall")]，而该守卫在**走路时无条件成立** ——
             // 四个方向都没有墙的空旷地形（内层条件全假）也会播 defWall，相对方块/朝向判定被整个绕过。
             // 内层条件才是作者真正的意图（外层守卫只是"别在没移动时求值"），所以有内层条目时只留内层。
             if (inner.isEmpty() && !isSimpleCtrlCondition(script, stateEnd, qmarkPos)) {
-                String guard = script.substring(statementStart(script, qmarkPos), qmarkPos).trim();
+                String guard = script.substring(statementStart(script, qmarkPos), qmarkPos)
+                    .trim();
                 Matcher guardAnim = SET_ANIM_PATTERN.matcher(blockContent);
                 if (StringUtils.isNoneBlank(guard) && guardAnim.find()) {
                     String animName = guardAnim.group(1);
@@ -360,9 +365,9 @@ public final class MolangFunctionParser {
     /**
      * {@code ctrl.set_animation('x')} 附近的其他 ctrl.* 调用（wiki 自定义函数页的动画控制部分）：
      * <ul>
-     *   <li>{@code ctrl.set_beginning_transition_length(秒)} —— 切到该动画时的过渡时长，
-     *       不写就用控制器默认值；</li>
-     *   <li>{@code ctrl.indicate_reload} —— 即使目标动画与当前相同也要重新加载。</li>
+     * <li>{@code ctrl.set_beginning_transition_length(秒)} —— 切到该动画时的过渡时长，
+     * 不写就用控制器默认值；</li>
+     * <li>{@code ctrl.indicate_reload} —— 即使目标动画与当前相同也要重新加载。</li>
      * </ul>
      * 两者都按**动画名**记录：同一个动画名在多个状态里给了不同数值时以最后一次为准
      * （脚本里同一动画重复出现且数值不同的情况在实践中不存在）。
@@ -383,7 +388,8 @@ public final class MolangFunctionParser {
 
     /**
      * 提取 {@link AnimationHints}。
-     * <p>每个 {@code set_animation} 只与它**自己前面**（到上一个 {@code set_animation} 为止）
+     * <p>
+     * 每个 {@code set_animation} 只与它**自己前面**（到上一个 {@code set_animation} 为止）
      * 的 ctrl.* 调用配对，这样同一个块里有多段动画时不会串味。
      */
     public static AnimationHints parseAnimationHints(byte[] data) {
@@ -409,7 +415,8 @@ public final class MolangFunctionParser {
             if (seconds != null) {
                 hints.transitionTicks.put(animName, seconds * 20.0d);
             }
-            if (INDICATE_RELOAD_PATTERN.matcher(segment).find()) {
+            if (INDICATE_RELOAD_PATTERN.matcher(segment)
+                .find()) {
                 hints.reloadAnimations.add(animName);
             }
             previousEnd = matcher.end();

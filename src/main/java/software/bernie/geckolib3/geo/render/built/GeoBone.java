@@ -68,8 +68,8 @@ public class GeoBone implements IBone, Serializable {
      * ({@code com/elfmcys/ysm/geckolib3/model/AnimatedGeoBone.java:9-16, 201-211}), which lives in slot 13 of that
      * fork's 14-float-per-bone attribute array. The colour is a multiplier whose default is white, the transparency
      * is an alpha in 0..255 whose default is opaque, and the glow is an emissive level where -1 means "not
-     * emissive" - upstream stores that as {@code 0xFF} in the high byte. Upstream rebuilds the array every frame;
-     * this bone is cached per model, so {@code MolangPhysicsRuntime} resets these at the start of each frame.
+     * emissive" - upstream stores that as {@code 0xFF} in the high byte. Appearance persists per installation
+     * (AnimatedGeoBone.java:216-230); this port restores each entity scope into shared model bones before sampling.
      */
     private int renderColor = 0xFFFFFF;
     private int renderTransparency = 255;
@@ -103,7 +103,10 @@ public class GeoBone implements IBone, Serializable {
         return this.renderGlow;
     }
 
-    /** Packs each channel into 0..255 the way upstream's {@code setColor} does, then packs red|green&lt;&lt;8|blue&lt;&lt;16. */
+    /**
+     * Packs each channel into 0..255 the way upstream's {@code setColor} does, then packs
+     * red|green&lt;&lt;8|blue&lt;&lt;16.
+     */
     public void setRenderColor(int red, int green, int blue) {
         this.renderColor = (red & 0xFF) | ((green & 0xFF) << 8) | ((blue & 0xFF) << 16);
     }

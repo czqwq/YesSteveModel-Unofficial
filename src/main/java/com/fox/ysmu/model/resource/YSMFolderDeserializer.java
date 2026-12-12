@@ -16,6 +16,7 @@ import java.util.TreeMap;
 import java.util.stream.Stream;
 
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
 import com.google.gson.JsonArray;
@@ -128,6 +129,17 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private void parseYsmJson(JsonObject ysmJson) throws IOException {
+        // Upstream ModelManifest.java:25-43 / RawModelAssembler.java:143-145 (81509d78).
+        if (ysmJson.has("owner") || ysmJson.has("name") || ysmJson.has("version")) {
+            String identity = identityString(ysmJson, "owner") + "/" + identityString(ysmJson, "name");
+            if (ysmJson.has("version")) identity += "@" + identityString(ysmJson, "version");
+            try {
+                model.properties.stableModelId = ModelId.parse(identity)
+                    .toString();
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Invalid declared model identity", invalid);
+            }
+        }
         if (hasObject(ysmJson, "metadata")) {
             parseMetadata(ysmJson.getAsJsonObject("metadata"));
         }
@@ -233,8 +245,18 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
     }
 
+    private static String identityString(JsonObject root, String field) throws IOException {
+        JsonElement value = root.get(field);
+        if (value == null || !value.isJsonPrimitive()
+            || !value.getAsJsonPrimitive()
+                .isString()) {
+            throw new IOException("Model identity field must be a string: " + field);
+        }
+        return value.getAsString();
+    }
+
     private void parseProperties(JsonObject propsObj) throws IOException {
-        String originVer = getStr(propsObj, "originVer", "");
+        String originVer = getStr(propsObj, "origin_ver", getStr(propsObj, "originVer", ""));
         if (!originVer.isBlank()) this.model.properties.originVer = originVer;
         this.model.properties.widthScale = (float) getDouble(propsObj, "width_scale", 0.7d);
         this.model.properties.heightScale = (float) getDouble(propsObj, "height_scale", 0.7d);

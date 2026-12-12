@@ -1,5 +1,9 @@
 package com.fox.ysmu.client.renderer.layer;
 
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
 import net.geckominecraft.client.renderer.GlStateManager;
 import net.minecraft.block.Block;
 import net.minecraft.client.Minecraft;
@@ -14,11 +18,13 @@ import net.minecraft.item.ItemBlock;
 import net.minecraft.item.ItemStack;
 import net.minecraftforge.client.IItemRenderer;
 import net.minecraftforge.client.MinecraftForgeClient;
+
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 
 import com.fox.ysmu.client.compat.tacz.TACZCompat;
 import com.fox.ysmu.compat.BackhandCompat;
+
 import cpw.mods.fml.common.Optional;
 import software.bernie.geckolib3.core.IAnimatable;
 import software.bernie.geckolib3.core.util.Color;
@@ -29,10 +35,6 @@ import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.util.RenderUtils;
 import xonin.backhand.compat.IOffhandRenderOptOut;
-
-import java.util.Arrays;
-import java.util.List;
-import java.util.Objects;
 
 // This optional marker tells Backhand not to render this layer twice; behavior calls stay behind BackhandCompat.
 @Optional.Interface(iface = "xonin.backhand.compat.IOffhandRenderOptOut", modid = "backhand")
@@ -55,8 +57,8 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
     }
 
     @Override
-    public void render(T entity, float limbSwing, float limbSwingAmount, float partialTicks,
-                       float ageInTicks, float netHeadYaw, float headPitch, Color renderColor) {
+    public void render(T entity, float limbSwing, float limbSwingAmount, float partialTicks, float ageInTicks,
+        float netHeadYaw, float headPitch, Color renderColor) {
         GeoModel geoModel = entityRenderer.getGeoModel();
         if (geoModel == null) return;
 
@@ -87,8 +89,14 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
                     // the same draw in client/renderer/layer/CustomPlayerItemInHandLayer.java:37-40.
                     TACZCompat.openFlashShellRender(entity, mainHandItem);
                     try {
-                        renderArmWithItemAtLocatorGroup(entity, mainHandItem, geoModel, RIGHT_HAND_LOCATOR,
-                            geoModel.rightHandBones, true, isVanilla);
+                        renderArmWithItemAtLocatorGroup(
+                            entity,
+                            mainHandItem,
+                            geoModel,
+                            RIGHT_HAND_LOCATOR,
+                            geoModel.rightHandBones,
+                            true,
+                            isVanilla);
                     } finally {
                         TACZCompat.stopFlashShellRender(mainHandItem);
                     }
@@ -98,8 +106,14 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
                 // which is a bug; the port skips that duplicate draw.
                 boolean offhandGun = TACZCompat.isGun(offhandItem);
                 if (!offhandGun) {
-                    renderArmWithItemAtLocatorGroup(entity, offhandItem, geoModel, LEFT_HAND_LOCATOR,
-                        geoModel.leftHandBones, false, isVanilla);
+                    renderArmWithItemAtLocatorGroup(
+                        entity,
+                        offhandItem,
+                        geoModel,
+                        LEFT_HAND_LOCATOR,
+                        geoModel.leftHandBones,
+                        false,
+                        isVanilla);
                 }
                 TACZCompat.renderOffsetHand(this, offhandItem, entity, geoModel);
             } finally {
@@ -142,7 +156,11 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
             return;
         }
         for (GeoBone locator : locators) {
-            renderArmWithItem(entity, stack, Arrays.asList(entityRenderer.getPathFromRoot(locator)), isMainHand,
+            renderArmWithItem(
+                entity,
+                stack,
+                Arrays.asList(entityRenderer.getPathFromRoot(locator)),
+                isMainHand,
                 isVanilla);
         }
     }
@@ -219,11 +237,12 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
 
     /**
      * 手部渲染方法
-     * @param bones 对应的骨骼列表 (左手或右手)
+     * 
+     * @param bones      对应的骨骼列表 (左手或右手)
      * @param isMainHand 是否为主手 (用于镜像处理)
      */
-    protected void renderArmWithItem(EntityLivingBase entity, ItemStack stack, List<GeoBone> bones,
-                                     boolean isMainHand, boolean isVanilla) {
+    protected void renderArmWithItem(EntityLivingBase entity, ItemStack stack, List<GeoBone> bones, boolean isMainHand,
+        boolean isVanilla) {
         // stack.getItem() == null counts as an empty hand, and the check has to be here rather than later: a TLM maid's
         // main hand arrives over the network, where "empty" is decoded as a stack whose item is null rather than as a
         // null stack. Dereferencing getItem() further down would throw after the two glPushMatrix calls below and never
@@ -311,9 +330,15 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
             itemInHand = new ItemStack(Items.stick);
         }
 
-        IItemRenderer customRenderer = MinecraftForgeClient.getItemRenderer(itemInHand, IItemRenderer.ItemRenderType.EQUIPPED);
-        boolean is3D = (customRenderer != null && customRenderer.shouldUseRenderHelper(IItemRenderer.ItemRenderType.EQUIPPED, itemInHand, IItemRenderer.ItemRendererHelper.BLOCK_3D));
-        boolean isBlock = itemInHand.getItem() instanceof ItemBlock && RenderBlocks.renderItemIn3d(Block.getBlockFromItem(itemInHand.getItem()).getRenderType());
+        IItemRenderer customRenderer = MinecraftForgeClient
+            .getItemRenderer(itemInHand, IItemRenderer.ItemRenderType.EQUIPPED);
+        boolean is3D = (customRenderer != null && customRenderer.shouldUseRenderHelper(
+            IItemRenderer.ItemRenderType.EQUIPPED,
+            itemInHand,
+            IItemRenderer.ItemRendererHelper.BLOCK_3D));
+        boolean isBlock = itemInHand.getItem() instanceof ItemBlock && RenderBlocks.renderItemIn3d(
+            Block.getBlockFromItem(itemInHand.getItem())
+                .getRenderType());
         if (is3D || isBlock) {
             GL11.glTranslatef(0.0F, 0.0F, -0.3125F);
             GL11.glRotatef(-20.0F, 1.0F, 0.0F, 0.0F);
@@ -326,39 +351,44 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
             GL11.glScalef(0.625F, 0.625F, 0.625F);
             GL11.glRotatef(-100.0F, 1.0F, 0.0F, 0.0F);
             GL11.glRotatef(45.0F, 0.0F, 1.0F, 0.0F);
-        } else if (itemInHand.getItem().isFull3D()) {
-            if (itemInHand.getItem().shouldRotateAroundWhenRendering()) {
-                GL11.glRotatef(180.0F, 0.0F, 0.0F, 1.0F);
-                GL11.glTranslatef(0.0F, -0.125F, 0.0F);
+        } else if (itemInHand.getItem()
+            .isFull3D()) {
+                if (itemInHand.getItem()
+                    .shouldRotateAroundWhenRendering()) {
+                    GL11.glRotatef(180.0F, 0.0F, 0.0F, 1.0F);
+                    GL11.glTranslatef(0.0F, -0.125F, 0.0F);
+                }
+                // 使用中的物品（格挡姿态）读的是玩家的 itemInUseCount，而物品使用状态只存在于 EntityPlayer
+                // 上（EntityLivingBase 没有 itemInUse/itemInUseCount），所以这个分支仅对玩家成立。
+                if (entity instanceof EntityPlayer player && player.getItemInUseCount() > 0
+                    && itemInHand.getItemUseAction() == EnumAction.block) {
+                    GL11.glTranslatef(0.05F, 0.0F, -0.1F);
+                    GL11.glRotatef(-50.0F, 0.0F, 1.0F, 0.0F);
+                    GL11.glRotatef(-10.0F, 1.0F, 0.0F, 0.0F);
+                    GL11.glRotatef(-60.0F, 0.0F, 0.0F, 1.0F);
+                }
+                GL11.glTranslatef(0.0F, -0.1F, 0.0F);
+                GL11.glScalef(0.625F, 0.625F, 0.625F);
+                GL11.glRotatef(-100.0F, 1.0F, 0.0F, 0.0F);
+                GL11.glRotatef(45.0F, 0.0F, 1.0F, 0.0F);
+            } else {
+                GL11.glTranslatef(0.175F, 0.0875F, -0.15F);
+                GL11.glScalef(0.375F, 0.375F, 0.375F);
+                GL11.glRotatef(60.0F, 0.0F, 0.0F, 1.0F);
+                GL11.glRotatef(-60.0F, 1.0F, 0.0F, 0.0F);
+                GL11.glRotatef(20.0F, 0.0F, 0.0F, 1.0F);
             }
-            // 使用中的物品（格挡姿态）读的是玩家的 itemInUseCount，而物品使用状态只存在于 EntityPlayer
-            // 上（EntityLivingBase 没有 itemInUse/itemInUseCount），所以这个分支仅对玩家成立。
-            if (entity instanceof EntityPlayer player && player.getItemInUseCount() > 0
-                && itemInHand.getItemUseAction() == EnumAction.block) {
-                GL11.glTranslatef(0.05F, 0.0F, -0.1F);
-                GL11.glRotatef(-50.0F, 0.0F, 1.0F, 0.0F);
-                GL11.glRotatef(-10.0F, 1.0F, 0.0F, 0.0F);
-                GL11.glRotatef(-60.0F, 0.0F, 0.0F, 1.0F);
-            }
-            GL11.glTranslatef(0.0F, -0.1F, 0.0F);
-            GL11.glScalef(0.625F, 0.625F, 0.625F);
-            GL11.glRotatef(-100.0F, 1.0F, 0.0F, 0.0F);
-            GL11.glRotatef(45.0F, 0.0F, 1.0F, 0.0F);
-        } else {
-            GL11.glTranslatef(0.175F, 0.0875F, -0.15F);
-            GL11.glScalef(0.375F, 0.375F, 0.375F);
-            GL11.glRotatef(60.0F, 0.0F, 0.0F, 1.0F);
-            GL11.glRotatef(-60.0F, 1.0F, 0.0F, 0.0F);
-            GL11.glRotatef(20.0F, 0.0F, 0.0F, 1.0F);
-        }
 
         // 统一处理单层和多层渲染
         int passes = 1;
-        if (itemInHand.getItem().requiresMultipleRenderPasses()) {
-            passes = itemInHand.getItem().getRenderPasses(itemInHand.getItemDamage());
+        if (itemInHand.getItem()
+            .requiresMultipleRenderPasses()) {
+            passes = itemInHand.getItem()
+                .getRenderPasses(itemInHand.getItemDamage());
         }
         for (int k = 0; k < passes; ++k) {
-            int color = itemInHand.getItem().getColorFromItemStack(itemInHand, k);
+            int color = itemInHand.getItem()
+                .getColorFromItemStack(itemInHand, k);
             float r = (float) (color >> 16 & 255) / 255.0F;
             float g = (float) (color >> 8 & 255) / 255.0F;
             float b = (float) (color & 255) / 255.0F;
@@ -367,4 +397,3 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
         }
     }
 }
-

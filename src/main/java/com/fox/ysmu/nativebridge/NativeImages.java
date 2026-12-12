@@ -25,6 +25,7 @@ package com.fox.ysmu.nativebridge;
 public final class NativeImages {
 
     private static final String MODULE = "image";
+    private static volatile boolean pngProbeUnavailable;
 
     private NativeImages() {}
 
@@ -47,6 +48,32 @@ public final class NativeImages {
     }
 
     /**
+     * Probes the PNG container without decoding pixels. The result packs width in the high 32 bits and height in the
+     * low 32 bits; {@code -1} means the declared dimensions violate the legacy image bounds, while {@code 0} means
+     * the probe is unavailable or the PNG is outside its deliberately narrow fast path and the caller should retain
+     * its Java decoder.
+     *
+     * <p>
+     * This follows upstream {@code PngDecoder::Probe}: model admission reads image metadata, and the texture owner
+     * later performs the actual decode when it publishes the image.
+     */
+    public static long probePngDimensions(byte[] source) {
+        if (source == null || source.length == 0 || pngProbeUnavailable || !NativeLoader.moduleUsable(MODULE)) {
+            return 0;
+        }
+        try {
+            return probePngNative(source);
+        } catch (UnsatisfiedLinkError missingOptionalProbe) {
+            // An older ABI-compatible DLL may lack this additive entry. Keep its existing decode/encode calls usable.
+            pngProbeUnavailable = true;
+            return 0;
+        } catch (Throwable failure) {
+            NativeLoader.onModuleFailure(MODULE, failure);
+            return 0;
+        }
+    }
+
+    /**
      * Encodes ARGB pixels as an RGBA8 PNG.
      *
      * @param level deflate effort, 0..=9. The {@code png} crate exposes three compressor configurations rather than
@@ -55,7 +82,9 @@ public final class NativeImages {
      * @return the PNG bytes, or {@code null} when the native module cannot handle this input
      */
     public static byte[] encodePng(int width, int height, int[] argb, int level) {
-        if (width <= 0 || height <= 0 || argb == null || argb.length < width * height
+        if (width <= 0 || height <= 0
+            || argb == null
+            || argb.length < width * height
             || !NativeLoader.moduleUsable(MODULE)) {
             return null;
         }
@@ -69,6 +98,9 @@ public final class NativeImages {
 
     /** Native PNG decoder: {@code [width, height, argb...]} for a decodable PNG, {@code null} otherwise. */
     private static native int[] decodePngNative(byte[] source);
+
+    /** Native PNG metadata/container probe; -1 is an impossible legacy dimension and 0 requests Java fallback. */
+    private static native long probePngNative(byte[] source);
 
     /** Native PNG encoder: RGBA8 PNG bytes for {@code width*height} ARGB pixels, {@code null} on failure. */
     private static native byte[] encodePngNative(int width, int height, int[] argb, int level);

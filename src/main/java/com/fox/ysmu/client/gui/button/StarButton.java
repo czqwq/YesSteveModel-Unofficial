@@ -1,16 +1,17 @@
 package com.fox.ysmu.client.gui.button;
 
-import com.fox.ysmu.ysmu;
-import com.fox.ysmu.client.gui.ModelSelectionTarget;
-import com.fox.ysmu.eep.ExtendedStarModels;
-import com.fox.ysmu.network.NetworkHandler;
-import com.fox.ysmu.network.message.SetStarModel;
 import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
+
 import org.lwjgl.opengl.GL11;
 
+import com.fox.ysmu.client.gui.ModelSelectionTarget;
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
+import com.fox.ysmu.ysmu;
+
 public class StarButton extends FlatColorButton {
+
     private final static ResourceLocation ICON = new ResourceLocation(ysmu.MODID, "texture/icon.png");
     /**
      * CU-05: 使用界面持有的目标（与 ModelButton、PlayerModelScreen 的 STAR 过滤同源），
@@ -31,7 +32,8 @@ public class StarButton extends FlatColorButton {
         int startY = (this.height - 16) / 2;
         ResourceLocation modelId = this.target.getModelId();
         if (modelId != null) {
-            mc.getTextureManager().bindTexture(ICON);
+            mc.getTextureManager()
+                .bindTexture(ICON);
             GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
             if (this.target.isStarred(modelId)) {
                 this.drawTexturedModalRect(this.xPosition + startX, this.yPosition + startY, 16, 0, 16, 16);
@@ -49,16 +51,10 @@ public class StarButton extends FlatColorButton {
             return;
         }
         ResourceLocation modelId = this.target.getModelId();
-        ExtendedStarModels starModelsEEP = ExtendedStarModels.get(self);
-        if (modelId == null || starModelsEEP == null) {
+        if (modelId == null) {
             return;
         }
-        if (starModelsEEP.containModel(modelId)) {
-            starModelsEEP.removeModel(modelId);
-            NetworkHandler.CHANNEL.sendToServer(SetStarModel.remove(modelId));
-        } else {
-            starModelsEEP.addModel(modelId);
-            NetworkHandler.CHANNEL.sendToServer(SetStarModel.add(modelId));
-        }
+        ClientSelectionOwner.get()
+            .toggleStar(modelId);
     }
 }

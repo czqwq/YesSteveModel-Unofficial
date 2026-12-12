@@ -1,7 +1,7 @@
 package com.fox.ysmu.network.message;
 
-import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.ysmu;
 

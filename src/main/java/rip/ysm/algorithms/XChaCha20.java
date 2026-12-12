@@ -36,7 +36,7 @@ public class XChaCha20 extends ChaCha20Base {
 
         shuffleState(x, rounds);
 
-        return new int[]{x[0], x[1], x[2], x[3], x[12], x[13], x[14], x[15]};
+        return new int[] { x[0], x[1], x[2], x[3], x[12], x[13], x[14], x[15] };
     }
 
     public byte[] processBytes(byte[] in, int offset, int length) {

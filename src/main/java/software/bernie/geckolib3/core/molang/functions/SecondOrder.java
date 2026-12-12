@@ -2,6 +2,7 @@ package software.bernie.geckolib3.core.molang.functions;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
+
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 
 public class SecondOrder extends Function {
@@ -27,8 +28,7 @@ public class SecondOrder extends Function {
         // 桥未接线时回落到直接调用，绝不短路成 0。
         // 桥前置判断取自 SOURCE software/bernie/geckolib3/core/molang/functions/SecondOrder.java:24-25。
         MolangPhysicsBridge.Physics physics = MolangPhysicsBridge.physics;
-        return physics == null
-            ? MolangPhysicsRuntime.secondOrder(nameId, input, frequency, coefficient, response)
+        return physics == null ? MolangPhysicsRuntime.secondOrder(nameId, input, frequency, coefficient, response)
             : physics.secondOrder(nameId, input, frequency, coefficient, response);
     }
 }

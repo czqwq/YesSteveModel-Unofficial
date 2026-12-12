@@ -84,7 +84,7 @@ public class ModelInfoScreen extends GuiScreen {
             // stay where the user last saw them.
             ClientModelMetadataRegistry.Author author = index < authors.size() ? authors.get(index) : null;
             this.buttonList.add(
-                new AuthorButton(10 + slot, x + AUTHOR_X + AUTHOR_X_STEP * slot, y + AUTHOR_Y, author));
+                new AuthorButton(10 + slot, x + AUTHOR_X + AUTHOR_X_STEP * slot, y + AUTHOR_Y, author, modelId, index));
         }
 
         this.buttonList.add(
@@ -93,8 +93,8 @@ public class ModelInfoScreen extends GuiScreen {
         this.buttonList.add(
             new FlatColorButton(1, x + AUTHORS_WIDTH, y + AUTHOR_Y, 18, AUTHOR_HEIGHT, ">")
                 .setTooltips("gui.yes_steve_model.next_page"));
-        this.buttonList.add(
-            new FlatColorButton(2, x + 330, y + 210, 85, 18, I18n.format("gui.yes_steve_model.model.return")));
+        this.buttonList
+            .add(new FlatColorButton(2, x + 330, y + 210, 85, 18, I18n.format("gui.yes_steve_model.model.return")));
 
         this.addLinkButtons();
     }
@@ -146,7 +146,12 @@ public class ModelInfoScreen extends GuiScreen {
     }
 
     /** Upstream's label rule ({@code ModelInfoScreen.java:117-121}): a home/donate preset, else the type itself. */
-    private static String linkLabel(@Nullable String type) {
+    private String linkLabel(@Nullable String type) {
+        // Upstream ModelInfoScreen.java:137-143: localize display only; retain the original URL.
+        ClientModelMetadataRegistry.Metadata metadata = ClientModelMetadataRegistry.get(modelId);
+        String localized = metadata == null ? null
+            : metadata.localized("metadata.link." + type, ClientModelMetadataRegistry.currentLocale());
+        if (localized != null && !localized.isBlank()) return localized;
         if ("home".equals(type)) {
             return I18n.format("gui.yes_steve_model.url.home");
         }

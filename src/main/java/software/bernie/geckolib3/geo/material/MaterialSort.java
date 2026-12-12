@@ -2,6 +2,7 @@ package software.bernie.geckolib3.geo.material;
 
 /** Native buffer/quad_ref.h:12-22: unsigned ascending key gives back-to-front NDC depth. */
 public final class MaterialSort {
+
     private MaterialSort() {}
 
     public static int depthKey(float depth) {

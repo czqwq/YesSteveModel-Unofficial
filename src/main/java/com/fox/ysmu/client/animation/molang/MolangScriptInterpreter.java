@@ -23,9 +23,9 @@ import software.bernie.geckolib3.core.molang.MolangException;
  * <p>
  * 约定（wiki 与现有 {@code MolangMultiStatement} 一致）：
  * <ul>
- *   <li>{@code return <表达式>} 结束整个调用，并从任意深度的嵌套块中穿透出来；</li>
- *   <li>没有 {@code return} 时，结果是**最后一条语句**的值；空脚本为 0；</li>
- *   <li>{@code cond ? value} 缺省 {@code : 0}；块作为分支时先执行块再取块的值。</li>
+ * <li>{@code return <表达式>} 结束整个调用，并从任意深度的嵌套块中穿透出来；</li>
+ * <li>没有 {@code return} 时，结果是**最后一条语句**的值；空脚本为 0；</li>
+ * <li>{@code cond ? value} 缺省 {@code : 0}；块作为分支时先执行块再取块的值。</li>
  * </ul>
  */
 public final class MolangScriptInterpreter {
@@ -168,12 +168,14 @@ public final class MolangScriptInterpreter {
     /**
      * 求值一段**已经过 {@link #prepare(String)}** 的脚本正文。
      *
-     * <p>为什么要有这个入口：{@code AnimationControlScripts.evaluate} 为了先判断"正文是不是空的"
+     * <p>
+     * 为什么要有这个入口：{@code AnimationControlScripts.evaluate} 为了先判断"正文是不是空的"
      * 已经调过一次 {@link #prepare(String)}，若再调 {@link #evaluate(String, MolangScriptScope)}，
      * prepare 就会跑第二遍（剥注释 + 整串小写 + {@code args[]} 改写，都是整串扫描）。
      * 这三步都是幂等的（{@code MolangArgsRewriter} 的类注释明确写了"改写是幂等的"，
      * 剥注释与"字符串外小写"对已处理文本同样是不动点），所以第二遍是纯浪费 ——
-     * VisualVM 采样里 {@code prepare → lowerCase} 出现两个节点、各约 3ms/s，就是它。</p>
+     * VisualVM 采样里 {@code prepare → lowerCase} 出现两个节点、各约 3ms/s，就是它。
+     * </p>
      *
      * @param prepared {@link #prepare(String)} 的返回值（也接受未预处理文本，只是没有省下开销）
      * @param scope    变量 / 函数 / 参数来源
@@ -214,17 +216,23 @@ public final class MolangScriptInterpreter {
      * 「已预处理正文 → 解析好的 AST」的缓存；返回可用的条目，条目正在被使用（重入）时返回
      * {@code null}。
      *
-     * <p>为什么可以缓存 AST：所有会随执行变化的东西都指向 {@link ScriptMolangParser}
+     * <p>
+     * 为什么可以缓存 AST：所有会随执行变化的东西都指向 {@link ScriptMolangParser}
      * （{@code FrameVariable} / {@code ArgsGetFunction} / {@code ScriptFunctionCall} /
      * {@code ScopeFunction}），而它在求值时读的是**当前换绑**的 scope 与帧栈
      * （见 {@code ScriptMolangParser#resetFor}）。于是同一段脚本只解析一次，
-     * 之后每帧只是换 scope 重跑。</p>
+     * 之后每帧只是换 scope 重跑。
+     * </p>
      *
-     * <p>首次见到一段脚本时，parser 是用**真实 scope** 建的、解析也在真实 scope 下完成 ——
-     * 与缓存出现之前的路径逐字一致，不做"用 null scope 预解析"的花活。</p>
+     * <p>
+     * 首次见到一段脚本时，parser 是用**真实 scope** 建的、解析也在真实 scope 下完成 ——
+     * 与缓存出现之前的路径逐字一致，不做"用 null scope 预解析"的花活。
+     * </p>
      *
-     * <p>ThreadLocal + 容量封顶：求值可能发生在不同线程上，各自持有一份互不干扰；
-     * 脚本种类超限时整表清空。</p>
+     * <p>
+     * ThreadLocal + 容量封顶：求值可能发生在不同线程上，各自持有一份互不干扰；
+     * 脚本种类超限时整表清空。
+     * </p>
      */
     private static CachedScript cachedScript(String prepared, MolangScriptScope scope) {
         Map<String, CachedScript> cache = SCRIPT_AST_CACHE.get();
@@ -266,11 +274,13 @@ public final class MolangScriptInterpreter {
     /**
      * {@link #prepare(String)} 的带缓存版本：同一段正文只跑一次剥注释 / 小写 / args 改写。
      *
-     * <p>{@code prepare} 是**纯函数**（只依赖入参文本），而脚本文本是模型包里写死的常量，
+     * <p>
+     * {@code prepare} 是**纯函数**（只依赖入参文本），而脚本文本是模型包里写死的常量，
      * 每 tick 都会用同一段正文进来（{@code AnimationControlScripts} 每个槽位一次、
      * {@code ScriptMolangParser.invoke} 每个 {@code fn.*} 一次）。
      * 用 ThreadLocal 是因为求值可能发生在不同线程上（渲染线程 / 指令路径），
-     * 各自持有一份互不干扰；容量封顶以防脚本种类无界增长。</p>
+     * 各自持有一份互不干扰；容量封顶以防脚本种类无界增长。
+     * </p>
      */
     public static String prepareCached(String script) {
         if (script == null || script.isEmpty()) {
@@ -706,8 +716,7 @@ public final class MolangScriptInterpreter {
             if (isKeywordCall(text, LOOP_KEYWORD)) {
                 List<String> parts = splitCallArguments(text, LOOP_KEYWORD);
                 if (parts == null || parts.size() != 2) {
-                    throw new MolangScriptException(
-                        "loop(...) needs exactly (count, { ... }): <" + text + ">");
+                    throw new MolangScriptException("loop(...) needs exactly (count, { ... }): <" + text + ">");
                 }
                 return new LoopNode(parseExpression(parts.get(0)), parseBlockArgument(parts.get(1), text));
             }
@@ -717,9 +726,11 @@ public final class MolangScriptInterpreter {
                     throw new MolangScriptException(
                         "for_each(...) needs exactly (variable, args, { ... }): <" + text + ">");
                 }
-                String variable = parts.get(0).trim();
-                if (!ARGS_KEYWORD.equals(parts.get(1)
-                    .trim())) {
+                String variable = parts.get(0)
+                    .trim();
+                if (!ARGS_KEYWORD.equals(
+                    parts.get(1)
+                        .trim())) {
                     throw new MolangScriptException(
                         "for_each(...) only iterates 'args' in 1.7.10 YSMU: <" + text + ">");
                 }

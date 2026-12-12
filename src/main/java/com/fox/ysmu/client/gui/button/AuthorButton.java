@@ -8,6 +8,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.util.EnumChatFormatting;
+import net.minecraft.util.ResourceLocation;
 
 import org.lwjgl.opengl.GL11;
 
@@ -38,17 +39,31 @@ public class AuthorButton extends GuiButton {
     private static final int COMMENT_COLOR = 0xFF_FFFFFF;
 
     private final ClientModelMetadataRegistry.Author author;
+    private final ResourceLocation modelId;
+    private final int authorIndex;
     /** Contacts as pre-formatted tooltip lines; the screen renders them while hovered. */
     public final List<String> tooltips = new ArrayList<>();
     /** Set by the screen after it copied a contact, so the tooltip can say so. */
     public String copiedContact;
 
     public AuthorButton(int id, int pX, int pY, ClientModelMetadataRegistry.Author author) {
+        this(id, pX, pY, author, null, 0);
+    }
+
+    public AuthorButton(int id, int pX, int pY, ClientModelMetadataRegistry.Author author, ResourceLocation modelId,
+        int authorIndex) {
         super(id, pX, pY, WIDTH, HEIGHT, "");
         this.author = author;
+        this.modelId = modelId;
+        this.authorIndex = authorIndex;
         if (author != null) {
             for (Map.Entry<String, String> contact : author.contacts.entrySet()) {
-                tooltips.add(EnumChatFormatting.GRAY + contact.getKey() + ": " + EnumChatFormatting.WHITE + contact.getValue());
+                String key = "contact." + contact.getKey();
+                tooltips.add(
+                    EnumChatFormatting.GRAY + localized(key + ".label", contact.getKey())
+                        + ": "
+                        + EnumChatFormatting.WHITE
+                        + localized(key + ".value", contact.getValue()));
             }
         }
     }
@@ -82,7 +97,13 @@ public class AuthorButton extends GuiButton {
             && mouseY < this.yPosition + this.height;
 
         int background = this.field_146123_n ? HOVER_BACKGROUND : BACKGROUND;
-        this.drawGradientRect(this.xPosition, this.yPosition, this.xPosition + this.width, this.yPosition + this.height, background, background);
+        this.drawGradientRect(
+            this.xPosition,
+            this.yPosition,
+            this.xPosition + this.width,
+            this.yPosition + this.height,
+            background,
+            background);
 
         if (author != null && author.avatar != null) {
             boolean blending = GL11.glGetBoolean(GL11.GL_BLEND);
@@ -98,16 +119,26 @@ public class AuthorButton extends GuiButton {
         }
 
         if (author == null) {
-            this.drawCenteredString(font, "......", this.xPosition + this.width / 2, this.yPosition + this.height / 2, 0xAA_AAAA);
+            this.drawCenteredString(
+                font,
+                "......",
+                this.xPosition + this.width / 2,
+                this.yPosition + this.height / 2,
+                0xAA_AAAA);
             return;
         }
 
-        String name = trim(font, author.name);
+        String name = trim(font, localized("name", author.name));
         this.drawCenteredString(font, name, this.xPosition + this.width / 2, this.yPosition + 72, NAME_COLOR);
-        this.drawCenteredString(font, trim(font, author.role), this.xPosition + this.width / 2, this.yPosition + 83, ROLE_COLOR);
+        this.drawCenteredString(
+            font,
+            trim(font, localized("role", author.role)),
+            this.xPosition + this.width / 2,
+            this.yPosition + 83,
+            ROLE_COLOR);
 
         int lineY = this.yPosition + 95;
-        for (String line : font.listFormattedStringToWidth(author.comment, AVATAR_SIZE)) {
+        for (String line : font.listFormattedStringToWidth(localized("comment", author.comment), AVATAR_SIZE)) {
             if (lineY + font.FONT_HEIGHT > this.yPosition + this.height) {
                 break;
             }
@@ -129,6 +160,17 @@ public class AuthorButton extends GuiButton {
         tessellator.addVertexWithUV(x + AVATAR_SIZE, y, this.zLevel, 1.0D, 0.0D);
         tessellator.addVertexWithUV(x, y, this.zLevel, 0.0D, 0.0D);
         tessellator.draw();
+    }
+
+    /** Upstream AuthorButton.java:79-85,137-149; contacts still copy their raw manifest value. */
+    private String localized(String suffix, String fallback) {
+        ClientModelMetadataRegistry.Metadata metadata = modelId == null ? null
+            : ClientModelMetadataRegistry.get(modelId);
+        String value = metadata == null ? null
+            : metadata.localized(
+                "metadata.authors." + authorIndex + "." + suffix,
+                ClientModelMetadataRegistry.currentLocale());
+        return value == null ? fallback : value;
     }
 
     private static String trim(FontRenderer font, String text) {

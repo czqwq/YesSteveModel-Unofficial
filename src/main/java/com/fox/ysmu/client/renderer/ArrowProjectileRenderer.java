@@ -57,19 +57,23 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * Draws a pack's projectile sub-entity (the {@code files.projectiles} entry, e.g. {@code #arrow}) in place of a
  * vanilla entity. Called from {@code MixinRenderArrow} when the arrow carries a model id in its datawatcher.
  *
- * <p>The engine has no equivalent of upstream's {@code GeoProjectilesRenderer}: a projectile is not an
+ * <p>
+ * The engine has no equivalent of upstream's {@code GeoProjectilesRenderer}: a projectile is not an
  * {@code IAnimatable} and never reaches an {@code AnimationProcessor}, so its keyframes are sampled here by hand
- * ({@link #applyActiveAnimations}) and its bones are drawn through the player renderer's cube walker.</p>
+ * ({@link #applyActiveAnimations}) and its bones are drawn through the player renderer's cube walker.
+ * </p>
  *
  * <h3>Why the lighting is turned off while drawing</h3>
- * <p>Measured against the official client at the same angle, a projectile's white outline frame sits at about
+ * <p>
+ * Measured against the official client at the same angle, a projectile's white outline frame sits at about
  * 230/255 on its darkest edge and 255 everywhere else - effectively flat. 1.7.10 wraps its entity pass in
  * {@code RenderHelper.enableStandardItemLighting()} (ambient 0.4 plus two 0.6 directional lights plus
  * {@code GL_FLAT}), so a face whose normal points away from both lights lands exactly on 0.4. Projectile models
  * routinely squash a sub-model into a card with {@code scale} (this pack's {@code Arrow_E.scale = (1,1,0.01)}), and
  * the three faces keep the normals they had before the squash, so one of them is driven to 0.4 - which is what turned
  * a white frame into 101/255 and a translucent blue part into a visibly black-bottomed one. Disabling the directional
- * light for the duration of the draw puts every face at 1.0, within a hair of the measured 0.90.</p>
+ * light for the duration of the draw puts every face at 1.0, within a hair of the measured 0.90.
+ * </p>
  */
 public final class ArrowProjectileRenderer {
 
@@ -301,14 +305,8 @@ public final class ArrowProjectileRenderer {
             Tessellator tessellator = Tessellator.instance;
             tessellator.startDrawing(GL11.GL_QUADS);
             for (GeoBone bone : projectileModel.topLevelBones) {
-                ((IGeoRenderer<Entity>) geoRenderer).renderRecursively(
-                    tessellator,
-                    entity,
-                    bone,
-                    1.0F,
-                    1.0F,
-                    1.0F,
-                    1.0F);
+                ((IGeoRenderer<Entity>) geoRenderer)
+                    .renderRecursively(tessellator, entity, bone, 1.0F, 1.0F, 1.0F, 1.0F);
             }
             tessellator.draw();
         } catch (Throwable failure) {
@@ -333,7 +331,7 @@ public final class ArrowProjectileRenderer {
      * Samples the active projectile animations onto {@code model}'s bones before the draw.
      *
      * @param renderX the entity's interpolated <b>world</b> position, which is the model's origin, for the timeline's
-     *        {@code ysm.particle(...)} calls - the vanilla {@code doRender} coordinates are camera-relative
+     *                {@code ysm.particle(...)} calls - the vanilla {@code doRender} coordinates are camera-relative
      */
     private static void applyProjectileAnimations(GeoModel model, EntityArrow arrow, float partialTicks,
         ResourceLocation projectileGeoId, ResourceLocation modelId, String arrowType, double renderX, double renderY,
@@ -382,11 +380,13 @@ public final class ArrowProjectileRenderer {
         setMolangVariable("ysm.shoot_item_id", MolangStringPool.intern(ProjectileShootItemIds.toModernId(shootItemId)));
 
         // Upstream's `projectile_owner` is a **context** — `projectileVar("projectile_owner", ctx ->
-        // ctx.createChild(ctx.entity().getOwner()))` (client/animation/molang/YSMBinding.java:193) — and a pack reads it
+        // ctx.createChild(ctx.entity().getOwner()))` (client/animation/molang/YSMBinding.java:193) — and a pack reads
+        // it
         // through the arrow operator (`ysm.projectile_owner->ysm.equipped_enchantment_level('Mainhand',
         // 'minecraft:flame')`, tmp/wiki/molang_misc.md:148). 1.7.10 never syncs `EntityArrow.shootingEntity`, so
         // MixinEntityArrow carries the shooter's **entity id** in a third datawatcher slot and this is where it becomes
-        // a context: `World#getEntityByID` back to the entity, then registered as a handle for the arrow operator's left
+        // a context: `World#getEntityByID` back to the entity, then registered as a handle for the arrow operator's
+        // left
         // side (see MolangStructContextAccess). A shooter the client has not loaded (a mob that is out of range, an
         // arrow whose id slot was never written) resolves to null, and null publishes 0 — upstream's "no context",
         // which reads as false and makes `??` take its right side. Fabricating a context there would hand a pack
@@ -394,17 +394,18 @@ public final class ArrowProjectileRenderer {
         int ownerEntityId = arrow instanceof IProjectileModelArrow ownerArrow ? ownerArrow.ysmu$getProjectileOwnerId()
             : 0;
         net.minecraft.entity.Entity owner = ownerEntityId > 0 ? arrow.worldObj.getEntityByID(ownerEntityId) : null;
-        setMolangVariable("ysm.projectile_owner", com.fox.ysmu.client.animation.molang.MolangContextHandles.publish(owner));
+        setMolangVariable(
+            "ysm.projectile_owner",
+            com.fox.ysmu.client.animation.molang.MolangContextHandles.publish(owner));
 
         if (arrow.isDead) {
             GROUND_TRACKER.forget(arrow.getEntityId());
             ProjectileTimelineRuntime.forget(arrow.getEntityId(), projectileGeoId);
             ProjectileControllerRuntime.cleanupEntity(arrow.getEntityId());
         }
-        setMolangVariable("ysm.on_ground_time", GROUND_TRACKER.update(
-            arrow.getEntityId(),
-            isInGround,
-            arrow.ticksExisted));
+        setMolangVariable(
+            "ysm.on_ground_time",
+            GROUND_TRACKER.update(arrow.getEntityId(), isInGround, arrow.ticksExisted));
 
         // Reset to the bind pose before sampling, and remember it the first time this geometry is drawn.
         saveInitialSnapshots(model.topLevelBones);
@@ -464,8 +465,10 @@ public final class ArrowProjectileRenderer {
      * Dispatches the projectile's timeline instructions - the flight trail and impact splashes a pack writes as
      * {@code ysm.particle(...)}.
      *
-     * <p>Four things are set up for the dispatch, mirroring {@code ArrowProjectileRenderer.java:443-459} in the
-     * reference branch:</p>
+     * <p>
+     * Four things are set up for the dispatch, mirroring {@code ArrowProjectileRenderer.java:443-459} in the
+     * reference branch:
+     * </p>
      * <ol>
      * <li>the particle function's subject is this arrow ({@code ParticleEffectUtil.setCurrentEntity});</li>
      * <li>the particle offset base and rotation are the arrow's render transform, so a model-space offset written as
@@ -479,19 +482,15 @@ public final class ArrowProjectileRenderer {
      * </ol>
      */
     private static void dispatchProjectileTimelines(EntityArrow arrow, ResourceLocation projectileGeoId,
-        AnimationStore animationStore, List<String> activeAnimations, double ageInTicks, GeoModel model,
-        double renderX, double renderY, double renderZ, float interpYaw, float interpPitch) {
+        AnimationStore animationStore, List<String> activeAnimations, double ageInTicks, GeoModel model, double renderX,
+        double renderY, double renderZ, float interpYaw, float interpPitch) {
         Entity previousEntity = ParticleEffectUtil.getCurrentEntity();
         ParticleEffectUtil.setCurrentEntity(arrow);
         ParticleEffectUtil.beginProjectileTransform(renderX, renderY, renderZ, interpYaw, interpPitch);
         Map<String, IBone> previousBones = MolangPhysicsRuntime.beginProjectileBones(model.topLevelBones);
         try {
-            ProjectileTimelineRuntime.dispatch(
-                arrow.getEntityId(),
-                projectileGeoId,
-                animationStore,
-                activeAnimations,
-                ageInTicks);
+            ProjectileTimelineRuntime
+                .dispatch(arrow.getEntityId(), projectileGeoId, animationStore, activeAnimations, ageInTicks);
         } catch (Throwable failure) {
             // Per-frame path: dedup by content, because a model's expression may reference a function this
             // environment does not have and would otherwise print every frame.
@@ -511,11 +510,15 @@ public final class ArrowProjectileRenderer {
      * Writes the keyframes of {@code activeAnimations} onto {@code model}'s bones, in list order: a later animation
      * overwrites an earlier one bone by bone, which is how {@link ProjectileControllerRuntime}'s priority is realised.
      *
-     * <p>Package-visible and free of entity and GL state on purpose, so a plain unit test can replay a real model's
-     * projectile animations and inspect the resulting transforms.</p>
+     * <p>
+     * Package-visible and free of entity and GL state on purpose, so a plain unit test can replay a real model's
+     * projectile animations and inspect the resulting transforms.
+     * </p>
      *
-     * <p>This overload samples every animation against the entity's age (origin 0); the render path uses the
-     * clock-origin overload below so a controller state animation is timed from its state entry.</p>
+     * <p>
+     * This overload samples every animation against the entity's age (origin 0); the render path uses the
+     * clock-origin overload below so a controller state animation is timed from its state entry.
+     * </p>
      */
     static void applyActiveAnimations(GeoModel model, AnimationStore animationStore, List<String> activeAnimations,
         double ageInTicks, boolean debugThisTick) {
@@ -683,8 +686,8 @@ public final class ArrowProjectileRenderer {
         }
     }
 
-    private static void applyKeyFrameListScale(GeoBone bone, VectorKeyFrameList<KeyFrame<IValue>> frames,
-        double tick, double snapshotX, double snapshotY, double snapshotZ, boolean debug) {
+    private static void applyKeyFrameListScale(GeoBone bone, VectorKeyFrameList<KeyFrame<IValue>> frames, double tick,
+        double snapshotX, double snapshotY, double snapshotZ, boolean debug) {
         if (!hasAllAxes(frames)) {
             return;
         }
@@ -699,12 +702,14 @@ public final class ArrowProjectileRenderer {
     /**
      * Whether a bone channel carries data on all three axes.
      *
-     * <p>This has to be an "all three axes" test rather than a {@code frames != null} test. The parser leaves a
+     * <p>
+     * This has to be an "all three axes" test rather than a {@code frames != null} test. The parser leaves a
      * present-but-empty {@code VectorKeyFrameList} behind for a channel the model never wrote, {@link #evaluateAxis}
      * answers 0 for each of its empty axes, and so an animation that only rotates would write scale 0 over whatever a
      * previous animation had set. A real case: one projectile's outer bone is scaled to 0.9 by {@code parallel2} and
      * only rotated by {@code parallel3}, and the scale ended up pinned at 0, so the rotating hexagon was invisible
-     * once it landed. The engine's own player path writes a channel only when all of its points are non-empty.</p>
+     * once it landed. The engine's own player path writes a channel only when all of its points are non-empty.
+     * </p>
      */
     private static boolean hasAllAxes(VectorKeyFrameList<KeyFrame<IValue>> frames) {
         return frames != null && frames.xKeyFrames != null
@@ -746,10 +751,7 @@ public final class ArrowProjectileRenderer {
                 double progress = frameLength > 0 ? Math.min(localTick / frameLength, 1.0) : 1.0;
                 EasingType easing = frame.easingType != null ? frame.easingType : EasingType.Linear;
                 double easedProgress = EasingManager.ease(progress, easing, frame.easingArgs);
-                return (float) MathUtil.lerp(
-                    easedProgress,
-                    frame.getStartValueDouble(),
-                    frame.getEndValueDouble());
+                return (float) MathUtil.lerp(easedProgress, frame.getStartValueDouble(), frame.getEndValueDouble());
             }
             totalTime = nextTotal;
         }

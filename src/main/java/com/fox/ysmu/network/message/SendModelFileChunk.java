@@ -91,7 +91,8 @@ public class SendModelFileChunk implements IMessage {
     }
 
     private static boolean isValidChunkRange(int totalLength, int offset, int length) {
-        return totalLength >= 0 && offset >= 0 && length >= 0
+        return totalLength >= 0 && offset >= 0
+            && length >= 0
             && length <= MAX_CHUNK_BYTES
             && offset <= totalLength - length;
     }
@@ -125,8 +126,7 @@ public class SendModelFileChunk implements IMessage {
 
             ChunkAccumulator accumulator = ACCUMULATORS.compute(
                 message.fileName,
-                (name, existing) -> existing != null && existing.totalLength == message.totalLength
-                    ? existing
+                (name, existing) -> existing != null && existing.totalLength == message.totalLength ? existing
                     : new ChunkAccumulator(message.totalLength));
 
             // Accumulator bookkeeping stays on the receiving thread (packet order is FML's), only the file IO is
@@ -215,10 +215,8 @@ public class SendModelFileChunk implements IMessage {
                 ClientModelManager.rememberCachedModel(fileName);
                 RequestLoadModel.loadModel(fileName);
                 if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SYNC) {
-                    ysmu.LOG.info(
-                        "Received chunked YSM model cache file {} ({} bytes)",
-                        fileName,
-                        accumulator.totalLength);
+                    ysmu.LOG
+                        .info("Received chunked YSM model cache file {} ({} bytes)", fileName, accumulator.totalLength);
                 }
             } catch (Exception e) {
                 ACCUMULATORS.remove(fileName, accumulator);
@@ -229,7 +227,8 @@ public class SendModelFileChunk implements IMessage {
         /**
          * Whether the payload hashes to the file name.
          *
-         * <p>The digest goes through {@link Md5Utils#md5Hex}, which owns the one hex form (lower case, two digits per
+         * <p>
+         * The digest goes through {@link Md5Utils#md5Hex}, which owns the one hex form (lower case, two digits per
          * byte - {@code HexFormat}, upstream's mechanism at {@code model/domain/Hash256.java:10,99}). The comparison
          * stays {@code equalsIgnoreCase} and must: the name on the wire is the <b>upper case</b> form the server
          * cache uses ({@code model/format/ModelCacheWriter.java:60} writes {@code md5Hex(...).toUpperCase(Locale.US)}

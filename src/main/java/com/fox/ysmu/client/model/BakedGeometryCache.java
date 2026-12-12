@@ -169,7 +169,10 @@ public final class BakedGeometryCache {
      * cache that cannot be written is only a slower next session.
      */
     public static void store(String identity, String subModelKey, String inputDigest, GeoModel model) {
-        if (!isEnabled() || identity == null || identity.isEmpty() || subModelKey == null || inputDigest == null
+        if (!isEnabled() || identity == null
+            || identity.isEmpty()
+            || subModelKey == null
+            || inputDigest == null
             || model == null) {
             return;
         }
@@ -220,8 +223,11 @@ public final class BakedGeometryCache {
         try {
             MessageDigest digest = MessageDigest.getInstance("MD5");
             MinecraftGeometry[] geometries = model.getMinecraftGeometry();
-            updateInt(digest, model.getFormatVersion() == null ? -1 : model.getFormatVersion()
-                .ordinal());
+            updateInt(
+                digest,
+                model.getFormatVersion() == null ? -1
+                    : model.getFormatVersion()
+                        .ordinal());
             updateInt(digest, geometries == null ? -1 : geometries.length);
             if (geometries != null && geometries.length > 0 && geometries[0] != null) {
                 updateProperties(digest, geometries[0].getProperties());
@@ -291,8 +297,9 @@ public final class BakedGeometryCache {
             return;
         }
         updateBoolean(digest, mesh.getNormalizedUvs());
-        updateString(digest, mesh.getPolys() == null || mesh.getPolys().enumValue == null ? null
-            : mesh.getPolys().enumValue.name());
+        updateString(
+            digest,
+            mesh.getPolys() == null || mesh.getPolys().enumValue == null ? null : mesh.getPolys().enumValue.name());
         updateDoubleArray(digest, mesh.getPositions());
         updateDoubleArray(digest, mesh.getNormals());
         updateDoubleArray(digest, mesh.getUvs());
@@ -370,15 +377,19 @@ public final class BakedGeometryCache {
         StringBuilder name = new StringBuilder(Math.min(subModelKey.length(), MAX_SUB_MODEL_NAME));
         for (int index = 0; index < subModelKey.length() && name.length() < MAX_SUB_MODEL_NAME; index++) {
             char character = Character.toLowerCase(subModelKey.charAt(index));
-            name.append((character >= 'a' && character <= 'z') || (character >= '0' && character <= '9')
-                || character == '.' || character == '_' || character == '-' ? character : '_');
+            name.append(
+                (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9')
+                    || character == '.'
+                    || character == '_'
+                    || character == '-' ? character : '_');
         }
         String sanitized = name.toString();
         if (sanitized.equals(subModelKey)) {
             return sanitized;
         }
-        return sanitized + "-" + Md5Utils.md5Hex(subModelKey.getBytes(StandardCharsets.UTF_8))
-            .substring(0, 8);
+        return sanitized + "-"
+            + Md5Utils.md5Hex(subModelKey.getBytes(StandardCharsets.UTF_8))
+                .substring(0, 8);
     }
 
     private static byte[] serialize(GeoModel model) {
@@ -392,10 +403,9 @@ public final class BakedGeometryCache {
         return buffer.toByteArray();
     }
 
-    private static void writeFile(Path target, String identity, String subModelKey, String inputDigest,
-        byte[] payload) throws IOException {
-        try (DataOutputStream out = new DataOutputStream(
-            Files.newOutputStream(target))) {
+    private static void writeFile(Path target, String identity, String subModelKey, String inputDigest, byte[] payload)
+        throws IOException {
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(target))) {
             out.writeUTF(MAGIC);
             out.writeInt(BAKE_FORMAT);
             out.writeUTF(abiTag());
@@ -411,8 +421,7 @@ public final class BakedGeometryCache {
 
     @Nullable
     private static GeoModel read(Path file, String identity, String subModelKey, String inputDigest) {
-        try (DataInputStream in = new DataInputStream(
-            Files.newInputStream(file))) {
+        try (DataInputStream in = new DataInputStream(Files.newInputStream(file))) {
             if (!MAGIC.equals(in.readUTF())) {
                 return discard(file, "bad magic");
             }
@@ -453,8 +462,10 @@ public final class BakedGeometryCache {
             }
             return model;
         } catch (IOException | ClassNotFoundException | RuntimeException e) {
-            return discard(file, e.getClass()
-                .getSimpleName());
+            return discard(
+                file,
+                e.getClass()
+                    .getSimpleName());
         }
     }
 
@@ -510,8 +521,7 @@ public final class BakedGeometryCache {
                 // A primitive array's element type ("[D", "[[F", ...).
                 return true;
             }
-            return className.startsWith("software.bernie.geckolib3.")
-                || className.startsWith("net.geckominecraft.")
+            return className.startsWith("software.bernie.geckolib3.") || className.startsWith("net.geckominecraft.")
                 || className.startsWith("javax.vecmath.")
                 || className.startsWith("it.unimi.dsi.fastutil.")
                 || className.startsWith("java.lang.")

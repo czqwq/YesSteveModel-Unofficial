@@ -1,6 +1,7 @@
 package software.bernie.geckolib3.molang.runtime;
 
 public interface Struct {
+
     Object getProperty(int name);
 
     void putProperty(int name, Object value);

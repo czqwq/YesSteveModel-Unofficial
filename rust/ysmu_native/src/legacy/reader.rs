@@ -1,20 +1,19 @@
-//! decoder.cc:88-135,216-315: bounded canonical primitives and aggregate budgets.
+//! Upstream d8bddc21 decoder.cc:243-278: canonical primitives and field-specific limits.
+//! Collection counts have no aggregate budget; valid large animation graphs are not rejected.
 use super::value::{Result, Value};
 pub struct Reader<'a> {
     data: &'a [u8],
     pub pos: usize,
-    entries: usize,
 }
 impl<'a> Reader<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self> {
-        Ok(Self {
-            data,
-            pos: 0,
-            entries: 0,
-        })
+        Ok(Self { data, pos: 0 })
     }
     pub fn remaining(&self) -> usize {
         self.data.len() - self.pos
+    }
+    pub fn starts_with(&self, prefix: &[u8]) -> bool {
+        self.data[self.pos..].starts_with(prefix)
     }
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).ok_or("byte count overflow")?;
@@ -73,14 +72,13 @@ impl<'a> Reader<'a> {
     }
     pub fn count(&mut self, limit: usize) -> Result<usize> {
         let n = self.var()? as usize;
-        if n > limit || n > 1_048_576 - self.entries {
-            return Err("collection budget exceeded".into());
+        if n > limit {
+            return Err("collection exceeds field limit".into());
         }
-        self.entries += n;
         Ok(n)
     }
     pub fn size(&mut self) -> Result<usize> {
-        self.count(1_048_576)
+        self.count(u32::MAX as usize)
     }
     pub fn blob(&mut self, limit: usize) -> Result<Value> {
         let n = self.var()? as usize;
@@ -117,5 +115,34 @@ impl<'a> Reader<'a> {
             v.insert(k, self.string()?)?;
         }
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reader;
+
+    #[test]
+    fn independent_collections_do_not_share_an_aggregate_budget() {
+        // Two legal counts whose total exceeds the old 1,048,576 ceiling.
+        let bytes = [0x80, 0x80, 0x40, 0x80, 0x80, 0x40];
+        let mut reader = Reader::new(&bytes).unwrap();
+        assert_eq!(reader.size().unwrap(), 1_048_576);
+        assert_eq!(reader.size().unwrap(), 1_048_576);
+    }
+
+    #[test]
+    fn unrestricted_count_preserves_the_full_u32_range() {
+        let mut reader = Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x0f]).unwrap();
+        assert_eq!(reader.size().unwrap(), u32::MAX as usize);
+    }
+
+    #[test]
+    fn bone_and_face_limits_still_reject_oversized_counts() {
+        assert!(Reader::new(&[7]).unwrap().count(6).is_err());
+        assert!(Reader::new(&[0x81, 0x80, 4])
+            .unwrap()
+            .count(65_536)
+            .is_err());
     }
 }

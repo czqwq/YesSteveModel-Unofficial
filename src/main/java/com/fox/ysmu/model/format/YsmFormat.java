@@ -1,7 +1,5 @@
 package com.fox.ysmu.model.format;
 
-import com.fox.ysmu.model.resource.LegacyArrow;
-
 import static com.fox.ysmu.model.ServerModelManager.*;
 
 import java.io.IOException;
@@ -18,6 +16,7 @@ import org.jetbrains.annotations.NotNull;
 
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.resource.LegacyArrow;
 import com.fox.ysmu.model.resource.LegacyInfo;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.YesModelUtils;
@@ -60,10 +59,8 @@ public final class YsmFormat {
     }
 
     private static void cacheFile(Path rootPath, Path file) {
-        String modelId = ModelIdUtil.getInternalModelId(
-            removeExtension(OpenYsmFormat.toModelName(rootPath, file)));
-        ModelIndexCache.Source source = ModelIndexCache
-            .Source.of(ModelIndexCache.Scanner.LEGACY_YSM, rootPath, file);
+        String modelId = ModelIdUtil.getInternalModelId(removeExtension(OpenYsmFormat.toModelName(rootPath, file)));
+        ModelIndexCache.Source source = ModelIndexCache.Source.of(ModelIndexCache.Scanner.LEGACY_YSM, rootPath, file);
         // 命中索引则跳过这个 .ysm：不解包、不解密、不烘 ModelData、不加密。
         if (ModelIndexCache.restoreIfHit(source, modelId)) {
             return;
@@ -102,7 +99,11 @@ public final class YsmFormat {
             ModelData data = getModelData(input, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
             // 声明快照与登记来自同一个 ModelData（.ysm 容器没有 ysm.json 声明段，通常是空声明）。
-            return new BakedModel(info, ConfigDeclarations.from(data.getWheelDeclarations().values()));
+            return new BakedModel(
+                info,
+                ConfigDeclarations.from(
+                    data.getWheelDeclarations()
+                        .values()));
         } catch (Exception | LinkageError e) {
             // M-16/M-18:统一日志,单个模型失败不影响其余模型。
             ysmu.LOG.warn("Failed to cache .ysm model {}", modelId, e);
@@ -138,8 +139,13 @@ public final class YsmFormat {
         animation.put("arm", getBytes(data, ARM_ANIMATION_FILE_NAME));
         animation.put("extra", getBytes(data, EXTRA_ANIMATION_FILE_NAME));
 
-        LegacyArrow.append(model, texture, animation, data.get(LegacyArrow.MODEL_FILE),
-            data.get(LegacyArrow.TEXTURE_FILE), data.get(LegacyArrow.ANIMATION_FILE));
+        LegacyArrow.append(
+            model,
+            texture,
+            animation,
+            data.get(LegacyArrow.MODEL_FILE),
+            data.get(LegacyArrow.TEXTURE_FILE),
+            data.get(LegacyArrow.ANIMATION_FILE));
 
         return new ModelData(modelId, Type.YSM, model, texture, animation);
     }

@@ -3,10 +3,11 @@ package rip.ysm.algorithms;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
-import java.util.Arrays;
 
 public abstract class ChaCha20Base {
-    protected static final int[] SIGMA = toIntArray(new byte[]{101, 120, 112, 97, 110, 100, 32, 51, 50, 45, 98, 121, 116, 101, 32, 107});
+
+    protected static final int[] SIGMA = toIntArray(
+        new byte[] { 101, 120, 112, 97, 110, 100, 32, 51, 50, 45, 98, 121, 116, 101, 32, 107 });
     public final int[] state = new int[16];
     public int rounds;
 
@@ -15,10 +16,14 @@ public abstract class ChaCha20Base {
     }
 
     public static void quarterRound(int[] x, int a, int b, int c, int d) {
-        x[a] += x[b]; x[d] = rotateLeft(x[d] ^ x[a], 16);
-        x[c] += x[d]; x[b] = rotateLeft(x[b] ^ x[c], 12);
-        x[a] += x[b]; x[d] = rotateLeft(x[d] ^ x[a], 8);
-        x[c] += x[d]; x[b] = rotateLeft(x[b] ^ x[c], 7);
+        x[a] += x[b];
+        x[d] = rotateLeft(x[d] ^ x[a], 16);
+        x[c] += x[d];
+        x[b] = rotateLeft(x[b] ^ x[c], 12);
+        x[a] += x[b];
+        x[d] = rotateLeft(x[d] ^ x[a], 8);
+        x[c] += x[d];
+        x[b] = rotateLeft(x[b] ^ x[c], 7);
     }
 
     public static void shuffleState(int[] x, int rounds) {
@@ -36,15 +41,19 @@ public abstract class ChaCha20Base {
     }
 
     protected static int[] toIntArray(byte[] bArr) {
-        IntBuffer asIntBuffer = ByteBuffer.wrap(bArr).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+        IntBuffer asIntBuffer = ByteBuffer.wrap(bArr)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .asIntBuffer();
         int[] iArr = new int[asIntBuffer.remaining()];
         asIntBuffer.get(iArr);
         return iArr;
     }
 
     protected static byte[] toByteArray(int[] ints) {
-        ByteBuffer buf = ByteBuffer.allocate(ints.length * 4).order(ByteOrder.LITTLE_ENDIAN);
-        buf.asIntBuffer().put(ints);
+        ByteBuffer buf = ByteBuffer.allocate(ints.length * 4)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        buf.asIntBuffer()
+            .put(ints);
         return buf.array();
     }
 

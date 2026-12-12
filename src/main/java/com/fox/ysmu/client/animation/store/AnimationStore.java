@@ -48,7 +48,8 @@ import software.bernie.geckolib3.file.AnimationFile;
  * <b>Answers.</b> {@link #resolve(String)} is the one operation; {@link #get(String)} is its animation and
  * {@link #contains(String)} its existence. The ladder is upstream's line by line: local first (bind on first ask,
  * cache), then {@link #throughFallback}; a name that failed to bind, and a name whose payload is not attached yet, go
- * through the fallback too and are answered <em>unstable</em> - upstream's {@code Resolution#unstable} ({@code :411-416})
+ * through the fallback too and are answered <em>unstable</em> - upstream's {@code Resolution#unstable}
+ * ({@code :411-416})
  * - so a controller's resolution cache does not turn "not knowable yet" into "absent forever"
  * ({@code geckolib3/core/controller/ControllerAnimationCache.java:32-45}).
  *
@@ -63,7 +64,8 @@ import software.bernie.geckolib3.file.AnimationFile;
  * <li>The engine's built-in {@code empty} hook is applied to the answer ({@link #applyBuiltinFallback}), because the
  * port has a hook upstream does not: {@code AnimationFile#getAnimation} substitutes the built-in no-op clip for a name
  * the model does not define ({@code AnimationFile.java:28-37}, installed by
- * {@code client/animation/YsmBuiltinAnimations#registerHooks}). Anything that replaces {@code AnimationFile#getAnimation}
+ * {@code client/animation/YsmBuiltinAnimations#registerHooks}). Anything that replaces
+ * {@code AnimationFile#getAnimation}
  * as the lookup surface must keep answering the same way, or every controller that plays {@code "empty"} loses its
  * clip again. The same class's write-side filter is applied to declared names ({@link #isRejectedName}).</li>
  * </ul>
@@ -101,12 +103,12 @@ public final class AnimationStore implements AutoCloseable {
      * the binder collapsed into one {@link AnimationBinder}: the names are the payload's own (a JSON file's animation
      * keys, or the structures' names), which the port enumerates instead of reading them from a baked manifest.
      *
-     * @param names every animation name this store owns; duplicates are a caller bug and throw, as upstream's
-     *        {@code lazyBound} does ({@code :71-79})
-     * @param binder binds one of those names on demand, or {@code null} while the payload is not attached: the store
-     *        then declares the names but answers them through the fallback as not cacheable
+     * @param names    every animation name this store owns; duplicates are a caller bug and throw, as upstream's
+     *                 {@code lazyBound} does ({@code :71-79})
+     * @param binder   binds one of those names on demand, or {@code null} while the payload is not attached: the store
+     *                 then declares the names but answers them through the fallback as not cacheable
      * @param fallback the store to delegate names this one does not define to - normally
-     *        {@link DefaultAnimationStores#store}, never this store itself
+     *                 {@link DefaultAnimationStores#store}, never this store itself
      */
     public static AnimationStore lazy(Collection<String> names, @Nullable AnimationBinder binder,
         @Nullable AnimationStore fallback) {
@@ -297,7 +299,9 @@ public final class AnimationStore implements AutoCloseable {
         // The nested store is asked without its own built-in-empty substitution: the hook is applied once, at this
         // store's exit, so the answer a caller sees is exactly what AnimationFile#getAnimation would have produced.
         AnimationResolution resolved = this.fallback.resolveUnhooked(name);
-        return new AnimationResolution(resolved.animation(), resolved.animation() != null,
+        return new AnimationResolution(
+            resolved.animation(),
+            resolved.animation() != null,
             cacheable && resolved.cacheable());
     }
 
@@ -319,12 +323,18 @@ public final class AnimationStore implements AutoCloseable {
         return new AnimationResolution(substituted, resolution.fallback(), resolution.cacheable());
     }
 
-    /** The write-side half of the same hooks: a name {@code AnimationFile#putAnimation:43-48} would refuse is not declared. */
+    /**
+     * The write-side half of the same hooks: a name {@code AnimationFile#putAnimation:43-48} would refuse is not
+     * declared.
+     */
     private static boolean isRejectedName(String name) {
         return AnimationFile.rejectedAnimationNames != null && AnimationFile.rejectedAnimationNames.test(name);
     }
 
-    /** The same per-clip containment and message the whole-file rule had ({@code ClientModelManager#animationFileFromJson}). */
+    /**
+     * The same per-clip containment and message the whole-file rule had
+     * ({@code ClientModelManager#animationFileFromJson}).
+     */
     private static void reportFailure(String name, Exception failure) {
         ysmu.LOG.warn(
             "Failed to register animation {}: {}: {}",

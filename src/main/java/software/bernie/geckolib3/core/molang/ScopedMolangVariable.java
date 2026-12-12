@@ -38,8 +38,11 @@ public class ScopedMolangVariable extends LazyVariable {
      * variable falls back to the global VARIABLES map (LazyVariable behavior).
      */
     public interface ScopedVariableStore {
+
         boolean contains(String name);
+
         double get(String name, double fallback);
+
         boolean set(String name, double value);
     }
 
@@ -52,6 +55,7 @@ public class ScopedMolangVariable extends LazyVariable {
      * Set once at mod init; {@code null} → plain global fallback (no isolation).
      */
     public interface GlobalFallback {
+
         double get(String name, double fallback);
     }
 
@@ -63,6 +67,7 @@ public class ScopedMolangVariable extends LazyVariable {
      * init; {@code null} → no recording (plain global behavior).
      */
     public interface UnscopedWriteSink {
+
         void onUnscopedWrite(String name);
     }
 

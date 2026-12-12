@@ -31,8 +31,7 @@ public class C2SCompleteFeedback17 implements IMessage {
 
     public C2SCompleteFeedback17() {}
 
-    public C2SCompleteFeedback17(int sessionId, int status, int loaded, int downloaded, int cacheHits,
-        String message) {
+    public C2SCompleteFeedback17(int sessionId, int status, int loaded, int downloaded, int cacheHits, String message) {
         this.sessionId = sessionId;
         this.status = status;
         this.loaded = loaded;

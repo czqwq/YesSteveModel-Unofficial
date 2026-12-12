@@ -11,7 +11,6 @@ import net.minecraft.world.IBlockAccess;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
-
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 import com.fox.ysmu.ysmu;
@@ -21,15 +20,19 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
 /**
  * {@code query.relative_block_has_any_tag(xOffset, yOffset, zOffset, tag1, tag2...)} 的 mclib 实现。
  *
- * <p>YSM-wiki: molang/ref —— 相对坐标以玩家下半身为原点（与
+ * <p>
+ * YSM-wiki: molang/ref —— 相对坐标以玩家下半身为原点（与
  * {@link RelativeBlockNameFunction} 同一套取整），任一轴不得超过 8 格；命中任意一个标签即返回
- * true（1.0）。</p>
+ * true（1.0）。
+ * </p>
  *
- * <p><b>1.7.10 没有数据驱动的方块标签</b>，这里只把能原生回答的标签映射出来：
+ * <p>
+ * <b>1.7.10 没有数据驱动的方块标签</b>，这里只把能原生回答的标签映射出来：
  * {@code minecraft:replaceable}（"这格可以被替换/是不是空气"）→
  * {@link Block#isReplaceable} / {@link Block#isAir}。其余标签一律 false，并在
  * {@code DebugController} 打开时为每个标签打一条一次性提示，方便以后按实际用到的标签补映射
- * （不要在这里假装匹配，那只会让模型分支以错误的方式生效）。</p>
+ * （不要在这里假装匹配，那只会让模型分支以错误的方式生效）。
+ * </p>
  */
 public class QueryBlockTagFunction extends Function {
 
@@ -86,8 +89,10 @@ public class QueryBlockTagFunction extends Function {
         }
     }
 
-    /** 把标签名映射到 1.7.10 能原生回答的方块属性上；不认识的标签返回 false。
-     *  包内可见 + 只依赖 {@link IBlockAccess}（可为 null，空气/石头等实现不会解引用），便于单测。 */
+    /**
+     * 把标签名映射到 1.7.10 能原生回答的方块属性上；不认识的标签返回 false。
+     * 包内可见 + 只依赖 {@link IBlockAccess}（可为 null，空气/石头等实现不会解引用），便于单测。
+     */
     static boolean matchesTag(String tag, Block block, IBlockAccess world, int x, int y, int z) {
         if (block == null) {
             return false;
@@ -112,7 +117,8 @@ public class QueryBlockTagFunction extends Function {
         if (com.fox.ysmu.util.ModAvailability.isUnavailable(tag)) {
             ysmu.LOG.warn(
                 "[YSMU-QUERY] block tag '{}' is ineffective: mod '{}' is not installed (matches nothing on 1.7.10)",
-                tag, com.fox.ysmu.util.ModAvailability.namespaceOf(tag));
+                tag,
+                com.fox.ysmu.util.ModAvailability.namespaceOf(tag));
             return;
         }
         if (!Config.DEBUG_CONTROLLER) {

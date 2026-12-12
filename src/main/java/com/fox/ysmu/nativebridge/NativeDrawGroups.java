@@ -63,19 +63,19 @@ public final class NativeDrawGroups {
      * (offset 0) used by the parity harness. Production batching uses {@link #emitAt} so a whole model can
      * stay one draw; both entries write the identical 8-int records for the same inputs.
      *
-     * @param geometry         native geometry handle from {@link NativeGeometry#bake}
-     * @param boneIndex        depth-first bone index ({@code GeoBone#nativeBoneIndex})
-     * @param modelMatrix      16 floats, the bone's final model matrix in the engine's
-     *                         {@code javax.vecmath.Matrix4f} field order (m00..m33; translation at
-     *                         indices 3/7/11)
-     * @param normalMatrix     9 floats, the bone's final normal matrix ({@code Matrix3f}, m00..m22)
-     * @param colorArgb        the per-bone tint in Java ARGB order
-     *                         ({@code alpha<<24 | red<<16 | green<<8 | blue}), already quantised by the
-     *                         caller with {@code Tessellator.setColorRGBA_F}'s
-     *                         {@code (int)(value * 255.0F)} truncation and 0..255 clamp
-     * @param cubeFilter       {@link #CUBE_FILTER_ALL}, {@link #CUBE_FILTER_POSITIVE} or
-     *                         {@link #CUBE_FILTER_NEGATIVE}
-     * @param rawBuffer        the tessellator's raw int buffer; the group is written from index 0
+     * @param geometry     native geometry handle from {@link NativeGeometry#bake}
+     * @param boneIndex    depth-first bone index ({@code GeoBone#nativeBoneIndex})
+     * @param modelMatrix  16 floats, the bone's final model matrix in the engine's
+     *                     {@code javax.vecmath.Matrix4f} field order (m00..m33; translation at
+     *                     indices 3/7/11)
+     * @param normalMatrix 9 floats, the bone's final normal matrix ({@code Matrix3f}, m00..m22)
+     * @param colorArgb    the per-bone tint in Java ARGB order
+     *                     ({@code alpha<<24 | red<<16 | green<<8 | blue}), already quantised by the
+     *                     caller with {@code Tessellator.setColorRGBA_F}'s
+     *                     {@code (int)(value * 255.0F)} truncation and 0..255 clamp
+     * @param cubeFilter   {@link #CUBE_FILTER_ALL}, {@link #CUBE_FILTER_POSITIVE} or
+     *                     {@link #CUBE_FILTER_NEGATIVE}
+     * @param rawBuffer    the tessellator's raw int buffer; the group is written from index 0
      * @return the number of vertices written, or {@code -1} when the group does not fit or the native
      *         module declines (the caller then runs the Java loop for that group)
      */
@@ -108,7 +108,14 @@ public final class NativeDrawGroups {
             return -1;
         }
         try {
-            return emitAtNative(geometry, boneIndex, modelMatrix, normalMatrix, colorArgb, cubeFilter, rawBuffer,
+            return emitAtNative(
+                geometry,
+                boneIndex,
+                modelMatrix,
+                normalMatrix,
+                colorArgb,
+                cubeFilter,
+                rawBuffer,
                 intOffset);
         } catch (Throwable failure) {
             NativeLoader.onModuleFailure(MODULE, failure);

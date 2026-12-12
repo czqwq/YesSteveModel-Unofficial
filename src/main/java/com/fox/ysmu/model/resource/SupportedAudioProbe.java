@@ -1,20 +1,21 @@
 package com.fox.ysmu.model.resource;
 
-import org.jetbrains.annotations.Nullable;
-
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.Objects;
 import java.util.Optional;
 
+import org.jetbrains.annotations.Nullable;
+
 /** Port of upstream format/media/SupportedAudioProbe.java:10-444, preserving Ogg admission and timeline rules. */
 public final class SupportedAudioProbe {
-    private static final byte[] OGG = {'O', 'g', 'g', 'S'};
-    private static final byte[] OPUS_HEAD = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd'};
-    private static final byte[] OPUS_TAGS = {'O', 'p', 'u', 's', 'T', 'a', 'g', 's'};
-    private static final byte[] VORBIS_IDENTIFICATION = {1, 'v', 'o', 'r', 'b', 'i', 's'};
-    private static final byte[] VORBIS_COMMENT = {3, 'v', 'o', 'r', 'b', 'i', 's'};
-    private static final byte[] VORBIS_SETUP = {5, 'v', 'o', 'r', 'b', 'i', 's'};
+
+    private static final byte[] OGG = { 'O', 'g', 'g', 'S' };
+    private static final byte[] OPUS_HEAD = { 'O', 'p', 'u', 's', 'H', 'e', 'a', 'd' };
+    private static final byte[] OPUS_TAGS = { 'O', 'p', 'u', 's', 'T', 'a', 'g', 's' };
+    private static final byte[] VORBIS_IDENTIFICATION = { 1, 'v', 'o', 'r', 'b', 'i', 's' };
+    private static final byte[] VORBIS_COMMENT = { 3, 'v', 'o', 'r', 'b', 'i', 's' };
+    private static final byte[] VORBIS_SETUP = { 5, 'v', 'o', 'r', 'b', 'i', 's' };
     private static final int[] OGG_CRC_TABLE = createCrcTable();
 
     private SupportedAudioProbe() {}
@@ -39,33 +40,44 @@ public final class SupportedAudioProbe {
             return inspection;
         }
         var media = inspection.media();
-        if (media.encoding() != encoding || media.channels() != channels || media.sampleRate() != sampleRate
+        if (media.encoding() != encoding || media.channels() != channels
+            || media.sampleRate() != sampleRate
             || media.frames() != frames) {
-            return Inspection.failure(Disposition.CORRUPT_SUPPORTED,
-                "declared audio metadata does not match the encoded stream");
+            return Inspection
+                .failure(Disposition.CORRUPT_SUPPORTED, "declared audio metadata does not match the encoded stream");
         }
         return inspection;
     }
 
     public static Optional<Encoding> detect(ByteBuffer source) {
         var inspection = inspect(source);
-        return inspection.playable() ? Optional.of(inspection.media().encoding()) : Optional.empty();
+        return inspection.playable() ? Optional.of(
+            inspection.media()
+                .encoding())
+            : Optional.empty();
     }
 
     public enum Encoding {
-        OGG_VORBIS, OGG_OPUS
+        OGG_VORBIS,
+        OGG_OPUS
     }
 
     public enum Disposition {
-        PLAYABLE, UNKNOWN, CORRUPT_SUPPORTED
+        PLAYABLE,
+        UNKNOWN,
+        CORRUPT_SUPPORTED
     }
 
     public record MediaInfo(Encoding encoding, int channels, long sampleRate, long frames, int preSkip,
         int outputGain) {
+
         public MediaInfo {
             Objects.requireNonNull(encoding, "encoding");
-            if ((channels != 1 && channels != 2) || sampleRate <= 0 || frames < 0 || preSkip < 0
-                || outputGain < Short.MIN_VALUE || outputGain > Short.MAX_VALUE) {
+            if ((channels != 1 && channels != 2) || sampleRate <= 0
+                || frames < 0
+                || preSkip < 0
+                || outputGain < Short.MIN_VALUE
+                || outputGain > Short.MAX_VALUE) {
                 throw new IllegalArgumentException("invalid audio metadata");
             }
         }
@@ -76,6 +88,7 @@ public final class SupportedAudioProbe {
     }
 
     public record Inspection(Disposition disposition, @Nullable MediaInfo media, String diagnostic) {
+
         public Inspection {
             Objects.requireNonNull(disposition, "disposition");
             Objects.requireNonNull(diagnostic, "diagnostic");
@@ -98,6 +111,7 @@ public final class SupportedAudioProbe {
     }
 
     private static final class Parser {
+
         private final ByteBuffer source;
         private final ByteArrayOutputStream packet = new ByteArrayOutputStream();
         private @Nullable Timeline timeline;
@@ -213,14 +227,16 @@ public final class SupportedAudioProbe {
         }
 
         private long unsignedInt(int index) {
-            return Integer.toUnsignedLong(unsignedByte(index) | unsignedByte(index + 1) << 8
-                | unsignedByte(index + 2) << 16 | unsignedByte(index + 3) << 24);
+            return Integer.toUnsignedLong(
+                unsignedByte(index) | unsignedByte(index + 1) << 8
+                    | unsignedByte(index + 2) << 16
+                    | unsignedByte(index + 3) << 24);
         }
 
         private long littleLong(int index) {
             long result = 0;
             for (int shift = 0; shift < Long.SIZE; shift += 8) {
-                result |= (long)unsignedByte(index + shift / 8) << shift;
+                result |= (long) unsignedByte(index + shift / 8) << shift;
             }
             return result;
         }
@@ -236,6 +252,7 @@ public final class SupportedAudioProbe {
     }
 
     private interface Timeline {
+
         void acceptPacket(byte[] packet) throws InvalidMedia;
 
         void endPage(long granule, boolean eos) throws InvalidMedia;
@@ -244,6 +261,7 @@ public final class SupportedAudioProbe {
     }
 
     private static final class VorbisTimeline implements Timeline {
+
         private int packetIndex;
         private int channels;
         private long sampleRate;
@@ -252,7 +270,8 @@ public final class SupportedAudioProbe {
         @Override
         public void acceptPacket(byte[] packet) throws InvalidMedia {
             if (packetIndex == 0) {
-                require(packet.length >= 30 && matches(packet, VORBIS_IDENTIFICATION),
+                require(
+                    packet.length >= 30 && matches(packet, VORBIS_IDENTIFICATION),
                     "invalid Vorbis identification header");
                 require(littleUnsignedInt(packet, 7) == 0, "unsupported Vorbis version");
                 channels = Byte.toUnsignedInt(packet[11]);
@@ -285,6 +304,7 @@ public final class SupportedAudioProbe {
     }
 
     private static final class OpusTimeline implements Timeline {
+
         private int packetIndex;
         private int channels;
         private int preSkip;
@@ -303,7 +323,7 @@ public final class SupportedAudioProbe {
                 channels = Byte.toUnsignedInt(packet[9]);
                 require(channels == 1 || channels == 2, "unsupported Opus channel count");
                 preSkip = littleUnsignedShort(packet, 10);
-                outputGain = (short)littleUnsignedShort(packet, 16);
+                outputGain = (short) littleUnsignedShort(packet, 16);
                 require(Byte.toUnsignedInt(packet[18]) == 0, "unsupported Opus channel mapping family");
             } else if (packetIndex == 1) {
                 require(matches(packet, OPUS_TAGS), "invalid Opus tags header");
@@ -357,11 +377,11 @@ public final class SupportedAudioProbe {
         int config = toc >>> 3;
         int samplesPerFrame;
         if (config < 12) {
-            samplesPerFrame = new int[] {480, 960, 1920, 2880}[config & 3];
+            samplesPerFrame = new int[] { 480, 960, 1920, 2880 }[config & 3];
         } else if (config < 16) {
-            samplesPerFrame = new int[] {480, 960}[config & 1];
+            samplesPerFrame = new int[] { 480, 960 }[config & 1];
         } else {
-            samplesPerFrame = new int[] {120, 240, 480, 960}[config & 3];
+            samplesPerFrame = new int[] { 120, 240, 480, 960 }[config & 3];
         }
         int frameCount = switch (toc & 3) {
             case 0 -> 1;
@@ -372,8 +392,8 @@ public final class SupportedAudioProbe {
             }
             default -> throw new AssertionError();
         };
-        require(frameCount > 0 && (long)samplesPerFrame * frameCount <= 5_760, "invalid Opus packet duration");
-        return (long)samplesPerFrame * frameCount;
+        require(frameCount > 0 && (long) samplesPerFrame * frameCount <= 5_760, "invalid Opus packet duration");
+        return (long) samplesPerFrame * frameCount;
     }
 
     private static int littleUnsignedShort(byte[] bytes, int offset) {
@@ -381,8 +401,10 @@ public final class SupportedAudioProbe {
     }
 
     private static long littleUnsignedInt(byte[] bytes, int offset) {
-        return Integer.toUnsignedLong(Byte.toUnsignedInt(bytes[offset]) | Byte.toUnsignedInt(bytes[offset + 1]) << 8
-            | Byte.toUnsignedInt(bytes[offset + 2]) << 16 | Byte.toUnsignedInt(bytes[offset + 3]) << 24);
+        return Integer.toUnsignedLong(
+            Byte.toUnsignedInt(bytes[offset]) | Byte.toUnsignedInt(bytes[offset + 1]) << 8
+                | Byte.toUnsignedInt(bytes[offset + 2]) << 16
+                | Byte.toUnsignedInt(bytes[offset + 3]) << 24);
     }
 
     private static boolean matches(ByteBuffer bytes, int offset, byte[] expected) {
@@ -428,12 +450,14 @@ public final class SupportedAudioProbe {
     }
 
     private static final class InvalidMedia extends Exception {
+
         private InvalidMedia(String message) {
             super(message);
         }
     }
 
     private static final class UnknownMedia extends Exception {
+
         private UnknownMedia(String message) {
             super(message);
         }

@@ -100,9 +100,9 @@ public class CustomFirstPersonArmEntity extends CustomPlayerEntity {
                     controllerName,
                     0,
                     manager.scripted(e -> manager.predicateParallel(e, animationName)))
-                    // 并行动画族的旋转是相加的，第一人称手臂这一族同样如此（上游
-                    // FPArmControllerCollection.java:28-29 给 HybridAnimationController 传 blendRotation=true）。
-                    .setAdditiveRotation(true));
+                        // 并行动画族的旋转是相加的，第一人称手臂这一族同样如此（上游
+                        // FPArmControllerCollection.java:28-29 给 HybridAnimationController 传 blendRotation=true）。
+                        .setAdditiveRotation(true));
         }
         // Upstream iterates the armor slots and keys them by the slot's own name
         // (ArmorControllerDiscovery.java:34-47), which is the same vocabulary ConditionArmor uses here.

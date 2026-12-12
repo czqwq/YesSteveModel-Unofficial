@@ -17,7 +17,7 @@ public class RotationValue implements IValue, Serializable {
 
     public static float processValue(float value, boolean flip) {
         float ret = (float) Math.toRadians(value);
-        if(flip) {
+        if (flip) {
             return -ret;
         }
         return ret;

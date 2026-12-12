@@ -22,12 +22,15 @@
 //! whole native layer off for the session and continue on the Java implementation, so a bug here can
 //! cost performance but never correctness or a crash.
 
+mod cancellation;
+mod archives;
 mod codec;
 mod faces;
 mod geometry;
 mod image;
 mod jni_util;
 mod legacy;
+mod player_data;
 mod render;
 
 use jni::objects::JClass;

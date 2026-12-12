@@ -6,7 +6,6 @@ import net.minecraft.item.ItemStack;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
-
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 import com.fox.ysmu.compat.BackhandCompat;
 
@@ -16,14 +15,18 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
  * {@code ctrl.hold(slot, matcher)} / {@code ctrl.use} / {@code ctrl.swing} 的 mclib 实现
  * （YSM-wiki: molang/ref「Ctrl 部分」）。
  *
- * <p>以前这三个名字注册的是恒 0 的 {@code CtrlHoldFunction} 桩，所以**关键帧、timeline 与
+ * <p>
+ * 以前这三个名字注册的是恒 0 的 {@code CtrlHoldFunction} 桩，所以**关键帧、timeline 与
  * {@code .molang} 脚本**里的 `ctrl.hold('mainhand', '$minecraft:apple')` 永远不成立；真实现只在
  * 控制器条件路径（{@code OpenYsmControllerExpressionEvaluator}）。这里用抽取出来的
- * {@link CtrlItemMatcher} 补上，两条路径的判断规则因此完全一致。</p>
+ * {@link CtrlItemMatcher} 补上，两条路径的判断规则因此完全一致。
+ * </p>
  *
- * <p>参数与 wiki 一致：第一个是手（{@code mainhand}/{@code offhand}），第二个是 matcher
+ * <p>
+ * 参数与 wiki 一致：第一个是手（{@code mainhand}/{@code offhand}），第二个是 matcher
  * （{@code $物品ID} / {@code #物品tag} / {@code :类别} / {@code empty}，空串 = 手里有东西）。
- * {@code ctrl.use} 额外要求"正在使用该手"，{@code ctrl.swing} 额外要求"该手正在挥动"。</p>
+ * {@code ctrl.use} 额外要求"正在使用该手"，{@code ctrl.swing} 额外要求"该手正在挥动"。
+ * </p>
  */
 public class CtrlItemFunction extends Function {
 

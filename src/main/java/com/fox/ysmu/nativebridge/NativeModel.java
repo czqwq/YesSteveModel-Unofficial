@@ -94,7 +94,8 @@ public final class NativeModel {
             RawYsmModel raw = owner.read("", RawYsmModel.class, true);
             raw.nativeOwner = owner;
             Object index = owner.value("/properties/originIndex", false);
-            if (index instanceof Number n) raw.properties.originVer = ModelOriginVersion.toModVersion(n.intValue());
+            if (index instanceof Number n && !Boolean.TRUE.equals(owner.value("/properties/exactOriginVersion", false)))
+                raw.properties.originVer = ModelOriginVersion.toModVersion(n.intValue());
             validateImages(raw);
             // Audio admission remains the upstream host codec probe (decoder.cc:775-844). Native retains
             // the encoded bytes; rejected unknown files are omitted, corrupt declared Ogg rejects content.

@@ -60,6 +60,18 @@ public final class ModelImageConverter {
         }
         if (YSMFolderDeserializer.detectFormat(data) != encoding)
             throw new IllegalArgumentException("Inconsistent image encoding");
+        if (encoding == FORMAT_PNG) {
+            long probe = NativeImages.probePngDimensions(data);
+            if (probe < 0) throw new IllegalArgumentException("Historical PNG dimensions exceed the image limit");
+            if (probe > 0) {
+                int actualWidth = (int) (probe >>> 32);
+                int actualHeight = (int) probe;
+                if (actualWidth != width || actualHeight != height)
+                    throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+                return;
+            }
+            // A JNI/native-module failure is not a content verdict. Preserve the strict ImageIO fallback.
+        }
         try {
             BufferedImage image = switch (encoding) {
                 case 2 -> ImageIO.read(new ByteArrayInputStream(data));

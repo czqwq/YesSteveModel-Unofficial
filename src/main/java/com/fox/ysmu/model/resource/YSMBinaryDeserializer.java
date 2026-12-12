@@ -226,6 +226,18 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         assignMainModels(tempMainModels);
 
         parseYSMJson();
+        if (reader.getRawBuf()
+            .readableBytes() >= 4
+            && reader.getRawBuf()
+                .getInt(
+                    reader.getRawBuf()
+                        .readerIndex())
+                == 0x32554d59) {
+            reader.getRawBuf()
+                .skipBytes(4);
+            model.properties.originVer = reader.readString();
+            model.properties.stableModelId = reader.readString();
+        }
     }
 
     private void logOffset(String label) {

@@ -27,14 +27,16 @@ import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
  * 捕获并格式化 Molang 变量快照，用于调试命令和 debug overlay。
  * 所有方法仅应在客户端调用。
  *
- * <p><b>移植注（与参考分支的偏离）：</b>参考分支的 {@code MolangPhysicsRuntime#end()}
+ * <p>
+ * <b>移植注（与参考分支的偏离）：</b>参考分支的 {@code MolangPhysicsRuntime#end()}
  * （{@code tmp/YesSteveModel-Unofficial-perf-previewUI/.../client/animation/molang/MolangPhysicsRuntime.java:244-250}）
  * 每一帧都无条件把整张 {@code v.*} 作用域复制进一个新的 {@code HashMap}，只为让本类和
  * {@code /ysm query} 事后能读到值 —— 这是正常游戏里也照付的渲染热路径分配。本仓改为
  * <b>按需捕获</b>：只有 overlay 打开、或一次 query/reset 正在进行时才请求引擎捕获
  * （见 {@link #refreshCaptureDemand()}），并且整套功能挂在默认关闭的
  * {@link Config#DEBUG_MOLANG_OVERLAY} 之后。三处记录偏离的位置：{@code Config} 的字段 javadoc、
- * 引擎捕获点的注释、以及 {@code .agent/} 的 divergence 一节。</p>
+ * 引擎捕获点的注释、以及 {@code .agent/} 的 divergence 一节。
+ * </p>
  */
 public final class MolangDebugSnapshot {
 
@@ -126,12 +128,14 @@ public final class MolangDebugSnapshot {
     /**
      * 读取单个变量的当前值。
      *
-     * <p><b>读取带实体。</b>本类每次可能落到 {@link MolangParser#VARIABLES} 上的读取，都套在
+     * <p>
+     * <b>读取带实体。</b>本类每次可能落到 {@link MolangParser#VARIABLES} 上的读取，都套在
      * {@link #publishForRead(EntityPlayer)} 里：那张表里的 {@code query.*}/{@code ysm.*} 是"最后一次 apply 的那个
      * 实体"的闭包（{@code EntityQueryBindings.apply}），而 overlay 画在帧末、{@code /ysm query} 在客户端 tick 里
      * 读，两者都不是绘制本身 —— 没有这一层，它们读到的是本帧最后画的那个可绑定实体（可能是载具或箭），不是被问的
      * 玩家。上游没有这个问题：它的每次读取都带 {@code IContext.entity()}
-     * （{@code geckolib3/core/molang/context/IContext.java:23-24}），本类的读取点就是那句结构在本仓的落点。</p>
+     * （{@code geckolib3/core/molang/context/IContext.java:23-24}），本类的读取点就是那句结构在本仓的落点。
+     * </p>
      *
      * @param name 变量名，如 {@code "ysm.person_view"}、{@code "query.health"}、{@code "v.roaming.bq_eye"}
      * @return 变量值，如果未知则返回 {@code NaN}
@@ -143,10 +147,9 @@ public final class MolangDebugSnapshot {
             // ctrl.* 必须最先检查 —— MolangParser.VARIABLES 中可能有
             // computeIfAbsent 残留的默认值 0.0 条目，会覆盖动态评估结果。
             if (name.startsWith("ctrl.")) {
-                    EntityPlayer p = localPlayerOrNull();
+                EntityPlayer p = localPlayerOrNull();
                 if (p == null) return Double.NaN;
-                return OpenYsmControllerExpressionEvaluator
-                    .evaluateCtrlState(name.substring("ctrl.".length()), p);
+                return OpenYsmControllerExpressionEvaluator.evaluateCtrlState(name.substring("ctrl.".length()), p);
             }
             // 动画完成查询是控制器条件里动态计算的，MolangParser.VARIABLES 里的
             // 静态注册值恒为 0，这里返回控制器求值缓存的最新真实值。
@@ -157,22 +160,20 @@ public final class MolangDebugSnapshot {
                 return OpenYsmControllerExpressionEvaluator.getLastAllAnimationsFinished();
             }
             // 1. 静态注册变量 (query.* / ysm.* / math.*)
-            software.bernie.geckolib3.core.molang.LazyVariable var =
-                MolangParser.VARIABLES.get(name);
+            software.bernie.geckolib3.core.molang.LazyVariable var = MolangParser.VARIABLES.get(name);
             if (var != null) {
                 return var.get();
             }
             // 2. v.* 变量 — 先查最近一帧 ScopeState 快照（嵌套赋值/动画 timeline
-            //    写入的真实值，如 v.wet），再查本地玩家的漫游变量（GUI/轮盘设置的
-            //    值），最后回退 MolangParser.VARIABLES（顶层赋值写入的）。
+            // 写入的真实值，如 v.wet），再查本地玩家的漫游变量（GUI/轮盘设置的
+            // 值），最后回退 MolangParser.VARIABLES（顶层赋值写入的）。
             if (name.startsWith("v.")) {
                 Double frameVal = MolangPhysicsRuntime.getLastFrameVariable(name);
                 if (frameVal != null) return frameVal;
                 Double roamingVal = roamingVariables().get(name);
                 if (roamingVal != null) return roamingVal;
                 // 也查一下 MolangParser.VARIABLES（InstrutionExecutor 写入的）
-                software.bernie.geckolib3.core.molang.LazyVariable gVar =
-                    MolangParser.VARIABLES.get(name);
+                software.bernie.geckolib3.core.molang.LazyVariable gVar = MolangParser.VARIABLES.get(name);
                 if (gVar != null) return gVar.get();
                 return Double.NaN;
             }
@@ -183,18 +184,19 @@ public final class MolangDebugSnapshot {
     /**
      * 一次读取期间，把 {@code player} 的 {@code query.*} / {@code ysm.*} 发布进共享表，读完还原。
      *
-     * <p>这就是"读取永远带实体"在本仓的等价实现（上游 {@code IContext.entity()}，见
+     * <p>
+     * 这就是"读取永远带实体"在本仓的等价实现（上游 {@code IContext.entity()}，见
      * {@code geckolib3/core/molang/context/IContext.java:23-24}）：帧内的绘制有自己的发布时序，帧外的读取在这里自己
      * 发布。{@code player} 为 null（未进世界、或单测 JVM 里没有客户端，见 {@link #localPlayerOrNull()}）时返回空
-     * 发布，调用点本来就写好的分支不变。</p>
+     * 发布，调用点本来就写好的分支不变。
+     * </p>
      */
     private static EntityQueryScope.Publication publishForRead(EntityPlayer player) {
         if (player == null) {
             return EntityQueryScope.NOTHING;
         }
-        return EntityQueryScope.publishForRead(
-            software.bernie.geckolib3.resource.GeckoLibCache.getInstance().parser,
-            player);
+        return EntityQueryScope
+            .publishForRead(software.bernie.geckolib3.resource.GeckoLibCache.getInstance().parser, player);
     }
 
     /**
@@ -226,10 +228,14 @@ public final class MolangDebugSnapshot {
             }
             String prefix = pattern.substring(0, pattern.length() - 1);
             // 扫描 MolangParser.VARIABLES 中的所有注册变量
-            for (Map.Entry<String, software.bernie.geckolib3.core.molang.LazyVariable> entry
-                : MolangParser.VARIABLES.entrySet()) {
-                if (entry.getKey().startsWith(prefix)) {
-                    result.put(entry.getKey(), entry.getValue().get());
+            for (Map.Entry<String, software.bernie.geckolib3.core.molang.LazyVariable> entry : MolangParser.VARIABLES
+                .entrySet()) {
+                if (entry.getKey()
+                    .startsWith(prefix)) {
+                    result.put(
+                        entry.getKey(),
+                        entry.getValue()
+                            .get());
                 }
             }
             // v.roaming.* 通配符 — 扫描本地玩家的漫游变量
@@ -239,9 +245,10 @@ public final class MolangDebugSnapshot {
                 }
                 // 补充最近一帧 ScopeState 快照：动画嵌套赋值（如 v.wet）写入的值
                 // 不在漫游表里，也不在 MolangParser.VARIABLES，需从这里读。
-                for (Map.Entry<String, Double> entry
-                    : MolangPhysicsRuntime.getLastFrameVariables().entrySet()) {
-                    if ("v.*".equals(pattern) || entry.getKey().startsWith("v.roaming.")) {
+                for (Map.Entry<String, Double> entry : MolangPhysicsRuntime.getLastFrameVariables()
+                    .entrySet()) {
+                    if ("v.*".equals(pattern) || entry.getKey()
+                        .startsWith("v.roaming.")) {
                         result.put(entry.getKey(), entry.getValue());
                     }
                 }
@@ -257,17 +264,24 @@ public final class MolangDebugSnapshot {
     /**
      * 把动画完成查询的真实动态值写入 result：覆盖全局 query.any/all_animation_finished
      * （MolangParser.VARIABLES 里的静态注册值恒为 0），并补充各控制器单独的结果
-     * （query.<q>@<geckoControllerName>）。
+     * （query.
+     * <q>@<geckoControllerName>）。
      */
     private static void addAnimationFinishedEntries(Map<String, Double> result) {
-        result.put("query.any_animation_finished",
-            OpenYsmControllerExpressionEvaluator.getLastAnyAnimationFinished());
-        result.put("query.all_animations_finished",
-            OpenYsmControllerExpressionEvaluator.getLastAllAnimationsFinished());
-        for (Map.Entry<String, Double> e : OpenYsmControllerExpressionEvaluator.getLastAnimationFinished().entrySet()) {
-            int sep = e.getKey().indexOf('|');
+        result.put("query.any_animation_finished", OpenYsmControllerExpressionEvaluator.getLastAnyAnimationFinished());
+        result
+            .put("query.all_animations_finished", OpenYsmControllerExpressionEvaluator.getLastAllAnimationsFinished());
+        for (Map.Entry<String, Double> e : OpenYsmControllerExpressionEvaluator.getLastAnimationFinished()
+            .entrySet()) {
+            int sep = e.getKey()
+                .indexOf('|');
             if (sep > 0) {
-                result.put("query." + e.getKey().substring(sep + 1) + "@" + e.getKey().substring(0, sep),
+                result.put(
+                    "query." + e.getKey()
+                        .substring(sep + 1)
+                        + "@"
+                        + e.getKey()
+                            .substring(0, sep),
                     e.getValue());
             }
         }
@@ -280,14 +294,16 @@ public final class MolangDebugSnapshot {
      * 用于定位跨模型串变量：重名 v.*（如 v.roaming.a）若被其他模型
      * 的 timeline 写入，残留来源会在这里显示。
      * 优先级：
-     *  1. 引擎记录的写入来源（{@code MolangPhysicsRuntime#noteGlobalVarOwner}）
-     *  2. 其余 v.*：当前玩家模型
+     * 1. 引擎记录的写入来源（{@code MolangPhysicsRuntime#noteGlobalVarOwner}）
+     * 2. 其余 v.*：当前玩家模型
      * 非 v.*（query/ctrl/ysm/math 等函数与注册项）返回 null，overlay 保持类型提示。
      *
-     * <p><b>移植注：</b>参考分支的 {@code getGlobalVarSource} 直接返回显示名（它的引擎里带着
+     * <p>
+     * <b>移植注：</b>参考分支的 {@code getGlobalVarSource} 直接返回显示名（它的引擎里带着
      * 一张 {@code MODEL_DISPLAY_NAMES} 表）。引擎不能引用宿主
      * （{@code software/bernie/geckolib3/util/GeoStats.java:19}），所以本仓的引擎那一侧只记
-     * "写入者的模型 id"，显示名解析留在宿主这里，走 {@link ModelIdUtil} 同一个解码规则。</p>
+     * "写入者的模型 id"，显示名解析留在宿主这里，走 {@link ModelIdUtil} 同一个解码规则。
+     * </p>
      */
     public static String getVariableSource(String name) {
         if (name == null) {
@@ -334,13 +350,17 @@ public final class MolangDebugSnapshot {
         try (EntityQueryScope.Publication ignored = publishForRead(player)) {
             // MolangParser.VARIABLES 中的静态注册变量
             for (Map.Entry<String, LazyVariable> entry : MolangParser.VARIABLES.entrySet()) {
-                result.put(entry.getKey(), entry.getValue().get());
+                result.put(
+                    entry.getKey(),
+                    entry.getValue()
+                        .get());
             }
             // v.roaming.* 漫游变量
             result.putAll(roamingVariables(player));
             // 最近一帧 ScopeState 快照 — 覆盖 VARIABLES 中的默认值，反映动画嵌套赋值
             // （如 v.wet）写入的真实帧值，并补充非 roaming 的 v.*（如 v.anim_ctrl）。
-            for (Map.Entry<String, Double> entry : MolangPhysicsRuntime.getLastFrameVariables().entrySet()) {
+            for (Map.Entry<String, Double> entry : MolangPhysicsRuntime.getLastFrameVariables()
+                .entrySet()) {
                 result.put(entry.getKey(), entry.getValue());
             }
             // ctrl.* 动态状态 — 使用 evaluator 的实时评估
@@ -348,8 +368,7 @@ public final class MolangDebugSnapshot {
                 // 状态名与判定都来自控制器路径那一份，别在这里再抄一个列表
                 // （抄漏 walk 就会显示"走路时 ctrl.idle=1"）。
                 for (String s : OpenYsmControllerExpressionEvaluator.CONTROLLER_STATE_NAMES) {
-                    result.put("ctrl." + s,
-                        OpenYsmControllerExpressionEvaluator.evaluateCtrlState(s, player));
+                    result.put("ctrl." + s, OpenYsmControllerExpressionEvaluator.evaluateCtrlState(s, player));
                 }
             }
             // 覆盖静态注册的动画完成查询，显示控制器条件求值出的真实动态值，
@@ -362,9 +381,11 @@ public final class MolangDebugSnapshot {
     /**
      * 在聊天框输出一组变量值。
      *
-     * <p>消息由 {@link #prefixed(String, Object...)} 构造（前缀 + 一条 {@code ChatComponentTranslation}），
+     * <p>
+     * 消息由 {@link #prefixed(String, Object...)} 构造（前缀 + 一条 {@code ChatComponentTranslation}），
      * 而不是在这里拼 {@code I18n.format} 的字符串：翻译发生在渲染时，构造本身不碰客户端语言表，
-     * 单测 JVM（没有客户端）里也能安全走完这些分支。</p>
+     * 单测 JVM（没有客户端）里也能安全走完这些分支。
+     * </p>
      */
     public static void printToChat(Map<String, Double> values) {
         EntityPlayer player = localPlayerOrNull();
@@ -375,8 +396,8 @@ public final class MolangDebugSnapshot {
         }
         player.addChatMessage(prefixed("message.yes_steve_model.debug.count", values.size()));
         for (Map.Entry<String, Double> entry : values.entrySet()) {
-            player.addChatMessage(prefixed(
-                "message.yes_steve_model.debug.item", entry.getKey(), formatValue(entry.getValue())));
+            player.addChatMessage(
+                prefixed("message.yes_steve_model.debug.item", entry.getKey(), formatValue(entry.getValue())));
         }
     }
 
@@ -402,10 +423,14 @@ public final class MolangDebugSnapshot {
             if (pattern.contains("*")) {
                 String prefix = pattern.substring(0, pattern.lastIndexOf('*'));
                 Map<String, Double> result = new LinkedHashMap<>();
-                for (Map.Entry<String, software.bernie.geckolib3.core.molang.LazyVariable> entry
-                    : MolangParser.VARIABLES.entrySet()) {
-                    if (entry.getKey().startsWith(prefix)) {
-                        result.put(entry.getKey(), entry.getValue().get());
+                for (Map.Entry<String, software.bernie.geckolib3.core.molang.LazyVariable> entry : MolangParser.VARIABLES
+                    .entrySet()) {
+                    if (entry.getKey()
+                        .startsWith(prefix)) {
+                        result.put(
+                            entry.getKey(),
+                            entry.getValue()
+                                .get());
                     }
                 }
                 // v.roaming.* 通配符
@@ -425,17 +450,24 @@ public final class MolangDebugSnapshot {
             // 3. 模糊子串匹配（不包含通配符但也不是精确匹配）
             Map<String, Double> result = new LinkedHashMap<>();
             String lower = pattern.toLowerCase(java.util.Locale.ROOT);
-            for (Map.Entry<String, software.bernie.geckolib3.core.molang.LazyVariable> entry
-                : MolangParser.VARIABLES.entrySet()) {
-                if (entry.getKey().toLowerCase(java.util.Locale.ROOT).contains(lower)) {
-                    result.put(entry.getKey(), entry.getValue().get());
+            for (Map.Entry<String, software.bernie.geckolib3.core.molang.LazyVariable> entry : MolangParser.VARIABLES
+                .entrySet()) {
+                if (entry.getKey()
+                    .toLowerCase(java.util.Locale.ROOT)
+                    .contains(lower)) {
+                    result.put(
+                        entry.getKey(),
+                        entry.getValue()
+                            .get());
                 }
             }
             // v. 模糊匹配 — 扫描本地玩家的漫游变量
             if (lower.startsWith("v.") || lower.startsWith("v.roaming.")) {
                 String needle = lower.startsWith("v.roaming.") ? lower.substring(10) : lower.substring(2);
                 for (Map.Entry<String, Double> entry : roamingVariables().entrySet()) {
-                    if (entry.getKey().toLowerCase(java.util.Locale.ROOT).contains(needle)) {
+                    if (entry.getKey()
+                        .toLowerCase(java.util.Locale.ROOT)
+                        .contains(needle)) {
                         result.put(entry.getKey(), entry.getValue());
                     }
                 }
@@ -457,8 +489,7 @@ public final class MolangDebugSnapshot {
         EntityPlayer p = localPlayerOrNull();
         if (p == null) return;
         for (String s : OpenYsmControllerExpressionEvaluator.CONTROLLER_STATE_NAMES) {
-            result.put("ctrl." + s,
-                OpenYsmControllerExpressionEvaluator.evaluateCtrlState(s, p));
+            result.put("ctrl." + s, OpenYsmControllerExpressionEvaluator.evaluateCtrlState(s, p));
         }
     }
 
@@ -471,7 +502,8 @@ public final class MolangDebugSnapshot {
     public static void evalToChat(String expression) {
         EntityPlayer player = localPlayerOrNull();
         if (player == null) return;
-        if (expression == null || expression.trim().isEmpty()) {
+        if (expression == null || expression.trim()
+            .isEmpty()) {
             player.addChatMessage(prefixed("message.yes_steve_model.debug.eval_usage"));
             return;
         }
@@ -479,8 +511,8 @@ public final class MolangDebugSnapshot {
         // 会用 computeIfAbsent 向全局静态 VARIABLES 写入默认 0 的残留条目，
         // 永久污染 debug overlay 的数据源。先快照求值前的 key，结束后清理
         // 本次新建的条目（未知变量按 Molang 语义求值为 0，但不应残留变量表）。
-        java.util.Set<String> keysBefore =
-            new java.util.HashSet<>(software.bernie.geckolib3.core.molang.MolangParser.VARIABLES.keySet());
+        java.util.Set<String> keysBefore = new java.util.HashSet<>(
+            software.bernie.geckolib3.core.molang.MolangParser.VARIABLES.keySet());
         // 实体上下文：渲染路径每帧写入 ParticleEffectUtil.currentEntity，聊天框里求值时没有渲染，
         // 于是 query.* / ysm.* 里依赖实体的那批函数（is_item_name_any、relative_block_has_any_tag、
         // equipped_enchantment_level、position …）都会拿到 null 而返回 0，看起来像"功能没实现"。
@@ -488,21 +520,23 @@ public final class MolangDebugSnapshot {
         // 变量面同理（上面的 publishForRead）：求值时 query.health 这类名字在这张表里指向的也必须是本地玩家，
         // 而不是本帧最后画的那个实体。
         try (EntityQueryScope.Publication queries = publishForRead(player)) {
-            net.minecraft.entity.Entity previousEntity =
-                com.fox.ysmu.client.particle.ParticleEffectUtil.getCurrentEntity();
+            net.minecraft.entity.Entity previousEntity = com.fox.ysmu.client.particle.ParticleEffectUtil
+                .getCurrentEntity();
             com.fox.ysmu.client.particle.ParticleEffectUtil.setCurrentEntity(player);
             try {
-                software.bernie.geckolib3.core.molang.MolangParser parser =
-                    software.bernie.geckolib3.resource.GeckoLibCache.getInstance().parser;
-                software.bernie.geckolib3.core.molang.expressions.MolangExpression expr =
-                    parser.parseExpression(expression);
+                software.bernie.geckolib3.core.molang.MolangParser parser = software.bernie.geckolib3.resource.GeckoLibCache
+                    .getInstance().parser;
+                software.bernie.geckolib3.core.molang.expressions.MolangExpression expr = parser
+                    .parseExpression(expression);
                 double result = expr.get();
-                player.addChatMessage(prefixed(
-                    "message.yes_steve_model.debug.eval_result", sanitize(expression), formatValue(result)));
+                player.addChatMessage(
+                    prefixed("message.yes_steve_model.debug.eval_result", sanitize(expression), formatValue(result)));
             } catch (Exception e) {
-                player.addChatMessage(prefixed(
-                    "message.yes_steve_model.debug.eval_error", sanitize(expression),
-                    sanitize(String.valueOf(e.getMessage()))));
+                player.addChatMessage(
+                    prefixed(
+                        "message.yes_steve_model.debug.eval_error",
+                        sanitize(expression),
+                        sanitize(String.valueOf(e.getMessage()))));
             } finally {
                 com.fox.ysmu.client.particle.ParticleEffectUtil.setCurrentEntity(previousEntity);
                 java.util.List<String> added = new java.util.ArrayList<>();
@@ -544,8 +578,8 @@ public final class MolangDebugSnapshot {
             // 多个匹配结果
             player.addChatMessage(prefixed("message.yes_steve_model.debug.matching", resolved.size(), name));
             for (Map.Entry<String, Double> entry : resolved.entrySet()) {
-                player.addChatMessage(prefixed(
-                    "message.yes_steve_model.debug.item", entry.getKey(), formatValue(entry.getValue())));
+                player.addChatMessage(
+                    prefixed("message.yes_steve_model.debug.item", entry.getKey(), formatValue(entry.getValue())));
             }
         }
     }
@@ -565,13 +599,15 @@ public final class MolangDebugSnapshot {
     /**
      * 本地玩家当前模型上的漫游变量（{@code v.roaming.<name> -> 值}）。
      *
-     * <p><b>移植注：</b>参考分支读它自己那张全局平坦表
+     * <p>
+     * <b>移植注：</b>参考分支读它自己那张全局平坦表
      * {@code OpenYsmPlayerControllerRuntime.PENDING_ROAMING}。本仓的漫游数据按
      * "玩家 + 模型命名空间键"存在 {@code ClientRoamingStore} 里
      * （{@code ClientRoamingStore.valuesFor(UUID, int)}，键由
      * {@code ClientRoamingKeys.keyFor(ResourceLocation)} 从模型内容哈希导出），这里定位同一份数据，
      * 不再造第二张表。差别是这张表只有本地玩家当前模型的那一份命名空间，而参考分支的是一张全局平坦表；
-     * 记录在 {@code .agent/} 的 divergence 一节。</p>
+     * 记录在 {@code .agent/} 的 divergence 一节。
+     * </p>
      */
     private static Map<String, Double> roamingVariables() {
         return roamingVariables(localPlayerOrNull());
@@ -623,9 +659,9 @@ public final class MolangDebugSnapshot {
     private static String formatValue(double value) {
         if (Double.isNaN(value)) return "\u00a77" + I18n.format("message.yes_steve_model.debug.value.nan");
         if (Double.isInfinite(value)) {
-            return "\u00a7c" + I18n.format(value > 0
-                ? "message.yes_steve_model.debug.value.pos_inf"
-                : "message.yes_steve_model.debug.value.neg_inf");
+            return "\u00a7c" + I18n.format(
+                value > 0 ? "message.yes_steve_model.debug.value.pos_inf"
+                    : "message.yes_steve_model.debug.value.neg_inf");
         }
         if (Math.abs(value) < 0.000001) {
             return "\u00a770.0\u00a7r (" + I18n.format("message.yes_steve_model.debug.value.false") + ")";

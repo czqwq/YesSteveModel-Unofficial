@@ -7,6 +7,7 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.roaming.ClientRoamingSync;
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.ysmu;
 
@@ -24,34 +25,51 @@ public class SyncModelInfo implements IMessage {
 
     private int entityId;
     private NBTTagCompound modelInfoNBT;
+    private long intentId;
+    private boolean parsed;
 
     public SyncModelInfo() {}
 
     public SyncModelInfo(int entityId, ExtendedModelInfo modelInfo) {
+        parsed = true;
         this.entityId = entityId;
         this.modelInfoNBT = new NBTTagCompound();
         if (modelInfo != null) {
             modelInfo.saveNBTData(this.modelInfoNBT);
+            intentId = modelInfo.getSelectionIntent();
         }
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
-        this.entityId = buf.readInt();
-        this.modelInfoNBT = ByteBufUtils.readTag(buf);
+        parsed = false;
+        try {
+            int id = buf.readInt();
+            NBTTagCompound tag = ByteBufUtils.readTag(buf);
+            long intent = buf.readLong();
+            if (id >= 0 && tag != null && intent >= 0L && !buf.isReadable()) {
+                entityId = id;
+                modelInfoNBT = tag;
+                intentId = intent;
+                parsed = true;
+            }
+        } catch (RuntimeException invalid) {
+            ysmu.LOG.warn("Ignoring malformed YSM model-info packet", invalid);
+        }
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
         buf.writeInt(this.entityId);
         ByteBufUtils.writeTag(buf, this.modelInfoNBT);
+        buf.writeLong(intentId);
     }
 
     public static class Handler implements IMessageHandler<SyncModelInfo, IMessage> {
 
         @Override
         public IMessage onMessage(SyncModelInfo message, MessageContext ctx) {
-            if (ctx.side == Side.CLIENT) {
+            if (ctx.side == Side.CLIENT && message.parsed) {
                 try {
                     handleEEP(message);
                 } catch (Exception e) {
@@ -74,52 +92,66 @@ public class SyncModelInfo implements IMessage {
 
         private static void scheduleApply(SyncModelInfo message) {
             long generation = com.fox.ysmu.client.ClientModelManager.currentGeneration();
-            Minecraft.getMinecraft().func_152344_a(() -> {
-                Minecraft mc = Minecraft.getMinecraft();
-                if (generation != com.fox.ysmu.client.ClientModelManager.currentGeneration() || mc.theWorld == null) {
-                    return;
-                }
-                Entity entity = mc.theWorld.getEntityByID(message.entityId);
-                if (entity != null) {
-                    applyToEntity(message, entity);
-                    return;
-                }
-                // Reference SyncModelInfo.java:65-79 waits through TickScheduler. In 1.7.10,
-                // Minecraft.java:2993-2997 calls client-thread callbacks inline, so recursion burns all attempts now.
-                final net.minecraft.client.multiplayer.WorldClient world = mc.theWorld;
-                final long deadline = System.currentTimeMillis() + MAX_APPLY_ATTEMPTS * 50L;
-                com.fox.ysmu.util.TickScheduler.Handle[] retry = new com.fox.ysmu.util.TickScheduler.Handle[1];
-                retry[0] = com.fox.ysmu.util.TickScheduler.client().scheduleEvery(50L, () -> {
-                    Minecraft client = Minecraft.getMinecraft();
-                    if (client.theWorld != world
-                        || generation != com.fox.ysmu.client.ClientModelManager.currentGeneration()) {
-                        retry[0].cancel();
+            Minecraft.getMinecraft()
+                .func_152344_a(() -> {
+                    Minecraft mc = Minecraft.getMinecraft();
+                    if (generation != com.fox.ysmu.client.ClientModelManager.currentGeneration()
+                        || mc.theWorld == null) {
                         return;
                     }
-                    Entity found = client.theWorld == null ? null : client.theWorld.getEntityByID(message.entityId);
-                    if (found == null && client.theWorld != null && System.currentTimeMillis() < deadline) {
+                    Entity entity = mc.theWorld.getEntityByID(message.entityId);
+                    if (entity != null) {
+                        applyToEntity(message, entity);
                         return;
                     }
-                    retry[0].cancel();
-                    applyToEntity(message, found);
+                    // Reference SyncModelInfo.java:65-79 waits through TickScheduler. In 1.7.10,
+                    // Minecraft.java:2993-2997 calls client-thread callbacks inline, so recursion burns all attempts
+                    // now.
+                    final net.minecraft.client.multiplayer.WorldClient world = mc.theWorld;
+                    final long deadline = System.currentTimeMillis() + MAX_APPLY_ATTEMPTS * 50L;
+                    com.fox.ysmu.util.TickScheduler.Handle[] retry = new com.fox.ysmu.util.TickScheduler.Handle[1];
+                    retry[0] = com.fox.ysmu.util.TickScheduler.client()
+                        .scheduleEvery(50L, () -> {
+                            Minecraft client = Minecraft.getMinecraft();
+                            if (client.theWorld != world
+                                || generation != com.fox.ysmu.client.ClientModelManager.currentGeneration()) {
+                                retry[0].cancel();
+                                return;
+                            }
+                            Entity found = client.theWorld == null ? null
+                                : client.theWorld.getEntityByID(message.entityId);
+                            if (found == null && client.theWorld != null && System.currentTimeMillis() < deadline) {
+                                return;
+                            }
+                            retry[0].cancel();
+                            applyToEntity(message, found);
+                        });
                 });
-            });
         }
 
         private static void applyToEntity(SyncModelInfo message, Entity entity) {
             try {
                 if (entity instanceof EntityPlayer player) {
+                    if (player == Minecraft.getMinecraft().thePlayer && ClientSelectionOwner.isLocal()) {
+                        return;
+                    }
+                    if (player == Minecraft.getMinecraft().thePlayer && !ClientSelectionOwner.get()
+                        .acceptAuthority(message.intentId)) {
+                        return;
+                    }
                     ExtendedModelInfo eep = ExtendedModelInfo.get(player);
                     if (eep != null) {
                         // RB-4b: a model change on the server reaches an observer twice and out of order - the roaming
                         // FULL for the new model key is pushed first, while this EEP still names the old model, so
-                        // S2CRoamingState.Handler's "packet key == current model" gate drops it and nothing re-seeds the
+                        // S2CRoamingState.Handler's "packet key == current model" gate drops it and nothing re-seeds
+                        // the
                         // engine. Re-install the retained snapshot from ClientRoamingStore here, after the EEP really
                         // changed its model id. Upstream does the same at installation time
                         // (capability/ClientRoamingSession.java:32-62); the stale values would otherwise survive up to
                         // the observed player's 30 s periodic FULL.
                         ResourceLocation previousModelId = eep.getModelId();
                         eep.loadNBTData(message.modelInfoNBT);
+                        eep.setSelectionIntent(message.intentId);
                         ResourceLocation updatedModelId = eep.getModelId();
                         boolean modelChanged = previousModelId == null ? updatedModelId != null
                             : !previousModelId.equals(updatedModelId);

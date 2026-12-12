@@ -62,10 +62,12 @@ import com.google.gson.JsonParser;
  * 反过来，如果它们出现在实际树里，{@link Report#forbiddenPresent()} 会把它报出来——这条同时是许可守卫。</li>
  * </ul>
  *
- * <p>契约不可读/不合法时语义（调用方需要知道）：{@link #declaredModelPaths()} 等一律返回空集合、
+ * <p>
+ * 契约不可读/不合法时语义（调用方需要知道）：{@link #declaredModelPaths()} 等一律返回空集合、
  * {@link #fingerprintHex()} 返回 {@code null}、{@link #verify(Set)} 返回 {@code contractAvailable() == false}
  * 的 {@link Report}，**都不抛异常**。调用方据此决定"是否值得报一条"（例如内置树被裁剪掉、连模型都没有时，
- * 缺契约不是问题）。</p>
+ * 缺契约不是问题）。
+ * </p>
  */
 public final class BuiltinModelIndex {
 
@@ -113,7 +115,10 @@ public final class BuiltinModelIndex {
             }
             return parse(stream.readAllBytes());
         } catch (Exception | LinkageError e) {
-            return Contract.unavailable(e.getClass().getSimpleName() + ": " + e.getMessage());
+            return Contract.unavailable(
+                e.getClass()
+                    .getSimpleName() + ": "
+                    + e.getMessage());
         }
     }
 
@@ -178,7 +183,9 @@ public final class BuiltinModelIndex {
         JsonObject root = document.getAsJsonObject();
 
         JsonElement versionElement = root.get("formatVersion");
-        if (versionElement == null || !versionElement.isJsonPrimitive() || !versionElement.getAsJsonPrimitive().isNumber()) {
+        if (versionElement == null || !versionElement.isJsonPrimitive()
+            || !versionElement.getAsJsonPrimitive()
+                .isNumber()) {
             return Contract.unavailable("formatVersion must be a number");
         }
         if (versionElement.getAsInt() != FORMAT_VERSION) {
@@ -200,7 +207,8 @@ public final class BuiltinModelIndex {
             if (path == null || path.isEmpty()) {
                 return Contract.unavailable("models entry without a path");
             }
-            if (hash == null || !SHA256_HEX.matcher(hash).matches()) {
+            if (hash == null || !SHA256_HEX.matcher(hash)
+                .matches()) {
                 return Contract.unavailable("models entry " + path + " without a lowercase sha256");
             }
             if (hashes.put(path, hash) != null) {
@@ -239,7 +247,8 @@ public final class BuiltinModelIndex {
             }
         }
         if (!forbiddenDeclared.isEmpty()) {
-            return Contract.unavailable("path declared both as a model and as intentionally absent: " + forbiddenDeclared);
+            return Contract
+                .unavailable("path declared both as a model and as intentionally absent: " + forbiddenDeclared);
         }
 
         return Contract.available(jsonBytes, hashes, absent);
@@ -247,7 +256,9 @@ public final class BuiltinModelIndex {
 
     private static String readString(JsonObject object, String key) {
         JsonElement element = object.get(key);
-        if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) {
+        if (element == null || !element.isJsonPrimitive()
+            || !element.getAsJsonPrimitive()
+                .isString()) {
             return null;
         }
         return element.getAsString();
@@ -265,10 +276,12 @@ public final class BuiltinModelIndex {
      * <li>对规范串再取 sha256，小写 hex。</li>
      * </ol>
      *
-     * <p>NUL 分隔符让"路径"与"哈希"不可能互相串位。摘要覆盖目录里的**每一个**文件，包括
+     * <p>
+     * NUL 分隔符让"路径"与"哈希"不可能互相串位。摘要覆盖目录里的**每一个**文件，包括
      * {@code sounds/*.ogg}、{@code functions/*.molang}、{@code lang/*.json} —— 它们都是模型内容
      * （{@code YSMFolderDeserializer.parseGlobalResources:987-1012} 会把它们收进 soundFiles / functionFiles /
-     * languageFiles），所以内容变了摘要就该变。</p>
+     * languageFiles），所以内容变了摘要就该变。
+     * </p>
      */
     public static String sha256OfModelDir(Path modelDir) throws IOException {
         List<String> relativePaths = new ArrayList<>();
@@ -284,21 +297,27 @@ public final class BuiltinModelIndex {
                 .append(sha256Hex(Files.readAllBytes(modelDir.resolve(relative))))
                 .append('\n');
         }
-        return sha256Hex(canonical.toString().getBytes(StandardCharsets.UTF_8));
+        return sha256Hex(
+            canonical.toString()
+                .getBytes(StandardCharsets.UTF_8));
     }
 
     /**
      * 扫出 {@code root} 下所有"模型目录"的相对路径（正斜杠），就地把 {@code root} 自身排除。
      *
-     * <p>认领规则与加载链一致，不另立一套：目录有 {@code ysm.json} 即模型（
+     * <p>
+     * 认领规则与加载链一致，不另立一套：目录有 {@code ysm.json} 即模型（
      * {@code YSMFolderDeserializer.isModelFolder:1201-1209}），否则根下有 {@code main.json}+{@code arm.json}
      * 也算旧扁平模型的判据在 {@code FolderFormat.isModelDirectory:99-117}（那条还要求至少一个 png，
-     * 这里不重复它：契约要覆盖的是"加载链会认领的目录"，而 png 缺失的目录由解析层报错，不该从契约里消失）。</p>
+     * 这里不重复它：契约要覆盖的是"加载链会认领的目录"，而 png 缺失的目录由解析层报错，不该从契约里消失）。
+     * </p>
      *
-     * <p>两处必须复现：包根（含 {@code ysm-pack.json}）自己是容器、要**继续下钻**
+     * <p>
+     * 两处必须复现：包根（含 {@code ysm-pack.json}）自己是容器、要**继续下钻**
      * （{@code OpenYsmFormat:47-50}、{@code FolderFormat:57-62}）；认领一个目录后 {@code SKIP_SUBTREE}
      * （{@code OpenYsmFormat:58}、{@code FolderFormat:81}）——现代包的 {@code models/} 子目录里同样有
-     * {@code main.json}+{@code arm.json}，不下钻跳过的话每个模型会被数成两个。</p>
+     * {@code main.json}+{@code arm.json}，不下钻跳过的话每个模型会被数成两个。
+     * </p>
      */
     public static Set<String> discoverModelPaths(Path root) throws IOException {
         Set<String> found = new TreeSet<>();
@@ -423,12 +442,7 @@ public final class BuiltinModelIndex {
         }
 
         static Contract unavailable(String failure) {
-            return new Contract(
-                false,
-                failure,
-                null,
-                Collections.emptyMap(),
-                Collections.emptyMap());
+            return new Contract(false, failure, null, Collections.emptyMap(), Collections.emptyMap());
         }
 
         public boolean available() {
@@ -503,8 +517,14 @@ public final class BuiltinModelIndex {
             if (!available) {
                 // 契约不可用：不把"实际发现的一切"都报成 unexpected（那会刷屏且毫无信息量），
                 // 只把实际集合交出去，让调用方自己决定说什么。
-                return new Report(false, failure, Collections.emptyList(), Collections.emptyList(),
-                    Collections.emptyList(), Collections.emptyList(), actualPaths);
+                return new Report(
+                    false,
+                    failure,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    actualPaths);
             }
 
             List<String> missing = new ArrayList<>();

@@ -11,8 +11,8 @@ import com.fox.ysmu.Config;
 import com.fox.ysmu.data.ConfigAction;
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.eep.ExtendedModelInfo;
-import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
@@ -31,7 +31,9 @@ import io.netty.buffer.ByteBuf;
  * 发送者自己，每端在 subject 玩家的真实模型作用域里跑本地程序（上游 {@code ControlHandler.handleSubmitConfigAction}，
  * {@code network/forge/ControlHandler.java:93-115}）。
  *
- * <p><b>布局（NETWORK_PROTOCOL 13 起）。</b></p>
+ * <p>
+ * <b>布局（NETWORK_PROTOCOL 13 起）。</b>
+ * </p>
  *
  * <pre>
  * identity   : UTF8 string，模型内容身份的 sha256，可为空串（空串=不比对身份）
@@ -43,14 +45,18 @@ import io.netty.buffer.ByteBuf;
  *              kind==3 -> unsigned short labelIndex, UTF8 labelName (1..128)
  * </pre>
  *
- * <p><b>服务端校验（契约 §6.2）。</b>sender 非空、{@link ConfigAction#valid()}、发送者 EEP 当前模型非空、
+ * <p>
+ * <b>服务端校验（契约 §6.2）。</b>sender 非空、{@link ConfigAction#valid()}、发送者 EEP 当前模型非空、
  * {@code ServerModelManager.configDeclarationsFor} 找得到声明、identity 与声明一致（声明有 sha256 时）、
  * {@link ConfigDeclarations#accepts(ConfigAction)} 命中 button/form/label。任何一步失败都静默丢弃（最多 debug
- * 日志），handler 体包在 try/catch 里，写操作走 {@link DeferredWork#server}。</p>
+ * 日志），handler 体包在 try/catch 里，写操作走 {@link DeferredWork#server}。
+ * </p>
  *
- * <p><b>移植边界（契约 §8 第 3/4 条）。</b>服务端没有该模型的声明快照时直接丢弃：客户端本地注册的模型
+ * <p>
+ * <b>移植边界（契约 §8 第 3/4 条）。</b>服务端没有该模型的声明快照时直接丢弃：客户端本地注册的模型
  * （{@code LocalModelLoader}/{@code /ysmclient}）在上游没有对应场景，这种动作不广播、不持久化。上游对未知模型同样
- * 拒绝——它的 {@code validCatalogAction} 只查自己 catalog 里的 {@code Settings}。</p>
+ * 拒绝——它的 {@code validCatalogAction} 只查自己 catalog 里的 {@code Settings}。
+ * </p>
  */
 public class C2SConfigAction implements IMessage {
 
@@ -250,7 +256,9 @@ public class C2SConfigAction implements IMessage {
                 EntityPlayerMP sender = ctx.getServerHandler().playerEntity;
                 if (sender == null || message == null || !message.parsed || message.action == null) {
                     // 解码失败的包在 fromBytes 里已经 warn；这里再留一条诊断，避免"点下去两端都没反应"无从排查。
-                    trace("server dropped: undecodable packet or no sender (parsed={})", message != null && message.parsed);
+                    trace(
+                        "server dropped: undecodable packet or no sender (parsed={})",
+                        message != null && message.parsed);
                     return null;
                 }
                 final String identity = message.identity;
@@ -322,4 +330,3 @@ public class C2SConfigAction implements IMessage {
         }
     }
 }
-

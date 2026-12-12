@@ -83,8 +83,10 @@ public final class ModelBrowserState {
                     continue;
                 }
                 String name = entry.getValue();
-                allPacks.put(hierarchy, name == null || name.trim()
-                    .isEmpty() ? ModelPathUtil.lastFolderName(hierarchy) : name);
+                allPacks.put(
+                    hierarchy,
+                    name == null || name.trim()
+                        .isEmpty() ? ModelPathUtil.lastFolderName(hierarchy) : name);
             }
         }
         if (packDescriptions != null) {
@@ -121,7 +123,9 @@ public final class ModelBrowserState {
      * @param starred  decides whether a model belongs to the star category; may be {@code null}
      */
     public void filter(String query, Predicate<String> needAuth, Predicate<String> starred) {
-        String search = query == null ? "" : query.trim().toLowerCase(Locale.ENGLISH);
+        String search = query == null ? ""
+            : query.trim()
+                .toLowerCase(Locale.ENGLISH);
 
         List<String> visibleModels = new ArrayList<>();
         for (String path : allModels) {
@@ -168,7 +172,8 @@ public final class ModelBrowserState {
         if (search.isEmpty()) {
             // Inside a folder the grid shows that folder's content; the star and auth views are flat by design,
             // because upstream drops the folder list in every category but "all" (CatalogBrowserState.java:125).
-            return category != Category.ALL || ModelPathUtil.parentHierarchy(path).equals(currentPack);
+            return category != Category.ALL || ModelPathUtil.parentHierarchy(path)
+                .equals(currentPack);
         }
         return matchesPath(path, search);
     }

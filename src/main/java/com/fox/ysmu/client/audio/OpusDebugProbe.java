@@ -8,8 +8,10 @@ import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.entity.EntityOtherPlayerMP;
 import net.minecraft.util.ResourceLocation;
-import com.mojang.authlib.GameProfile;
+
 import com.fox.ysmu.ysmu;
+import com.mojang.authlib.GameProfile;
+
 import paulscode.sound.Library;
 import paulscode.sound.SoundSystem;
 import paulscode.sound.SoundSystemConfig;
@@ -17,6 +19,7 @@ import paulscode.sound.Source;
 
 /** Actual SoundSystem/OpenAL acceptance, inert outside explicitly requested Debug Capture. */
 public final class OpusDebugProbe {
+
     private final Object a = new Object(), b = new Object(), ui = new Object();
     private EntityOtherPlayerMP remote;
     private int phase;
@@ -27,7 +30,9 @@ public final class OpusDebugProbe {
     private ResourceLocation model;
     private final Minecraft mc = Minecraft.getMinecraft();
 
-    public static boolean enabled() { return "1".equals(System.getenv("YSMU_DEBUG_OPUS")); }
+    public static boolean enabled() {
+        return "1".equals(System.getenv("YSMU_DEBUG_OPUS"));
+    }
 
     /** Returns true when the normal model capture may continue. */
     public boolean tick(ResourceLocation modelId) {
@@ -36,7 +41,9 @@ public final class OpusDebugProbe {
         try {
             switch (phase) {
                 case 0 -> {
-                    check(YSMSoundManager.getSoundBytes(model + "::probe") != null, "Opus bytes loaded from actual synced MXC cache");
+                    check(
+                        YSMSoundManager.getSoundBytes(model + "::probe") != null,
+                        "Opus bytes loaded from actual synced MXC cache");
                     remote = new EntityOtherPlayerMP(mc.theWorld, new GameProfile(UUID.randomUUID(), "OpusCapture"));
                     remote.setPosition(mc.thePlayer.posX + 5, mc.thePlayer.posY, mc.thePlayer.posZ);
                     // This isolated sound holder must not be rendered as a different default model: that would
@@ -54,30 +61,53 @@ public final class OpusDebugProbe {
                     Map<String, Source> sources = sources();
                     for (var entry : sources.entrySet()) {
                         Source source = entry.getValue();
-                        if (!entry.getKey().startsWith("ysm_molang_")) continue;
+                        if (!entry.getKey()
+                            .startsWith("ysm_molang_")) continue;
                         if (source.attModel == 0) uiSource = entry.getKey();
                         else if (Math.abs(source.position.x - remote.posX) < 0.1) bSource = entry.getKey();
                         else aSource = entry.getKey();
                     }
                     if (!(live(aSource) && live(bSource) && live(uiSource)) && !elapsed(5000)) return false;
-                    for (var entry : sources.entrySet()) if (entry.getKey().startsWith("ysm_")) {
-                        Source source = entry.getValue();
-                        ysmu.LOG.info("[YSMU-DEBUG][OPUS] source={} type={} loop={} playing={} stopped={} paused={} pos={},{},{}",
-                            entry.getKey(), source.getClass().getName(), source.toLoop, source.playing(), source.stopped(),
-                            source.paused(), source.position.x, source.position.y, source.position.z);
-                    }
+                    for (var entry : sources.entrySet()) if (entry.getKey()
+                        .startsWith("ysm_")) {
+                            Source source = entry.getValue();
+                            ysmu.LOG.info(
+                                "[YSMU-DEBUG][OPUS] source={} type={} loop={} playing={} stopped={} paused={} pos={},{},{}",
+                                entry.getKey(),
+                                source.getClass()
+                                    .getName(),
+                                source.toLoop,
+                                source.playing(),
+                                source.stopped(),
+                                source.paused(),
+                                source.position.x,
+                                source.position.y,
+                                source.position.z);
+                        }
                     check(live(aSource) && live(bSource) && live(uiSource), "three OpenAL sources actually playing");
-                    Field codec = Source.class.getDeclaredField("codec"); codec.setAccessible(true);
-                    check(codec.get(sources.get(aSource)) instanceof CodecOpus
-                        && ((CodecOpus) codec.get(sources.get(aSource))).initialized(), "OpenAL streaming source initialized CodecOpus");
-                    check(sources.values().stream().anyMatch(s -> s.sourcename.startsWith("ysm_")
-                        && !s.sourcename.startsWith("ysm_molang_") && s.playing()), "legacy model sound entry actually playing");
+                    Field codec = Source.class.getDeclaredField("codec");
+                    codec.setAccessible(true);
+                    check(
+                        codec.get(sources.get(aSource)) instanceof CodecOpus
+                            && ((CodecOpus) codec.get(sources.get(aSource))).initialized(),
+                        "OpenAL streaming source initialized CodecOpus");
+                    check(
+                        sources.values()
+                            .stream()
+                            .anyMatch(
+                                s -> s.sourcename.startsWith("ysm_") && !s.sourcename.startsWith("ysm_molang_")
+                                    && s.playing()),
+                        "legacy model sound entry actually playing");
                     next();
                 }
                 case 2 -> {
                     if (!elapsed(2500)) return false;
-                    diagnose(aSource); diagnose(bSource); diagnose(uiSource);
-                    check(looped(aSource) && looped(bSource) && looped(uiSource), "three loop sources decode at least three complete passes and stay active");
+                    diagnose(aSource);
+                    diagnose(bSource);
+                    diagnose(uiSource);
+                    check(
+                        looped(aSource) && looped(bSource) && looped(uiSource),
+                        "three loop sources decode at least three complete passes and stay active");
                     check(!play(b, false, 4), "busy id rejected without replacement");
                     check(MolangSoundPlayback.stop(a, -71), "selective stop accepts local id");
                     check(play(b, false, 5), "replacement creates a new Opus instance");
@@ -88,9 +118,14 @@ public final class OpusDebugProbe {
                 case 3 -> {
                     if (!elapsed(400)) return false;
                     Map<String, Source> sources = sources();
-                    boolean removed = !sources.containsKey(aSource) && !sources.containsKey(uiSource) && !sources.containsKey(bSource);
-                    long remoteCount = sources.values().stream().filter(s -> s.sourcename.startsWith("ysm_molang_")
-                        && s.playing() && Math.abs(s.position.x - remote.posX) < 0.1).count();
+                    boolean removed = !sources.containsKey(aSource) && !sources.containsKey(uiSource)
+                        && !sources.containsKey(bSource);
+                    long remoteCount = sources.values()
+                        .stream()
+                        .filter(
+                            s -> s.sourcename.startsWith("ysm_molang_") && s.playing()
+                                && Math.abs(s.position.x - remote.posX) < 0.1)
+                        .count();
                     // SoundSystem commands are asynchronous. Await the actual source and position, rather than
                     // treating a single 400ms snapshot (possibly at a loop boundary) as terminal.
                     if ((!removed || remoteCount != 1) && !elapsed(5000)) return false;
@@ -102,13 +137,21 @@ public final class OpusDebugProbe {
                 }
                 case 4 -> {
                     if (!elapsed(400)) return false;
-                    check(sources().keySet().stream().noneMatch(s -> s.startsWith("ysm_molang_")), "owner removal releases remaining loop source");
+                    check(
+                        sources().keySet()
+                            .stream()
+                            .noneMatch(s -> s.startsWith("ysm_molang_")),
+                        "owner removal releases remaining loop source");
                     check(play(a, false, 0), "start one-shot Opus after cleanup");
                     next();
                 }
                 case 5 -> {
                     if (!elapsed(2500)) return false;
-                    check(sources().keySet().stream().noneMatch(s -> s.startsWith("ysm_molang_")), "one-shot reaches EOF and source is removed");
+                    check(
+                        sources().keySet()
+                            .stream()
+                            .noneMatch(s -> s.startsWith("ysm_molang_")),
+                        "one-shot reaches EOF and source is removed");
                     check(play(a, false, 4), "start loop before global clear");
                     next();
                 }
@@ -119,63 +162,100 @@ public final class OpusDebugProbe {
                 }
                 case 7 -> {
                     if (!elapsed(400)) return false;
-                    check(sources().keySet().stream().noneMatch(s -> s.startsWith("ysm_molang_")), "reload/disconnect clear releases Opus sources");
-                    cleanup(); done = true;
+                    check(
+                        sources().keySet()
+                            .stream()
+                            .noneMatch(s -> s.startsWith("ysm_molang_")),
+                        "reload/disconnect clear releases Opus sources");
+                    cleanup();
+                    done = true;
                     ysmu.LOG.info("[YSMU-DEBUG][OPUS] RESULT pass={} fail=0", passed);
                 }
                 default -> throw new IllegalStateException();
             }
         } catch (Exception | AssertionError failure) {
-            cleanup(); done = true;
+            cleanup();
+            done = true;
             ysmu.LOG.error("[YSMU-DEBUG][OPUS] RESULT pass=" + passed + " fail=1", failure);
         }
         return done;
     }
 
     private boolean play(Object manager, boolean gui, int mode) {
-        return MolangSoundPlayback.play(manager, manager == b ? remote : mc.thePlayer, gui, -71, "probe", model, mode, 0.2f, 1);
+        return MolangSoundPlayback
+            .play(manager, manager == b ? remote : mc.thePlayer, gui, -71, "probe", model, mode, 0.2f, 1);
     }
-    private void next() { phase++; since = System.nanoTime(); }
-    private boolean elapsed(long ms) { return (System.nanoTime() - since) / 1_000_000 >= ms; }
+
+    private void next() {
+        phase++;
+        since = System.nanoTime();
+    }
+
+    private boolean elapsed(long ms) {
+        return (System.nanoTime() - since) / 1_000_000 >= ms;
+    }
+
     private boolean live(String name) {
         try {
             Source source = name == null ? null : sources().get(name);
             return source != null && source.playing();
-        } catch (Exception failure) { return false; }
+        } catch (Exception failure) {
+            return false;
+        }
     }
+
     static void diagnose(String name) throws Exception {
         Source source = sources().get(name);
         if (source == null) {
             ysmu.LOG.info("[YSMU-DEBUG][OPUS] loop source={} removed", name);
             return;
         }
-        Field field = Source.class.getDeclaredField("codec"); field.setAccessible(true);
+        Field field = Source.class.getDeclaredField("codec");
+        field.setAccessible(true);
         CodecOpus codec = (CodecOpus) field.get(source);
-        ysmu.LOG.info("[YSMU-DEBUG][OPUS] loop source={} active={} playing={} stopped={} paused={} preload={} loop={} initializes={} frames={} eof={}",
-            name, source.active(), source.playing(), source.stopped(), source.paused(), source.preLoad,
-            source.toLoop, codec.initializations(), codec.framesRead(), codec.endOfStream());
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][OPUS] loop source={} active={} playing={} stopped={} paused={} preload={} loop={} initializes={} frames={} eof={}",
+            name,
+            source.active(),
+            source.playing(),
+            source.stopped(),
+            source.paused(),
+            source.preLoad,
+            source.toLoop,
+            codec.initializations(),
+            codec.framesRead(),
+            codec.endOfStream());
     }
+
     private boolean looped(String name) throws Exception {
         Source source = sources().get(name);
         if (source == null || !source.toLoop || !source.active() || source.stopped()) return false;
-        Field field = Source.class.getDeclaredField("codec"); field.setAccessible(true);
+        Field field = Source.class.getDeclaredField("codec");
+        field.setAccessible(true);
         CodecOpus codec = (CodecOpus) field.get(source);
         return codec.initializations() >= 3 && codec.framesRead() >= 3 * 54576;
     }
+
     private static Map<String, Source> sources() throws Exception {
         SoundSystem system = (SoundSystem) YSMSoundManager.resolveSndSystem();
-        Field field = SoundSystem.class.getDeclaredField("soundLibrary"); field.setAccessible(true);
+        Field field = SoundSystem.class.getDeclaredField("soundLibrary");
+        field.setAccessible(true);
         synchronized (SoundSystemConfig.THREAD_SYNC) {
             Library library = (Library) field.get(system);
             return new HashMap<>(library.getSources());
         }
     }
+
     private void check(boolean value, String label) {
         if (!value) throw new AssertionError(label);
-        passed++; ysmu.LOG.info("[YSMU-DEBUG][OPUS] PASS {}", label);
+        passed++;
+        ysmu.LOG.info("[YSMU-DEBUG][OPUS] PASS {}", label);
     }
+
     private void cleanup() {
-        MolangSoundPlayback.stopAll(a); MolangSoundPlayback.stopAll(b); MolangSoundPlayback.stopAll(ui);
+        MolangSoundPlayback.stopAll(a);
+        MolangSoundPlayback.stopAll(b);
+        MolangSoundPlayback.stopAll(ui);
         YSMSoundManager.stopAll(YSMSoundManager.ownerKey(mc.thePlayer));
         if (remote != null) remote.setDead();
     }

@@ -4,7 +4,6 @@ import static com.fox.ysmu.util.ControllerUtils.CAP_CONTROLLER;
 import static com.fox.ysmu.util.ControllerUtils.HOLD_MAINHAND_CONTROLLER;
 import static com.fox.ysmu.util.ControllerUtils.HOLD_OFFHAND_CONTROLLER;
 import static com.fox.ysmu.util.ControllerUtils.MAIN_CONTROLLER;
-import static com.fox.ysmu.util.ControllerUtils.OPENYSM_POST_SWING_CONTROLLER;
 import static com.fox.ysmu.util.ControllerUtils.SWING_CONTROLLER;
 import static com.fox.ysmu.util.ControllerUtils.USE_CONTROLLER;
 
@@ -76,11 +75,13 @@ public final class OpenYsmPlayerControllerRuntime {
         if (event == null || event.getController() == null || event.getAnimatable() == null) {
             return null;
         }
-        event.getController().setAuthoredCodedTransition(null);
+        event.getController()
+            .setAuthoredCodedTransition(null);
         CustomPlayerEntity animatable = event.getAnimatable();
         EntityPlayer player = animatable.getQueryPlayer();
         if (player == null) {
-            event.getController().clearConcurrentAnimations();
+            event.getController()
+                .clearConcurrentAnimations();
             return null;
         }
         // Install this model's animations before reading the controller table, for the same reason the animation
@@ -100,11 +101,13 @@ public final class OpenYsmPlayerControllerRuntime {
         ControllerSet set = OpenYsmAnimationControllerRegistry
             .get(com.fox.ysmu.client.animation.AnimationDomain.controllerSetId(animationId));
         if (set == null) {
-            event.getController().clearConcurrentAnimations();
+            event.getController()
+                .clearConcurrentAnimations();
             return null;
         }
 
-        String geckoControllerName = event.getController().getName();
+        String geckoControllerName = event.getController()
+            .getName();
         java.util.List<ControllerMatch> matches = resolveControllers(set, animationId, geckoControllerName);
         if (Config.DEBUG_CONTROLLER && allowDebugLog("CTRL-ROUTE-" + geckoControllerName)) {
             // One line per controller per second, so a run says which definitions a controller resolved to and -
@@ -150,7 +153,8 @@ public final class OpenYsmPlayerControllerRuntime {
                 return result;
             }
         }
-        event.getController().clearConcurrentAnimations();
+        event.getController()
+            .clearConcurrentAnimations();
         return null;
     }
 
@@ -167,12 +171,14 @@ public final class OpenYsmPlayerControllerRuntime {
     /**
      * Drop animation objects on resource eviction; keep authored state and model variables.
      *
-     * <p>Reference {@code OpenYsmPlayerControllerRuntime.java:186-196}, called from
+     * <p>
+     * Reference {@code OpenYsmPlayerControllerRuntime.java:186-196}, called from
      * {@code AnimationProvider.release} (reference {@code provider/AnimationProvider.java:41}) so
      * that a controller whose clip objects were just dropped re-issues its animation from the
      * reloaded file instead of holding the builder it resolved against the evicted one.
      *
-     * <p>Adapted to this port: the reference's body also clears {@code lastAnimationId} (the
+     * <p>
+     * Adapted to this port: the reference's body also clears {@code lastAnimationId} (the
      * animation-file id its state last read — this port resolves the file per lookup instead of
      * caching the id), {@code lastActiveAnimations} (its per-controller resolved-clip list) and a
      * per-state timeline cache through its own {@code clearTimeline}; this port keeps none of
@@ -198,9 +204,11 @@ public final class OpenYsmPlayerControllerRuntime {
     /**
      * 清掉某玩家某模型下**一个** OpenYSM 控制器的运行时状态（{@code ctrl.reset}）。
      *
-     * <p>wiki: molang/script「动画控制」—— {@code ctrl.reset} 要求"立刻重置动画控制器至初始
+     * <p>
+     * wiki: molang/script「动画控制」—— {@code ctrl.reset} 要求"立刻重置动画控制器至初始
      * 状态"：不清这个状态机快照的话，控制器下一帧会带着 reset 之前的 state/时间戳继续走，
-     * 看起来就像 reset 没生效。</p>
+     * 看起来就像 reset 没生效。
+     * </p>
      *
      * @param controllerName OpenYSM 控制器名（如 {@code player.main}）；null 表示清该模型下全部
      */
@@ -208,7 +216,8 @@ public final class OpenYsmPlayerControllerRuntime {
         if (playerId == null || modelId == null) {
             return;
         }
-        java.util.Iterator<Map.Entry<StateKey, RuntimeState>> it = STATES.entrySet().iterator();
+        java.util.Iterator<Map.Entry<StateKey, RuntimeState>> it = STATES.entrySet()
+            .iterator();
         while (it.hasNext()) {
             Map.Entry<StateKey, RuntimeState> entry = it.next();
             StateKey key = entry.getKey();
@@ -227,9 +236,11 @@ public final class OpenYsmPlayerControllerRuntime {
      * 清掉某玩家**全部**控制器的运行时状态（{@code /ysmclient reset}，以及服务端 {@code /ysm reset <selector>}
      * 转发的 {@code PacketResetMolang}）。
      *
-     * <p>与 {@link #clearControllerState} 的分工：那个按"一个模型 + 一个控制器"清（{@code ctrl.reset} 的语义），
+     * <p>
+     * 与 {@link #clearControllerState} 的分工：那个按"一个模型 + 一个控制器"清（{@code ctrl.reset} 的语义），
      * 这个按玩家整体清（用户显式要求把帧间状态与 {@code v.*} 残留退回默认值）。调用方在客户端主线程执行
-     * （{@code MolangReset.resetSelf}）。</p>
+     * （{@code MolangReset.resetSelf}）。
+     * </p>
      */
     public static void clearPlayer(UUID playerId) {
         if (playerId == null) {
@@ -249,18 +260,22 @@ public final class OpenYsmPlayerControllerRuntime {
     /**
      * 重置本地玩家在某个模型上"用户显式设置"的漫游变量（{@code /ysm reset} / {@code /ysmclient reset}）。
      *
-     * <p><b>移植注（phase78）。</b>参考分支清的是它自己那张全局 {@code PENDING_ROAMING} 平坦表
+     * <p>
+     * <b>移植注（phase78）。</b>参考分支清的是它自己那张全局 {@code PENDING_ROAMING} 平坦表
      * （{@code tmp/YesSteveModel-Unofficial-perf-previewUI/.../RoamingVariables.java:520-539}）。本仓的漫游数据现在只有
      * 两份：引擎里真实的 {@code (player, model)} 作用域（{@code v.roaming.*} 键）与服务端权威状态的客户端副本
      * {@code ClientRoamingStore}。上游 reset 清的是该实体 roaming state 里的用户值，所以这里清的也是作用域里的
-     * roaming 命名空间（普通 {@code v.*} 与物理状态由 {@code MolangReset} 前面的步骤处理），**不另造表**。</p>
+     * roaming 命名空间（普通 {@code v.*} 与物理状态由 {@code MolangReset} 前面的步骤处理），**不另造表**。
+     * </p>
      *
-     * <p>清空之后必须让服务端知道：{@link ClientRoamingSync#forceFull()} 让下一 tick 把"清空后的全量"（空命名空间）
+     * <p>
+     * 清空之后必须让服务端知道：{@link ClientRoamingSync#forceFull()} 让下一 tick 把"清空后的全量"（空命名空间）
      * 以 FULL 上报，服务端按上游规则以 FULL 广播回来
      * （{@code tmp/YesSteveModel-dev-1.20/.../network/forge/PlayerStateHandler.java:214-239,331-332} 的
      * "FULL 省略 roaming = 清空该命名空间"）。服务端是权威：这是 reset 生效的唯一路径，不再有单独的 reset 报文。
      * 上报采样会把这些值当成"已知状态"（{@code ClientRoamingSync#sample} 并上服务端权威副本），所以本地副本里同一 key 的
-     * 旧值必须先丢掉（{@link ClientRoamingStore#forget}），否则 FULL 会把刚被 reset 的旧值又报回去。</p>
+     * 旧值必须先丢掉（{@link ClientRoamingStore#forget}），否则 FULL 会把刚被 reset 的旧值又报回去。
+     * </p>
      */
     public static void resetUserRoamingVars(ResourceLocation modelId) {
         EntityPlayer player = Minecraft.getMinecraft().thePlayer;
@@ -289,7 +304,8 @@ public final class OpenYsmPlayerControllerRuntime {
         ResourceLocation modelId = info == null ? null : info.getModelId();
         if (modelId != null) {
             MolangPhysicsRuntime.clearRoamingVariables(player, ModelIdUtil.getMainId(modelId));
-            // Same reason as resetUserRoamingVars: the reporter samples the server-authority copy on top of the scope, so
+            // Same reason as resetUserRoamingVars: the reporter samples the server-authority copy on top of the scope,
+            // so
             // the reset value only reaches the server as an empty FULL when the local copy for this key is dropped too.
             ClientRoamingStore.forget(player.getUniqueID(), ClientRoamingKeys.keyFor(modelId));
         }
@@ -360,7 +376,8 @@ public final class OpenYsmPlayerControllerRuntime {
         OpenYsmControllerExpressionEvaluator.Context context = OpenYsmControllerExpressionEvaluator.Context
             .reuse(runtimeState.evalContext, event, player, runtimeState);
         runtimeState.evalContext = context;
-        event.getController().useBedrockCompletionBoundary(true);
+        event.getController()
+            .useBedrockCompletionBoundary(true);
         prepareFrameVariables(runtimeState);
         boolean initializing = !match.controller.states.containsKey(runtimeState.currentState);
         State state = ensureState(event, player, match.controller, runtimeState, context);
@@ -368,7 +385,10 @@ public final class OpenYsmPlayerControllerRuntime {
             return null;
         }
         runtimeState.activeState = state;
-        state = advanceStates(state, initializing, runtimeState.visitedStates,
+        state = advanceStates(
+            state,
+            initializing,
+            runtimeState.visitedStates,
             current -> selectTransition(match.controller, current, context),
             (previous, target) -> {
                 if (runtimeState.subState != null) {
@@ -387,23 +407,33 @@ public final class OpenYsmPlayerControllerRuntime {
 
         if (state.subEntryName() != null && depth < 5) {
             String subHierarchy = hierarchy.isEmpty() ? state.subEntryName() : hierarchy + "." + state.subEntryName();
-            ControllerSet set = OpenYsmAnimationControllerRegistry.get(
-                com.fox.ysmu.client.animation.AnimationDomain.controllerSetId(animationId));
+            ControllerSet set = OpenYsmAnimationControllerRegistry
+                .get(com.fox.ysmu.client.animation.AnimationDomain.controllerSetId(animationId));
             String rootName = hierarchy.isEmpty() ? match.controller.name
                 : match.controller.name.substring(0, match.controller.name.length() - hierarchy.length() - 1);
             Controller child = set == null ? null : set.controllers.get(rootName + "." + subHierarchy);
             if (child != null) {
                 runtimeState.subState = runtimeState(player, animationId, geckoControllerName, child.name);
-                return tryApplyController(event, player, animationId, geckoControllerName,
-                    new ControllerMatch(child, null), depth + 1, subHierarchy);
+                return tryApplyController(
+                    event,
+                    player,
+                    animationId,
+                    geckoControllerName,
+                    new ControllerMatch(child, null),
+                    depth + 1,
+                    subHierarchy);
             }
         }
         if ("ysm-builtin".equals(state.name)) {
             // HybridAnimationController:68-80 keeps Bedrock state ticking while coded fallback supplies the pose.
-            event.getController().clearConcurrentAnimations();
-            event.getController().setAuthoredCodedTransition(state.blendTransition != null
-                ? state.blendTransition : software.bernie.geckolib3.core.controller.BlendTransition.linear(
-                    state.blendTransitionTicks >= 0 ? state.blendTransitionTicks : event.getController().transitionLengthTicks));
+            event.getController()
+                .clearConcurrentAnimations();
+            event.getController()
+                .setAuthoredCodedTransition(
+                    state.blendTransition != null ? state.blendTransition
+                        : software.bernie.geckolib3.core.controller.BlendTransition.linear(
+                            state.blendTransitionTicks >= 0 ? state.blendTransitionTicks
+                                : event.getController().transitionLengthTicks));
             return null;
         }
         List<software.bernie.geckolib3.core.controller.AnimationController.ConcurrentAnimation> entries = new ArrayList<>();
@@ -412,8 +442,10 @@ public final class OpenYsmPlayerControllerRuntime {
             for (AnimationEntry entry : state.animations) {
                 // Every entry owns a player even when its condition is false.
                 boolean active = animationEntryActive(entry, context);
-                entries.add(new software.bernie.geckolib3.core.controller.AnimationController.ConcurrentAnimation(
-                    entry.animationName, active));
+                entries.add(
+                    new software.bernie.geckolib3.core.controller.AnimationController.ConcurrentAnimation(
+                        entry.animationName,
+                        active));
                 if (applied != null) {
                     applied.append('[')
                         .append(entry.animationName)
@@ -435,9 +467,12 @@ public final class OpenYsmPlayerControllerRuntime {
                 event.getAnimationTick());
         }
         software.bernie.geckolib3.core.controller.BlendTransition blend = state.blendTransition != null
-            ? state.blendTransition : software.bernie.geckolib3.core.controller.BlendTransition.linear(
-                state.blendTransitionTicks >= 0 ? state.blendTransitionTicks : event.getController().transitionLengthTicks);
-        event.getController().setConcurrentAnimations(state, entries, blend, event.getAnimationTick());
+            ? state.blendTransition
+            : software.bernie.geckolib3.core.controller.BlendTransition.linear(
+                state.blendTransitionTicks >= 0 ? state.blendTransitionTicks
+                    : event.getController().transitionLengthTicks);
+        event.getController()
+            .setConcurrentAnimations(state, entries, blend, event.getAnimationTick());
         runtimeState.lastSelectedAnimationState = state.name;
         if (!entries.isEmpty()) applyPlaybackSpeed(event, player, geckoControllerName, entries.get(0).name);
         return PlayState.CONTINUE;
@@ -447,8 +482,10 @@ public final class OpenYsmPlayerControllerRuntime {
      * Port-only stride matching stays a shared outer rate. Per-clip anim_speed is evaluated by each child, never
      * multiplied into the parent using the first entry's expression.
      * <p>
-     * Reads the model's {@link AnimationStore}, like the rest of this class: {@link MovementSpeedMatcher} asks the store
-     * for the clip and reads its cycle length and {@code anim_speed} from it, so the store's per-model ownership and its
+     * Reads the model's {@link AnimationStore}, like the rest of this class: {@link MovementSpeedMatcher} asks the
+     * store
+     * for the clip and reads its cycle length and {@code anim_speed} from it, so the store's per-model ownership and
+     * its
      * built-in-default fallback apply here too.
      */
     private static void applyPlaybackSpeed(AnimationEvent<CustomPlayerEntity> event, EntityPlayer player,
@@ -457,13 +494,18 @@ public final class OpenYsmPlayerControllerRuntime {
         if (!MovementSpeedMatcher.isEnabled() || player == null || StringUtils.isBlank(animationName)) {
             return;
         }
-        ResourceLocation animId = event.getAnimatable().getAnimation();
+        ResourceLocation animId = event.getAnimatable()
+            .getAnimation();
         AnimationStore store = animId == null ? null : ClientModelManager.animationStoreFor(animId);
         boolean isBody = MAIN_CONTROLLER.equals(geckoControllerName)
             || com.fox.ysmu.util.ControllerUtils.OPENYSM_PRE_MAIN_CONTROLLER.equals(geckoControllerName);
-        double stride = isBody ? MovementSpeedMatcher.computeMultiplier(player, animationName,
-            MovementSpeedMatcher.DEFAULT_PROVIDER, MovementSpeedMatcher.cycleSeconds(store, animationName)) : 1d;
-        event.getController().setAnimationSpeed(stride);
+        double stride = isBody ? MovementSpeedMatcher.computeMultiplier(
+            player,
+            animationName,
+            MovementSpeedMatcher.DEFAULT_PROVIDER,
+            MovementSpeedMatcher.cycleSeconds(store, animationName)) : 1d;
+        event.getController()
+            .setAnimationSpeed(stride);
         // Each child evaluates its own anim_speed; the first clip must not set every child's multiplier.
     }
 
@@ -471,9 +513,13 @@ public final class OpenYsmPlayerControllerRuntime {
         if (state.engineController != null) state.engineController.clearConcurrentAnimations();
     }
 
-    private static void exitHierarchy(RuntimeState state, AnimationEvent<CustomPlayerEntity> event, EntityPlayer player) {
-        exitHierarchy(state, exiting -> OpenYsmControllerExpressionEvaluator.executeStatements(exiting.activeState.onExit,
-            new OpenYsmControllerExpressionEvaluator.Context(event, player, exiting)));
+    private static void exitHierarchy(RuntimeState state, AnimationEvent<CustomPlayerEntity> event,
+        EntityPlayer player) {
+        exitHierarchy(
+            state,
+            exiting -> OpenYsmControllerExpressionEvaluator.executeStatements(
+                exiting.activeState.onExit,
+                new OpenYsmControllerExpressionEvaluator.Context(event, player, exiting)));
     }
 
     static void exitHierarchy(RuntimeState state, java.util.function.Consumer<RuntimeState> exitStatements) {
@@ -517,15 +563,15 @@ public final class OpenYsmPlayerControllerRuntime {
         return initial;
     }
 
-    /** Upstream BedrockAnimationController:95-106,213-256: only zero-player states chain;
+    /**
+     * Upstream BedrockAnimationController:95-106,213-256: only zero-player states chain;
      * a repeated destination stops before entry/exit side effects. Conditions do not change player count.
      * <p>
      * {@code visited} is the caller's scratch set (one per runtime state), cleared here instead of allocating a
      * {@code HashSet} on every controller predicate call.
      */
     static State advanceStates(State state, boolean initializing, Set<String> visited,
-        java.util.function.Function<State, State> next,
-        java.util.function.BiConsumer<State, State> transition) {
+        java.util.function.Function<State, State> next, java.util.function.BiConsumer<State, State> transition) {
         visited.clear();
         if (initializing) {
             visited.add(state.name);
@@ -657,7 +703,8 @@ public final class OpenYsmPlayerControllerRuntime {
             && !runtimeState.lastSelectedAnimation.equals(animationName);
         if (!sameState) {
             // Upstream transition indicatesReload for every holder, even when two states name the same clip.
-            event.getController().markNeedsReload();
+            event.getController()
+                .markNeedsReload();
         }
         runtimeState.lastAnimation = animationName;
         runtimeState.lastSelectedAnimationState = state.name;
@@ -705,8 +752,7 @@ public final class OpenYsmPlayerControllerRuntime {
         // （wiki「动画控制器」2.6.3：同一组内的控制器按名称字母序排序后依次加载；
         // 官方对 player.pre_main_* 这类带后缀的名字也各发一个独立控制器）。
         if (isSlotExtraController(geckoControllerName)) {
-            OpenYsmAnimationControllerRegistry.SlotExtra slotExtra =
-                routeSlotExtra(animationId, geckoControllerName);
+            OpenYsmAnimationControllerRegistry.SlotExtra slotExtra = routeSlotExtra(animationId, geckoControllerName);
             if (slotExtra != null) {
                 addMatch(matches, set, slotExtra.controllerKey, preferredAnimationName);
             }
@@ -895,9 +941,16 @@ public final class OpenYsmPlayerControllerRuntime {
             // 只警告一次、不静默截断（提高配置项 NamedParallelExtraSlots 即可解决）。
             OpenYsmAnimationControllerRegistry.warnOnce(
                 "parallel-extra-overflow:" + animationId + ":" + family,
-                animationId + " declares " + slots.size() + " named " + family + " slots but only "
-                    + poolSize + " extra pool controllers exist; raise Config NamedParallelExtraSlots"
-                    + " (slots=" + slots + ")");
+                animationId + " declares "
+                    + slots.size()
+                    + " named "
+                    + family
+                    + " slots but only "
+                    + poolSize
+                    + " extra pool controllers exist; raise Config NamedParallelExtraSlots"
+                    + " (slots="
+                    + slots
+                    + ")");
         }
         String slot = index < slots.size() ? slots.get(index) : null;
         String controlSlot = slot == null ? null : family + "_" + slot;
@@ -927,16 +980,18 @@ public final class OpenYsmPlayerControllerRuntime {
         final int index;
         /** 该池下标承载的具名槽位对应的控制脚本槽位名（{@code <族>_<后缀>}），没分到为 null。 */
         final String controlSlot;
-        /** 该槽位解析出的 ControllerSet 键名（{@code player.<族>_<后缀>} 优先），
-         *  只有脚本、没有 JSON 控制器时为 null。 */
+        /**
+         * 该槽位解析出的 ControllerSet 键名（{@code player.<族>_<后缀>} 优先），
+         * 只有脚本、没有 JSON 控制器时为 null。
+         */
         final String controllerKey;
         /** 模型声明的具名槽位数。 */
         final int declaredSlots;
         /** 已注册的池控制器数量（{@code Config.NAMED_PARALLEL_EXTRA_SLOTS}）。 */
         final int poolSize;
 
-        NamedParallelRoute(String family, int index, String controlSlot, String controllerKey,
-            int declaredSlots, int poolSize) {
+        NamedParallelRoute(String family, int index, String controlSlot, String controllerKey, int declaredSlots,
+            int poolSize) {
             this.family = family;
             this.index = index;
             this.controlSlot = controlSlot;
@@ -951,8 +1006,8 @@ public final class OpenYsmPlayerControllerRuntime {
     }
 
     /** 具名并行槽位的备用池控制器名：{@code (player.)?<族>_extra_<序号>_controller}。 */
-    private static final java.util.regex.Pattern PARALLEL_EXTRA_CONTROLLER =
-        java.util.regex.Pattern.compile("^(?:player\\.)?(pre_parallel|parallel)_extra_(\\d+)_controller$");
+    private static final java.util.regex.Pattern PARALLEL_EXTRA_CONTROLLER = java.util.regex.Pattern
+        .compile("^(?:player\\.)?(pre_parallel|parallel)_extra_(\\d+)_controller$");
 
     /**
      * 从 GeckoLib 控制器名里解析出备用池槽位 {族名, 序号字符串}；不是池控制器返回 null。
@@ -973,16 +1028,16 @@ public final class OpenYsmPlayerControllerRuntime {
     }
 
     /** 槽位后缀控制器的共享备用池控制器名：{@code openysm_slot_extra_<序号>_controller}。 */
-    private static final java.util.regex.Pattern SLOT_EXTRA_CONTROLLER =
-        java.util.regex.Pattern.compile("^"
-            + java.util.regex.Pattern.quote(com.fox.ysmu.util.ControllerUtils.SLOT_EXTRA_CONTROLLER_PREFIX)
+    private static final java.util.regex.Pattern SLOT_EXTRA_CONTROLLER = java.util.regex.Pattern.compile(
+        "^" + java.util.regex.Pattern.quote(com.fox.ysmu.util.ControllerUtils.SLOT_EXTRA_CONTROLLER_PREFIX)
             + "(\\d+)_controller$");
 
     /** 名字是不是槽位后缀备用池控制器。谓词路径每帧都问，所以先用廉价的 startsWith 挡掉绝大多数。 */
     public static boolean isSlotExtraController(String geckoControllerName) {
         return geckoControllerName != null
             && geckoControllerName.startsWith(com.fox.ysmu.util.ControllerUtils.SLOT_EXTRA_CONTROLLER_PREFIX)
-            && SLOT_EXTRA_CONTROLLER.matcher(geckoControllerName).matches();
+            && SLOT_EXTRA_CONTROLLER.matcher(geckoControllerName)
+                .matches();
     }
 
     /**
@@ -990,8 +1045,10 @@ public final class OpenYsmPlayerControllerRuntime {
      * {@code player.<slot>_<后缀>}（见
      * {@link OpenYsmAnimationControllerRegistry#slotExtraControllers}）。
      *
-     * <p>池控制器名里没有模型信息，所以路由必须按当前模型算——与具名并行槽位同样的理由：
-     * {@code registerControllers} 对每个 animatable 只跑一次，而模型可以随时切换。</p>
+     * <p>
+     * 池控制器名里没有模型信息，所以路由必须按当前模型算——与具名并行槽位同样的理由：
+     * {@code registerControllers} 对每个 animatable 只跑一次，而模型可以随时切换。
+     * </p>
      *
      * @return 路由到的条目；不是池控制器、或该下标在当前模型里没有对应后缀控制器时返回 {@code null}
      */
@@ -1005,8 +1062,8 @@ public final class OpenYsmPlayerControllerRuntime {
             return null;
         }
         int index = Integer.parseInt(matcher.group(1));
-        java.util.List<OpenYsmAnimationControllerRegistry.SlotExtra> entries =
-            OpenYsmAnimationControllerRegistry.slotExtraControllers(animationId);
+        java.util.List<OpenYsmAnimationControllerRegistry.SlotExtra> entries = OpenYsmAnimationControllerRegistry
+            .slotExtraControllers(animationId);
         return index < entries.size() ? entries.get(index) : null;
     }
 
@@ -1028,6 +1085,7 @@ public final class OpenYsmPlayerControllerRuntime {
     private static final String VARIABLE_PREFIX = "v.";
 
     static final class FinishedAnimations {
+
         final boolean any;
         final boolean all;
 
@@ -1038,13 +1096,16 @@ public final class OpenYsmPlayerControllerRuntime {
     }
 
     static final class RuntimeState {
+
         String currentState = "";
         State activeState;
         RuntimeState subState;
         software.bernie.geckolib3.core.controller.AnimationController<?> engineController;
 
-        /** One reduction shared by any/all and by future concurrent child players.
-         * Unplayed entries are unfinished, never assigned the selected clip's completion. */
+        /**
+         * One reduction shared by any/all and by future concurrent child players.
+         * Unplayed entries are unfinished, never assigned the selected clip's completion.
+         */
         FinishedAnimations finishedAnimations(java.util.function.Predicate<AnimationEntry> applies,
             java.util.function.Predicate<AnimationEntry> finished) {
             boolean any = false;
@@ -1061,6 +1122,7 @@ public final class OpenYsmPlayerControllerRuntime {
             }
             return new FinishedAnimations(count == 0 || any, all);
         }
+
         String lastAnimation = "";
         String lastSelectedAnimationState = "";
         String lastSelectedAnimation = "";
@@ -1113,13 +1175,13 @@ public final class OpenYsmPlayerControllerRuntime {
         double getVariable(String name, double fallback) {
             String canonical = MolangParser.canonicalVariableName(name);
             Double local = variables.get(canonical);
-            return MolangPhysicsRuntime
-                .getVariable(VARIABLE_PREFIX + canonical, local == null ? fallback : local);
+            return MolangPhysicsRuntime.getVariable(VARIABLE_PREFIX + canonical, local == null ? fallback : local);
         }
     }
 
     /** 包内可见：{@link OpenYsmControllerDefinitions.ControllerSet#routeCache} 缓存它，单测读 {@code controller.name}。 */
     static final class ControllerMatch {
+
         private final Controller controller;
         /**
          * The clip this controller is expected to play, or {@code null} when the definition's own state picks it.
@@ -1181,6 +1243,7 @@ public final class OpenYsmPlayerControllerRuntime {
     }
 
     private static final class StateKey {
+
         private final UUID playerId;
         private final ResourceLocation animationId;
         private final String geckoControllerName;

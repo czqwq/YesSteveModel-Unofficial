@@ -7,16 +7,17 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
-import com.fox.ysmu.Config;
 import com.fox.ysmu.ysmu;
 
 /**
  * 可选模组依赖注册中心。管理所有已知的 {@link ModDependency}，
  * 提供统一的检测和查询方法。
  *
- * <p>设计为集中式注册，避免在控制器解析和运行时散落硬编码的
+ * <p>
+ * 设计为集中式注册，避免在控制器解析和运行时散落硬编码的
  * 条件检测。每新增一个可选模组的兼容，只需在此注册一个
- * {@link ModDependency} 实例即可。</p>
+ * {@link ModDependency} 实例即可。
+ * </p>
  */
 public final class ModDependencyRegistry {
 
@@ -29,11 +30,11 @@ public final class ModDependencyRegistry {
         if (dep == null) return;
         // 避免重复注册
         for (ModDependency existing : DEPENDENCIES) {
-            if (existing.getModId().equals(dep.getModId())) return;
+            if (existing.getModId()
+                .equals(dep.getModId())) return;
         }
         DEPENDENCIES.add(dep);
-        ysmu.LOG.info("[YSMU-DEP] Registered mod dependency: {} (loaded={})",
-            dep.getModId(), dep.isLoaded());
+        ysmu.LOG.info("[YSMU-DEP] Registered mod dependency: {} (loaded={})", dep.getModId(), dep.isLoaded());
     }
 
     /** 返回所有已注册的依赖（不可修改视图）。 */

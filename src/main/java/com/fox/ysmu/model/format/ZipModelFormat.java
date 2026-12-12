@@ -24,15 +24,16 @@ import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
-import org.jetbrains.annotations.NotNull;
-import org.apache.commons.compress.archivers.sevenz.SevenZFile;
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
+import org.apache.commons.compress.archivers.sevenz.SevenZFile;
+import org.jetbrains.annotations.NotNull;
 
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.upload.ModelFileValidator;
+import com.fox.ysmu.nativebridge.NativeArchives;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
@@ -41,8 +42,10 @@ import com.fox.ysmu.ysmu;
  * raw model, the same thing a raw model directory is.
  *
  * <h2>Upstream anchor</h2>
- * <p>Upstream discovers {@code .zip} as a model source with exactly this meaning. Its extension set is
- * {@code {"\.mxc", "\.ysm", "\.zip", "\.7z"}} ({@code model/catalog/source/ModelSourceDiscovery.java:26}); every regular
+ * <p>
+ * Upstream discovers {@code .zip} as a model source with exactly this meaning. Its extension set is
+ * {@code {"\.mxc", "\.ysm", "\.zip", "\.7z"}} ({@code model/catalog/source/ModelSourceDiscovery.java:26}); every
+ * regular
  * file with one of those names becomes a <b>model</b> candidate ({@code :128-136}, suffix match
  * {@code isArchive:158-161}), and a {@code .zip} (like {@code .7z}) is classified
  * {@code CURRENT_RAW_ARCHIVE} ({@code :163-186}; the {@code .zip} case is the final
@@ -54,7 +57,8 @@ import com.fox.ysmu.ysmu;
  * {@code modules/codec/src/codec/zip.cc:89-119}).
  *
  * <h2>What may be inside the archive</h2>
- * <p>The archive root <em>is</em> the model root. The raw parser requires either the OpenYSM manifest {@code ysm.json}
+ * <p>
+ * The archive root <em>is</em> the model root. The raw parser requires either the OpenYSM manifest {@code ysm.json}
  * ({@code format/parser/RawModelAssembler.java:49,118-129}) or the legacy flat layout that
  * {@code LegacyManifestBuilder} reconstructs from {@code main.json} + {@code arm.json} (required, {@code :27-36}), the
  * root-level {@code *.png} textures ({@code :49-66}), the root-level {@code <set>.animation.json} files
@@ -64,7 +68,9 @@ import com.fox.ysmu.ysmu;
  * zip or 7z of the same content must produce the same record set
  * ({@code docs/standards/model-schema/manifest-and-identity.md:92}).
  *
- * <p>Two details of the native archive reader are part of the rule and are reproduced here:</p>
+ * <p>
+ * Two details of the native archive reader are part of the rule and are reproduced here:
+ * </p>
  * <ul>
  * <li><b>A single enclosing top-level directory is transparently stripped.</b> The archive tree is re-rooted while the
  * current root has no files and exactly one child directory ({@code codec/include/codec/archive.h:73-84}, loop
@@ -77,12 +83,14 @@ import com.fox.ysmu.ysmu;
  * </ul>
  *
  * <h2>Other source formats</h2>
- * <p>7z uses Commons Compress and XZ with the same staging/parser path and policy limits below. MXC is a direct
+ * <p>
+ * 7z uses Commons Compress and XZ with the same staging/parser path and policy limits below. MXC is a direct
  * container rather than an archive; OpenYsmFormat dispatches it to MxcModelReader (AssetContainerReader:43-210).
  * See docs/PORT_REVIEW_VALIDATION.md for supported profiles and observed runtime evidence.
  *
  * <h2>Port-specific shape (not invented semantics)</h2>
- * <p>Upstream parses the archive in memory through its native VFS. This port's folder parser is a {@link Path}-based
+ * <p>
+ * Upstream parses the archive in memory through its native VFS. This port's folder parser is a {@link Path}-based
  * reader ({@link YSMFolderDeserializer}, {@link FolderFormat}), so the archive is materialized into a private staging
  * directory and that directory is then handed to <em>the same parsers a raw directory goes through</em> - modern
  * ({@code ysm.json}) to {@link OpenYsmFormat}, legacy flat to {@link FolderFormat}. Materializing into a staging
@@ -95,8 +103,10 @@ import com.fox.ysmu.ysmu;
  * work when the archive bytes are unchanged.
  *
  * <h2>Untrusted archive safety</h2>
- * <p>A {@code .zip} is attacker-controlled content, both from disk and over {@code /ysm upload}. The reader enforces,
- * with the single policy owner the upload path already established (no second set of limits):</p>
+ * <p>
+ * A {@code .zip} is attacker-controlled content, both from disk and over {@code /ysm upload}. The reader enforces,
+ * with the single policy owner the upload path already established (no second set of limits):
+ * </p>
  * <ul>
  * <li>entry names are relative, {@code /}-separated, and every segment is rejected if it is empty, {@code .},
  * {@code ..}, absolute, contains {@code \\} or a control/Windows-illegal character, ends with a space/dot, or is a
@@ -307,8 +317,7 @@ public final class ZipModelFormat {
         // Same naming rule as every other file source: relative path under the scan root, extension removed
         // (OpenYsmFormat.toModelName + ModelIdUtil.getInternalModelId; upstream's util/ModelIdUtil.java:12-18,34-48
         // strips the same known extensions before deriving the display name).
-        String modelId = ModelIdUtil.getInternalModelId(
-            removeExtension(OpenYsmFormat.toModelName(rootPath, archive)));
+        String modelId = ModelIdUtil.getInternalModelId(removeExtension(OpenYsmFormat.toModelName(rootPath, archive)));
         ModelIndexCache.Source source = ModelIndexCache.Source.of(ModelIndexCache.Scanner.ZIP, rootPath, archive);
         // Index hit = this exact archive content was parsed before and its cache files still verify. Skip the staging
         // extraction and the parse entirely; the registration is replayed by ModelIndexCache.
@@ -367,13 +376,15 @@ public final class ZipModelFormat {
         if (data.length > ModelFileValidator.maxUploadBytes()) {
             throw new RejectedException(
                 RejectKind.TOO_LARGE,
-                "the archive is " + data.length + " bytes, above the "
-                    + ModelFileValidator.maxUploadBytes() + " byte upload limit");
+                "the archive is " + data.length
+                    + " bytes, above the "
+                    + ModelFileValidator.maxUploadBytes()
+                    + " byte upload limit");
         }
         Path temporaryArchive = null;
         try {
-            temporaryArchive = Files.createTempFile(stagingRoot(), "upload-",
-                isSevenZArchive(data) ? SEVEN_Z_SUFFIX : SUFFIX);
+            temporaryArchive = Files
+                .createTempFile(stagingRoot(), "upload-", isSevenZArchive(data) ? SEVEN_Z_SUFFIX : SUFFIX);
             Files.write(temporaryArchive, data, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
             return materialize(temporaryArchive, true);
         } catch (RejectedException e) {
@@ -411,7 +422,10 @@ public final class ZipModelFormat {
             if (isSevenZArchive(signature)) {
                 extractSevenZ(archive, destination);
             } else {
-                extract(archive, destination);
+                // Upstream codec/zip.cc opens the central directory once and reads members on demand. Prefer that
+                // path when the native descriptor can represent the complete archive; the existing Java reader stays
+                // the compatibility path for legacy names, directory markers, or unsupported compression.
+                if (!extractNative(archive, destination)) extract(archive, destination);
             }
         } catch (RejectedException e) {
             deleteTree(destination);
@@ -421,6 +435,68 @@ public final class ZipModelFormat {
             throw new RejectedException(RejectKind.IO_FAILURE, "cannot read the archive: " + e, e);
         }
         return new Archive(archive, destination, deleteArchiveOnClose);
+    }
+
+    /**
+     * Native ZIP fast path. Returning false means "declined" and leaves the destination untouched so the Java
+     * validator can apply its broader compatibility rules. A failure after extraction starts is a content rejection;
+     * it must not be silently replayed through another decoder with partially written files in place.
+     */
+    private static boolean extractNative(Path archive, Path destination) throws IOException {
+        NativeArchives nativeArchive = NativeArchives.open(archive);
+        if (nativeArchive == null) return false;
+        try (nativeArchive) {
+            final List<NativeArchives.Entry> entries;
+            try {
+                entries = nativeArchive.entries();
+            } catch (RuntimeException declined) {
+                return false;
+            }
+            if (entries.isEmpty()) return false;
+            long budget = ModelFileValidator.maxDecompressedBytes();
+            long declared = 0L;
+            List<String> names = new ArrayList<>(entries.size());
+            Set<String> seen = new HashSet<>();
+            for (NativeArchives.Entry entry : entries) {
+                String name = stripLeadingCurrentDirectory(entry.name());
+                String problem = entryNameProblem(name);
+                if (problem != null || !seen.add(name.toLowerCase(Locale.ROOT))) return false;
+                if ((entry.flags() & 1) != 0 || entry.method() != 0 && entry.method() != 8) return false;
+                if (entry.size() < 0 || entry.size() > budget - declared) {
+                    throw new RejectedException(RejectKind.TOO_LARGE, "native ZIP exceeds model decompressed budget");
+                }
+                declared += entry.size();
+                names.add(name);
+            }
+            String prefix = singleTopLevelDirectoryPrefix(names);
+            long remaining = budget;
+            for (int i = 0; i < entries.size(); i++) {
+                NativeArchives.Entry entry = entries.get(i);
+                String name = names.get(i);
+                String relative = name.substring(prefix.length());
+                Path target = destination.resolve(relative)
+                    .normalize();
+                if (!target.startsWith(destination) || target.getParent() == null) {
+                    throw new RejectedException(RejectKind.UNSAFE_ENTRY, "native ZIP path escapes staging root");
+                }
+                Files.createDirectories(target.getParent());
+                byte[] data;
+                try {
+                    data = nativeArchive.extract(entry.name());
+                } catch (RuntimeException failure) {
+                    throw new RejectedException(RejectKind.IO_FAILURE, "native ZIP member failed: " + name, failure);
+                }
+                if (data == null || data.length != entry.size() || data.length > remaining) {
+                    throw new RejectedException(RejectKind.IO_FAILURE, "native ZIP member size mismatch: " + name);
+                }
+                Files.write(target, data, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                remaining -= data.length;
+            }
+            return true;
+        } catch (RejectedException failure) {
+            deleteTree(destination);
+            throw failure;
+        }
     }
 
     /**
@@ -499,9 +575,11 @@ public final class ZipModelFormat {
     /**
      * Bounded extraction of {@code archive} into the fresh, empty {@code destination}.
      *
-     * <p>Checks run in this order so a hostile archive is rejected before doing expensive work: whole-archive entry
+     * <p>
+     * Checks run in this order so a hostile archive is rejected before doing expensive work: whole-archive entry
      * count, then every entry name (path traversal / Windows aliasing / duplication), then the declared uncompressed
-     * total against the budget, and only then decompression, which re-enforces the budget on the actual bytes.</p>
+     * total against the budget, and only then decompression, which re-enforces the budget on the actual bytes.
+     * </p>
      */
     private static void extract(Path archive, Path destination) throws IOException {
         int maxEntries = ModelFileValidator.MAX_ENTRIES;
@@ -550,7 +628,8 @@ public final class ZipModelFormat {
                 if (!seenNames.add(portableName)) {
                     throw new RejectedException(
                         RejectKind.UNSAFE_ENTRY,
-                        "'" + name + "' appears more than once (case-insensitively); extraction order would decide"
+                        "'" + name
+                            + "' appears more than once (case-insensitively); extraction order would decide"
                             + " its content");
                 }
                 long declaredSize = entry.getSize();
@@ -577,7 +656,9 @@ public final class ZipModelFormat {
                     .normalize();
                 if (!target.startsWith(destination) || target.getParent() == null) {
                     // Defense in depth only: entryNameProblem already rejects traversal, so this must not trigger.
-                    throw new RejectedException(RejectKind.UNSAFE_ENTRY, "'" + names.get(i) + "' escapes the staging root");
+                    throw new RejectedException(
+                        RejectKind.UNSAFE_ENTRY,
+                        "'" + names.get(i) + "' escapes the staging root");
                 }
                 try {
                     Files.createDirectories(target.getParent());
@@ -608,8 +689,10 @@ public final class ZipModelFormat {
     /** Upstream NativeArchive.open -> codec::SevenZip; use the same bounded staging rules as ZIP. */
     private static void extractSevenZ(Path archive, Path destination) throws IOException {
         long budget = ModelFileValidator.maxDecompressedBytes();
-        try (SevenZFile seven = SevenZFile.builder().setPath(archive)
-            .setMaxMemoryLimitKiB((int) Math.min(Integer.MAX_VALUE, budget / 1024)).get()) {
+        try (SevenZFile seven = SevenZFile.builder()
+            .setPath(archive)
+            .setMaxMemoryLimitKiB((int) Math.min(Integer.MAX_VALUE, budget / 1024))
+            .get()) {
             List<SevenZArchiveEntry> entries = new ArrayList<>();
             List<String> names = new ArrayList<>();
             Set<String> seen = new HashSet<>();
@@ -642,7 +725,10 @@ public final class ZipModelFormat {
             String prefix = singleTopLevelDirectoryPrefix(names);
             long remaining = budget;
             for (int i = 0; i < entries.size(); i++) {
-                Path target = destination.resolve(names.get(i).substring(prefix.length())).normalize();
+                Path target = destination.resolve(
+                    names.get(i)
+                        .substring(prefix.length()))
+                    .normalize();
                 if (!target.startsWith(destination) || target.getParent() == null) {
                     throw new RejectedException(RejectKind.UNSAFE_ENTRY, "7z path escapes staging root");
                 }
@@ -657,9 +743,11 @@ public final class ZipModelFormat {
      * the ZIP specification: signature, disk numbers, entry counts at offsets 8 and 10, central-directory size/offset,
      * comment length) and rejects before {@link ZipFile} is constructed.
      *
-     * <p>If no EOCD record is found the file is not a well-formed ZIP; that is left to {@link ZipFile} to reject with its
+     * <p>
+     * If no EOCD record is found the file is not a well-formed ZIP; that is left to {@link ZipFile} to reject with its
      * own error, so this check stays a single-purpose bound. The {@code 0xFFFF} value means the real count is in a
-     * ZIP64 record; such an archive is already far above {@link ModelFileValidator#MAX_ENTRIES} and is rejected.</p>
+     * ZIP64 record; such an archive is already far above {@link ModelFileValidator#MAX_ENTRIES} and is rejected.
+     * </p>
      */
     private static void rejectIfCentralDirectoryIsTooLarge(Path archive, int maxEntries) throws IOException {
         final long length;
@@ -679,7 +767,8 @@ public final class ZipModelFormat {
         }
         for (int offset = tail.length - 22; offset >= 0; offset--) {
             int signature = (tail[offset] & 0xFF) | ((tail[offset + 1] & 0xFF) << 8)
-                | ((tail[offset + 2] & 0xFF) << 16) | ((tail[offset + 3] & 0xFF) << 24);
+                | ((tail[offset + 2] & 0xFF) << 16)
+                | ((tail[offset + 3] & 0xFF) << 24);
             if (signature != EOCD_SIGNATURE) {
                 continue;
             }
@@ -708,8 +797,7 @@ public final class ZipModelFormat {
         throws IOException {
         long written = 0L;
         byte[] buffer = new byte[COPY_BUFFER_SIZE];
-        try (InputStream in = input;
-            OutputStream out = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
+        try (InputStream in = input; OutputStream out = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
             int read;
             while ((read = in.read(buffer)) != -1) {
                 written += read;
@@ -717,7 +805,9 @@ public final class ZipModelFormat {
                     throw new RejectedException(
                         RejectKind.TOO_LARGE,
                         "it expands past the " + ModelFileValidator.maxDecompressedBytes()
-                            + " byte decompressed archive budget ('" + name + "')");
+                            + " byte decompressed archive budget ('"
+                            + name
+                            + "')");
                 }
                 out.write(buffer, 0, read);
             }
@@ -853,8 +943,7 @@ public final class ZipModelFormat {
         StringBuilder description = new StringBuilder(
             "expected ysm.json at the archive root, or the legacy flat layout main.json + arm.json + a root-level .png");
         if (root != null && Files.isRegularFile(root.resolve(ServerModelManager.PACK_INFO_FILE_NAME))) {
-            description.append(
-                "; a ysm-pack.json root is a model pack directory and packs are not read from archives");
+            description.append("; a ysm-pack.json root is a model pack directory and packs are not read from archives");
         }
         return description.toString();
     }
@@ -886,10 +975,7 @@ public final class ZipModelFormat {
         try {
             FolderFormat.validateModelData(root, "<upload>");
         } catch (Exception | LinkageError e) {
-            throw new RejectedException(
-                RejectKind.INVALID_MODEL,
-                "the legacy flat model could not be parsed: " + e,
-                e);
+            throw new RejectedException(RejectKind.INVALID_MODEL, "the legacy flat model could not be parsed: " + e, e);
         }
     }
 

@@ -9,21 +9,27 @@ import net.minecraft.client.renderer.Tessellator;
  * 反射访问 {@link Tessellator} 的 raw 顶点缓冲与提交游标，供 M4 原生命中快速路径把整组顶点直接写进原生
  * {@code rawBuffer}。
  *
- * <p>为什么需要反射：这些字段在 1.7.10 里全是 {@code private}，而引擎随本 jar 发布、不挂访问转换器
+ * <p>
+ * 为什么需要反射：这些字段在 1.7.10 里全是 {@code private}，而引擎随本 jar 发布、不挂访问转换器
  * （{@code META-INF/ysmu_at.cfg} 只包含引擎自己的两个访问）。{@link TessellatorBufferKeep} 已有同样的先例，
  * 这里沿用它的形状：类初始化时解析两个名字集（开发/MCP 名与生产/SRG 名），拿不到就整体不可用并只警告一次，
- * 之后快速路径自动退回 Java 循环；任何时候都不把异常抛进渲染路径。</p>
+ * 之后快速路径自动退回 Java 循环；任何时候都不把异常抛进渲染路径。
+ * </p>
  *
- * <p>与 {@link TessellatorBufferKeep} 一样，{@code rawBufferSize} 是一个不参与 SRG 重命名的字段（它由
+ * <p>
+ * 与 {@link TessellatorBufferKeep} 一样，{@code rawBufferSize} 是一个不参与 SRG 重命名的字段（它由
  * GTNH/Forge 补丁加入，开发与生产环境都叫这个名字），所以只按字面名解析；只有它可用时才允许扩容
- * （{@link #ensureCapacity(Tessellator, int)}）。</p>
+ * （{@link #ensureCapacity(Tessellator, int)}）。
+ * </p>
  *
- * <p><b>每次发射都要重新读字段，不要跨一次 {@code draw()} 缓存 {@code rawBuffer} 数组引用。</b>原版
+ * <p>
+ * <b>每次发射都要重新读字段，不要跨一次 {@code draw()} 缓存 {@code rawBuffer} 数组引用。</b>原版
  * {@code Tessellator.draw()} 末尾有一段"容量大就缩回 {@code 0x10000} 并换新数组"的分支（Angelica 的实现
  * 同形），所以 {@code rawBuffer} 这个引用在一次绘制前后可能已经不是同一个对象；{@link #ensureCapacity} 自己
  * 也会换数组。因此 {@code IGeoRenderer} 的快速路径每次发组前都用本类重新读 {@code rawBuffer}/
  * {@code rawBufferIndex}，并且 {@link #advance} 只写三个计数字段、不保存数组——任何缓存的引用都可能写进
- * 已废弃的旧数组。</p>
+ * 已废弃的旧数组。
+ * </p>
  */
 public final class TessellatorRawAccess {
 
@@ -137,9 +143,11 @@ public final class TessellatorRawAccess {
      * 保证 raw 缓冲至少能装下 {@code neededInts} 个 int，必要时按原版 {@code addVertex} 的方式翻倍扩容；
      * 缓冲还没分配（原版首次 {@code addVertex} 之前）时按原版同一个 {@code 0x10000} 初值分配。
      *
-     * <p>只有 {@code rawBufferSize} 可解析时才扩容/分配；否则返回当前缓冲是否已经够用，不够就让调用方回退
+     * <p>
+     * 只有 {@code rawBufferSize} 可解析时才扩容/分配；否则返回当前缓冲是否已经够用，不够就让调用方回退
      * Java（Java 的 {@code addVertex} 自己会把缓冲长起来）。扩容保留已写入的内容，因此可以在一个待提交
-     * 批次中途调用——这和原版在 {@code addVertex} 里扩容的时机等价。</p>
+     * 批次中途调用——这和原版在 {@code addVertex} 里扩容的时机等价。
+     * </p>
      */
     public static boolean ensureCapacity(Tessellator tessellator, int neededInts) {
         if (!available || tessellator == null || neededInts <= 0) {
@@ -195,8 +203,10 @@ public final class TessellatorRawAccess {
      * {@code rawBufferIndex}/{@code vertexCount}/{@code addedVertices}，并按原版路径 {@code startDrawing} +
      * {@code addVertexWithUV}/{@code setColorRGBA_F}/{@code setNormal} 的结果置好属性标志。
      *
-     * <p>提交后 {@code Tessellator.draw()} 的语义与 Java 循环逐个 {@code addVertex} 后完全一致：下一次
-     * Java 顶点会从同一个游标继续追加。</p>
+     * <p>
+     * 提交后 {@code Tessellator.draw()} 的语义与 Java 循环逐个 {@code addVertex} 后完全一致：下一次
+     * Java 顶点会从同一个游标继续追加。
+     * </p>
      */
     public static void advance(Tessellator tessellator, int vertices) {
         if (!available || tessellator == null || vertices <= 0) {
@@ -236,8 +246,7 @@ public final class TessellatorRawAccess {
         warned = true;
         try {
             software.bernie.geckolib3.GeckoLib.LOG.warn(
-                "[YSMU-NATIVE] 拿不到 Tessellator 的 raw 顶点缓冲字段（{}），逐帧顶点发射快速路径关闭，"
-                    + "继续使用原 Java 循环（不影响渲染结果）",
+                "[YSMU-NATIVE] 拿不到 Tessellator 的 raw 顶点缓冲字段（{}），逐帧顶点发射快速路径关闭，" + "继续使用原 Java 循环（不影响渲染结果）",
                 failure == null ? "字段不存在" : failure.toString());
         } catch (Throwable ignored) {
             // 日志本身出问题也不能影响渲染。

@@ -1,15 +1,12 @@
 package com.fox.ysmu.compat;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,7 +14,6 @@ import java.util.Random;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.ChatComponentText;
-import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.StatCollector;
 
 import org.apache.commons.io.IOUtils;
@@ -31,18 +27,24 @@ import cpw.mods.fml.relauncher.SideOnly;
 /**
  * 本地高版本游戏资产提供者。
  *
- * <p>通过读取玩家指定的高版本 Minecraft 游戏目录，直接获取 OGG 音效文件，
- * 支持所有高版本音效事件（包括 Et-Futurum 未下载的三叉戟等音效）。</p>
+ * <p>
+ * 通过读取玩家指定的高版本 Minecraft 游戏目录，直接获取 OGG 音效文件，
+ * 支持所有高版本音效事件（包括 Et-Futurum 未下载的三叉戟等音效）。
+ * </p>
  *
- * <p>工作原理：</p>
+ * <p>
+ * 工作原理：
+ * </p>
  * <ol>
- *   <li>读取 {@code assets/indexes/<version>.json}（资产索引）</li>
- *   <li>从资产索引中提取 {@code minecraft/sounds.json} 并解析音效事件映射</li>
- *   <li>运行时按音效事件名查找对应的 OGG 文件，从 {@code assets/objects/} 读取</li>
+ * <li>读取 {@code assets/indexes/<version>.json}（资产索引）</li>
+ * <li>从资产索引中提取 {@code minecraft/sounds.json} 并解析音效事件映射</li>
+ * <li>运行时按音效事件名查找对应的 OGG 文件，从 {@code assets/objects/} 读取</li>
  * </ol>
  *
- * <p>仅通过 paulscode SoundSystem 直接播放，不注册到 Minecraft 的 SoundHandler，
- * 不会与 1.7.10 原版或其他模组的音效产生冲突。</p>
+ * <p>
+ * 仅通过 paulscode SoundSystem 直接播放，不注册到 Minecraft 的 SoundHandler，
+ * 不会与 1.7.10 原版或其他模组的音效产生冲突。
+ * </p>
  */
 @SideOnly(Side.CLIENT)
 public final class LocalAssetProvider {
@@ -98,7 +100,8 @@ public final class LocalAssetProvider {
         // Also trim whitespace and normalise separators.
         String normalised = gamePath.trim();
         if (normalised.startsWith("\"") && normalised.endsWith("\"")) {
-            normalised = normalised.substring(1, normalised.length() - 1).trim();
+            normalised = normalised.substring(1, normalised.length() - 1)
+                .trim();
         }
         if (org.apache.commons.lang3.SystemUtils.IS_OS_WINDOWS) {
             normalised = normalised.replace('/', '\\');
@@ -125,8 +128,10 @@ public final class LocalAssetProvider {
             return;
         }
 
-        Path indexesDir = gameDir.resolve("assets").resolve("indexes");
-        if (assetVer == null || assetVer.trim().isEmpty()) {
+        Path indexesDir = gameDir.resolve("assets")
+            .resolve("indexes");
+        if (assetVer == null || assetVer.trim()
+            .isEmpty()) {
             fail(t("message.yes_steve_model.asset.asset_version_missing", listIndexFiles(indexesDir)));
             return;
         }
@@ -136,7 +141,8 @@ public final class LocalAssetProvider {
             return;
         }
 
-        objectsDir = gameDir.resolve("assets").resolve("objects");
+        objectsDir = gameDir.resolve("assets")
+            .resolve("objects");
 
         try {
             // 1. Load asset index
@@ -163,9 +169,14 @@ public final class LocalAssetProvider {
                 String note;
                 if (particleTextures == 0) {
                     String jarVer = Config.HIGH_VERSION_JAR_VERSION;
-                    if (jarVer != null && !jarVer.trim().isEmpty()) {
+                    if (jarVer != null && !jarVer.trim()
+                        .isEmpty()) {
                         note = "(0 particle textures in assets/objects - textures are read from the "
-                            + "version jar versions/" + jarVer + "/" + jarVer + ".jar instead; "
+                            + "version jar versions/"
+                            + jarVer
+                            + "/"
+                            + jarVer
+                            + ".jar instead; "
                             + "expected for 1.21.2+/26.x, custom high-version particles still work)";
                     } else {
                         note = "(0 particle textures in assets/objects and HighVersionJarVersion is empty - "
@@ -175,8 +186,11 @@ public final class LocalAssetProvider {
                 } else {
                     note = "";
                 }
-                ysmu.LOG.info("[YSMU-ASSET] asset index stats: {} particle textures, {} particle defs {}",
-                    particleTextures, particleDefs, note);
+                ysmu.LOG.info(
+                    "[YSMU-ASSET] asset index stats: {} particle textures, {} particle defs {}",
+                    particleTextures,
+                    particleDefs,
+                    note);
             }
 
             // 2. Extract and parse sounds.json from asset objects
@@ -209,7 +223,8 @@ public final class LocalAssetProvider {
             // 且版本 jar 未配置或打开失败 → 高版本粒子纹理不可用（非致命降级，进世界后温和提示一次）。
             if (particleTextures == 0 && versionJar == null) {
                 String jarVer = Config.HIGH_VERSION_JAR_VERSION;
-                if (jarVer == null || jarVer.trim().isEmpty()) {
+                if (jarVer == null || jarVer.trim()
+                    .isEmpty()) {
                     particleFallbackNote = t("message.yes_steve_model.asset.fallback_no_jar");
                 } else {
                     particleFallbackNote = t("message.yes_steve_model.asset.fallback_jar_not_open", jarVer);
@@ -217,14 +232,14 @@ public final class LocalAssetProvider {
                 // 顺带列出 versions/ 下可用的版本目录（含同名客户端 jar），方便用户改对配置。
                 String versions = listVersionDirs(gameDir);
                 if (!versions.isEmpty()) {
-                    particleFallbackNote += "\n"
-                        + t("message.yes_steve_model.asset.available_versions", versions);
+                    particleFallbackNote += "\n" + t("message.yes_steve_model.asset.available_versions", versions);
                 }
             }
 
             initialized = true;
             if (Config.DEBUG_SOUND) {
-                ysmu.LOG.info("[YSMU-ASSET] LocalAssetProvider initialized: gamePath={}, version={}", gamePath, assetVer);
+                ysmu.LOG
+                    .info("[YSMU-ASSET] LocalAssetProvider initialized: gamePath={}, version={}", gamePath, assetVer);
             }
         } catch (Exception e) {
             fail(t("message.yes_steve_model.asset.init_exception", e.getMessage()));
@@ -244,8 +259,7 @@ public final class LocalAssetProvider {
         if (versionJar != null) {
             try {
                 versionJar.close();
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         }
         versionJar = null;
         gameDir = null;
@@ -274,9 +288,13 @@ public final class LocalAssetProvider {
     private static String listIndexFiles(Path indexesDir) {
         StringBuilder available = new StringBuilder();
         try (java.util.stream.Stream<Path> files = java.nio.file.Files.list(indexesDir)) {
-            files.filter(p -> p.toString().endsWith(".json"))
-                .forEach(p -> { if (available.length() > 0) available.append(", ");
-                    available.append(p.getFileName()); });
+            files.filter(
+                p -> p.toString()
+                    .endsWith(".json"))
+                .forEach(p -> {
+                    if (available.length() > 0) available.append(", ");
+                    available.append(p.getFileName());
+                });
         } catch (IOException ignored) {}
         return available.toString();
     }
@@ -292,7 +310,9 @@ public final class LocalAssetProvider {
         try (java.util.stream.Stream<Path> files = java.nio.file.Files.list(versionsDir)) {
             files.filter(Files::isDirectory)
                 .filter(p -> Files.isRegularFile(p.resolve(p.getFileName() + ".jar")))
-                .map(p -> p.getFileName().toString())
+                .map(
+                    p -> p.getFileName()
+                        .toString())
                 .sorted()
                 .forEach(dirs::add);
         } catch (IOException ignored) {}
@@ -314,7 +334,8 @@ public final class LocalAssetProvider {
      */
     public static void warnIfMisconfigured() {
         String gamePath = Config.HIGH_VERSION_GAME_PATH;
-        if (gamePath == null || gamePath.trim().isEmpty()) {
+        if (gamePath == null || gamePath.trim()
+            .isEmpty()) {
             return; // 未配置 = 功能未启用，不打扰
         }
         isAvailable(); // 确保 init 已执行（失败分支可能已在 chat 输出具体原因）
@@ -325,8 +346,7 @@ public final class LocalAssetProvider {
         // 1) 初始化失败：补发具体原因（fail 时若在加载界面 player 为 null 只写了日志）。
         if (initFailed && !chatWarned) {
             chatWarned = true;
-            String reason = lastFailReason != null ? lastFailReason
-                : t("message.yes_steve_model.asset.load_failed");
+            String reason = lastFailReason != null ? lastFailReason : t("message.yes_steve_model.asset.load_failed");
             sendAssetChat("\u00a7c", reason);
             return;
         }
@@ -362,7 +382,8 @@ public final class LocalAssetProvider {
      * 占位符（此处替换为真实换行，配合 sendAssetChat 的多行拆分）。
      */
     private static String t(String key, Object... args) {
-        return StatCollector.translateToLocalFormatted(key, args).replace("{nl}", "\n");
+        return StatCollector.translateToLocalFormatted(key, args)
+            .replace("{nl}", "\n");
     }
 
     /**
@@ -376,13 +397,16 @@ public final class LocalAssetProvider {
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
             if (i == 0) {
-                mc.thePlayer.addChatMessage(new ChatComponentText(
-                    CHAT_PREFIX + " " + colorCode + line + "\u00a77"
-                        + t("message.yes_steve_model.asset.config_hint")));
+                mc.thePlayer.addChatMessage(
+                    new ChatComponentText(
+                        CHAT_PREFIX + " "
+                            + colorCode
+                            + line
+                            + "\u00a77"
+                            + t("message.yes_steve_model.asset.config_hint")));
             } else {
                 // 续行缩进，不带前缀（与用户期望的紧凑格式一致），灰色弱化。
-                mc.thePlayer.addChatMessage(new ChatComponentText(
-                    "  \u00a77" + line));
+                mc.thePlayer.addChatMessage(new ChatComponentText("  \u00a77" + line));
             }
         }
     }
@@ -426,7 +450,8 @@ public final class LocalAssetProvider {
         }
 
         // Build the file path: objects/<hash[:2]>/<hash>
-        Path oggFile = objectsDir.resolve(obj.hash.substring(0, 2)).resolve(obj.hash);
+        Path oggFile = objectsDir.resolve(obj.hash.substring(0, 2))
+            .resolve(obj.hash);
         if (!Files.isRegularFile(oggFile)) {
             if (Config.DEBUG_SOUND) {
                 ysmu.LOG.debug("[YSMU-ASSET] OGG file not found at '{}' (hash {})", oggFile, obj.hash);
@@ -455,7 +480,8 @@ public final class LocalAssetProvider {
             }
             return null;
         }
-        Path file = objectsDir.resolve(obj.hash.substring(0, 2)).resolve(obj.hash);
+        Path file = objectsDir.resolve(obj.hash.substring(0, 2))
+            .resolve(obj.hash);
         if (!Files.isRegularFile(file)) {
             if (Config.DEBUG_PARTICLE) {
                 ysmu.LOG.debug("[YSMU-ASSET] Asset file not found at '{}' (hash {})", file, obj.hash);
@@ -471,10 +497,13 @@ public final class LocalAssetProvider {
      */
     private static void initVersionJar() {
         String jarVer = Config.HIGH_VERSION_JAR_VERSION;
-        if (jarVer == null || jarVer.trim().isEmpty() || gameDir == null) {
+        if (jarVer == null || jarVer.trim()
+            .isEmpty() || gameDir == null) {
             return;
         }
-        Path jarFile = gameDir.resolve("versions").resolve(jarVer).resolve(jarVer + ".jar");
+        Path jarFile = gameDir.resolve("versions")
+            .resolve(jarVer)
+            .resolve(jarVer + ".jar");
         if (!Files.isRegularFile(jarFile)) {
             // 非致命：assets/objects 仍可用（音效、部分粒子）；但高版本粒子纹理读不到
             warnChat(t("message.yes_steve_model.asset.jar_not_found"));
@@ -545,12 +574,16 @@ public final class LocalAssetProvider {
     /**
      * 高版本 {@code particles/<name>.json} 声明的**完整**纹理名列表（命名空间已剥离，按声明顺序）。
      *
-     * <p>有些粒子是"逐帧换贴图"的序列（如 {@code bubble_pop} 的 {@code bubble_pop_0..4}，
+     * <p>
+     * 有些粒子是"逐帧换贴图"的序列（如 {@code bubble_pop} 的 {@code bubble_pop_0..4}，
      * 由 {@code BubblePopParticle.setSpriteFromAge} 在 4 tick 内轮播），只取第一张会让它看起来
-     * 是一张静止的图。JSON 里既可能是 {@code textures} 数组也可能是单个 {@code texture} 字段。</p>
+     * 是一张静止的图。JSON 里既可能是 {@code textures} 数组也可能是单个 {@code texture} 字段。
+     * </p>
      *
-     * <p>没有 JSON 定义时回退为 {@code textures/particle/<name>.png}（返回该名字本身），
-     * 这样调用方仍然只需要"按名字取图"。</p>
+     * <p>
+     * 没有 JSON 定义时回退为 {@code textures/particle/<name>.png}（返回该名字本身），
+     * 这样调用方仍然只需要"按名字取图"。
+     * </p>
      */
     public static java.util.List<String> readParticleTextureNames(String particleName) {
         java.util.List<String> out = new java.util.ArrayList<>();
@@ -563,17 +596,21 @@ public final class LocalAssetProvider {
                 com.google.gson.JsonObject obj = new com.google.gson.JsonParser()
                     .parse(new String(def, StandardCharsets.UTF_8))
                     .getAsJsonObject();
-                if (obj.has("textures") && obj.get("textures").isJsonArray()) {
+                if (obj.has("textures") && obj.get("textures")
+                    .isJsonArray()) {
                     for (com.google.gson.JsonElement element : obj.getAsJsonArray("textures")) {
                         if (element != null && element.isJsonPrimitive()) {
                             String name = stripNamespace(element.getAsString());
                             if (!name.isEmpty()) out.add(name);
                         }
                     }
-                } else if (obj.has("texture") && obj.get("texture").isJsonPrimitive()) {
-                    String name = stripNamespace(obj.get("texture").getAsString());
-                    if (!name.isEmpty()) out.add(name);
-                }
+                } else if (obj.has("texture") && obj.get("texture")
+                    .isJsonPrimitive()) {
+                        String name = stripNamespace(
+                            obj.get("texture")
+                                .getAsString());
+                        if (!name.isEmpty()) out.add(name);
+                    }
                 if (Config.DEBUG_PARTICLE) {
                     ysmu.LOG.info("[YSMU-ASSET] particles/{}.json -> textures={}", stripped, out);
                 }
@@ -630,10 +667,9 @@ public final class LocalAssetProvider {
             int pos = 0;
             while (pos < objectsSection.length()) {
                 // Skip whitespace and commas
-                while (pos < objectsSection.length() && (objectsSection.charAt(pos) <= ' ' || objectsSection.charAt(pos) == ','))
-                    pos++;
-                if (pos >= objectsSection.length() || objectsSection.charAt(pos) != '"')
-                    break;
+                while (pos < objectsSection.length()
+                    && (objectsSection.charAt(pos) <= ' ' || objectsSection.charAt(pos) == ',')) pos++;
+                if (pos >= objectsSection.length() || objectsSection.charAt(pos) != '"') break;
 
                 // Read key (path)
                 pos++; // skip opening quote
@@ -643,17 +679,13 @@ public final class LocalAssetProvider {
                 pos = keyEnd + 1;
 
                 // Skip ":"
-                while (pos < objectsSection.length() && objectsSection.charAt(pos) <= ' ')
-                    pos++;
-                if (pos >= objectsSection.length() || objectsSection.charAt(pos) != ':')
-                    break;
+                while (pos < objectsSection.length() && objectsSection.charAt(pos) <= ' ') pos++;
+                if (pos >= objectsSection.length() || objectsSection.charAt(pos) != ':') break;
                 pos++;
-                while (pos < objectsSection.length() && objectsSection.charAt(pos) <= ' ')
-                    pos++;
+                while (pos < objectsSection.length() && objectsSection.charAt(pos) <= ' ') pos++;
 
                 // Read value object
-                if (pos >= objectsSection.length() || objectsSection.charAt(pos) != '{')
-                    break;
+                if (pos >= objectsSection.length() || objectsSection.charAt(pos) != '{') break;
                 int valEnd = findMatchingBrace(objectsSection, pos);
                 if (valEnd < 0) break;
                 String valSection = objectsSection.substring(pos + 1, valEnd);
@@ -689,10 +721,9 @@ public final class LocalAssetProvider {
             int pos = 0;
             while (pos < topSection.length()) {
                 // Skip whitespace, commas, and closing braces
-                while (pos < topSection.length() && (topSection.charAt(pos) <= ' ' || topSection.charAt(pos) == ',' || topSection.charAt(pos) == '}'))
-                    pos++;
-                if (pos >= topSection.length() || topSection.charAt(pos) != '"')
-                    break;
+                while (pos < topSection.length() && (topSection.charAt(pos) <= ' ' || topSection.charAt(pos) == ','
+                    || topSection.charAt(pos) == '}')) pos++;
+                if (pos >= topSection.length() || topSection.charAt(pos) != '"') break;
 
                 // Read event name
                 pos++; // skip opening quote
@@ -702,17 +733,13 @@ public final class LocalAssetProvider {
                 pos = keyEnd + 1;
 
                 // Skip ":"
-                while (pos < topSection.length() && topSection.charAt(pos) <= ' ')
-                    pos++;
-                if (pos >= topSection.length() || topSection.charAt(pos) != ':')
-                    break;
+                while (pos < topSection.length() && topSection.charAt(pos) <= ' ') pos++;
+                if (pos >= topSection.length() || topSection.charAt(pos) != ':') break;
                 pos++;
-                while (pos < topSection.length() && topSection.charAt(pos) <= ' ')
-                    pos++;
+                while (pos < topSection.length() && topSection.charAt(pos) <= ' ') pos++;
 
                 // Read value (event definition object)
-                if (pos >= topSection.length() || topSection.charAt(pos) != '{')
-                    break;
+                if (pos >= topSection.length() || topSection.charAt(pos) != '{') break;
                 int eventEnd = findMatchingBrace(topSection, pos);
                 if (eventEnd < 0) break;
                 String eventSection = topSection.substring(pos + 1, eventEnd);
@@ -753,8 +780,7 @@ public final class LocalAssetProvider {
         idx++;
         while (idx < section.length() && section.charAt(idx) <= ' ') idx++;
         int end = idx;
-        while (end < section.length() && (Character.isDigit(section.charAt(end)) || section.charAt(end) == '-'))
-            end++;
+        while (end < section.length() && (Character.isDigit(section.charAt(end)) || section.charAt(end) == '-')) end++;
         try {
             return Long.parseLong(section.substring(idx, end));
         } catch (NumberFormatException e) {
@@ -776,8 +802,7 @@ public final class LocalAssetProvider {
         int pos = 0;
         while (pos < arrContent.length()) {
             // Skip whitespace, commas
-            while (pos < arrContent.length() && (arrContent.charAt(pos) <= ' ' || arrContent.charAt(pos) == ','))
-                pos++;
+            while (pos < arrContent.length() && (arrContent.charAt(pos) <= ' ' || arrContent.charAt(pos) == ',')) pos++;
             if (pos >= arrContent.length()) break;
 
             if (arrContent.charAt(pos) == '"') {
@@ -812,7 +837,10 @@ public final class LocalAssetProvider {
         for (int i = pos + 1; i < s.length(); i++) {
             char c = s.charAt(i);
             if (inString) {
-                if (c == '\\') { i++; continue; }
+                if (c == '\\') {
+                    i++;
+                    continue;
+                }
                 if (c == '"') inString = false;
             } else {
                 if (c == '"') inString = true;
@@ -834,7 +862,10 @@ public final class LocalAssetProvider {
         for (int i = pos + 1; i < s.length(); i++) {
             char c = s.charAt(i);
             if (inString) {
-                if (c == '\\') { i += 2; continue; }
+                if (c == '\\') {
+                    i += 2;
+                    continue;
+                }
                 if (c == '"') inString = false;
             } else {
                 if (c == '"') inString = true;
@@ -851,6 +882,7 @@ public final class LocalAssetProvider {
     // ── Data classes ──────────────────────────────────────
 
     static final class AssetObject {
+
         final String hash;
         @SuppressWarnings("unused")
         final long size;

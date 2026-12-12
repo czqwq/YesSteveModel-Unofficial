@@ -66,7 +66,10 @@ final class TacCompatInner {
 
     private static final String MUZZLE_FLASH_CLASS = "com.tacz.guns.client.model.functional.MuzzleFlashRender";
     private static final String SHELL_CLASS = "com.tacz.guns.client.model.functional.ShellRender";
-    /** TacZ's public static {@code isSelf} flags ({@code TacZ/docs/YSM_COMPAT_HANDOFF.md} §2.8); reflected to keep client classes out of the compile surface. */
+    /**
+     * TacZ's public static {@code isSelf} flags ({@code TacZ/docs/YSM_COMPAT_HANDOFF.md} §2.8); reflected to keep
+     * client classes out of the compile surface.
+     */
     private static Field muzzleFlashSelf;
     private static Field shellSelf;
     private static boolean flashFieldsResolved;
@@ -122,27 +125,12 @@ final class TacCompatInner {
                 ILoopType.EDefaultLoopTypes.LOOP);
         }
         if (operator.getSynAimingProgress() > 0) {
-            return getGunTypeAnimation(
-                event,
-                entity,
-                weaponType,
-                "tac:aim:",
-                ILoopType.EDefaultLoopTypes.LOOP);
+            return getGunTypeAnimation(event, entity, weaponType, "tac:aim:", ILoopType.EDefaultLoopTypes.LOOP);
         }
         if (entity.onGround && entity.isSprinting()) {
-            return getGunTypeAnimation(
-                event,
-                entity,
-                weaponType,
-                "tac:run:",
-                ILoopType.EDefaultLoopTypes.LOOP);
+            return getGunTypeAnimation(event, entity, weaponType, "tac:run:", ILoopType.EDefaultLoopTypes.LOOP);
         }
-        return getGunTypeAnimation(
-            event,
-            entity,
-            weaponType,
-            "tac:hold:",
-            ILoopType.EDefaultLoopTypes.LOOP);
+        return getGunTypeAnimation(event, entity, weaponType, "tac:hold:", ILoopType.EDefaultLoopTypes.LOOP);
     }
 
     /**
@@ -161,8 +149,7 @@ final class TacCompatInner {
         IGunOperator operator = IGunOperator.fromLivingEntity(entity);
         long fireTick = operator.getSynShootCoolDown();
         if (entity instanceof EntityPlayerSP) {
-            IClientPlayerGunOperator clientOperator = IClientPlayerGunOperator
-                .fromLocalPlayer((EntityPlayerSP) entity);
+            IClientPlayerGunOperator clientOperator = IClientPlayerGunOperator.fromLocalPlayer((EntityPlayerSP) entity);
             fireTick = Math.max(fireTick, clientOperator.getClientShootCoolDown());
         }
 
@@ -175,20 +162,10 @@ final class TacCompatInner {
         float reloadProgress = operator.getSynReloadState()
             .getCountDown();
         if (reloadProgress > 0) {
-            return getGunTypeAnimation(
-                event,
-                entity,
-                weaponType,
-                "tac:reload:",
-                ILoopType.EDefaultLoopTypes.PLAY_ONCE);
+            return getGunTypeAnimation(event, entity, weaponType, "tac:reload:", ILoopType.EDefaultLoopTypes.PLAY_ONCE);
         }
         if (operator.getSynMeleeCoolDown() > 0) {
-            return getGunTypeAnimation(
-                event,
-                entity,
-                weaponType,
-                "tac:melee:",
-                ILoopType.EDefaultLoopTypes.PLAY_ONCE);
+            return getGunTypeAnimation(event, entity, weaponType, "tac:melee:", ILoopType.EDefaultLoopTypes.PLAY_ONCE);
         }
         if (fireTick > 0) {
             boolean climbing = entity.isOnLadder() && !isMoving(event);
@@ -344,8 +321,9 @@ final class TacCompatInner {
             return null;
         }
         ResourceLocation gunId = gun.getGunId(heldItem);
-        return gunId == null ? null : TimelessAPI.getCommonGunIndex(gunId)
-            .orElse(null);
+        return gunId == null ? null
+            : TimelessAPI.getCommonGunIndex(gunId)
+                .orElse(null);
     }
 
     private static boolean hasAnimation(AnimationEvent<CustomPlayerEntity> event, String animationName) {
@@ -367,7 +345,9 @@ final class TacCompatInner {
     }
 
     private static boolean isType(String type, GunTabType tabType) {
-        return type != null && type.equals(tabType.name().toLowerCase(Locale.ENGLISH));
+        return type != null && type.equals(
+            tabType.name()
+                .toLowerCase(Locale.ENGLISH));
     }
 
     /**

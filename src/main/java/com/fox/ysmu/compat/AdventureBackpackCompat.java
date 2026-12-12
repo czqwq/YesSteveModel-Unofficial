@@ -4,7 +4,6 @@ import java.lang.reflect.Method;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.ModelBiped;
-import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.ResourceLocation;
@@ -12,20 +11,23 @@ import net.minecraft.util.ResourceLocation;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 
-import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 
 /**
  * AdventureBackpack2 背部可穿戴物品渲染兼容层
  *
- * <p>YSMU 在 {@code RenderPlayerEvent.Pre} 中取消了原版玩家渲染，
+ * <p>
+ * YSMU 在 {@code RenderPlayerEvent.Pre} 中取消了原版玩家渲染，
  * 导致 AdventureBackpack2 在 {@code RenderPlayerEvent.Specials.Pre}
  * 中注册的背包/直升机背包渲染不会触发。此兼容层在 YSMU 的 GeckoLib
- * 模型渲染完成后，手动调用 AdventureBackpack2 的可穿戴物品渲染。</p>
+ * 模型渲染完成后，手动调用 AdventureBackpack2 的可穿戴物品渲染。
+ * </p>
  *
- * <p>通过反射调用 {@code Wearing.getWearingWearable(player)} 和
- * {@code IBackWearableItem} 接口方法，无编译依赖。</p>
+ * <p>
+ * 通过反射调用 {@code Wearing.getWearingWearable(player)} 和
+ * {@code IBackWearableItem} 接口方法，无编译依赖。
+ * </p>
  */
 @SideOnly(Side.CLIENT)
 public final class AdventureBackpackCompat {

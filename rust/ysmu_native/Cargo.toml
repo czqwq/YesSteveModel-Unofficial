@@ -21,6 +21,10 @@ png = "0.17"
 # Geometry JSON parsing: the same schema the engine's Jackson POJOs describe.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rusqlite = { version = "0.38", features = ["bundled", "limits"] }
+cesu8 = "1"
+flate2 = "1"
+crc32fast = "1"
 
 [dev-dependencies]
 # Only used by Rust-side benchmarks/parity tests that read the built-in model pack corpus.

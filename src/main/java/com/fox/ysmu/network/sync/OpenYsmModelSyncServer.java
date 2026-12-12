@@ -1,16 +1,18 @@
 package com.fox.ysmu.network.sync;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import net.minecraft.entity.player.EntityPlayerMP;
-
-import org.apache.commons.io.FileUtils;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.model.ServerModelManager;
@@ -20,6 +22,7 @@ import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.C2SCompleteFeedback17;
 import com.fox.ysmu.network.message.S2CModelSyncPayload17;
 import com.fox.ysmu.network.message.SyncModelFiles;
+import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Maps;
@@ -31,8 +34,13 @@ import rip.ysm.security.YsmCrypt;
 public final class OpenYsmModelSyncServer {
 
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final int DEFAULT_CHUNK_SIZE = 32000;
+    /**
+     * One bounded packet per write. The 1.9 MB payload ceiling matches the legacy direct-send limit and leaves room
+     * for the OpenYSM envelope and FML framing below the 2 MiB S2C custom-payload ceiling.
+     */
+    private static final int DEFAULT_CHUNK_SIZE = 1_900_000;
     private static final int LOW_BANDWIDTH_CHUNK_SIZE = 8192;
+    private static final long MAX_CLIENT_MODEL_CACHE_BYTES = 64L * 1024L * 1024L;
     /**
      * N-11: packet 05 "the server has no cache file for this model" marker. The client decrements its pending
      * counter without counting the model as loaded or downloaded, so the round can finish instead of waiting for
@@ -102,7 +110,8 @@ public final class OpenYsmModelSyncServer {
      * handling and disconnect the player, so the copy is defensive: on a concurrent reload this round simply syncs
      * nothing.
      *
-     * <p>The copy is filtered through the asset gate ({@code SyncModelFiles.mayTransferAssets}), the same decision the
+     * <p>
+     * The copy is filtered through the asset gate ({@code SyncModelFiles.mayTransferAssets}), the same decision the
      * legacy channel applies to its md5 list. With {@code RestrictedAuth} on, advertising a
      * restricted model to a player who may not receive it is not harmless: packet 03 is what makes the client hash its
      * own cache and load a hit without asking the server for anything
@@ -110,7 +119,8 @@ public final class OpenYsmModelSyncServer {
      * model while the payload is refused. Upstream keeps the catalog published - its presentation is a separate
      * payload and {@code ServerAssetTransfers.java:299,447} still serves PREVIEW/ICON - but this port's presentation
      * rides inside the model payload, so there is no smaller unit to allow (recorded in
-     * {@code .agent/phase53-model-authorization.md}). With the switch off (the default) nothing is filtered.</p>
+     * {@code .agent/phase53-model-authorization.md}). With the switch off (the default) nothing is filtered.
+     * </p>
      */
     private static List<OpenYsmSyncInfo> snapshotAllowedModels(EntityPlayerMP player) {
         try {
@@ -183,8 +193,10 @@ public final class OpenYsmModelSyncServer {
         }
     }
 
-    /** {@link #requestResync} answer codes. Ported verbatim from the reference branch's
-     *  {@code network/sync/OpenYsmModelSyncServer.java:68-71}. */
+    /**
+     * {@link #requestResync} answer codes. Ported verbatim from the reference branch's
+     * {@code network/sync/OpenYsmModelSyncServer.java:68-71}.
+     */
     public static final int RESYNC_OK = 0;
     public static final int RESYNC_COOLDOWN = 1;
     public static final int RESYNC_DISABLED = 2;
@@ -221,8 +233,10 @@ public final class OpenYsmModelSyncServer {
         return startSync(player) ? RESYNC_OK : RESYNC_FAILED;
     }
 
-    /** Seconds left of a player's resync cooldown, for the command's message; 0 when not on cooldown. Ported from the
-     *  reference branch's {@code network/sync/OpenYsmModelSyncServer.java:98-110}. */
+    /**
+     * Seconds left of a player's resync cooldown, for the command's message; 0 when not on cooldown. Ported from the
+     * reference branch's {@code network/sync/OpenYsmModelSyncServer.java:98-110}.
+     */
     public static long resyncRemainingSeconds(UUID playerId) {
         int cooldownSeconds = Config.RESYNC_COOLDOWN_SECONDS;
         if (cooldownSeconds <= 0 || playerId == null) {
@@ -236,20 +250,25 @@ public final class OpenYsmModelSyncServer {
         return Math.max(0L, remaining);
     }
 
-    /** Drops a player's resync cooldown. Called from the logout hook
-     *  ({@code event/CommonEventHandler#onPlayerLoggedOut}) beside {@link #clear}, so a relog does not inherit the
-     *  cooldown of the session that ended - the reference clears it from its own logout handler
-     *  ({@code network/sync/OpenYsmModelSyncServer.java:112-117}). */
+    /**
+     * Drops a player's resync cooldown. Called from the logout hook
+     * ({@code event/CommonEventHandler#onPlayerLoggedOut}) beside {@link #clear}, so a relog does not inherit the
+     * cooldown of the session that ended - the reference clears it from its own logout handler
+     * ({@code network/sync/OpenYsmModelSyncServer.java:112-117}).
+     */
     public static void clearResyncCooldown(UUID playerId) {
         if (playerId != null) {
             LAST_RESYNC.remove(playerId);
         }
     }
 
-    /** Derives the per-client cache key from the server key. Public so the client's
-     *  local-model loader ({@code LocalModelLoader} / {@code registerLocalModel}) can
-     *  compute the same key for its own local cache files. Same widening as the
-     *  reference branch: {@code tmp/YesSteveModel-Unofficial-perf-previewUI/.../network/sync/OpenYsmModelSyncServer.java:205}. */
+    /**
+     * Derives the per-client cache key from the server key. Public so the client's
+     * local-model loader ({@code LocalModelLoader} / {@code registerLocalModel}) can
+     * compute the same key for its own local cache files. Same widening as the
+     * reference branch:
+     * {@code tmp/YesSteveModel-Unofficial-perf-previewUI/.../network/sync/OpenYsmModelSyncServer.java:205}.
+     */
     public static byte[] createClientCacheKey(byte[] serverKey) {
         byte[] key = Arrays.copyOf(serverKey, 56);
         for (int i = 0; i < key.length; i++) {
@@ -284,6 +303,10 @@ public final class OpenYsmModelSyncServer {
                 handlePacket04(playerId, state, packetBytes);
             }
         } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread()
+                    .interrupt();
+            }
             // This round can no longer finish; drop it. The legacy channel is unaffected.
             clear(playerId);
             ysmu.LOG.warn("OpenYSM server sync error for " + state.playerName, e);
@@ -300,7 +323,8 @@ public final class OpenYsmModelSyncServer {
         byte[] payload = Arrays.copyOfRange(decrypted, 0, decrypted.length - 56);
         try (YSMByteBuf buf = new YSMByteBuf(Unpooled.wrappedBuffer(payload))) {
             buf.skipGarbageHeader();
-            if (buf.getRawBuf().readByte() != 0x02) {
+            if (buf.getRawBuf()
+                .readByte() != 0x02) {
                 return;
             }
         }
@@ -318,7 +342,8 @@ public final class OpenYsmModelSyncServer {
         List<OpenYsmSyncInfo> requested = new ArrayList<>();
         try (YSMByteBuf buf = new YSMByteBuf(Unpooled.wrappedBuffer(decrypted))) {
             buf.skipGarbageHeader();
-            if (buf.getRawBuf().readByte() != 0x04) {
+            if (buf.getRawBuf()
+                .readByte() != 0x04) {
                 return;
             }
             int requestCount = buf.readVarInt();
@@ -364,8 +389,10 @@ public final class OpenYsmModelSyncServer {
                 out.writeGarbageHeader(garbage.length, garbage);
                 out.writeVarInt(3);
                 out.writeVarLong(0L);
-                out.getRawBuf().writeBytes(ServerModelManager.OPEN_YSM_SERVER_KEY);
-                out.getRawBuf().writeBytes(state.clientCacheKey);
+                out.getRawBuf()
+                    .writeBytes(ServerModelManager.OPEN_YSM_SERVER_KEY);
+                out.getRawBuf()
+                    .writeBytes(state.clientCacheKey);
 
                 out.writeVarInt(state.allowedModels.size());
                 for (OpenYsmSyncInfo model : state.allowedModels) {
@@ -448,77 +475,184 @@ public final class OpenYsmModelSyncServer {
     }
 
     private static void sendPacket05(UUID playerId, PlayerSyncState state, List<OpenYsmSyncInfo> requested) {
-        ThreadTools.THREAD_POOL.submit(() -> {
-            int sentModels = 0;
-            try {
-                int chunkSize = getChunkSize();
-                for (OpenYsmSyncInfo model : requested) {
-                    if (!isActive(playerId, state)) {
-                        return;
-                    }
-                    // The asset gate, at the moment a model's payload is queued. The index above was already filtered
-                    // for this player, so this can only refuse a model whose authorization changed while the round was
-                    // in flight - which is exactly upstream's admission shape: ServerAssetTransfers.java:234-243 asks
-                    // ServerModelSession.canRequest:205-221 when the chunk is requested, not when the catalog was
-                    // published. The N-11 skipped marker is this port's existing refusal - no payload bytes, and the
-                    // client's pending counter still moves so the round finishes instead of waiting out
-                    // Config.PLAYER_SYNC_TIMEOUT.
-                    if (!SyncModelFiles.mayTransferAssets(state.player, model.getModelId())) {
-                        ysmu.LOG.info(
-                            "Withholding restricted model {} from {} (RestrictedAuth)",
-                            model.getModelId(),
-                            state.playerName);
-                        sendPayload(playerId, state, createPacket05Skipped(state, model));
-                        continue;
-                    }
-                    File cacheFile = ServerModelManager.CACHE_SERVER.resolve(model.getCacheFileName())
-                        .toFile();
-                    if (!cacheFile.isFile()) {
-                        ysmu.LOG.warn("Missing OpenYSM server cache file {}", cacheFile);
-                        // N-11: tell the client this model is skipped, otherwise its pending counter never reaches
-                        // zero and both sides just wait for the sync timeout.
-                        sendPayload(playerId, state, createPacket05Skipped(state, model));
-                        continue;
-                    }
-                    byte[] fileData = FileUtils.readFileToByteArray(cacheFile);
-                    int offset = 0;
-                    while (offset < fileData.length) {
-                        if (!isActive(playerId, state)) {
-                            return;
-                        }
-                        int length = Math.min(chunkSize, fileData.length - offset);
-                        byte[] packet = createPacket05(state, model, fileData, offset, length);
-                        sendPayload(playerId, state, packet);
-                        throttle(length);
-                        offset += length;
-                    }
-                    sentModels++;
+        // Upstream rechecks asset authorization when a requested chunk is admitted. This packet handler runs on a
+        // worker, so snapshot the player-owned grant decision on the server thread once per packet-04 batch; the file
+        // reads, encryption, and every outgoing chunk remain on the dispatcher without per-fragment tick waits.
+        DeferredWork.server(() -> {
+            if (!isActive(playerId, state)) return;
+            Set<String> currentlyAllowed = new HashSet<>();
+            for (OpenYsmSyncInfo model : requested) {
+                if (SyncModelFiles.mayTransferAssets(state.player, model.getModelId())) {
+                    currentlyAllowed.add(model.getModelId());
                 }
-                ysmu.LOG.info(
-                    "OpenYSM server sent {} requested model cache files to {}",
-                    sentModels,
-                    state.playerName);
-            } catch (Exception e) {
-                // Chunk delivery blew up; this round cannot complete, so drop it.
+            }
+            try {
+                ServerModelTransferExecutor
+                    .execute(state.player, new OpenYsmTransfer(playerId, state, requested, currentlyAllowed));
+            } catch (Exception failure) {
                 clear(playerId);
-                ysmu.LOG.warn("Failed to send OpenYSM model chunks to " + state.playerName, e);
+                ysmu.LOG.warn("Failed to queue OpenYSM model chunks for " + state.playerName, failure);
             }
         });
     }
 
-    private static byte[] createPacket05(PlayerSyncState state, OpenYsmSyncInfo model, byte[] fileData, int offset,
-        int length) throws Exception {
+    private static final class OpenYsmTransfer implements ServerModelTransferExecutor.TransferJob {
+
+        private final UUID playerId;
+        private final PlayerSyncState state;
+        private final List<OpenYsmSyncInfo> requested;
+        private final Set<String> currentlyAllowed;
+        private int modelIndex;
+        private int offset;
+        private File currentFile;
+        private long fileLength;
+        private RandomAccessFile input;
+
+        private OpenYsmTransfer(UUID playerId, PlayerSyncState state, List<OpenYsmSyncInfo> requested,
+            Set<String> currentlyAllowed) {
+            this.playerId = playerId;
+            this.state = state;
+            this.requested = new ArrayList<>(requested);
+            this.currentlyAllowed = new HashSet<>(currentlyAllowed);
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return !isActive(playerId, state);
+        }
+
+        @Override
+        public ServerModelTransferExecutor.StepResult sendNextFragment(int writablePayloadBytes) throws Exception {
+            while (modelIndex < requested.size()) {
+                if (isCancelled()) {
+                    return ServerModelTransferExecutor.StepResult.complete();
+                }
+                OpenYsmSyncInfo model = requested.get(modelIndex);
+                // The request-time permission result was captured on the server thread; never read the player's EEP or
+                // grant set from this dispatcher.
+                if (!currentlyAllowed.contains(model.getModelId())) {
+                    ysmu.LOG.info(
+                        "Withholding restricted model {} from {} (RestrictedAuth)",
+                        model.getModelId(),
+                        state.playerName);
+                    return sendSkipped(model, null);
+                }
+                if (input == null) {
+                    try {
+                        if (!openModel(model)) {
+                            return sendSkipped(model, null);
+                        }
+                    } catch (IOException readFailure) {
+                        return sendSkipped(model, readFailure);
+                    }
+                }
+
+                int chunkSize = Math.min(getChunkSize(), writablePayloadBytes);
+                if (chunkSize <= 0) {
+                    return ServerModelTransferExecutor.StepResult.yield();
+                }
+                int length = (int) Math.min(chunkSize, fileLength - offset);
+                final byte[] packet;
+                try {
+                    byte[] buffer = new byte[length];
+                    input.seek(offset);
+                    input.readFully(buffer);
+                    packet = createPacket05(state, model, (int) fileLength, offset, buffer, length);
+                } catch (Exception modelFailure) {
+                    return sendSkipped(model, modelFailure);
+                }
+                sendPayload(playerId, state, packet);
+                offset += length;
+                if (offset >= fileLength) {
+                    advanceModel();
+                }
+                return ServerModelTransferExecutor.StepResult.sent(packet.length);
+            }
+            ysmu.LOG
+                .info("OpenYSM server sent {} requested model cache files to {}", requested.size(), state.playerName);
+            return ServerModelTransferExecutor.StepResult.complete();
+        }
+
+        private ServerModelTransferExecutor.StepResult sendSkipped(OpenYsmSyncInfo model, Exception failure)
+            throws Exception {
+            if (failure != null) {
+                ysmu.LOG.warn(
+                    "Failed to read or encode OpenYSM model {}; sending a skip marker",
+                    model.getModelId(),
+                    failure);
+            }
+            byte[] skipped = createPacket05Skipped(state, model);
+            sendPayload(playerId, state, skipped);
+            advanceModel();
+            return ServerModelTransferExecutor.StepResult.sent(skipped.length);
+        }
+
+        private boolean openModel(OpenYsmSyncInfo model) throws IOException {
+            currentFile = ServerModelManager.CACHE_SERVER.resolve(model.getCacheFileName())
+                .toFile();
+            if (!currentFile.isFile()) {
+                ysmu.LOG.warn("Missing OpenYSM server cache file {}", currentFile);
+                return false;
+            }
+            fileLength = currentFile.length();
+            if (fileLength <= 0 || fileLength > MAX_CLIENT_MODEL_CACHE_BYTES) {
+                ysmu.LOG.warn(
+                    "Skipping OpenYSM server cache file {} because its size is invalid: {}",
+                    currentFile,
+                    fileLength);
+                return false;
+            }
+            input = new RandomAccessFile(currentFile, "r");
+            offset = 0;
+            return true;
+        }
+
+        private void advanceModel() {
+            if (input != null) {
+                try {
+                    input.close();
+                } catch (IOException closeFailure) {
+                    ysmu.LOG.warn("Failed to close OpenYSM model cache file {}", currentFile, closeFailure);
+                }
+                input = null;
+            }
+            currentFile = null;
+            fileLength = 0;
+            offset = 0;
+            modelIndex++;
+        }
+
+        @Override
+        public void failed(Throwable failure) {
+            if (SYNC_STATES.remove(playerId, state)) {
+                ysmu.LOG.warn("Failed to send OpenYSM model chunks to " + state.playerName, failure);
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (input != null) {
+                input.close();
+                input = null;
+            }
+        }
+    }
+
+    private static byte[] createPacket05(PlayerSyncState state, OpenYsmSyncInfo model, int totalLength, int offset,
+        byte[] chunk, int length) throws Exception {
         byte[] garbage = randomGarbage();
         try (YSMByteBuf out = new YSMByteBuf(Unpooled.buffer())) {
             out.writeGarbageHeader(garbage.length, garbage);
             out.writeVarInt(5);
             out.writeVarLong(model.getHash1());
             out.writeVarLong(model.getHash2());
-            out.writeVarInt(fileData.length);
+            out.writeVarInt(totalLength);
             out.writeVarInt(offset);
             out.writeVarInt(length);
-            out.getRawBuf().writeBytes(fileData, offset, length);
-            return YsmCrypt.encrypt(out.toArray(), state.key1, false).data();
+            out.getRawBuf()
+                .writeBytes(chunk, 0, length);
+            return YsmCrypt.encrypt(out.toArray(), state.key1, false)
+                .data();
         }
     }
 
@@ -533,7 +667,8 @@ public final class OpenYsmModelSyncServer {
             out.writeVarInt(0);
             out.writeVarInt(0);
             out.writeVarInt(SKIP_LENGTH);
-            return YsmCrypt.encrypt(out.toArray(), state.key1, false).data();
+            return YsmCrypt.encrypt(out.toArray(), state.key1, false)
+                .data();
         }
     }
 
@@ -560,18 +695,6 @@ public final class OpenYsmModelSyncServer {
 
     private static int getChunkSize() {
         return Config.LOW_BANDWIDTH_USAGE ? LOW_BANDWIDTH_CHUNK_SIZE : DEFAULT_CHUNK_SIZE;
-    }
-
-    private static void throttle(int bytes) throws InterruptedException {
-        int bandwidthLimit = Config.BANDWIDTH_LIMIT;
-        if (Config.LOW_BANDWIDTH_USAGE && bandwidthLimit <= 0) {
-            bandwidthLimit = 64 * 1024;
-        }
-        if (bandwidthLimit <= 0) {
-            return;
-        }
-        long sleepMillis = Math.max(1L, bytes * 1000L / bandwidthLimit);
-        Thread.sleep(sleepMillis);
     }
 
     private static boolean isActive(UUID playerId, PlayerSyncState state) {

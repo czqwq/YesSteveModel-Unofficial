@@ -26,8 +26,19 @@ public abstract class GeoLayerRenderer<T extends EntityLivingBase & IAnimatable>
             // modelParentIn.setModelAttributes(modelIn);
             modelIn.setLivingAnimations(entityIn, limbSwing, limbSwingAmount, partialTicks);
             modelIn.setRotationAngles(limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, 1 / 16F, entityIn);
-            renderCutoutModel(modelIn, textureLocationIn, entityIn, limbSwing, limbSwingAmount, ageInTicks, netHeadYaw,
-                headPitch, 1 / 16F, red, green, blue);
+            renderCutoutModel(
+                modelIn,
+                textureLocationIn,
+                entityIn,
+                limbSwing,
+                limbSwingAmount,
+                ageInTicks,
+                netHeadYaw,
+                headPitch,
+                1 / 16F,
+                red,
+                green,
+                blue);
         }
     }
 

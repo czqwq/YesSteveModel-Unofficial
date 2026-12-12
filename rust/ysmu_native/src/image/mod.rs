@@ -68,6 +68,8 @@ const MAX_DIMENSION: u32 = 4096;
 /// the pixel buffers are allocated separately and are bounded by `MAX_DIMENSION`.
 const MAX_DECODE_ALLOCATION: usize = 64 * 1024 * 1024;
 
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
 /// Deflate effort for the encoder.
 ///
 /// `png` 0.17 exposes three compressor configurations rather than a 0..=9 level: 0..=2 selects its
@@ -84,6 +86,88 @@ fn compression_for(level: i32) -> png::Compression {
 /// Number of bytes of an RGBA8 image, checked against `null` (returned by `decodePng`).
 fn pixel_count(width: u32, height: u32) -> Option<usize> {
     (width as usize).checked_mul(height as usize)
+}
+
+/// Reads PNG dimensions and verifies the complete chunk envelope without inflating IDAT pixels.
+///
+/// Upstream `modules/codec/src/codec/image/png.cc:PngDecoder::Probe` asks spng for IHDR metadata;
+/// the actual pixel decode happens later in `PngDecoder::Decode`. The host has the same two-stage
+/// lifetime: this is model admission, while `OuterFileTexture` decodes only when the texture is
+/// published. Walking chunk lengths/CRCs through IEND keeps malformed/truncated containers from
+/// passing admission without paying for a second full pixel decode here. Deflate/filter errors are
+/// reported by the actual texture decoder, as in upstream's probe/decode split.
+fn probe_png(source: &[u8]) -> i64 {
+    if source.len() < 33 || source[..8] != PNG_SIGNATURE {
+        return 0;
+    }
+
+    let mut offset = 8usize;
+    let mut seen_idat = false;
+    let mut dimensions = None;
+    loop {
+        let Some(header_end) = offset.checked_add(8) else { return 0 };
+        let Some(header) = source.get(offset..header_end) else { return 0 };
+        let Ok(length_bytes) = <[u8; 4]>::try_from(&header[..4]) else { return 0 };
+        let length = u32::from_be_bytes(length_bytes) as usize;
+        let data_start = header_end;
+        let Some(data_end) = data_start.checked_add(length) else { return 0 };
+        let Some(chunk_end) = data_end.checked_add(4) else { return 0 };
+        let Some(data) = source.get(data_start..data_end) else { return 0 };
+        let Some(crc_bytes) = source.get(data_end..chunk_end) else { return 0 };
+        let Ok(crc_bytes) = <[u8; 4]>::try_from(crc_bytes) else { return 0 };
+        let stored_crc = u32::from_be_bytes(crc_bytes);
+        let kind = &header[4..8];
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(kind);
+        crc.update(data);
+        if crc.finalize() != stored_crc {
+            return 0;
+        }
+
+        if offset == 8 {
+            if kind != b"IHDR" || length != 13 {
+                return 0;
+            }
+            let width = u32::from_be_bytes(data[0..4].try_into().unwrap());
+            let height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+            // The caller already enforces the legacy 4096 limit. Rejecting dimensions outside it here is
+            // equivalent to the later metadata mismatch, and avoids asking ImageIO to allocate those pixels.
+            if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+                return -1;
+            }
+            dimensions = Some((width, height));
+        } else if kind == b"IHDR" {
+            return 0;
+        }
+
+        match kind {
+            b"IDAT" if dimensions.is_some() => seen_idat = true,
+            b"IEND" => {
+                if length != 0 || !seen_idat || chunk_end != source.len() {
+                    return 0;
+                }
+                // Restrict the fast path to the simple static form IHDR + contiguous IDAT + IEND.
+                // APNG (acTL), palette/transparency metadata, ancillary chunks and unknown critical
+                // chunks all return to the historical ImageIO decoder, which remains their authority.
+                let mut decoder = png::Decoder::new(Cursor::new(source));
+                decoder.set_limits(Limits { bytes: MAX_DECODE_ALLOCATION });
+                let Ok(reader) = decoder.read_info() else { return 0 };
+                let (width, height) = reader.info().size();
+                if dimensions != Some((width, height)) {
+                    return 0;
+                }
+                return ((width as i64) << 32) | height as i64;
+            }
+            b"IHDR" | b"IDAT" => {}
+            // Any other chunk (including APNG control, unknown critical chunks, and trailing metadata)
+            // is deliberately inconclusive: the existing full decoder decides its historical behavior.
+            _ => return 0,
+        }
+        if seen_idat && kind != b"IDAT" && kind != b"IEND" {
+            return 0;
+        }
+        offset = chunk_end;
+    }
 }
 
 fn pack_opaque(red: u8, green: u8, blue: u8) -> i32 {
@@ -230,6 +314,9 @@ pub fn decode_png(source: &[u8]) -> Option<Vec<i32>> {
 
     let mut samples = zeroed_bytes(reader.output_buffer_size())?;
     let frame = reader.next_frame(&mut samples).ok()?;
+    // Upstream d8bddc21 codec/image/png.cc:145-151 also decodes trailing chunks.
+    // A valid first IDAT must not hide a missing IEND or a corrupt metadata chunk.
+    reader.finish().ok()?;
     let samples = &samples[..frame.buffer_size()];
 
     // The two leading slots are the size header the Java facade documents.
@@ -348,6 +435,20 @@ pub fn decode_png(source: &[u8]) -> Option<Vec<i32>> {
     Some(decoded)
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeImages_probePngNative<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    source: JByteArray<'local>,
+) -> jni::sys::jlong {
+    let result = jni_util::guard(&mut env, 0i64, |env| {
+        // The probe is pure CPU and makes no JNI callbacks, so borrow the Java payload instead of
+        // allocating/copying a second full-size byte vector for this validation-only pass.
+        jni_util::with_bytes(env, &source, probe_png)
+    });
+    result
+}
+
 /// Encodes `argb` as an RGBA8 PNG, or `None` when the input is invalid or encoding failed.
 ///
 /// `level` is the deflate effort hint, see [`compression_for`]. Alpha is preserved unmultiplied, so
@@ -459,7 +560,7 @@ mod tests {
 
     use png::{BitDepth, ColorType, Encoder};
 
-    use super::{decode_png, encode_png};
+    use super::{decode_png, encode_png, probe_png};
 
     const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
@@ -553,7 +654,7 @@ mod tests {
         assert!(decode_png(&[PNG_SIGNATURE, [0; 8]].concat()).is_none(), "signature only");
 
         let valid = encode_png(4, 4, &[0xFF00_0000u32 as i32; 16], 6).expect("encode");
-        for cut in [8usize, 20, valid.len() / 2] {
+        for cut in [8usize, 20, valid.len() / 2, valid.len() - 12, valid.len() - 1] {
             assert!(decode_png(&valid[..cut]).is_none(), "truncated at {cut} bytes");
         }
 
@@ -569,6 +670,43 @@ mod tests {
             None,
         );
         assert!(decode_png(&oversized).is_none(), "oversized image");
+    }
+
+    #[test]
+    fn probes_metadata_and_requires_a_complete_crc_checked_png_container() {
+        let valid = fixture(3, 2, ColorType::Rgba, BitDepth::Eight, &[7; 24], None, None);
+        assert_eq!(probe_png(&valid), (3i64 << 32) | 2);
+
+        let mut bad_crc = valid.clone();
+        bad_crc[41] ^= 1; // corrupt IDAT data while leaving its recorded CRC intact
+        assert_eq!(probe_png(&bad_crc), 0);
+
+        assert_eq!(probe_png(&valid[..valid.len() - 12]), 0, "missing IEND");
+        assert_eq!(probe_png(b"not a PNG"), 0, "wrong format");
+
+        let apng = insert_before_idat(&valid, *b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+        assert_eq!(probe_png(&apng), 0, "APNG stays on the full decoder path");
+        let unknown_critical = insert_before_idat(&valid, *b"ABCD", &[]);
+        assert_eq!(probe_png(&unknown_critical), 0, "unknown critical chunks stay on fallback");
+
+        let oversized = fixture(5000, 1, ColorType::Rgba, BitDepth::Eight, &[0; 5000 * 4], None, None);
+        assert_eq!(probe_png(&oversized), -1, "dimensions above the legacy bound are rejected");
+    }
+
+    fn insert_before_idat(png: &[u8], kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = Vec::with_capacity(data.len() + 12);
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(&kind);
+        chunk.extend_from_slice(data);
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&kind);
+        crc.update(data);
+        chunk.extend_from_slice(&crc.finalize().to_be_bytes());
+
+        let mut result = png[..33].to_vec(); // PNG signature and 25-byte IHDR chunk
+        result.extend_from_slice(&chunk);
+        result.extend_from_slice(&png[33..]);
+        result
     }
 
     #[test]

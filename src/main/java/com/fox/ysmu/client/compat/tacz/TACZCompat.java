@@ -66,7 +66,8 @@ public final class TACZCompat {
     /**
      * Binds the real values of the nine {@code ctrl.tac_*} names, replacing the defaults
      * {@code AnimationRegister#registerThirdPartyCompatPlaceholders} registered. Upstream shape: its
-     * {@code CtrlBinding} calls {@code TACZCompat.addBinding(this)} ({@code client/animation/molang/CtrlBinding.java:86}),
+     * {@code CtrlBinding} calls {@code TACZCompat.addBinding(this)}
+     * ({@code client/animation/molang/CtrlBinding.java:86}),
      * which forwards to {@code TacCtrlBinding.addInnerBinding}.
      */
     public static void addBinding(MolangParser parser) {

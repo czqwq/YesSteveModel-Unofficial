@@ -18,6 +18,7 @@ import io.netty.buffer.ByteBuf;
 
 /** Owner-requested reload presentation; the observation follows upstream CatalogScanProgress.java:3-11. */
 public final class S2CReloadProgress implements IMessage {
+
     private ReloadProgress progress;
 
     public S2CReloadProgress() {}
@@ -39,9 +40,21 @@ public final class S2CReloadProgress implements IMessage {
             int phase = buf.readUnsignedByte();
             int processed = buf.readInt(), total = buf.readInt(), reused = buf.readInt(), loaded = buf.readInt();
             long elapsed = buf.readLong();
-            if (mode >= Mode.values().length || phase >= Phase.values().length || processed < 0 || total < -1
-                || reused < 0 || loaded < 0 || elapsed < 0 || total >= 0 && (processed > total || reused > total)) return;
-            progress = new ReloadProgress(Mode.values()[mode], Phase.values()[phase], processed, total, reused, loaded, elapsed);
+            if (mode >= Mode.values().length || phase >= Phase.values().length
+                || processed < 0
+                || total < -1
+                || reused < 0
+                || loaded < 0
+                || elapsed < 0
+                || total >= 0 && (processed > total || reused > total)) return;
+            progress = new ReloadProgress(
+                Mode.values()[mode],
+                Phase.values()[phase],
+                processed,
+                total,
+                reused,
+                loaded,
+                elapsed);
         } catch (Exception failure) {
             ysmu.LOG.warn("Ignoring malformed model reload progress", failure);
         }
@@ -49,8 +62,12 @@ public final class S2CReloadProgress implements IMessage {
 
     @Override
     public void toBytes(ByteBuf buf) {
-        buf.writeByte(progress.mode().ordinal());
-        buf.writeByte(progress.phase().ordinal());
+        buf.writeByte(
+            progress.mode()
+                .ordinal());
+        buf.writeByte(
+            progress.phase()
+                .ordinal());
         buf.writeInt(progress.processed());
         buf.writeInt(progress.total());
         buf.writeInt(progress.reused());
@@ -59,6 +76,7 @@ public final class S2CReloadProgress implements IMessage {
     }
 
     public static final class Handler implements IMessageHandler<S2CReloadProgress, IMessage> {
+
         @Override
         @SideOnly(Side.CLIENT)
         public IMessage onMessage(S2CReloadProgress message, MessageContext ctx) {
@@ -66,7 +84,8 @@ public final class S2CReloadProgress implements IMessage {
             try {
                 var connection = ctx.getClientHandler();
                 DeferredWork.client(() -> {
-                    if (Minecraft.getMinecraft().getNetHandler() == connection) {
+                    if (Minecraft.getMinecraft()
+                        .getNetHandler() == connection) {
                         ClientReloadProgress.accept(message.progress);
                     }
                 });

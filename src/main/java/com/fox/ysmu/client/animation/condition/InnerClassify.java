@@ -202,7 +202,9 @@ public final class InnerClassify {
             return false;
         }
         if (matcher.startsWith("$")) {
-            return registryId(stack).equals(matcher.substring(1).toLowerCase(Locale.ROOT));
+            return registryId(stack).equals(
+                matcher.substring(1)
+                    .toLowerCase(Locale.ROOT));
         }
         if (matcher.startsWith("#")) {
             return matchesOreName(stack, matcher.substring(1));
@@ -259,7 +261,9 @@ public final class InnerClassify {
         // 1.20.1's HandRenderFunction also matches the item's use animation name (:eat/:bow/...); 1.7.10's
         // counterpart is the EnumAction name.
         EnumAction action = stack.getItemUseAction();
-        if (action != null && category.equals(action.name().toLowerCase(Locale.ROOT))) {
+        if (action != null && category.equals(
+            action.name()
+                .toLowerCase(Locale.ROOT))) {
             return true;
         }
         if (isKnownTypeKeyword(category)) {
@@ -313,7 +317,8 @@ public final class InnerClassify {
         int[] oreIds = OreDictionary.getOreIDs(stack);
         for (int oreId : oreIds) {
             String oreName = OreDictionary.getOreName(oreId);
-            if (oreName != null && oreName.toLowerCase(Locale.ROOT).contains(normalizedNeedle)) {
+            if (oreName != null && oreName.toLowerCase(Locale.ROOT)
+                .contains(normalizedNeedle)) {
                 return true;
             }
         }

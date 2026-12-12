@@ -1,10 +1,9 @@
 package com.fox.ysmu.client.input;
 
-import com.fox.ysmu.Config;
-
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.NetworkManager;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.network.NetworkHandler;
 import com.gtnewhorizon.gtnhlib.eventbus.EventBusSubscriber;
 
@@ -55,7 +54,8 @@ public final class ServerSwitchState {
     private static final AttributeKey<Boolean> REMOTE_CHANNEL = new AttributeKey<>("ysmu:remote_channel");
 
     /**
-     * The connection the last {@link com.fox.ysmu.network.message.S2CServerConfig} reply arrived for, or {@code null} when
+     * The connection the last {@link com.fox.ysmu.network.message.S2CServerConfig} reply arrived for, or {@code null}
+     * when
      * no server has answered for the current connection.
      */
     private static volatile NetworkManager receivedFor;
@@ -71,13 +71,17 @@ public final class ServerSwitchState {
     @SubscribeEvent
     public static void onChannelRegistration(FMLNetworkEvent.CustomPacketRegistrationEvent<?> event) {
         if (event.side == Side.CLIENT && event.registrations.contains(NetworkHandler.CHANNEL_NAME)) {
-            event.manager.channel().attr(REMOTE_CHANNEL).set("REGISTER".equals(event.operation));
+            event.manager.channel()
+                .attr(REMOTE_CHANNEL)
+                .set("REGISTER".equals(event.operation));
         }
     }
 
     private static NetworkManager currentConnection() {
         Minecraft mc = Minecraft.getMinecraft();
-        return mc == null || mc.getNetHandler() == null ? null : mc.getNetHandler().getNetworkManager();
+        return mc == null || mc.getNetHandler() == null ? null
+            : mc.getNetHandler()
+                .getNetworkManager();
     }
 
     /** Kept for callers that only carry the switch flag; equivalent to {@code accept(canSwitchModel, true)}. */
@@ -108,14 +112,17 @@ public final class ServerSwitchState {
         if (connection == null) {
             return false;
         }
-        Boolean registered = connection.channel().attr(REMOTE_CHANNEL).get();
+        Boolean registered = connection.channel()
+            .attr(REMOTE_CHANNEL)
+            .get();
         return registered != null ? registered : connection == receivedFor;
     }
 
     /**
      * The port's {@code ServerHello.sync_roaming} bit: whether the server wants roaming reports from this connection.
      * <p>
-     * Reads {@code true} when no answer has arrived for the current connection (default), so the value of a previous server
+     * Reads {@code true} when no answer has arrived for the current connection (default), so the value of a previous
+     * server
      * is never consulted and the immutable default is the permissive one - the "no remote channel" gate already keeps
      * the reporter quiet in that window. Upstream's reader is
      * {@code network/forge/SessionProtocolHandler.java:63-75} / {@code PlayerStateReportPolicy.java:23-28}; this is the

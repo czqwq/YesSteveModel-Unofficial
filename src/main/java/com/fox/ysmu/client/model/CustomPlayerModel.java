@@ -10,15 +10,15 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientProxy;
 import com.fox.ysmu.client.animation.AnimationRegister;
 import com.fox.ysmu.client.animation.EntityQueryBindings;
 import com.fox.ysmu.client.animation.RemotePlayerAnimationQueries;
 import com.fox.ysmu.client.animation.store.AnimationStore;
-import com.fox.ysmu.client.ClientModelManager;
-import com.fox.ysmu.client.ClientProxy;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
-import com.fox.ysmu.Config;
 import com.fox.ysmu.nativebridge.NativeGeometry;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
@@ -186,8 +186,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
         // and AnimatedGeoModel.getModel throws when the location is absent, on a path the GUI does not guard. The
         // quarantine is tested explicitly because the engine's cache can still hold geometry for such a model from an
         // earlier connection, and that geometry is not what this connection asked for.
-        if (ClientModelManager.isGeometryFailed(location)
-            || !ClientModelManager.ensureGeometry(location)
+        if (ClientModelManager.isGeometryFailed(location) || !ClientModelManager.ensureGeometry(location)
             || !ClientModelManager.isModelReady(location)
             || GeckoLibCache.getInstance()
                 .getGeoModels()
@@ -221,8 +220,10 @@ public class CustomPlayerModel extends AnimatedGeoModel {
             // query.head_y_rotation / ysm.head_pitch (and the yaw twins) pointing the same way as the world pass if
             // a preview ever draws a subject whose angles are not pinned.
             EntityModelData previewData = new EntityModelData();
-            previewData.isSitting = preview.getQueryPlayer().isRiding();
-            previewData.isChild = preview.getQueryPlayer().isChild();
+            previewData.isSitting = preview.getQueryPlayer()
+                .isRiding();
+            previewData.isChild = preview.getQueryPlayer()
+                .isChild();
             previewData.netHeadYaw = -(preview.getQueryPlayer().rotationYawHead
                 - preview.getQueryPlayer().renderYawOffset);
             previewData.headPitch = -preview.getQueryPlayer().rotationPitch;
@@ -238,29 +239,30 @@ public class CustomPlayerModel extends AnimatedGeoModel {
             && extraData.get(0) instanceof EntityModelData data
             && animatable instanceof CustomPlayerEntity customPlayer
             && customPlayer.getPlayer() != null) {
-            EntityPlayer player = customPlayer.getPlayer();
-            AnimationRegister.setParserValue(animationEvent, parser, data, player, customPlayer.firesHumanoidHooks());
-            try {
-                super.setLivingAnimations(animatable, instanceId, animationEvent);
-                // Upstream AnimationProcessor.java:259-265 executes form tasks in postProcess, after animation.
-                if (customPlayer.firesHumanoidHooks()) {
-                    com.fox.ysmu.client.roaming.ModelFormExecution.drain(customPlayer);
+                EntityPlayer player = customPlayer.getPlayer();
+                AnimationRegister
+                    .setParserValue(animationEvent, parser, data, player, customPlayer.firesHumanoidHooks());
+                try {
+                    super.setLivingAnimations(animatable, instanceId, animationEvent);
+                    // Upstream AnimationProcessor.java:259-265 executes form tasks in postProcess, after animation.
+                    if (customPlayer.firesHumanoidHooks()) {
+                        com.fox.ysmu.client.roaming.ModelFormExecution.drain(customPlayer);
+                    }
+                    this.codeAnimation(animationEvent, data, player);
+                } finally {
+                    MolangPhysicsRuntime.end();
                 }
-                this.codeAnimation(animationEvent, data, player);
-            } finally {
-                MolangPhysicsRuntime.end();
-            }
-        } else {
-            try {
-                if (animatable instanceof CustomPlayerEntity customPlayer && customPlayer.getPlayer() == null
-                    && customPlayer.getEntity() != null) {
-                    EntityQueryBindings.apply(parser, customPlayer.getEntity(), animationEvent.getPartialTick());
+            } else {
+                try {
+                    if (animatable instanceof CustomPlayerEntity customPlayer && customPlayer.getPlayer() == null
+                        && customPlayer.getEntity() != null) {
+                        EntityQueryBindings.apply(parser, customPlayer.getEntity(), animationEvent.getPartialTick());
+                    }
+                    super.setLivingAnimations(animatable, instanceId, animationEvent);
+                } finally {
+                    MolangPhysicsRuntime.end();
                 }
-                super.setLivingAnimations(animatable, instanceId, animationEvent);
-            } finally {
-                MolangPhysicsRuntime.end();
             }
-        }
     }
 
     /**
@@ -268,7 +270,8 @@ public class CustomPlayerModel extends AnimatedGeoModel {
      * extra or transformed head by numbering the bone ({@code Head2}/{@code Head3}/{@code Head5}), the group rule
      * strips the trailing digits ({@code GeoLocatorType#getByBoneName:33-47}), and
      * {@code client/entity/CustomHumanoidEntity.java:68-89} adds {@code headPitch}/{@code netHeadYaw} to each member of
-     * {@code model.locatorGroup(head)}. The port used to take the single exact-named {@code Head}, so an extra head kept
+     * {@code model.locatorGroup(head)}. The port used to take the single exact-named {@code Head}, so an extra head
+     * kept
      * its bind rotation and did not follow the camera.
      * <p>
      * Only the group's <b>top-most</b> members are rotated ({@link GeoModel#locatorGroupRoots}): a member that is a
@@ -332,6 +335,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
     }
 
     private static final class HeadPoseOffset {
+
         private final float rotationX;
         private final float rotationY;
 
@@ -345,12 +349,14 @@ public class CustomPlayerModel extends AnimatedGeoModel {
      * 资源框架释放一份几何（{@code ReleaseMode.DROP_HEAP}）时调用，把 {@code model}
      * 转达给渲染器持有的那一个模型实例，让它松手（丢骨骼登记 + 清 {@code currentModel}）。
      *
-     * <p>见 {@link AnimatedGeoModel#onModelReleased(GeoModel)}：不这么做的话，"最后渲染过的
+     * <p>
+     * 见 {@link AnimatedGeoModel#onModelReleased(GeoModel)}：不这么做的话，"最后渲染过的
      * 那份几何"会一直被强引用，{@code DROP_HEAP} 只搬走了 GeckoLibCache 里的登记项，
      * 堆内存并没有真的释放。渲染器实例在客户端初始化后才存在，所以这里全程容错：
      * 拿不到实例（关服/早期）就没有东西需要松手。
      *
-     * <p>Reference {@code CustomPlayerModel.java:421-438}。
+     * <p>
+     * Reference {@code CustomPlayerModel.java:421-438}。
      */
     public static void onGeoModelReleased(GeoModel model) {
         if (model == null) {
@@ -365,8 +371,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
             NativeGeometry.release(nativeHandle);
         }
         try {
-            CustomPlayerRenderer renderer =
-                ClientProxy.getInstance();
+            CustomPlayerRenderer renderer = ClientProxy.getInstance();
             if (renderer == null) {
                 return;
             }

@@ -110,7 +110,8 @@ public final class ClientModelMetadataRegistry {
      * <p>
      * They are registered through {@link CustomTextureManager}, not straight into the platform's texture map, so that
      * {@link #clear()} can release them: 1.7.10's {@code TextureManager.mapTextureObjects} holds the texture object -
-     * and with it the decoded {@code BufferedImage} - for the rest of the session, so dropping the {@code ResourceLocation}
+     * and with it the decoded {@code BufferedImage} - for the rest of the session, so dropping the
+     * {@code ResourceLocation}
      * from the metadata alone frees neither the GL texture nor the heap. Upstream gives its author avatars the same
      * owner: its model-information screen registers each one with {@code CustomTextureManager} and releases them when
      * the page closes ({@code client/gui/ModelInfoScreen.java:157-159} and {@code :173}). This registry uploads eagerly
@@ -230,13 +231,13 @@ public final class ClientModelMetadataRegistry {
         Metadata metadata = metadata(modelId);
         metadata.languageFiles.clear();
         for (Map.Entry<String, Map<String, String>> entry : files.entrySet()) {
-            if (entry.getKey() == null || entry.getValue() == null || entry.getValue()
-                .isEmpty()) {
+            if (entry.getKey() == null || entry.getValue() == null
+                || entry.getValue()
+                    .isEmpty()) {
                 continue;
             }
-            metadata.languageFiles.put(
-                entry.getKey(),
-                Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
+            metadata.languageFiles
+                .put(entry.getKey(), Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
         }
         version++;
     }
@@ -255,8 +256,9 @@ public final class ClientModelMetadataRegistry {
 
     /** Lower-cases a locale code and folds {@code '-'} to {@code '_'} (see {@link #currentLocale()}). */
     static String normalizeLocale(@Nullable String locale) {
-        return locale == null ? "" : locale.toLowerCase(Locale.ROOT)
-            .replace('-', '_');
+        return locale == null ? ""
+            : locale.toLowerCase(Locale.ROOT)
+                .replace('-', '_');
     }
 
     /**
@@ -268,8 +270,8 @@ public final class ClientModelMetadataRegistry {
      * geometry's {@code extra_info} name followed by the leaf name - the order the three name-drawing sites already
      * used before they consulted a language table at all.
      *
-     * @param locale the running locale, as produced by {@link #currentLocale()}. It is passed in rather than read
-     *               here so the resolution rule is testable without a Minecraft instance.
+     * @param locale   the running locale, as produced by {@link #currentLocale()}. It is passed in rather than read
+     *                 here so the resolution rule is testable without a Minecraft instance.
      * @param leafName the last resort, normally the model's file name
      */
     public static String displayName(ResourceLocation modelId, String locale, String leafName) {
@@ -327,8 +329,11 @@ public final class ClientModelMetadataRegistry {
         }
         ResourceLocation id = new ResourceLocation(
             ysmu.MODID,
-            "avatar/" + Integer.toHexString(modelId.getResourcePath()
-                .hashCode()) + "/" + index);
+            "avatar/" + Integer.toHexString(
+                modelId.getResourcePath()
+                    .hashCode())
+                + "/"
+                + index);
         try {
             // A re-registration of the same model replaces the avatar; release the previous registration first so its
             // GL texture and decoded image do not stay reachable from the platform's texture map (see AVATARS).

@@ -87,8 +87,8 @@ public final class EntityClips {
      * 同形。宿主只推一次(例如只在 clip 变化时推)时 TTL 会误删仍然有效的 clip,所以这里用存活集合判定,
      * {@code graceMillis} 只用来保护"刚推过、实体暂时不在已加载区块里"的条目。
      *
-     * @param now        当前时间(毫秒)
-     * @param alive      判断实体 id 是否还存在于某个已加载世界
+     * @param now         当前时间(毫秒)
+     * @param alive       判断实体 id 是否还存在于某个已加载世界
      * @param graceMillis 推送后多久之内不做存活判定
      * @return 被裁掉的条目数
      */

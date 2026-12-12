@@ -7,13 +7,16 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
@@ -118,6 +121,39 @@ public final class RawYsmModelAdapter {
             }
         }
         return false;
+    }
+
+    /**
+     * Builds only the server-side directory metadata for a model that is sent through the OpenYSM channel.
+     * The legacy cache requires JSON geometry, but OpenYSM transports the decoded structured model; generating that
+     * unused representation made cold scans walk every native bone twice. Keep the exact legacy skin-name filtering
+     * and order without constructing geometry, animation JSON, or a legacy cache container.
+     *
+     * <p>Upstream keeps decoded model data structured in RawModelAssembler.java:200-206; it does not create a
+     * second legacy JSON cache for the same model.</p>
+     */
+    public static ServerModelInfo toServerModelInfo(RawYsmModel raw, String modelId) throws IOException {
+        if (raw == null || raw.mainEntity == null) {
+            throw new IOException("RawYsmModel cannot provide server model metadata");
+        }
+        Set<String> textures = new LinkedHashSet<>();
+        for (RawYsmModel.RawTexture texture : raw.mainEntity.textures.values()) {
+            if (texture == null || texture.data == null) continue;
+            if (getLegacyTextureData(texture) == null) {
+                ysmu.LOG.warn(
+                    "Skipping unsupported OpenYSM texture {} (format {}) in model {}",
+                    textureName(texture),
+                    texture.imageFormat,
+                    modelId);
+                continue;
+            }
+            String fileName = texture.sourceFileName;
+            if (StringUtils.isBlank(fileName)) {
+                fileName = texture.name.endsWith(".png") ? texture.name : texture.name + ".png";
+            }
+            if (!ModelData.isSubEntityTextureKey(fileName)) textures.add(fileName);
+        }
+        return new ServerModelInfo(textures, Type.FOLDER);
     }
 
     /** 已烘焙(可直接序列化)的面数;只看 bones/cubes/faces,与 sourceJson 无关。 */
@@ -787,6 +823,8 @@ public final class RawYsmModelAdapter {
         boolean includeModelInfo) {
         ModelProperties properties = new ModelProperties();
         properties.setOriginVersion(ModelOriginVersion.fromModVersion(raw.properties.originVer));
+        properties.setOriginRelease(raw.properties.originVer);
+        properties.setStableModelId(raw.properties.stableModelId);
         properties.setIdentifier(StringUtils.defaultIfBlank(geometry.identifier, "geometry.ysmu.generated"));
         properties.setTextureWidth((double) defaultPositive(geometry.textureWidth, 64f));
         properties.setTextureHeight((double) defaultPositive(geometry.textureHeight, 64f));
@@ -948,6 +986,8 @@ public final class RawYsmModelAdapter {
 
     private static void applyOpenYsmModelInfo(RawYsmModel raw, JsonObject description) {
         description.addProperty("ysm_origin_version", ModelOriginVersion.fromModVersion(raw.properties.originVer));
+        description.addProperty("ysm_origin_release", raw.properties.originVer);
+        description.addProperty("ysm_model_id", raw.properties.stableModelId);
         description.addProperty("ysm_height_scale", (double) raw.properties.heightScale);
         description.addProperty("ysm_width_scale", (double) raw.properties.widthScale);
         // The renderer orders its layer pass by this, and the packed payload is the only place the client can read it

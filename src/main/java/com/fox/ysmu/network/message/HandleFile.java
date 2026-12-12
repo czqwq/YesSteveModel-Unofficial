@@ -20,24 +20,30 @@ import io.netty.buffer.ByteBuf;
 /**
  * 客户端到服务端（phase55，LgeacyYSM 的 {@code HandleFile}）：模型管理界面上的删除/移动/重命名。
  *
- * <p>字段：条目名、来源根线号（{@link ModelUploadTarget}）、动作、重命名目标名。动作枚举只有
+ * <p>
+ * 字段：条目名、来源根线号（{@link ModelUploadTarget}）、动作、重命名目标名。动作枚举只有
  * {@link Action#DELETE}/{@link Action#MOVE}/{@link Action#RENAME}；Lgeacy 用字符串（{@code "delete"} 等），
- * 端口改成枚举，避免未知字符串落进三个 if 都不命中而静默无操作。</p>
+ * 端口改成枚举，避免未知字符串落进三个 if 都不命中而静默无操作。
+ * </p>
  *
- * <p>与 Lgeacy 的行为差异：</p>
+ * <p>
+ * 与 Lgeacy 的行为差异：
+ * </p>
  * <ul>
- *   <li>名字不可信：服务端先经 {@link ServerModelManage#sanitizeEntryName} 清洗并确认解析出的路径恰好在目标根
- *       下（禁止路径穿越），只允许操作管理界面会列出的顶层目录或 {@code .ysm} 文件。</li>
- *   <li>目标已存在时拒绝而不是覆盖（Lgeacy 的 {@code FileUtils.moveFile} 会抛 IOException 然后被吞掉，
- *       客户端看不到任何反馈）。</li>
- *   <li>失败会回一句聊天提示；成功不回话，GUI 随后自己发 {@link RefreshModelManage} 刷新列表。</li>
+ * <li>名字不可信：服务端先经 {@link ServerModelManage#sanitizeEntryName} 清洗并确认解析出的路径恰好在目标根
+ * 下（禁止路径穿越），只允许操作管理界面会列出的顶层目录或 {@code .ysm} 文件。</li>
+ * <li>目标已存在时拒绝而不是覆盖（Lgeacy 的 {@code FileUtils.moveFile} 会抛 IOException 然后被吞掉，
+ * 客户端看不到任何反馈）。</li>
+ * <li>失败会回一句聊天提示；成功不回话，GUI 随后自己发 {@link RefreshModelManage} 刷新列表。</li>
  * </ul>
  *
- * <p><b>权限。</b>三个动作都写服务端模型目录，因此与 {@link RefreshModelManage} 一样：玩家必须通过
+ * <p>
+ * <b>权限。</b>三个动作都写服务端模型目录，因此与 {@link RefreshModelManage} 一样：玩家必须通过
  * {@code command.ysmu.ysm.manage} 的 ServerUtilities rank 判定（显式 ALLOW 时跳过原版 4 级复检）或原版 4 级
  * 检查。这是 {@code /ysm manage} 命令入口之外的第二道边界（同一节点）；未安装 ServerUtilities 或无 rank 条目
  * 时与原版逐字节一致。判定与拒绝提示都在服务端线程执行（{@link DeferredWork#server(Runnable)}，与文件动作
- * 同一个延迟任务）—— ServerUtilities 的 rank 表不是跨线程安全的，查询不能留在 Netty 线程。</p>
+ * 同一个延迟任务）—— ServerUtilities 的 rank 表不是跨线程安全的，查询不能留在 Netty 线程。
+ * </p>
  */
 public class HandleFile implements IMessage {
 
@@ -46,6 +52,7 @@ public class HandleFile implements IMessage {
 
     /** 管理界面上的三类动作。线号是协议的一部分，不要重排。 */
     public enum Action {
+
         DELETE(0),
         MOVE(1),
         RENAME(2);
@@ -210,11 +217,7 @@ public class HandleFile implements IMessage {
                         break;
                 }
                 if (outcome != ServerModelManage.Outcome.OK) {
-                    ysmu.LOG.warn(
-                        "[YSMU-MANAGE] {} action on '{}' failed: {}",
-                        message.action,
-                        message.name,
-                        outcome);
+                    ysmu.LOG.warn("[YSMU-MANAGE] {} action on '{}' failed: {}", message.action, message.name, outcome);
                     sender.addChatMessage(new ChatComponentTranslation(outcome.messageKey(), message.name));
                 }
             } catch (Exception e) {

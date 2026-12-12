@@ -88,9 +88,8 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
         // RenderContext.levelImmutable() 直接交给 update(float,RenderContext)，根本不过 resolveRenderContext）。
         // 两条都不声明就是 false，也就是这个类型出现之前的老路径。
         RenderContext renderContext = predicate.getRenderContext();
-        boolean immutable = renderContext.immutable()
-            || predicate.getAnimatable()
-                .determineImmutableContext(renderContext);
+        boolean immutable = renderContext.immutable() || predicate.getAnimatable()
+            .determineImmutableContext(renderContext);
         ImmutableFramePose immutableFrame = manager.immutableFrame;
         if (!this.animationProcessor.getModelRendererList()
             .isEmpty()) {
@@ -171,7 +170,8 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
     /**
      * 资源框架释放这份几何（{@code ReleaseMode.DROP_HEAP}，见 {@code GeoModelProvider}）时调用。
      *
-     * <p>两件事：让处理器丢掉骨骼登记；清掉 {@link #currentModel} 对它的强引用 ——
+     * <p>
+     * 两件事：让处理器丢掉骨骼登记；清掉 {@link #currentModel} 对它的强引用 ——
      * 后者只被赋新值、从不置空，于是"最后渲染过的那份几何"即使被淘汰也永远释放不掉
      * （骨骼表引用的 cube 几何跟着一起留）。释放后若再次渲染到该模型，取到的是重新解析出的
      * 新对象，会正常重建。

@@ -163,7 +163,10 @@ public class SetNpcModelAndTexture implements IMessage {
             }
             for (int i = 0; i < value.length(); i++) {
                 char c = value.charAt(i);
-                boolean allowed = c == ':' || c == '/' || c == '.' || c == '_' || c == '-'
+                boolean allowed = c == ':' || c == '/'
+                    || c == '.'
+                    || c == '_'
+                    || c == '-'
                     || c >= '0' && c <= '9'
                     || c >= 'a' && c <= 'z';
                 if (!allowed) {

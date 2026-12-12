@@ -10,6 +10,8 @@ import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.C2SMolangSync;
 
+import software.bernie.geckolib3.core.molang.MolangActionPermission;
+
 /**
  * A-16: {@code ysm.sync(v0, v1, ...)} - a pack asking for values to reach every client that can see the model.
  * <p>
@@ -35,6 +37,7 @@ public class YsmSyncFunction extends Function {
 
     @Override
     public double get() {
+        if (!MolangActionPermission.isAllowed()) return 0.0D;
         if (this.args == null || this.args.length == 0) {
             return 0.0D;
         }

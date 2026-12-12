@@ -27,7 +27,8 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * model, so a preview render has to leave the pose as it found it.
  *
  * <h3>Why the storage is reused</h3>
- * <p>This bracket runs once per preview draw, i.e. up to hundreds of times a second while the model-selection screen is
+ * <p>
+ * This bracket runs once per preview draw, i.e. up to hundreds of times a second while the model-selection screen is
  * open (one capture per tile bake, and the tile rate is the whole point of {@code PreviewRefreshPolicy}), so the
  * previous implementation - one {@code BonePose} object per bone plus the list holding them - was pure garbage at
  * exactly the rate the screen was tuned to: 344 bones of {@code wine_fox/05_magical} meant ~19 KB of short-lived
@@ -42,7 +43,9 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  */
 public final class ModelPoseSnapshot {
 
-    /** position X/Y/Z, rotation X/Y/Z, scale X/Y/Z - {@link software.bernie.geckolib3.core.processor.IBone}'s transform. */
+    /**
+     * position X/Y/Z, rotation X/Y/Z, scale X/Y/Z - {@link software.bernie.geckolib3.core.processor.IBone}'s transform.
+     */
     private static final int STRIDE = 9;
 
     /** Maximum number of nested open snapshots kept for reuse; a preview inside a draw is the deepest nesting. */
@@ -59,7 +62,9 @@ public final class ModelPoseSnapshot {
 
     private ModelPoseSnapshot() {}
 
-    /** Captures the model registered under {@code modelId} (main or plain id), or {@code null} when it is not loaded. */
+    /**
+     * Captures the model registered under {@code modelId} (main or plain id), or {@code null} when it is not loaded.
+     */
     @Nullable
     public static ModelPoseSnapshot capture(ResourceLocation modelId) {
         if (modelId == null) {

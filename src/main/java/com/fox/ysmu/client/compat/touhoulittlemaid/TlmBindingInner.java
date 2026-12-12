@@ -19,12 +19,14 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
 import software.bernie.geckolib3.util.MolangUtils;
 
 /**
- * Port of the live half of upstream {@code client/compat/touhoulittlemaid/client/animation/molang/TLMBindingInner.java}:
+ * Port of the live half of upstream
+ * {@code client/compat/touhoulittlemaid/client/animation/molang/TLMBindingInner.java}:
  * the 16 {@code tlm.*} Molang names, answered from a 1.7.10 maid's own state while Touhou Little Maid is installed.
  *
  * <p>
  * Upstream binds them as {@code livingEntityVar}s on its context binding table and answers <b>0</b> for a context
- * entity that is not a maid ({@code TLMBindingInner#checkMaid}) - not the registered default. This port's parser has one
+ * entity that is not a maid ({@code TLMBindingInner#checkMaid}) - not the registered default. This port's parser has
+ * one
  * flat variable table, so each name is a {@link LazyVariable} supplier reading the frame entity from
  * {@link MolangFrameContext}, the same shape {@code TacCtrlBinding} uses for {@code ctrl.tac_*}. The maid is the frame
  * entity on YSMU's non-player render path: {@code AnimationManager#predicateEntityLocomotion} publishes it before the
@@ -32,7 +34,8 @@ import software.bernie.geckolib3.util.MolangUtils;
  *
  * <p>
  * <b>This is the only place that touches TLM classes for these values.</b> Four upstream concepts have no 1.7.10
- * counterpart; each substitution below names its upstream member and is the only line that needs revisiting when the TLM
+ * counterpart; each substitution below names its upstream member and is the only line that needs revisiting when the
+ * TLM
  * port returns to upstream behaviour:
  * <ul>
  * <li>{@code tlm.is_sitting} - upstream {@code EntityMaid#isMaidInSittingPose()}, substituted by vanilla
@@ -42,7 +45,8 @@ import software.bernie.geckolib3.util.MolangUtils;
  * and {@code MaidSchedule.DAY_LENGTH} is 24000).</li>
  * <li>{@code tlm.is_entity} / {@code tlm.is_statue} / {@code tlm.is_garage_kit} - upstream compares the maid's
  * {@code renderState} with {@code MaidRenderState}; 1.7.10 has neither the enum nor the field. A maid reaching this
- * bind path is an ordinary entity render, so {@code is_entity} keeps upstream's normal-render value (true) and the other
+ * bind path is an ordinary entity render, so {@code is_entity} keeps upstream's normal-render value (true) and the
+ * other
  * two keep their normal-render values (false). Recorded gap, not an invented approximation.</li>
  * <li>{@code tlm.show_item} - upstream {@code getBackpackShowItem()}; 1.7.10 has no backpack-show-item pass, so the
  * empty string, which is upstream's own default for "nothing to show". Recorded gap.</li>
@@ -57,18 +61,27 @@ final class TlmBindingInner {
         livingEntityVar(parser, "tlm.is_sitting", maid -> MolangUtils.booleanToFloat(maid.isSitting()));
         livingEntityVar(parser, "tlm.has_backpack", TlmBindingInner::hasBackpack);
         livingEntityVar(parser, "tlm.favorability_point", maid -> maid.getFavorability());
-        livingEntityVar(parser, "tlm.favorability_level", maid -> maid.getFavorabilityManager()
-            .level());
+        livingEntityVar(
+            parser,
+            "tlm.favorability_level",
+            maid -> maid.getFavorabilityManager()
+                .level());
         livingEntityVar(parser, "tlm.task_id", maid -> intern(maid.getTask()));
-        livingEntityVar(parser, "tlm.schedule", maid -> intern(
-            maid.getSchedule()
-                .name()
-                .toLowerCase(Locale.ENGLISH)));
-        livingEntityVar(parser, "tlm.activity", maid -> intern(
-            maid.getSchedule()
-                .activityAt((int) (maid.worldObj.getWorldTime() % MaidSchedule.DAY_LENGTH))
-                .name()
-                .toLowerCase(Locale.ENGLISH)));
+        livingEntityVar(
+            parser,
+            "tlm.schedule",
+            maid -> intern(
+                maid.getSchedule()
+                    .name()
+                    .toLowerCase(Locale.ENGLISH)));
+        livingEntityVar(
+            parser,
+            "tlm.activity",
+            maid -> intern(
+                maid.getSchedule()
+                    .activityAt((int) (maid.worldObj.getWorldTime() % MaidSchedule.DAY_LENGTH))
+                    .name()
+                    .toLowerCase(Locale.ENGLISH)));
         livingEntityVar(
             parser,
             "tlm.gomoku_win_count",
@@ -124,8 +137,9 @@ final class TlmBindingInner {
         if (type == null || type.getId() == null) {
             return MolangStringPool.EMPTY_ID;
         }
-        return intern(type.getId()
-            .toString());
+        return intern(
+            type.getId()
+                .toString());
     }
 
     /** A string value is a pooled id in this parser, which is how a pack's {@code 'win'} comparison matches. */

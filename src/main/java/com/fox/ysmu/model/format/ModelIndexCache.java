@@ -317,15 +317,24 @@ public final class ModelIndexCache {
             if (!fingerprint.equals(entry.getFingerprint())) {
                 return Optional.empty();
             }
-            // 与完整路径同一份判定：能复用磁盘缓存才叫命中。缓存文件被 prune、被截断、被改动，
-            // 或者 OpenYSM 的签名对不上，都退回完整路径重烘。
-            if (!ModelCacheWriter.isStoredLegacyCacheValid(
-                cacheServerDir.resolve(entry.getMd5())
-                    .toFile(),
-                entry.getMd5())) {
+            OpenYsm openYsm = entry.getOpenYsm();
+            // Older sidecars recorded both cache files. Re-scan those once after upgrading so the current
+            // single-channel owner can replace the legacy half instead of preserving the cold-scan JSON bake.
+            if (Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL && openYsm != null && entry.getMd5() != null) {
                 return Optional.empty();
             }
-            OpenYsm openYsm = entry.getOpenYsm();
+            // A model can be owned by either channel. Modern OpenYSM entries intentionally have no legacy cache;
+            // they are reusable only while that channel is enabled and its signed cache is still valid.
+            if (entry.getMd5() != null) {
+                if (!ModelCacheWriter.isStoredLegacyCacheValid(
+                    cacheServerDir.resolve(entry.getMd5())
+                        .toFile(),
+                    entry.getMd5())) {
+                    return Optional.empty();
+                }
+            } else if (!Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL || openYsm == null) {
+                return Optional.empty();
+            }
             if (openYsm != null && !ModelCacheWriter.isStoredOpenYsmCacheValid(
                 cacheServerDir.resolve(openYsm.getCacheFileName())
                     .toFile(),
@@ -890,6 +899,7 @@ public final class ModelIndexCache {
         private final String modelId;
         private final Type type;
         private final List<String> textures;
+        @Nullable
         private final String md5;
         private final OpenYsm openYsm;
         @Nullable
@@ -909,7 +919,10 @@ public final class ModelIndexCache {
             this.fingerprint = requireText(fingerprint, "fingerprint");
             this.modelId = requireText(modelId, "modelId");
             this.type = require(type, "type");
-            this.md5 = requireText(md5, "md5");
+            if (md5 == null && openYsm == null) {
+                throw new MalformedIndexException("entry has no reusable cache");
+            }
+            this.md5 = md5 == null ? null : requireText(md5, "md5");
             List<String> copy = new ArrayList<>();
             for (String texture : require(textures, "textures")) {
                 copy.add(requireText(texture, "texture"));
@@ -1000,6 +1013,7 @@ public final class ModelIndexCache {
             return textures;
         }
 
+        @Nullable
         public String getMd5() {
             return md5;
         }
@@ -1034,6 +1048,7 @@ public final class ModelIndexCache {
         String modelId;
         String type;
         List<String> textures;
+        @Nullable
         String md5;
         StoredOpenYsm openYsm;
         /** phase78：{@link ConfigDeclarations#encode()} 的 JSON；旧签名写入的条目为 {@code null}。 */

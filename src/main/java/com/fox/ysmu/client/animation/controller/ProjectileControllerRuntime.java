@@ -29,22 +29,28 @@ import software.bernie.geckolib3.core.molang.MolangParser;
  * The controller state machines of a <b>sub-entity</b> - a projectile (an arrow, a trident, a thrown item) or a
  * vehicle (a boat, a minecart, a pig, a horse, a modded rideable).
  *
- * <p>A sub-entity is not an {@code IAnimatable} and never goes through the engine's controllers, so this is a
+ * <p>
+ * A sub-entity is not an {@code IAnimatable} and never goes through the engine's controllers, so this is a
  * deliberately separate, much smaller runtime: it evaluates the same OpenYSM controller definitions
  * ({@code OpenYsmControllerDefinitions}, parsed from the {@code files.projectiles} / {@code files.vehicles} entries of
  * a pack's {@code ysm.json}) with no {@code EntityPlayer} and no {@code AnimationEvent} in sight. The {@code ysm.*}
  * values the expressions read are published into the shared {@link MolangParser#VARIABLES} map by the renderer once
- * per frame, before {@link #getActiveAnimationEntries} is called.</p>
+ * per frame, before {@link #getActiveAnimationEntries} is called.
+ * </p>
  *
- * <p>What differs between the two kinds is only the fallback used when the model declares no JSON controller for this
+ * <p>
+ * What differs between the two kinds is only the fallback used when the model declares no JSON controller for this
  * animation set: upstream gives each kind a set of <em>coded</em> controllers
  * ({@code VehicleControllerCollection.java:27-38} for a vehicle, the state animations plus {@code parallel0..7} for a
  * projectile). That choice is passed in as an {@link ImplicitAnimationSelector}, so the machine evaluation - which is
  * the part with the rules in it - exists once. The class keeps its original name because renaming it would touch the
- * projectile test sources, which are outside this change's scope.</p>
+ * projectile test sources, which are outside this change's scope.
+ * </p>
  *
- * <p>State is keyed per entity, so two arrows in flight run their own machines; a sub-entity leaving the world is
- * forgotten through {@link #cleanupEntity}.</p>
+ * <p>
+ * State is keyed per entity, so two arrows in flight run their own machines; a sub-entity leaving the world is
+ * forgotten through {@link #cleanupEntity}.
+ * </p>
  */
 public final class ProjectileControllerRuntime {
 
@@ -52,21 +58,23 @@ public final class ProjectileControllerRuntime {
      * Selects the animations a sub-entity plays by itself, for the model that declares no JSON controller for this
      * animation set.
      *
-     * <p>Implementations append to {@code result} in <b>priority order</b> - a later entry overwrites an earlier one
+     * <p>
+     * Implementations append to {@code result} in <b>priority order</b> - a later entry overwrites an earlier one
      * bone by bone, which is how the caller's list order becomes the priority - and must not append a name in
-     * {@code managedAnims}, which the JSON controllers already own.</p>
+     * {@code managedAnims}, which the JSON controllers already own.
+     * </p>
      */
     public interface ImplicitAnimationSelector {
 
         /**
-         * @param animId     the sub-entity's animation id, i.e. the {@code files.projectiles} / {@code files.vehicles}
-         *                   entry
-         * @param result     the list to append to; already holds every JSON controller's selection
+         * @param animId       the sub-entity's animation id, i.e. the {@code files.projectiles} /
+         *                     {@code files.vehicles}
+         *                     entry
+         * @param result       the list to append to; already holds every JSON controller's selection
          * @param managedAnims every animation name any JSON controller state can select
-         * @param ageInTicks the sub-entity's age including the partial tick
+         * @param ageInTicks   the sub-entity's age including the partial tick
          */
-        void select(ResourceLocation animId, List<ActiveAnimation> result, Set<String> managedAnims,
-            double ageInTicks);
+        void select(ResourceLocation animId, List<ActiveAnimation> result, Set<String> managedAnims, double ageInTicks);
     }
 
     /** Per-controller runtime state. */
@@ -153,15 +161,19 @@ public final class ProjectileControllerRuntime {
      * One projectile animation that should play this frame, together with its <em>clock origin</em>: the animation is
      * sampled at {@code entity age - startTick}.
      *
-     * <p>A controller state animation is sampled from the moment its state was entered, because YSM restarts a
+     * <p>
+     * A controller state animation is sampled from the moment its state was entered, because YSM restarts a
      * state's animation on entry and a {@code hold_on_last_frame} clip only animates in its first few ticks - sampling
      * one of those against the entity's total age parks it on its final frame forever, so an arrow's landing "burst"
      * never plays. The non-controller animations ({@code air} / {@code ground} / {@code parallel*}) use origin 0,
-     * i.e. the entity's age.</p>
+     * i.e. the entity's age.
+     * </p>
      *
-     * <p>This is an <b>origin</b>, not an elapsed duration: the renderer subtracts it from the age. Storing the
+     * <p>
+     * This is an <b>origin</b>, not an elapsed duration: the renderer subtracts it from the age. Storing the
      * elapsed duration instead would make the renderer subtract twice and sample at the entry tick - which showed up
-     * as sub-models invisible in flight and frozen mid-way for arrows that landed early.</p>
+     * as sub-models invisible in flight and frozen mid-way for arrows that landed early.
+     * </p>
      */
     public static final class ActiveAnimation {
 
@@ -212,10 +224,7 @@ public final class ProjectileControllerRuntime {
         ControllerSet set = OpenYsmAnimationControllerRegistry.get(animId);
         if (set == null || set.controllers.isEmpty()) {
             if (Config.DEBUG_CONTROLLER) {
-                ysmu.LOG.info(
-                    "[YSMU-PROJ-CTRL] no controllers for {}, entityId={}",
-                    animId,
-                    entityId);
+                ysmu.LOG.info("[YSMU-PROJ-CTRL] no controllers for {}, entityId={}", animId, entityId);
             }
             List<ActiveAnimation> implicit = new ArrayList<>();
             selector.select(animId, implicit, Collections.emptySet(), ageInTicks);
@@ -280,10 +289,12 @@ public final class ProjectileControllerRuntime {
      * priority: {@code air} and {@code ground} are low (other animations may cover them), {@code fire} and
      * {@code water} are higher, and the parallel family is highest.
      *
-     * <p>Filtering by state here is the whole point. An earlier implementation played every animation no controller
+     * <p>
+     * Filtering by state here is the whole point. An earlier implementation played every animation no controller
      * referenced, which meant all four state animations ran at once and a model's per-state sub-models (bow, crossbow,
      * the burst, the stuck-in-ground variant) were drawn stacked on one projectile. Models with no controllers at all
-     * - only state and parallel animations - were the worst affected.</p>
+     * - only state and parallel animations - were the worst affected.
+     * </p>
      */
     private static List<ActiveAnimation> selectImplicitAnimations(ResourceLocation animId, ProjectileState state,
         List<ActiveAnimation> result, Set<String> managedAnims) {
@@ -417,8 +428,7 @@ public final class ProjectileControllerRuntime {
     /**
      * Fires the first transition whose condition holds, or returns the current state.
      */
-    private static State applyTransition(Controller controller, State current, RuntimeState state,
-        double ageInTicks) {
+    private static State applyTransition(Controller controller, State current, RuntimeState state, double ageInTicks) {
         for (Transition transition : current.transitions) {
             State target = controller.states.get(transition.targetState);
             if (target == null) {
@@ -642,9 +652,8 @@ public final class ProjectileControllerRuntime {
             skipQuotedString(expression, index);
             return 0.0d;
         }
-        if (Character.isDigit(current)
-            || (current == '.' && index[0] + 1 < expression.length()
-                && Character.isDigit(expression.charAt(index[0] + 1)))) {
+        if (Character.isDigit(current) || (current == '.' && index[0] + 1 < expression.length()
+            && Character.isDigit(expression.charAt(index[0] + 1)))) {
             return parseNumber(expression, index);
         }
 
@@ -834,9 +843,8 @@ public final class ProjectileControllerRuntime {
 
     /** 本轴认识的函数被用错个数时的落点：回答 0 并记一条一次性警告（见 {@link #evaluateFunction}）。 */
     private static double unsupportedFunction(String name) {
-        OpenYsmAnimationControllerRegistry.warnOnce(
-            "func:" + name,
-            "Unsupported OpenYSM projectile controller function arity: " + name);
+        OpenYsmAnimationControllerRegistry
+            .warnOnce("func:" + name, "Unsupported OpenYSM projectile controller function arity: " + name);
         return 0.0d;
     }
 
@@ -939,7 +947,8 @@ public final class ProjectileControllerRuntime {
     /**
      * Whether the sub-entity's own animation set declares {@code animationName}.
      *
-     * <p>The old rule was {@code AnimationFile#animations#containsKey} on an installed file - absent when the set was
+     * <p>
+     * The old rule was {@code AnimationFile#animations#containsKey} on an installed file - absent when the set was
      * not installed yet, which a controller state reads as "no such clip, do not play it". A store that does not exist
      * yet is therefore the same absence, not a permissive answer: unlike the player path's
      * {@code AnimationManager#hasAnimation}, nothing here decides STOP-vs-play.

@@ -18,9 +18,9 @@ import org.jetbrains.annotations.Nullable;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.model.CustomPlayerModel;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.client.render.ModelPoseSnapshot;
-import com.fox.ysmu.client.model.CustomPlayerModel;
 import com.fox.ysmu.client.renderer.layer.CustomPlayerHeadLayer;
 import com.fox.ysmu.client.renderer.layer.CustomPlayerItemInHandLayer;
 import com.fox.ysmu.client.renderer.layer.EtFuturumElytraLayer;
@@ -172,7 +172,8 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
     /**
      * Puts the model the frame draws on the shared animatable and answers with its location; see {@link Drawn}.
      *
-     * <p>{@link AppliedModelRegistry} is where "what this entity is already shown with" lives: upstream keeps it in
+     * <p>
+     * {@link AppliedModelRegistry} is where "what this entity is already shown with" lives: upstream keeps it in
      * the entity's own binding, which this port does not have (one shared animatable for every entity). Keeping that
      * model means restoring its texture too, so geometry, texture, animations, scale and layer order all come from one
      * model - upstream never shows an applied target's geometry with another target's resources.
@@ -255,7 +256,8 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         // frame's pose. The scales are the ones renderEarly applies (width, height, width) and the model id is the
         // main id being drawn, which is what keeps two models' bones apart. The matching disable call sits in the
         // finally below, so a failed render cannot leave tracking switched on.
-        MolangPhysicsRuntime.setBoneTracking(true,
+        MolangPhysicsRuntime.setBoneTracking(
+            true,
             getWidthScale(this.animatable),
             getHeightScale(this.animatable),
             getWidthScale(this.animatable),
@@ -419,8 +421,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
                 // The built-in default is the substitute this whole renderer is built around, and it is the one model
                 // that outlives a connection's model-list reset (#isFallbackAvailable), so only its own availability
                 // and its geometry being there decide.
-                return ClientModelManager.isFallbackAvailable()
-                    && hasGeometry(CustomPlayerModel.DEFAULT_MAIN_MODEL);
+                return ClientModelManager.isFallbackAvailable() && hasGeometry(CustomPlayerModel.DEFAULT_MAIN_MODEL);
             default:
                 return false;
         }
@@ -613,8 +614,8 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
     // }
 
     @Override
-    protected void func_96449_a(EntityLivingBase entity, double x, double y, double z, String displayName,
-        float scale, double distanceSq) {
+    protected void func_96449_a(EntityLivingBase entity, double x, double y, double z, String displayName, float scale,
+        double distanceSq) {
         if (entity instanceof EntityPlayer player && distanceSq < 100.0D) {
             Scoreboard scoreboard = player.getWorldScoreboard();
             ScoreObjective objective = scoreboard.func_96539_a(2);

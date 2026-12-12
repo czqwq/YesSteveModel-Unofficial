@@ -1,16 +1,17 @@
 package rip.ysm.imagestream.jpeg;
 
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.Collections;
+import java.util.Iterator;
+
 import javax.imageio.ImageReadParam;
 import javax.imageio.ImageReader;
 import javax.imageio.ImageTypeSpecifier;
 import javax.imageio.metadata.IIOMetadata;
 import javax.imageio.spi.ImageReaderSpi;
 import javax.imageio.stream.ImageInputStream;
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.util.Collections;
-import java.util.Iterator;
 
 public class JpegImageReader extends ImageReader {
 
@@ -44,7 +45,8 @@ public class JpegImageReader extends ImageReader {
         checkIndex(imageIndex);
         ensureDecoded();
         ImageTypeSpecifier spec = new ImageTypeSpecifier(decoded.getColorModel(), decoded.getSampleModel());
-        return Collections.singletonList(spec).iterator();
+        return Collections.singletonList(spec)
+            .iterator();
     }
 
     @Override

@@ -1,5 +1,7 @@
 package com.fox.ysmu.network.message;
 
+import java.util.Objects;
+
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.ResourceLocation;
@@ -19,30 +21,53 @@ import cpw.mods.fml.common.network.simpleimpl.IMessageHandler;
 import cpw.mods.fml.common.network.simpleimpl.MessageContext;
 import io.netty.buffer.ByteBuf;
 
-import java.util.Objects;
-
 public class SetModelAndTexture implements IMessage {
 
     private String modelId;
     private String selectTexture;
+    private long intentId;
+    private boolean parsed;
 
     public SetModelAndTexture() {}
 
     public SetModelAndTexture(ResourceLocation modelId, ResourceLocation selectTexture) {
+        this(modelId, selectTexture, 0L);
+    }
+
+    public SetModelAndTexture(ResourceLocation modelId, ResourceLocation selectTexture, long intentId) {
         this.modelId = modelId.toString();
         this.selectTexture = selectTexture.toString();
+        this.intentId = intentId;
+        this.parsed = true;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
-        this.modelId = ByteBufUtils.readUTF8String(buf);
-        this.selectTexture = ByteBufUtils.readUTF8String(buf);
+        parsed = false;
+        try {
+            String model = ByteBufUtils.readUTF8String(buf);
+            String texture = ByteBufUtils.readUTF8String(buf);
+            long intent = buf.readLong();
+            if (!model.isEmpty() && model.length() <= 1024
+                && !texture.isEmpty()
+                && texture.length() <= 256
+                && intent >= 0L
+                && !buf.isReadable()) {
+                modelId = model;
+                selectTexture = texture;
+                intentId = intent;
+                parsed = true;
+            }
+        } catch (RuntimeException invalid) {
+            ysmu.LOG.warn("Ignoring malformed YSM selection packet", invalid);
+        }
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
         ByteBufUtils.writeUTF8String(buf, this.modelId);
         ByteBufUtils.writeUTF8String(buf, this.selectTexture);
+        buf.writeLong(intentId);
     }
 
     public static class Handler implements IMessageHandler<SetModelAndTexture, IMessage> {
@@ -53,12 +78,30 @@ public class SetModelAndTexture implements IMessage {
             // part is still guarded so nothing can escape into FML's catch(Throwable) -> rejectHandshake.
             try {
                 EntityPlayerMP sender = ctx.getServerHandler().playerEntity;
-                if (sender == null) {
+                if (sender == null || !message.parsed) {
                     return null;
                 }
                 String model = message.modelId;
                 String texture = message.selectTexture;
-                DeferredWork.server(() -> handleEEP(sender, model, texture));
+                long intent = message.intentId;
+                DeferredWork.server(() -> {
+                    ExtendedModelInfo info = ExtendedModelInfo.get(sender);
+                    ResourceLocation requestedModel = new ResourceLocation(model);
+                    ResourceLocation requestedTexture = new ResourceLocation(texture);
+                    boolean textureOnly = info != null && intent > 0
+                        && intent == info.getSelectionIntent()
+                        && requestedModel.equals(info.getModelId())
+                        && !requestedTexture.equals(info.getSelectTexture());
+                    if (info != null && intent > 0 && intent <= info.getSelectionIntent() && !textureOnly) {
+                        return;
+                    }
+                    // Only an authorized, valid selection may advance the producer token. Rejected requests
+                    // deliberately leave the authority reset (intent 0); otherwise an unauthorized packet would
+                    // resurrect its client token after handleEEP() had selected the intrinsic default.
+                    if (handleEEP(sender, model, texture) && info != null && intent > 0) {
+                        info.setSelectionIntent(intent);
+                    }
+                });
             } catch (Exception e) {
                 ysmu.LOG.warn("Ignoring malformed YSM set-model packet", e);
             }
@@ -84,7 +127,7 @@ public class SetModelAndTexture implements IMessage {
          * decision - "public, or granted" - and the model's access comes from the live registration table, i.e. a
          * model is restricted exactly when its effective source is {@code config/ysmu/auth}.
          */
-        private static void handleEEP(EntityPlayerMP sender, String model, String texture) {
+        private static boolean handleEEP(EntityPlayerMP sender, String model, String texture) {
             // Upstream's first decision in the select handler (network/forge/SessionProtocolHandler.java:563-565):
             // `selection == null || !ServerConfig.CAN_SWITCH_MODEL.get()` answers INVALID_REQUEST and never reaches
             // session.select, i.e. the current selection stays exactly as it is. The client ignores that result
@@ -96,10 +139,14 @@ public class SetModelAndTexture implements IMessage {
                     "Rejecting YSM model selection {} from {}: CanSwitchModel is off",
                     model,
                     sender.getCommandSenderName());
-                return;
+                return false;
             }
             ResourceLocation modelLoc = model.isEmpty() ? null : new ResourceLocation(model);
             ResourceLocation textureLoc = texture.isEmpty() ? null : new ResourceLocation(texture);
+            if (modelLoc == null || textureLoc == null) {
+                ysmu.LOG.info("Rejecting incomplete YSM model selection from {}", sender.getCommandSenderName());
+                return false;
+            }
             if (!ModelAuthorization.maySelect(sender, modelLoc)) {
                 ResourceLocation defaultModel = ExtendedModelInfo.defaultModelId();
                 ysmu.LOG.info(
@@ -118,9 +165,10 @@ public class SetModelAndTexture implements IMessage {
                 if (reset != null) {
                     reset.clearIgnoreGrants();
                 }
-                return;
+                return false;
             }
             applySelection(sender, modelLoc, textureLoc);
+            return true;
         }
     }
 
@@ -143,6 +191,9 @@ public class SetModelAndTexture implements IMessage {
             // Read before the write: setModelAndTexture overwrites the id (ExtendedModelInfo.java:72).
             ResourceLocation previousModelId = modelInfo.getModelId();
             modelInfo.setModelAndTexture(modelLoc, textureLoc);
+            // This method is also the command/revoke authority path. Retire the previous producer even when the
+            // model id is unchanged; packet callers install their accepted token immediately after returning.
+            modelInfo.setSelectionIntent(0L);
             // Stopping the extra animation is part of upstream's FULL player-state update
             // (tmp/YesSteveModel-dev-1.20/.../network/forge/PlayerStateHandler.java:318-326: an explicit "stopped"
             // section at :319-320, and with no animation section at all `capability.stopExtraAnimation()` at :325), and
