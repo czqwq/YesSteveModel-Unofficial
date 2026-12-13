@@ -155,6 +155,19 @@ selectionToRequestMs=1760.7
 **0.8–2.2s**，目标首绘提前约 **1.7s**。`converted=2138223/1397786/210704` 确认 level 2 生效；像素一致性由
 `ImageDecodeReuseCheck` 的 ABGR parity 断言覆盖。
 
+对照实验（只把瞬时 PNG 等级改回 6，保留 ABGR 快路径）：
+
+```text
+level 6: nativeImageMs=1778.5 / 2150.6 / 2283.3  sinceSync=4176  post p99=2.84
+level 2: nativeImageMs=1676.9 / 1890.6 / 1706.8  sinceSync=3578  post p99=7.45
+level 2 复跑: nativeImageMs=1502.0 / 2111.5 / 1935.3  sinceSync=3781  post p99=2.96
+```
+
+两次 level 2 复跑的 loader 阶段分别是 1707 ms 和 1935 ms，比 level 6 的 2283 ms 低约 **0.35–0.58s**；
+`sinceSync` 也从 4176 ms 降到 3578/3781 ms。第一次 level 2 的 post p99=7.45 ms 是单次离群值，复跑为
+2.96 ms，与 level 6 的 2.84 ms 同量级；保留 level 2。ABGR 快路径本身（level 6 对照）已把 loader 阶段从
+2502–3912 ms 降到 2283 ms，说明两项优化都有效。
+
 ### 扫描基准归因修正
 
 `ScanBenchmark` 的冷跑 `openYsmIndex=3.0–3.6s` 实际是首次初始化 `ysmu` 类时 Log4j2 扫描 classpath，
