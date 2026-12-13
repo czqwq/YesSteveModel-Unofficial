@@ -594,6 +594,13 @@ public class ClientModelManager {
      * is published by {@link #tick()}.
      */
     private static final Map<ResourceLocation, ModelData> PENDING_GEOMETRY = Maps.newConcurrentMap();
+    /**
+     * 评审 16：目录/模型 ID 已登记、但尚未被展示的内容。注册只建立目录投影；第一次 {@link #ensureGeometry}
+     * 才把载荷放进 PENDING_GEOMETRY/PENDING_ANIMATIONS 并请求构建。未展示的模型不创建运行时几何/贴图。
+     */
+    private static final Map<ResourceLocation, ModelData> CATALOG_CONTENT = Maps.newConcurrentMap();
+    /** 已经为目录内容 park 过动画的模型；避免未声明动画的模型每帧重复 release/defer。 */
+    private static final Set<ResourceLocation> CATALOG_ANIMATIONS_ACTIVATED = ConcurrentHashMap.newKeySet();
 
     /**
      * Models whose geometry and textures are installed and drawable. Read from the render path, written by the tick.
@@ -830,10 +837,9 @@ public class ClientModelManager {
         if (eager) {
             installNow(data);
         } else {
-            parkGeometry(modelId, data);
-            // The animations are the largest part of the payload and the only part nothing needs in order to list
-            // the models, so they are parked and installed on the first request for one of them.
-            deferAnimations(modelId, data);
+            // 评审 16：目录投影只保存不可变内容；几何/动画在第一次实际展示时才 park+构建。
+            CATALOG_CONTENT.put(modelId, data);
+            CATALOG_ANIMATIONS_ACTIVATED.remove(modelId);
         }
         if (com.fox.ysmu.Config.DEBUG_MODEL_LOAD && com.fox.ysmu.Config.DEBUG_MODEL_PARSE) {
             ysmu.LOG.info(
@@ -987,7 +993,11 @@ public class ClientModelManager {
      * same answer in every reachable state - so a second name for it would only invite the two to drift apart.
      */
     public static boolean isModelAvailable(@Nullable ResourceLocation id) {
-        return id != null && (isModelPublished(id) || PENDING_GEOMETRY.containsKey(id));
+        if (id == null || isModelPublished(id) || PENDING_GEOMETRY.containsKey(id)) {
+            return id != null;
+        }
+        ResourceLocation baseId = MODELS.containsKey(id) ? id : ModelIdUtil.getParentModelId(id);
+        return CATALOG_CONTENT.containsKey(baseId) && !GEOMETRY_FAILED.contains(baseId);
     }
 
     /**
@@ -1110,8 +1120,22 @@ public class ClientModelManager {
         }
         ModelData data = PENDING_GEOMETRY.get(id);
         if (data == null) {
-            // Not a model this manager knows about; nothing to wait for, so do not hold the caller back.
-            return true;
+            ResourceLocation baseId = MODELS.containsKey(id) ? id : ModelIdUtil.getParentModelId(id);
+            data = CATALOG_CONTENT.get(baseId);
+            if (data == null) {
+                // Not a model this manager knows about; nothing to wait for, so do not hold the caller back.
+                return true;
+            }
+            if (geometryKeys(data).isEmpty()) {
+                // Nothing to build for this payload; drop the catalog entry so the render path stops asking.
+                CATALOG_CONTENT.remove(baseId);
+                return true;
+            }
+            parkGeometry(baseId, data);
+            if (!isAnimationStoreInstalled(ModelIdUtil.getMainId(baseId))) {
+                deferAnimations(baseId, data);
+            }
+            CATALOG_ANIMATIONS_ACTIVATED.add(baseId);
         }
         requestBuild(data);
         return false;
@@ -2273,6 +2297,14 @@ public class ClientModelManager {
             return;
         }
         AnimationPayload animations = PENDING_ANIMATIONS.get(mainId);
+        if (animations == null && !isAnimationStoreInstalled(mainId)) {
+            ResourceLocation baseId = ModelIdUtil.getParentModelId(mainId);
+            ModelData catalogData = CATALOG_CONTENT.get(baseId);
+            if (catalogData != null && CATALOG_ANIMATIONS_ACTIVATED.add(baseId)) {
+                deferAnimations(baseId, catalogData);
+                animations = PENDING_ANIMATIONS.get(mainId);
+            }
+        }
         if (animations == null) {
             // Nothing parked: either this model's animations are already installed, or it declares none of its own
             // and reads the built-in default. The eviction seam is the animation half of ensureGeometry's.
@@ -3950,6 +3982,10 @@ public class ClientModelManager {
         // 资源重载要重新上传纹理并重建引擎几何；content signature 只用于同一连接内的去重，所以安装前显式清掉。
         REGISTERED_MODEL_CONTENT.remove(modelId);
         registerAll(data, "b:default", false);
+        // Default must install this tick, so activate its catalog entry explicitly instead of waiting for a draw.
+        CATALOG_CONTENT.remove(modelId);
+        parkGeometry(modelId, data);
+        deferAnimations(modelId, data);
         requestBuild(data, true);
         DEFAULT_INSTALL_REQUEST_COUNT.incrementAndGet();
         ysmu.LOG.info("Queued built-in default model for client-tick installation");
@@ -3966,6 +4002,14 @@ public class ClientModelManager {
 
     static int defaultCacheReuseCount() {
         return DEFAULT_CACHE_REUSE_COUNT.get();
+    }
+
+    static boolean catalogHasContentForTest(ResourceLocation id) {
+        return id != null && CATALOG_CONTENT.containsKey(id);
+    }
+
+    static boolean pendingGeometryForTest(ResourceLocation id) {
+        return id != null && PENDING_GEOMETRY.containsKey(id);
     }
 
     static boolean hasPendingDefaultModelForTest() {
@@ -4406,6 +4450,8 @@ public class ClientModelManager {
             ANIMATION_PREPARATION_IN_FLIGHT.clear();
             ANIMATION_PREPARATION_FAILED.clear();
             PENDING_GEOMETRY.clear();
+            CATALOG_CONTENT.clear();
+            CATALOG_ANIMATIONS_ACTIVATED.clear();
             COMPLETED_BUILDS.clear();
             GEOMETRY_REQUESTED.clear();
             GEOMETRY_READY.clear();
@@ -4660,6 +4706,8 @@ public class ClientModelManager {
         // These structures are all concurrent, so writing them from whichever thread raises the disconnect is safe.
         synchronized (GEOMETRY_STATE_LOCK) {
             dropConnectionDelivered(PENDING_GEOMETRY);
+            dropConnectionDelivered(CATALOG_CONTENT);
+            CATALOG_ANIMATIONS_ACTIVATED.clear();
             dropConnectionDelivered(PENDING_ANIMATIONS);
             dropConnectionDelivered(PREPARED_ANIMATIONS);
             // Per-connection bookkeeping: a new connection gets a new preparation attempt, and a task still running

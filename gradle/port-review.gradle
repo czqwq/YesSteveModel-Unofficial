@@ -74,6 +74,17 @@ tasks.register('projectionCacheCheck', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 
+tasks.register('catalogProjectionCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks catalog registration stays lazy until the first ensureGeometry call.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.CatalogProjectionCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/catalog-projection-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('generateModernBenchmark', JavaExec) {
     group = 'verification'
     description = 'Generates modern .ysm fixtures for baseline/candidate scan timing.'
