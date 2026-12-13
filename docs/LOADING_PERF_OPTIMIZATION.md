@@ -112,7 +112,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `compileJava` | BUILD SUCCESSFUL |
 | `loadingPerfCheck` | `LOADING_PERF_RESULT pass=27 fail=0`
 | `defaultModelLoadCheck` | `DEFAULT_MODEL_LOAD_RESULT pass=11 fail=0` |
-| `projectionCacheCheck` | `PROJECTION_CACHE_RESULT pass=6 fail=0` | |
+| `projectionCacheCheck` | `PROJECTION_CACHE_RESULT pass=6 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=42 fail=0 models=28` |
 | `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=176–222` |
 | `reloadConnectionCheck` | `ASYNC_RELOAD_RESULT pass=23 fail=0` |
