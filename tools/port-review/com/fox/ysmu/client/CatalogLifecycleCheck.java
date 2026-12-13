@@ -1,0 +1,990 @@
+package com.fox.ysmu.client;
+
+import java.awt.image.BufferedImage;
+import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+
+import javax.annotation.Nullable;
+import javax.imageio.ImageIO;
+
+import net.minecraft.util.ResourceLocation;
+
+import com.fox.ysmu.client.sync.LocalModelLoader;
+import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
+import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.format.OpenYsmSyncInfo;
+import com.fox.ysmu.model.format.ServerModelInfo;
+import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.resource.YSMBinarySerializer;
+import com.fox.ysmu.model.resource.YSMFolderDeserializer;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.ysmu;
+
+import rip.ysm.security.YSMByteBuf;
+import rip.ysm.security.YSMClientCache;
+import rip.ysm.security.YsmCrypt;
+
+/**
+ * Review B2 regression fixture for the cache generation and ownership paths. It covers:
+ *
+ * <ul>
+ * <li>a catalog reload from an ended round must not publish, fail or clear a replacement round's in-flight marker;</li>
+ * <li>a rejected reload submission is terminal for that connection instead of being retried every frame, and it does
+ * not affect the next round;</li>
+ * <li>a lazy reload failure after the sync round completed drops the unreadable cache entry so the next round sees a
+ * miss, without sending a request from the finished round;</li>
+ * <li>a stale geometry build does not clear a replacement round's request marker;</li>
+ * <li>a never-displayed client-local model can be rebuilt after a disconnect without inheriting a remote payload that
+ * used the same id;</li>
+ * <li>a local registration that started before a remote sync is discarded even if it finishes afterwards.</li>
+ * </ul>
+ *
+ * <p>No Minecraft client or GL context is started. Catalog reloads use the fixture's executor and loader function;
+ * geometry builds are captured by a queueing model loader so nothing needs a texture manager.
+ */
+public final class CatalogLifecycleCheck {
+
+    private static final int FORMAT = 32;
+    private static final long WAIT_MS = 5_000L;
+
+    private static final Map<ResourceLocation, Plan> PLANS = new ConcurrentHashMap<>();
+    private static final ConcurrentLinkedQueue<Runnable> CLIENT_TASKS = new ConcurrentLinkedQueue<>();
+    private static final QueueingExecutor BUILDS = new QueueingExecutor();
+    private static final ExecutorService RELOADS = Executors.newFixedThreadPool(2);
+    private static final AtomicInteger SENT_PAYLOADS = new AtomicInteger();
+    private static final Path WORK = Path.of("config", "ysmu", "cache");
+
+    private static Method installTransport;
+    private static Method localClientKey;
+    private static Method installLocalFence;
+    private static Constructor<?> builtModelConstructor;
+    private static Method publishBuiltModelChecked;
+    private static byte[] localClientKeyBytes;
+
+    private static int passed;
+
+    public static void main(String[] args) {
+        try {
+            run();
+            System.out.println("CATALOG_LIFECYCLE_RESULT pass=" + passed + " fail=0");
+            System.exit(0);
+        } catch (Throwable failure) {
+            failure.printStackTrace();
+            System.out.println("CATALOG_LIFECYCLE_RESULT pass=" + passed + " fail=1");
+            System.exit(1);
+        }
+    }
+
+    private static void run() throws Exception {
+        deleteTree(WORK);
+        ServerModelManager.OPEN_YSM_SERVER_KEY = key(7);
+        resolveSeams();
+        installTestTransport();
+        ClientModelManager.installModelLoaderForTest(BUILDS);
+        ClientModelManager.installCatalogReloadHooksForTest(CatalogLifecycleCheck::runPlan, RELOADS);
+        localClientKeyBytes = (byte[]) localClientKey.invoke(null);
+        check(localClientKeyBytes != null, "B2 local client key is available");
+
+        staleSuccessKeepsReplacementMarker();
+        staleFailureDoesNotPolluteReplacement();
+        sameRoundReplacement("success");
+        sameRoundReplacement("null");
+        sameRoundReplacement("throw");
+        samePathRewriteSkipsInvalidation();
+        cacheDeleteFailureStillClearsAssociations();
+        sameIdentityRepairRetriesOnce();
+        waitingFramesReadFileIdentityOnce();
+        rejectedSubmissionIsTerminal();
+        lazyReloadFailureInvalidatesCache();
+        staleBuildKeepsReplacementRequestMarker();
+        localModelRebuildsAfterReconnect();
+        remoteSameNameIsNotInherited();
+        localRegistrationBoundToItsGeneration();
+        rawCacheReadBindsGeneration();
+
+        ClientModelManager.installCatalogReloadHooksForTest(null, null);
+        ClientModelManager.installModelLoaderForTest(null);
+        ClientModelManager.installRawCacheReadFenceForTest(null);
+        ClientModelManager.installCacheFileDeleterForTest(null);
+        installLocalFence.invoke(null, new Object[] { null });
+        RELOADS.shutdownNow();
+    }
+
+    /** A's success after B took ownership must neither publish nor remove B's in-flight marker. */
+    private static void staleSuccessKeepsReplacementMarker() throws Exception {
+        reset("reload_stale_success");
+        ResourceLocation id = id("reload_stale_success");
+        ModelData a = model("reload_stale_success", "a_only");
+        ModelData b = model("reload_stale_success", "b_only");
+        Plan planA = plan(a, false);
+        PLANS.put(id, planA);
+        registerRemote(id, a);
+        remember(id, "0/stale_success");
+        ClientModelManager.markCatalogContentReloadable(id);
+
+        ClientModelManager.ensureGeometry(id);
+        await(planA.entered, "B2 stale success: A started");
+
+        ClientModelManager.clearConnectionState();
+        Plan planB = plan(b, false);
+        PLANS.put(id, planB);
+        registerRemote(id, b);
+        remember(id, "0/stale_success_b");
+        ClientModelManager.markCatalogContentReloadable(id);
+        ClientModelManager.ensureGeometry(id);
+        await(planB.entered, "B2 stale success: B started");
+
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        planA.release.countDown();
+        await(planA.done, "B2 stale success: A finished");
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 stale success: A's reload task finished");
+        check(ClientModelManager.catalogContentForTest(id) == null,
+            "B2 stale success: the ended round does not publish content");
+        check(ClientModelManager.catalogReloadInFlightForTest(id),
+            "B2 stale success: A's cleanup keeps B's in-flight marker");
+        int callsAfterA = planB.calls.get();
+        ClientModelManager.ensureGeometry(id);
+        Thread.sleep(100L);
+        check(planB.calls.get() == callsAfterA, "B2 stale success: B is not read twice");
+
+        planB.release.countDown();
+        await(planB.done, "B2 stale success: B finished");
+        waitUntil(() -> ClientModelManager.catalogContentForTest(id) == b, "B2 stale success: B publishes");
+        check(!ClientModelManager.catalogReloadInFlightForTest(id), "B2 stale success: B releases its marker");
+        check(!ClientModelManager.catalogReloadFailedForTest(id), "B2 stale success: no failure is recorded");
+        check(planB.calls.get() == 1, "B2 stale success: B was read exactly once");
+        ClientModelManager.ensureGeometry(id);
+        check(ClientModelManager.pendingGeometryForTest(id),
+            "B2 stale success: the published content can proceed to a build");
+    }
+
+    /** A's null/throw must not add a failure while B owns the same id. */
+    private static void staleFailureDoesNotPolluteReplacement() throws Exception {
+        staleFailureCase("reload_stale_throw", true, false);
+        staleFailureCase("reload_stale_null", false, true);
+    }
+
+    private static void staleFailureCase(String name, boolean throwFailure, boolean returnNull) throws Exception {
+        reset(name);
+        ResourceLocation id = id(name);
+        ModelData a = model(name, "a_only");
+        ModelData b = model(name, "b_only");
+        Plan planA = plan(a, throwFailure);
+        if (returnNull) {
+            planA.result = null;
+        }
+        PLANS.put(id, planA);
+        registerRemote(id, a);
+        remember(id, "0/" + name);
+        ClientModelManager.markCatalogContentReloadable(id);
+        ClientModelManager.ensureGeometry(id);
+        await(planA.entered, "B2 " + name + ": A started");
+
+        ClientModelManager.clearConnectionState();
+        Plan planB = plan(b, false);
+        PLANS.put(id, planB);
+        registerRemote(id, b);
+        remember(id, "0/" + name + "_b");
+        ClientModelManager.markCatalogContentReloadable(id);
+        ClientModelManager.ensureGeometry(id);
+        await(planB.entered, "B2 " + name + ": B started");
+
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        planA.release.countDown();
+        await(planA.done, "B2 " + name + ": A finished");
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 " + name + ": A's reload task finished");
+        check(!ClientModelManager.catalogReloadFailedForTest(id),
+            "B2 " + name + ": A's failure/null does not enter B's failure set");
+        check(ClientModelManager.catalogReloadInFlightForTest(id),
+            "B2 " + name + ": A's cleanup keeps B's in-flight marker");
+
+        planB.release.countDown();
+        await(planB.done, "B2 " + name + ": B finished");
+        waitUntil(() -> ClientModelManager.catalogContentForTest(id) == b, "B2 " + name + ": B publishes");
+        check(!ClientModelManager.catalogReloadFailedForTest(id), "B2 " + name + ": B publishes without a failure");
+    }
+
+    /** Submission rejection must be contained, terminal for this round and harmless to the next round. */
+    private static void rejectedSubmissionIsTerminal() throws Exception {
+        reset("reload_rejected");
+        ResourceLocation id = id("reload_rejected");
+        ModelData a = model("reload_rejected", "a_only");
+        ModelData b = model("reload_rejected", "b_only");
+        Plan planA = plan(a, false);
+        PLANS.put(id, planA);
+        registerRemote(id, a);
+        remember(id, "0/reload_rejected");
+        ClientModelManager.markCatalogContentReloadable(id);
+
+        SwitchableExecutor rejecting = new SwitchableExecutor(RELOADS);
+        rejecting.reject = true;
+        ClientModelManager.installCatalogReloadHooksForTest(CatalogLifecycleCheck::runPlan, rejecting);
+        boolean threw = false;
+        try {
+            ClientModelManager.ensureGeometry(id);
+        } catch (RuntimeException failure) {
+            threw = true;
+        }
+        check(!threw, "B2 rejected: ensureGeometry contains the rejection");
+        check(!ClientModelManager.catalogReloadInFlightForTest(id), "B2 rejected: the marker is released");
+        check(ClientModelManager.catalogReloadFailedForTest(id),
+            "B2 rejected: rejection is terminal for this connection");
+        check(ClientModelManager.ensureGeometry(id), "B2 rejected: the next frame stops waiting");
+        int calls = planA.calls.get();
+        for (int i = 0; i < 4; i++) {
+            ClientModelManager.ensureGeometry(id);
+        }
+        Thread.sleep(100L);
+        check(planA.calls.get() == calls, "B2 rejected: no per-frame resubmission");
+
+        rejecting.reject = false;
+        ClientModelManager.clearConnectionState();
+        Plan planB = plan(b, false);
+        PLANS.put(id, planB);
+        registerRemote(id, b);
+        remember(id, "0/reload_rejected_b");
+        ClientModelManager.markCatalogContentReloadable(id);
+        ClientModelManager.ensureGeometry(id);
+        await(planB.entered, "B2 rejected: B starts after the rejected round ended");
+        planB.release.countDown();
+        await(planB.done, "B2 rejected: B finished");
+        waitUntil(() -> ClientModelManager.catalogContentForTest(id) == b, "B2 rejected: B publishes");
+        check(planA.calls.get() == 0, "B2 rejected: the rejected task never ran");
+    }
+
+    /** A lazy reload failure after the round completed drops the unreadable entry for the next round. */
+    private static void lazyReloadFailureInvalidatesCache() throws Exception {
+        reset("reload_invalidate");
+        ResourceLocation id = id("reload_invalidate");
+        ModelData data = model("reload_invalidate", "a_only");
+        Path cacheFile = WORK.resolve("client").resolve("0").resolve("catalog_lifecycle_fixture.bin");
+        Files.createDirectories(cacheFile.getParent());
+        Files.write(cacheFile, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9 });
+        registerRemote(id, data);
+        ClientModelManager.rememberOpenYsmModelCache(id, "0/catalog_lifecycle_fixture.bin", false);
+        ClientModelManager.markCatalogContentReloadable(id);
+        check(ClientModelManager.hasReloadableClientCache(id),
+            "B2 invalidate: the fixture cache association resolves to the main id");
+
+        Plan planA = plan(null, true);
+        PLANS.put(id, planA);
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(id);
+        await(planA.entered, "B2 invalidate: the reload started");
+        planA.release.countDown();
+        await(planA.done, "B2 invalidate: the reload failed");
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 invalidate: the reload task finished");
+        check(ClientModelManager.catalogReloadFailedForTest(id), "B2 invalidate: failure is recorded");
+        check(!Files.exists(cacheFile), "B2 invalidate: the unreadable cache entry is deleted");
+        check(!ClientModelManager.hasReloadableClientCache(id), "B2 invalidate: the file association is dropped");
+        int calls = planA.calls.get();
+        int sent = SENT_PAYLOADS.get();
+        for (int i = 0; i < 4; i++) {
+            ClientModelManager.ensureGeometry(id);
+        }
+        Thread.sleep(100L);
+        check(planA.calls.get() == calls, "B2 invalidate: a failed entry is not retried every frame");
+        check(SENT_PAYLOADS.get() == sent, "B2 invalidate: no request is sent from the finished round");
+    }
+
+    /** A stale build's cleanup must not remove the replacement round's geometry request marker. */
+    private static void staleBuildKeepsReplacementRequestMarker() throws Exception {
+        reset("build_stale");
+        ResourceLocation id = id("build_stale");
+        ModelData a = model("build_stale", "a_only");
+        ModelData b = model("build_stale", "b_only");
+        long generationA = ClientModelManager.currentGeneration();
+        ClientModelManager.registerAll(a, "o:build_stale_a", false, true);
+        ClientModelManager.ensureGeometry(id);
+        check(Long.valueOf(generationA).equals(ClientModelManager.geometryRequestGenerationForTest(id)),
+            "B2 build: the first request carries A's generation");
+
+        ClientModelManager.clearConnectionState();
+        long generationB = ClientModelManager.currentGeneration();
+        ClientModelManager.registerAll(b, "o:build_stale_b", false, true);
+        ClientModelManager.ensureGeometry(id);
+        check(Long.valueOf(generationB).equals(ClientModelManager.geometryRequestGenerationForTest(id)),
+            "B2 build: B's request marker replaces A's");
+
+        Object staleBuilt = builtModelConstructor.newInstance(id, new ArrayList<>(), new LinkedHashMap<>(),
+            new LinkedHashMap<>(), new LinkedHashMap<>(), a, generationA);
+        invoke(publishBuiltModelChecked, null, staleBuilt);
+        check(Long.valueOf(generationB).equals(ClientModelManager.geometryRequestGenerationForTest(id)),
+            "B2 build: A's stale cleanup keeps B's request marker");
+    }
+
+    /** A local model that was never drawn survives a disconnect and rebuilds from its own client cache. */
+    private static void localModelRebuildsAfterReconnect() throws Exception {
+        reset("local_pack/rebuild");
+        String name = "local_pack/rebuild";
+        ResourceLocation id = id(name);
+        long h1 = hash(101);
+        long h2 = hash(102);
+        registerLocalCatalogueModel(name, h1, h2, localPayload());
+        int registered = registerLocal();
+        check(registered == 1, "B2 local: the local model registers from cache/client/0");
+        check(ClientModelManager.isModelAvailable(id), "B2 local: the registered model is available");
+        check(!ClientModelManager.pendingGeometryForTest(id), "B2 local: the model was never displayed");
+        drainClientTasks();
+
+        ClientModelManager.clearConnectionState();
+        check(ClientModelManager.hasReloadableClientCache(id),
+            "B2 local: the local cache association survives the disconnect");
+        check(ClientModelManager.isModelAvailable(id), "B2 local: the lazy reload keeps it available");
+
+        ClientModelManager.installCatalogReloadHooksForTest(null, RELOADS);
+        ClientModelManager.ensureGeometry(id);
+        waitUntil(() -> ClientModelManager.catalogHasContentForTest(id),
+            "B2 local: the model is rebuilt from its own cache after the reconnect");
+        ModelData rebuilt = ClientModelManager.catalogContentForTest(id);
+        check(hasGeometry(rebuilt, "main"), "B2 local: the rebuilt content is the local model");
+        check(!hasGeometry(rebuilt, "remote_only"), "B2 local: the rebuilt content is not a remote payload");
+        ClientModelManager.ensureGeometry(id);
+        check(ClientModelManager.pendingGeometryForTest(id), "B2 local: the rebuilt content can be built");
+    }
+
+    /** A remote payload for a local id must be withdrawn at disconnect, not reused as the local model. */
+    private static void remoteSameNameIsNotInherited() throws Exception {
+        reset("local_shared");
+        String name = "local_shared";
+        ResourceLocation id = id(name);
+        long h1 = hash(111);
+        long h2 = hash(112);
+        registerLocalCatalogueModel(name, h1, h2, localPayload());
+        check(registerLocal() == 1, "B2 shared: the local version registers first");
+        drainClientTasks();
+
+        // The server then delivers a model with the same id and a different payload.
+        ClientModelManager.registerAll(model(name, "remote_only"), "o:local_shared_remote", false, true);
+        ClientModelManager.rememberOpenYsmModelCache(id, "remote_folder/remote_payload", false);
+        ClientModelManager.markCatalogContentReloadable(id);
+        check(ClientModelManager.isModelRegisteredByConnection(id),
+            "B2 shared: the remote payload owns the id while connected");
+
+        ClientModelManager.clearConnectionState();
+        check(!ClientModelManager.hasReloadableClientCache(id),
+            "B2 shared: the remote file association is not kept for the local id");
+        check(!ClientModelManager.isModelAvailable(id),
+            "B2 shared: the local model becomes re-registerable instead of inheriting the remote payload");
+        check(ClientModelManager.ensureGeometry(id), "B2 shared: no reload is scheduled without a local association");
+        check(!ClientModelManager.pendingGeometryForTest(id) && ClientModelManager.catalogContentForTest(id) == null,
+            "B2 shared: the remote content is not published as local content");
+
+        int sharedRegistered = registerLocal();
+        check(sharedRegistered == 1, "B2 shared: LocalModelLoader re-registers the local version");
+        drainClientTasks();
+        ClientModelManager.installCatalogReloadHooksForTest(null, RELOADS);
+        ClientModelManager.ensureGeometry(id);
+        waitUntil(() -> ClientModelManager.catalogHasContentForTest(id),
+            "B2 shared: the re-registered local model reloads");
+        ModelData rebuilt = ClientModelManager.catalogContentForTest(id);
+        check(hasGeometry(rebuilt, "main") && !hasGeometry(rebuilt, "remote_only"),
+            "B2 shared: the rebuilt content is the local version");
+    }
+
+    /** A local task that started before a remote round must not publish after it. */
+    private static void localRegistrationBoundToItsGeneration() throws Exception {
+        reset("local_fence");
+        String name = "local_fence";
+        ResourceLocation id = id(name);
+        long h1 = hash(121);
+        long h2 = hash(122);
+        byte[] payload = localPayload();
+        registerLocalCatalogueModel(name, h1, h2, payload);
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        installLocalFence.invoke(null, (Runnable) () -> {
+            entered.countDown();
+            await(release, "B2 fence: release");
+        });
+        OpenYsmSyncInfo info = new OpenYsmSyncInfo(name, "server_cache_" + name, h1, h2, FORMAT, false);
+        Thread local = new Thread(() -> OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(info),
+            "catalog-lifecycle-local");
+        local.setDaemon(true);
+        local.start();
+        await(entered, "B2 fence: the local registration started");
+
+        ClientModelManager.clearConnectionState();
+        ModelData remote = model(name, "remote_only");
+        ClientModelManager.registerAll(remote, "o:local_fence_remote", false, true);
+        release.countDown();
+        local.join(WAIT_MS);
+        check(!local.isAlive(), "B2 fence: the local registration completed");
+        drainClientTasks();
+        check(ClientModelManager.catalogContentForTest(id) == remote,
+            "B2 fence: the stale local task does not override the remote catalog");
+        check(ClientModelManager.isModelRegisteredByConnection(id),
+            "B2 fence: the remote payload keeps ownership of the shared id");
+
+        installLocalFence.invoke(null, new Object[] { null });
+    }
+
+    /** A same-round replacement retires the old task before its success/null/throw can publish or invalidate. */
+    private static void sameRoundReplacement(String mode) throws Exception {
+        String name = "same_round_" + mode;
+        reset(name);
+        ResourceLocation id = id(name);
+        ModelData a = model(name, "a_only");
+        ModelData b = model(name, "b_only");
+        Plan planA = plan("success".equals(mode) ? a : null, "throw".equals(mode));
+        PLANS.put(id, planA);
+        String pathA = seedCacheFile(name + "_a");
+        bind(id, a, pathA, true);
+
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(id);
+        await(planA.entered, "B2 same-round " + mode + ": A started");
+
+        String pathB = seedCacheFile(name + "_b");
+        bind(id, b, pathB, false);
+        ResourceLocation alias = id(name + "_alias");
+        bind(alias, model(alias.getResourcePath(), "b_only"), pathB, false);
+
+        planA.release.countDown();
+        await(planA.done, "B2 same-round " + mode + ": A finished");
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 same-round " + mode + ": A's reload task finished");
+
+        check(ClientModelManager.catalogContentForTest(id) != a,
+            "B2 same-round " + mode + ": the old result is not published");
+        check(Files.exists(WORK.resolve("client").resolve(pathB)),
+            "B2 same-round " + mode + ": the replacement file survives");
+        check(ClientModelManager.hasReloadableClientCache(id)
+            && ClientModelManager.hasReloadableClientCache(alias),
+            "B2 same-round " + mode + ": the replacement and alias mappings survive");
+        check(!ClientModelManager.catalogReloadFailedForTest(id),
+            "B2 same-round " + mode + ": the old task does not mark the replacement failed");
+    }
+
+    /** A failed task must not delete a same-path file that was rewritten before it finished. */
+    private static void samePathRewriteSkipsInvalidation() throws Exception {
+        reset("same_path_rewrite");
+        ResourceLocation id = id("same_path_rewrite");
+        ModelData data = model("same_path_rewrite", "a_only");
+        String path = seedCacheFile("same_path_rewrite");
+        bind(id, data, path, true);
+        Plan planA = plan(null, false);
+        PLANS.put(id, planA);
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(id);
+        await(planA.entered, "B2 rewrite: the reload started");
+
+        Path file = WORK.resolve("client").resolve(path);
+        var modified = Files.getLastModifiedTime(file);
+        Files.write(file, new byte[] { 9, 8, 7 });
+        Files.setLastModifiedTime(file, modified);
+        planA.release.countDown();
+        await(planA.done, "B2 rewrite: the reload finished");
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 rewrite: the reload task finished");
+
+        check(Files.exists(file) && Files.size(file) == 3L,
+            "B2 rewrite: an equal-length rewrite with a restored mtime is not deleted by the failed old read");
+        check(ClientModelManager.hasReloadableClientCache(id),
+            "B2 rewrite: the rewritten binding keeps its association");
+        check(ClientModelManager.catalogReloadFailedForTest(id),
+            "B2 rewrite: the failure is still recorded for this binding");
+    }
+
+    /** A deletion IOException must not skip the association cleanup or delete a newer copy. */
+    private static void cacheDeleteFailureStillClearsAssociations() throws Exception {
+        reset("delete_failure");
+        ResourceLocation id = id("delete_failure");
+        ModelData data = model("delete_failure", "a_only");
+        String path = seedCacheFile("delete_failure");
+        bind(id, data, path, true);
+        Plan planA = plan(null, false);
+        PLANS.put(id, planA);
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(id);
+        await(planA.entered, "B2 delete failure: the reload started");
+
+        Path file = WORK.resolve("client").resolve(path);
+        ClientModelManager.installCacheFileDeleterForTest(candidate -> {
+            throw new IOException("fixture injected delete failure");
+        });
+        planA.release.countDown();
+        await(planA.done, "B2 delete failure: the reload finished");
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 delete failure: the reload task finished");
+
+        check(Files.exists(file), "B2 delete failure: the unreadable file is left when deletion throws");
+        check(!ClientModelManager.hasReloadableClientCache(id),
+            "B2 delete failure: old associations are still cleared");
+        check(ClientModelManager.catalogReloadFailedForTest(id),
+            "B2 delete failure: the failure is still recorded");
+        ClientModelManager.installCacheFileDeleterForTest(null);
+    }
+
+    /** A rebind of the same content clears the failure and grants exactly one new read attempt. */
+    private static void sameIdentityRepairRetriesOnce() throws Exception {
+        reset("repair");
+        ResourceLocation id = id("repair");
+        ModelData data = model("repair", "a_only");
+        String path = seedCacheFile("repair");
+        bind(id, data, path, true);
+
+        AtomicInteger attempts = new AtomicInteger();
+        ClientModelManager.installCatalogReloadHooksForTest(
+            key -> attempts.incrementAndGet() == 1 ? null : data,
+            RELOADS);
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(id);
+        waitUntil(() -> attempts.get() == 1
+            && ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 repair: the first attempt failed");
+        check(ClientModelManager.catalogReloadFailedForTest(id),
+            "B2 repair: the first failure is marked");
+
+        int attemptsAfterFailure = attempts.get();
+        for (int i = 0; i < 4; i++) {
+            ClientModelManager.ensureGeometry(id);
+        }
+        Thread.sleep(100L);
+        check(attempts.get() == attemptsAfterFailure,
+            "B2 repair: a failed binding without a rebind is not retried every frame");
+
+        seedCacheFile("repair");
+        bind(id, data, path, true);
+        int attemptsBeforeRepair = attempts.get();
+        ClientModelManager.ensureGeometry(id);
+        waitUntil(() -> attempts.get() == attemptsBeforeRepair + 1
+            && ClientModelManager.catalogContentForTest(id) == data,
+            "B2 repair: the rebound file is read a second time");
+        check(attempts.get() == 2, "B2 repair: exactly one new attempt is granted");
+        check(!ClientModelManager.catalogReloadFailedForTest(id),
+            "B2 repair: a successful rebind clears the failure");
+    }
+
+    /** While a reload is in flight, per-frame ensureGeometry calls must not re-stat/re-hash the cache file. */
+    private static void waitingFramesReadFileIdentityOnce() throws Exception {
+        reset("identity_once");
+        ResourceLocation id = id("identity_once");
+        ModelData data = model("identity_once", "a_only");
+        String path = seedCacheFile("identity_once");
+        bind(id, data, path, true);
+        Plan plan = plan(data, false);
+        PLANS.put(id, plan);
+
+        int readsBefore = ClientModelManager.cacheFileIdentityReadsForTest();
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(id);
+        await(plan.entered, "B2 identity: the reload started");
+        int readsAfterStart = ClientModelManager.cacheFileIdentityReadsForTest();
+        check(readsAfterStart == readsBefore + 1,
+            "B2 identity: the loader captured the file identity once");
+        for (int frame = 0; frame < 600; frame++) {
+            ClientModelManager.ensureGeometry(id);
+        }
+        check(ClientModelManager.cacheFileIdentityReadsForTest() == readsAfterStart,
+            "B2 identity: 600 waiting frames do not repeat file identity queries");
+
+        plan.release.countDown();
+        await(plan.done, "B2 identity: the reload finished");
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 identity: the reload task finished");
+        check(ClientModelManager.cacheFileIdentityReadsForTest() == readsAfterStart,
+            "B2 identity: completion does not add another identity query");
+    }
+
+    private static void reset(String name) {
+        PLANS.clear();
+        CLIENT_TASKS.clear();
+        ClientModelManager.clearConnectionState();
+        ClientModelManager.installCatalogReloadHooksForTest(CatalogLifecycleCheck::runPlan, RELOADS);
+        ClientModelManager.installRawCacheReadFenceForTest(null);
+        try {
+            installLocalFence.invoke(null, new Object[] { null });
+        } catch (Exception ignored) {
+            // the fixture reports the missing seam when it is actually used
+        }
+    }
+
+    /** A cache read that started for the old connection must not return content into the new one. */
+    private static void rawCacheReadBindsGeneration() throws Exception {
+        reset("raw_cache");
+        String name = "raw_cache";
+        ResourceLocation id = id(name);
+        long h1 = hash(131);
+        long h2 = hash(132);
+        String path = registerLocalCatalogueModel(name, h1, h2, localPayload());
+        ClientModelManager.rememberOpenYsmModelCache(id, path, true);
+        ResourceLocation mainId = ModelIdUtil.getMainId(id);
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ClientModelManager.installRawCacheReadFenceForTest(() -> {
+            entered.countDown();
+            await(release, "B2 raw cache: release");
+        });
+        Object[] result = new Object[1];
+        Thread reader = new Thread(() -> result[0] = ClientModelManager.loadRawModelFromCache(mainId),
+            "catalog-lifecycle-raw-cache");
+        reader.setDaemon(true);
+        reader.start();
+        await(entered, "B2 raw cache: the read started");
+
+        ClientModelManager.clearConnectionState();
+        release.countDown();
+        reader.join(WAIT_MS);
+        check(!reader.isAlive(), "B2 raw cache: the read completed");
+        check(result[0] == null, "B2 raw cache: the stale read does not return content for the new connection");
+        ClientModelManager.installRawCacheReadFenceForTest(null);
+    }
+
+    private static void registerRemote(ResourceLocation id, ModelData data) {
+        ClientModelManager.registerAll(data, "o:" + id.getResourcePath() + "_" + System.identityHashCode(data), false,
+            true);
+    }
+
+    private static void bind(ResourceLocation id, ModelData data, String path, boolean local) {
+        ClientModelManager.registerAll(data, "o:" + path, false, !local);
+        ClientModelManager.rememberOpenYsmModelCache(id, path, local);
+        ClientModelManager.markCatalogContentReloadable(id);
+    }
+
+    private static String seedCacheFile(String name) throws Exception {
+        String path = "0/" + name;
+        Path file = WORK.resolve("client").resolve(path);
+        Files.createDirectories(file.getParent());
+        Files.write(file, new byte[] { 1, 2, 3 });
+        return path;
+    }
+
+    private static void remember(ResourceLocation id, String path) {
+        ClientModelManager.rememberOpenYsmModelCache(id, path, false);
+        ClientModelManager.markCatalogContentReloadable(id);
+    }
+
+    private static Plan plan(ModelData result, boolean fail) {
+        Plan plan = new Plan();
+        plan.result = result;
+        plan.fail = fail;
+        return plan;
+    }
+
+    private static ModelData runPlan(ResourceLocation id) {
+        Plan plan = PLANS.get(id);
+        if (plan == null) {
+            return null;
+        }
+        plan.calls.incrementAndGet();
+        plan.entered.countDown();
+        await(plan.release, "B2 plan release");
+        try {
+            if (plan.fail) {
+                throw new IllegalStateException("fixture injected catalog reload failure");
+            }
+            return plan.result;
+        } finally {
+            plan.done.countDown();
+        }
+    }
+
+    private static String registerLocalCatalogueModel(String name, long h1, long h2, byte[] payload) throws Exception {
+        Path source = WORK.resolve("source").resolve(name);
+        Files.createDirectories(source);
+        ServerModelInfo info = new ServerModelInfo(Collections.singleton("skin.png"), Type.FOLDER);
+        OpenYsmSyncInfo syncInfo = new OpenYsmSyncInfo(name, "server_cache_" + name, h1, h2, FORMAT, false);
+        ServerModelManager.registerModel(name, info, syncInfo, source, ServerModelManager.CUSTOM);
+        check(ServerModelManager.OPEN_YSM_SYNC_INFO.containsKey(name),
+            "B2 local: " + name + " is part of the client catalogue");
+        return seedLocalClientCache(h1, h2, payload);
+    }
+
+    private static String seedLocalClientCache(long h1, long h2, byte[] payload) throws Exception {
+        byte[] serverKey = ServerModelManager.OPEN_YSM_SERVER_KEY;
+        byte[] serverCache = YsmCrypt.encryptServerCache(payload, serverKey, h1, h2);
+        YsmCrypt.TranscodeResult transcoded = YsmCrypt
+            .transcodeServerDataToClientCacheWithClear(serverCache, serverKey, localClientKeyBytes, h1, h2);
+        String fileName = YSMClientCache.generateCacheFileName(h1, h2, localClientKeyBytes);
+        check(fileName != null, "B2 local: the client cache name derives from the local key");
+        Path file = WORK.resolve("client").resolve("0").resolve(fileName);
+        Files.createDirectories(file.getParent());
+        Files.write(file, transcoded.clientCache());
+        check(YSMClientCache.verifyFileContent(file.toFile(), h1, h2), "B2 local: the seeded local cache verifies");
+        return "0/" + fileName;
+    }
+
+    private static int registerLocal() {
+        int[] result = LocalModelLoader.registerLocalModels();
+        drainClientTasks();
+        return result[0];
+    }
+
+    private static byte[] localPayload() throws Exception {
+        Path fixture = Files.createTempDirectory("ysmu-catalog-lifecycle-");
+        try {
+            String geometry = "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":[{\"description\":"
+                + "{\"identifier\":\"geometry.lifecycle\",\"texture_width\":16,\"texture_height\":16},"
+                + "\"bones\":[{\"name\":\"body\",\"pivot\":[0,0,0],\"cubes\":[{\"origin\":[-4,0,-2],"
+                + "\"size\":[8,12,4],\"uv\":[0,0]}]}]}]}";
+            Files.writeString(fixture.resolve("main.json"), geometry, StandardCharsets.UTF_8);
+            Files.writeString(fixture.resolve("arm.json"), geometry, StandardCharsets.UTF_8);
+            ImageIO.write(new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB), "png",
+                fixture.resolve("skin.png")
+                    .toFile());
+            RawYsmModel raw;
+            try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(fixture)) {
+                raw = deserializer.deserialize();
+            }
+            raw.modelId = "source";
+            try (YSMByteBuf buffer = YSMBinarySerializer.serialize(raw, FORMAT, true)) {
+                return buffer.toArray();
+            }
+        } finally {
+            deleteTree(fixture);
+        }
+    }
+
+    private static ModelData model(String name, String marker) {
+        Map<String, byte[]> geometry = new LinkedHashMap<>();
+        geometry.put(marker, new byte[] { 1 });
+        Map<String, byte[]> textures = new LinkedHashMap<>();
+        textures.put("skin.png", new byte[] { 2 });
+        return new ModelData(name, Type.FOLDER, geometry, textures, Collections.emptyMap());
+    }
+
+    /**
+     * Whether a payload declares this geometry key. The OpenYSM binary channel bridges geometry through
+     * {@link ModelData#getPreParsedGeometry()} (engine POJOs) and leaves the JSON map empty, while folder/legacy
+     * payloads use {@link ModelData#getModel()}; a content assertion must accept both carriers.
+     */
+    private static boolean hasGeometry(@Nullable ModelData data, String key) {
+        if (data == null || key == null) {
+            return false;
+        }
+        return data.getModel()
+            .containsKey(key) || data.getPreParsedGeometry()
+                .containsKey(key);
+    }
+
+    private static void drainClientTasks() {
+        Runnable task;
+        while ((task = CLIENT_TASKS.poll()) != null) {
+            task.run();
+        }
+    }
+
+    private static void waitUntil(java.util.function.BooleanSupplier condition, String label) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WAIT_MS);
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            Thread.sleep(5L);
+        }
+        throw new AssertionError(label + " (timed out)");
+    }
+
+    private static void await(CountDownLatch latch, String label) {
+        try {
+            if (!latch.await(WAIT_MS, TimeUnit.MILLISECONDS)) {
+                throw new AssertionError(label + " (timed out)");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread()
+                .interrupt();
+            throw new AssertionError(label + " (interrupted)");
+        }
+    }
+
+    private static void installTestTransport() throws Exception {
+        installTransport.invoke(null, (Consumer<Runnable>) CLIENT_TASKS::add, (Consumer<byte[]>) payload -> {
+            SENT_PAYLOADS.incrementAndGet();
+        });
+    }
+
+    private static void resolveSeams() throws Exception {
+        Class<?> sync = OpenYsmModelSyncClient.class;
+        installTransport = sync.getDeclaredMethod("installTestTransportForTest", Consumer.class, Consumer.class);
+        installTransport.setAccessible(true);
+        localClientKey = sync.getDeclaredMethod("localClientKey");
+        localClientKey.setAccessible(true);
+        installLocalFence = sync.getDeclaredMethod("installLocalRegistrationFenceForTest", Runnable.class);
+        installLocalFence.setAccessible(true);
+
+        Class<?> built = Class.forName(ClientModelManager.class.getName() + "$BuiltModel");
+        builtModelConstructor = built.getDeclaredConstructor(ResourceLocation.class, List.class, Map.class, Map.class,
+            Map.class, ModelData.class, long.class);
+        builtModelConstructor.setAccessible(true);
+        publishBuiltModelChecked = ClientModelManager.class
+            .getDeclaredMethod("publishBuiltModelChecked", built);
+        publishBuiltModelChecked.setAccessible(true);
+    }
+
+    private static Object invoke(Method method, Object target, Object... args) throws Exception {
+        try {
+            return method.invoke(target, args);
+        } catch (InvocationTargetException wrapped) {
+            Throwable cause = wrapped.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw wrapped;
+        }
+    }
+
+    private static ResourceLocation id(String name) {
+        return new ResourceLocation(ysmu.MODID, name);
+    }
+
+    private static long hash(int salt) {
+        return 0x0b2c0de000000000L + salt;
+    }
+
+    private static byte[] key(int salt) {
+        byte[] bytes = new byte[56];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) (i * 17 + salt);
+        }
+        return bytes;
+    }
+
+    private static void check(boolean condition, String label) {
+        if (!condition) {
+            throw new AssertionError(label);
+        }
+        passed++;
+        System.out.println("PASS " + label);
+    }
+
+    private static void deleteTree(Path root) throws Exception {
+        if (!Files.exists(root)) {
+            return;
+        }
+        try (var paths = Files.walk(root)) {
+            for (Path item : paths.sorted(Comparator.reverseOrder())
+                .toList()) {
+                Files.deleteIfExists(item);
+            }
+        }
+    }
+
+    private static final class Plan {
+
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicInteger calls = new AtomicInteger();
+        volatile ModelData result;
+        volatile boolean fail;
+    }
+
+    /** Captures geometry builds without running them; publishing needs GL and is not part of this check. */
+    private static final class QueueingExecutor extends AbstractExecutorService {
+
+        private final ConcurrentLinkedQueue<Runnable> tasks = new ConcurrentLinkedQueue<>();
+        private volatile boolean shutdown;
+
+        @Override
+        public void execute(Runnable command) {
+            if (shutdown) {
+                throw new RejectedExecutionException("fixture loader is shut down");
+            }
+            tasks.add(command);
+        }
+
+        @Override
+        public void shutdown() {
+            shutdown = true;
+        }
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            shutdown = true;
+            List<Runnable> drained = new ArrayList<>(tasks);
+            tasks.clear();
+            return drained;
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return shutdown;
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return shutdown;
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return shutdown;
+        }
+    }
+
+    /** Lets one scenario reject submissions without replacing the shared reload pool. */
+    private static final class SwitchableExecutor extends AbstractExecutorService {
+
+        private final ExecutorService delegate;
+        private volatile boolean reject;
+
+        private SwitchableExecutor(ExecutorService delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void execute(Runnable command) {
+            if (reject) {
+                throw new RejectedExecutionException("fixture injected submission rejection");
+            }
+            delegate.execute(command);
+        }
+
+        @Override
+        public void shutdown() {
+            delegate.shutdown();
+        }
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            return delegate.shutdownNow();
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return delegate.isShutdown();
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return delegate.isTerminated();
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+            return delegate.awaitTermination(timeout, unit);
+        }
+    }
+}

@@ -96,6 +96,17 @@ tasks.register('catalogSidecarCheck', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 
+tasks.register('sameHashHotReconnectCheck', JavaExec) {
+    group = 'verification'
+    description = 'B1: same-hash A/B cold download then sidecar-hot reconnect settles every logical ID.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.sync.SameHashHotReconnectCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/same-hash-hot-reconnect-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('clientPerfTimelineCheck', JavaExec) {
     group = 'verification'
     description = 'B3a: client loading-window measurement state machine, without Minecraft/GL.'
@@ -104,6 +115,17 @@ tasks.register('clientPerfTimelineCheck', JavaExec) {
     mainClass.set('com.fox.ysmu.client.ClientPerfTimelineCheck')
     maxHeapSize = '1024m'
     workingDir = file('tmp/client-perf-timeline-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('catalogLifecycleCheck', JavaExec) {
+    group = 'verification'
+    description = 'B2: catalog reload ownership, content recovery and local model reconnect.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.CatalogLifecycleCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/catalog-lifecycle-check')
     doFirst { workingDir.mkdirs() }
 }
 

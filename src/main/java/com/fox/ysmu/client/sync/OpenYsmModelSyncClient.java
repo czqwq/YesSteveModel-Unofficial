@@ -182,6 +182,152 @@ public final class OpenYsmModelSyncClient {
     static String currentSourceKeyForTest() {
         return currentSourceKey;
     }
+
+    /**
+     * Test seam for {@code SameHashHotReconnectCheck}: when set, client-thread work items (model registration and
+     * round completion) and client-to-server payloads are routed to the fixture instead of Minecraft/Netty.
+     * Production never sets it, so {@link #scheduleOnClientThread} and {@link #sendPayload} keep the exact original
+     * call sites.
+     */
+    private static volatile Consumer<Runnable> clientTaskDispatcher;
+    private static volatile Consumer<byte[]> payloadSink;
+    /**
+     * Test seam: a logical ID whose client-thread registration throws on purpose, so a fixture can prove that one
+     * failed ID settles only itself and leaves the other IDs of the same content group untouched.
+     */
+    private static volatile String registerFailureForTest;
+    /**
+     * Test seam: runs after a local registration has bound its generation and before it reads/transcodes its cache.
+     * A fixture uses it to switch connections while the local task is suspended, which is the ordering the generation
+     * fence has to survive.
+     */
+    @Nullable
+    private static volatile Runnable localRegistrationFenceForTest;
+    /**
+     * Test seam: counts of the last finished round, captured before {@link #finalizeCompletion} resets the progress.
+     * Guarded by the progress lock; this field only lets a headless fixture assert the round's final numbers.
+     */
+    private static volatile CompletionFeedback lastCompletion;
+
+    static void installTestTransportForTest(Consumer<Runnable> dispatcher, Consumer<byte[]> sink) {
+        clientTaskDispatcher = dispatcher;
+        payloadSink = sink;
+        registerFailureForTest = null;
+        lastCompletion = null;
+    }
+
+    /** Test seam: make the registration of exactly this logical ID fail inside its client-thread task. */
+    static void failRegistrationForTest(@Nullable String modelId) {
+        registerFailureForTest = modelId;
+    }
+
+    static void installLocalRegistrationFenceForTest(@Nullable Runnable fence) {
+        localRegistrationFenceForTest = fence;
+    }
+
+    private static void passLocalRegistrationFenceForTest() {
+        Runnable fence = localRegistrationFenceForTest;
+        if (fence != null) {
+            fence.run();
+        }
+    }
+
+    static void clearTestTransportForTest() {
+        clientTaskDispatcher = null;
+        payloadSink = null;
+    }
+
+    /** Test seam: enter the packet-03 stage without the encrypted handshake, as {@code handlePacket01} leaves it. */
+    static void preparePacket03ForTest() {
+        syncStep = 3;
+    }
+
+    static int sidecarHitsForTest() {
+        return SIDECAR_HITS.get();
+    }
+
+    static int pendingModelsForTest() {
+        SyncProgress progress = currentProgress;
+        return progress == null ? 0 : progress.pendingModels;
+    }
+
+    static int pendingRegistrationsForTest() {
+        SyncProgress progress = currentProgress;
+        return progress == null ? 0 : progress.pendingRegistrations.get();
+    }
+
+    static boolean cacheProcessingCompleteForTest() {
+        SyncProgress progress = currentProgress;
+        if (progress == null) {
+            return false;
+        }
+        synchronized (progress) {
+            return progress.cacheProcessingComplete;
+        }
+    }
+
+    static Object currentProgressForTest() {
+        return currentProgress;
+    }
+
+    static Object serverModelForTest(long hash1, long hash2) {
+        return SERVER_MODELS.get(new UUID(hash1, hash2));
+    }
+
+    static boolean localPlayerGroupSelectedForTest(long hash1, long hash2) {
+        ServerModelContext context = SERVER_MODELS.get(new UUID(hash1, hash2));
+        return context != null && localPlayerSelectionMatches(context);
+    }
+
+    static CompletionFeedback lastCompletionForTest() {
+        return lastCompletion;
+    }
+
+    /** Returns a download permit the fixture claimed through a simulated packet 04. */
+    static void releaseDownloadSlotForTest(long hash1, long hash2) {
+        releaseDownloadSlot(SERVER_MODELS.get(new UUID(hash1, hash2)));
+    }
+
+    /** Drops the in-process content projections without changing the trusted source (fixture isolation). */
+    static void clearProjectionsForTest() {
+        synchronized (PROJECTIONS) {
+            PROJECTIONS.clear();
+            projectionBytes = 0L;
+        }
+    }
+
+    private static void scheduleOnClientThread(Runnable task) {
+        Consumer<Runnable> dispatcher = clientTaskDispatcher;
+        if (dispatcher != null) {
+            dispatcher.accept(task);
+            return;
+        }
+        Minecraft.getMinecraft()
+            .func_152344_a(task);
+    }
+
+    private static boolean isTestTransport() {
+        return payloadSink != null;
+    }
+
+    /** Headless snapshot of one finished round; production behavior is unchanged by recording it. */
+    static final class CompletionFeedback {
+
+        final int status;
+        final int loaded;
+        final int downloaded;
+        final int cacheHits;
+        final int total;
+
+        CompletionFeedback(int status, int loaded, int downloaded, int cacheHits, int total) {
+            this.status = status;
+            this.loaded = loaded;
+            this.downloaded = downloaded;
+            this.cacheHits = cacheHits;
+            this.total = total;
+        }
+    }
+
     /** 内容身份 -> 已解析、不可变的客户端投影；按来源隔离，处处有界。 */
     private static final int MAX_PROJECTIONS = 256;
     private static final long MAX_PROJECTION_BYTES = 128L * 1024 * 1024;
@@ -465,8 +611,8 @@ public final class OpenYsmModelSyncClient {
 
         // 评审 09：本地玩家已选中的模型排到本轮候选最前面。选择尚未到达时两种顺序都不变；
         // 不取消已执行的任务、不改变服务端目录语义，只让最该先出现的模型先拿缓存 worker/下载许可。
-        prioritizeLocalPlayerModel(modelsToRequest, context -> context.modelId);
-        prioritizeLocalPlayerModel(cacheCandidates, candidate -> candidate.context.modelId);
+        prioritizeLocalPlayerModel(modelsToRequest, OpenYsmModelSyncClient::selectionMatchId);
+        prioritizeLocalPlayerModel(cacheCandidates, candidate -> selectionMatchId(candidate.context));
         List<ClientPackInfo> packs = readPackData(buf);
         syncStep = 3;
         final SyncProgress roundProgress = currentProgress;
@@ -480,8 +626,7 @@ public final class OpenYsmModelSyncClient {
         processCacheCandidates(roundProgress, generation, requestKey, cacheCandidates, cacheContext);
         // Pack covers become GL textures, so publishing the packs has to happen on the client thread. Sending the
         // model requests first keeps the download going while that is queued.
-        Minecraft.getMinecraft()
-            .func_152344_a(() -> ClientPackRegistry.accept(packs));
+        scheduleOnClientThread(() -> ClientPackRegistry.accept(packs));
     }
 
     private static void handlePacket05(YSMByteBuf buf) throws Exception {
@@ -701,11 +846,27 @@ public final class OpenYsmModelSyncClient {
         if (!isCurrentSync(progress.sessionId, progress.sessionToken)) {
             return;
         }
+        // A sidecar or an in-memory projection proves that this content was readable when it was parsed; neither
+        // proves that the payload file in this round's cache folder still is. Truncation, equal-length damage or a
+        // file removed between catalog enumeration and this worker all leave the catalog structure intact, so the
+        // existing bounded verification runs first. Only read+hash happens here: decryption and deserialization stay
+        // lazy for the first actual draw.
+        byte[] cachedBytes = YSMClientCache
+            .readVerifiedFileContent(candidate.file, candidate.context.hash1, candidate.context.hash2);
+        if (cachedBytes == null) {
+            if (isCurrentSync(progress.sessionId, progress.sessionToken)) {
+                discardUnreadableCacheEntry(candidate);
+                requestCacheMiss(progress, requestKey, candidate);
+            }
+            return;
+        }
         // 评审 16：优先使用加密目录侧车；贴图/预览/语言/作者/脚本/声音名称都在侧车里，内容留到首次展示。
         CatalogSidecar.StoredCatalog catalog = CatalogSidecar.read(
             candidate.context.hash1,
             candidate.context.hash2);
-        if (catalog != null && candidate.file.isFile()) {
+        if (catalog != null) {
+            // The verified encrypted bytes are not needed for a catalog-only registration.
+            cachedBytes = null;
             SIDECAR_HITS.incrementAndGet();
             boolean queued = queueCatalogOnly(
                 catalog,
@@ -723,6 +884,7 @@ public final class OpenYsmModelSyncClient {
         // 同一受信来源已经解析/验证过的内容投影直接复用，不重读/解密/反序列化文件。
         ParsedProjection projection = projectionFor(currentSourceKey, candidate.context);
         if (projection != null) {
+            cachedBytes = null;
             boolean queued = queueProjectedModel(
                 projection,
                 candidate.context,
@@ -734,13 +896,6 @@ public final class OpenYsmModelSyncClient {
             if (!queued) {
                 finishModelGroup(progress, candidate.context, false, false, false);
             }
-            return;
-        }
-
-        byte[] cachedBytes = YSMClientCache
-            .readVerifiedFileContent(candidate.file, candidate.context.hash1, candidate.context.hash2);
-        if (cachedBytes == null) {
-            requestCacheMiss(progress, requestKey, candidate);
             return;
         }
 
@@ -796,6 +951,28 @@ public final class OpenYsmModelSyncClient {
             candidate.context.modelId,
             candidate.file.getName());
         enqueueDownloadRequests(progress, Collections.singletonList(candidate.context), requestKey);
+    }
+
+    /**
+     * Drops the in-memory projection for an entry whose content no longer verifies.
+     * <p>
+     * The file itself is deliberately left in place: packet 03 has just failed a standalone verification, but a new
+     * download writes the same content-addressed path through the atomic writer. Deleting here has no shared path lock
+     * and no re-validation, so a concurrent replacement could be removed by the stale verification result. The next
+     * successful download replaces the old bytes atomically; if no download arrives, the next round repeats the check
+     * and asks again instead of trusting the sidecar.
+     */
+    private static void discardUnreadableCacheEntry(CacheCandidate candidate) {
+        ysmu.LOG.warn(
+            "OpenYSM client leaving unreadable cache entry {} for {} for atomic replacement; requesting it again",
+            candidate.file.getName(),
+            candidate.context.modelId);
+        synchronized (PROJECTIONS) {
+            ParsedProjection removed = PROJECTIONS.remove(projectionKey(currentSourceKey, candidate.context));
+            if (removed != null) {
+                projectionBytes -= removed.estimatedBytes;
+            }
+        }
     }
 
     private static void finishModel(SyncProgress progress, ServerModelContext context, boolean loaded, boolean cacheHit,
@@ -890,47 +1067,101 @@ public final class OpenYsmModelSyncClient {
     private static boolean queueCatalogOnly(CatalogSidecar.StoredCatalog catalog, ServerModelContext context,
         CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
         if (catalog == null || context == null || progress == null) return false;
+        // Review B1: every logical ID of one content hash needs its own registration task and terminal state.
+        // The sidecar hit used to queue one callback and settle the canonical ID only, so the other ID's pending
+        // count never moved; each ID now walks the same bounded registration gate.
+        boolean anyQueued = queueCatalogSingle(catalog, context, cacheContext, generation, progress, cacheHit,
+            downloaded);
+        for (ServerModelContext alias : context.aliases) {
+            // |= rather than &=: one rejected ID must not stop the remaining IDs from registering.
+            anyQueued |= queueCatalogSingle(catalog, alias, cacheContext, generation, progress, cacheHit, downloaded);
+        }
+        // The caller settles the whole group only when no ID was queued; on partial success the failed IDs already
+        // settled themselves inside queueCatalogSingle.
+        return anyQueued;
+    }
+
+    /** Catalog-only registration for one logical ID: bounded permit, client-thread publish, per-ID terminal state. */
+    private static boolean queueCatalogSingle(CatalogSidecar.StoredCatalog catalog, ServerModelContext context,
+        CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
+        boolean acquired = acquireRegistrationSlot(progress);
+        if (!acquired) {
+            finishModel(progress, context, false, false, downloaded);
+            return false;
+        }
+        if (!isCurrentSync(progress.sessionId, progress.sessionToken)) {
+            // A suspended or disconnected round: return the permit and give this ID a failed terminal state so the
+            // shared worker never waits on a client thread that is gone.
+            progress.registrationSlots.release();
+            finishModel(progress, context, false, false, downloaded);
+            return false;
+        }
         progress.pendingRegistrations.incrementAndGet();
+        boolean queued = false;
         try {
-            Minecraft.getMinecraft()
-                .func_152344_a(() -> {
-                    boolean registered = false;
-                    try {
-                        if (generation != ClientModelManager.currentGeneration() || (progress != null
-                            && !isCurrentSync(progress.sessionId, progress.sessionToken))) {
-                            return;
-                        }
-                        ModelData data = catalog.toCatalogData()
-                            .withModelId(context.modelId);
-                        ClientModelManager.registerAll(
-                            data,
-                            "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2));
-                        catalog.applyAuxiliary(context.modelId);
-                        String cacheFileName = YSMClientCache
-                            .generateCacheFileName(context.hash1, context.hash2, cacheContext.contextClientKey);
-                        if (cacheFileName != null) {
-                            String folder = cacheContext.cacheFolderName == null ? "0" : cacheContext.cacheFolderName;
-                            ClientModelManager.rememberOpenYsmModelCache(
-                                new ResourceLocation(ysmu.MODID, context.modelId),
-                                folder + "/" + cacheFileName);
-                            ClientModelManager.markCatalogContentReloadable(
-                                new ResourceLocation(ysmu.MODID, context.modelId));
-                        }
-                        registered = true;
-                    } catch (Exception failure) {
-                        ysmu.LOG.warn("Failed to apply catalog sidecar for {}", context.modelId, failure);
-                    } finally {
-                        progress.pendingRegistrations.decrementAndGet();
-                        try {
-                            finishModel(progress, context, registered, registered && cacheHit, downloaded);
-                        } finally {
-                            completeIfDrained(progress);
-                        }
+            queued = registerCatalog(catalog, context, cacheContext, generation, progress, registered -> {
+                try {
+                    // Release registration admission before completion can schedule a reset.
+                    progress.pendingRegistrations.decrementAndGet();
+                    progress.registrationSlots.release();
+                    finishModel(progress, context, registered, registered && cacheHit, downloaded);
+                } finally {
+                    completeIfDrained(progress);
+                }
+            });
+            return queued;
+        } finally {
+            if (!queued) {
+                progress.pendingRegistrations.decrementAndGet();
+                progress.registrationSlots.release();
+                finishModel(progress, context, false, false, downloaded);
+                completeIfDrained(progress);
+            }
+        }
+    }
+
+    /**
+     * Publishes one ID's catalog-only profile on the client thread. The callback always runs exactly once, so the
+     * caller's admission permit and pending count are returned even when the client-task queue rejects the task.
+     */
+    private static boolean registerCatalog(CatalogSidecar.StoredCatalog catalog, ServerModelContext context,
+        CacheContext cacheContext, long generation, SyncProgress progress, Consumer<Boolean> onRegistered) {
+        try {
+            scheduleOnClientThread(() -> {
+                boolean registered = false;
+                try {
+                    if (generation != ClientModelManager.currentGeneration()
+                        || !isCurrentSync(progress.sessionId, progress.sessionToken)) {
+                        return;
                     }
-                });
+                    if (registerFailureForTest != null && registerFailureForTest.equals(context.modelId)) {
+                        throw new RuntimeException("fixture injected catalog registration failure");
+                    }
+                    ModelData data = catalog.toCatalogData()
+                        .withModelId(context.modelId);
+                    ClientModelManager.registerAll(
+                        data,
+                        "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2),
+                        false,
+                        true);
+                    catalog.applyAuxiliary(context.modelId);
+                    String cacheFileName = YSMClientCache
+                        .generateCacheFileName(context.hash1, context.hash2, cacheContext.contextClientKey);
+                    if (cacheFileName != null) {
+                        String folder = cacheContext.cacheFolderName == null ? "0" : cacheContext.cacheFolderName;
+                        ResourceLocation modelId = new ResourceLocation(ysmu.MODID, context.modelId);
+                        ClientModelManager.rememberOpenYsmModelCache(modelId, folder + "/" + cacheFileName);
+                        ClientModelManager.markCatalogContentReloadable(modelId);
+                    }
+                    registered = true;
+                } catch (Exception failure) {
+                    ysmu.LOG.warn("Failed to apply catalog sidecar for {}", context.modelId, failure);
+                } finally {
+                    onRegistered.accept(registered);
+                }
+            });
             return true;
         } catch (RuntimeException rejected) {
-            progress.pendingRegistrations.decrementAndGet();
             ysmu.LOG.warn("Catalog sidecar registration queue rejected {}", context.modelId, rejected);
             return false;
         }
@@ -938,7 +1169,7 @@ public final class OpenYsmModelSyncClient {
 
     private static boolean queueParsedProjection(ParsedProjection projection, ServerModelContext context,
         CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
-        boolean queued = queueProjectionSingle(
+        boolean anyQueued = queueProjectionSingle(
             projection,
             context,
             cacheContext,
@@ -947,7 +1178,7 @@ public final class OpenYsmModelSyncClient {
             cacheHit,
             downloaded);
         for (ServerModelContext alias : context.aliases) {
-            queued &= queueProjectionSingle(
+            anyQueued |= queueProjectionSingle(
                 projection,
                 alias,
                 cacheContext,
@@ -956,30 +1187,22 @@ public final class OpenYsmModelSyncClient {
                 cacheHit,
                 downloaded);
         }
-        return queued;
+        return anyQueued;
     }
 
     private static boolean queueProjectionSingle(ParsedProjection projection, ServerModelContext context,
         CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
         if (progress == null) return false;
-        boolean acquired = false;
-        try {
-            // An obsolete round must not pin every shared cache worker waiting for client-thread publications that
-            // belong to a round the client has already left.
-            while (isCurrentSync(progress.sessionId, progress.sessionToken)) {
-                if (progress.registrationSlots.tryAcquire(50L, TimeUnit.MILLISECONDS)) {
-                    acquired = true;
-                    break;
-                }
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread()
-                .interrupt();
+        boolean acquired = acquireRegistrationSlot(progress);
+        if (!acquired) {
+            // When this ID cannot enter the gate it settles alone; other IDs already queued wait for their own
+            // callbacks instead of being settled early as a group.
+            finishModel(progress, context, false, false, downloaded);
             return false;
         }
-        if (!acquired) return false;
         if (!isCurrentSync(progress.sessionId, progress.sessionToken)) {
             progress.registrationSlots.release();
+            finishModel(progress, context, false, false, downloaded);
             return false;
         }
         progress.pendingRegistrations.incrementAndGet();
@@ -996,12 +1219,37 @@ public final class OpenYsmModelSyncClient {
                 }
             }, progress);
             return queued;
+        } catch (RuntimeException rejected) {
+            ysmu.LOG.warn("OpenYSM registration queue rejected {}", context.modelId, rejected);
+            return false;
         } finally {
             if (!queued) {
                 progress.pendingRegistrations.decrementAndGet();
                 progress.registrationSlots.release();
+                finishModel(progress, context, false, false, downloaded);
+                completeIfDrained(progress);
             }
         }
+    }
+
+    /**
+     * Admits one client-thread registration. Background lanes may block here while up to four decoded payloads wait
+     * for the client tick; the packet thread never calls this, so packet ingestion is never blocked by a permit.
+     */
+    private static boolean acquireRegistrationSlot(SyncProgress progress) {
+        try {
+            // An obsolete round must not pin every shared cache worker waiting for client-thread publications that
+            // belong to a round the client has already left.
+            while (isCurrentSync(progress.sessionId, progress.sessionToken)) {
+                if (progress.registrationSlots.tryAcquire(50L, TimeUnit.MILLISECONDS)) {
+                    return true;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread()
+                .interrupt();
+        }
+        return false;
     }
 
     private static final class SyncProgress {
@@ -1185,6 +1433,33 @@ public final class OpenYsmModelSyncClient {
     }
 
     /**
+     * Whether the local player's selection names this content group, including an ID that arrived as an alias of
+     * the group's canonical ID. Selecting an alias must lift the whole group (B1), otherwise only a model that
+     * happens to own the canonical ID would be prioritized.
+     */
+    private static boolean localPlayerSelectionMatches(ServerModelContext context) {
+        String selected = localPlayerModelPath();
+        if (selected == null || selected.isEmpty() || context == null) {
+            return false;
+        }
+        if (selected.equals(context.modelId)) {
+            return true;
+        }
+        for (ServerModelContext alias : context.aliases) {
+            if (selected.equals(alias.modelId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The selected id when it names this group (canonical or alias), otherwise the canonical id. */
+    private static String selectionMatchId(ServerModelContext context) {
+        String selected = localPlayerModelPath();
+        return selected != null && localPlayerSelectionMatches(context) ? selected : context.modelId;
+    }
+
+    /**
      * 把本地玩家当前选择稳定地排到列表前面（评审 09）。列表来自服务端目录，顺序本身不是协议语义；
      * 用稳定排序保留其余条目的原有相对顺序，因而未选中时的行为与旧路径完全一致。
      */
@@ -1356,7 +1631,14 @@ public final class OpenYsmModelSyncClient {
             return false;
         }
         cacheProjection(sourceKey, context, projection);
-        return registerParsedProjection(projection, context, cacheContext, generation, onRegistered, publicationProgress);
+        return registerParsedProjection(
+            projection,
+            context,
+            cacheContext,
+            generation,
+            onRegistered,
+            publicationProgress,
+            LOCAL_SOURCE_KEY.equals(sourceKey));
     }
 
     /**
@@ -1404,14 +1686,26 @@ public final class OpenYsmModelSyncClient {
      */
     private static boolean registerParsedProjection(ParsedProjection projection, ServerModelContext context,
         CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress) {
+        return registerParsedProjection(
+            projection,
+            context,
+            cacheContext,
+            generation,
+            onRegistered,
+            publicationProgress,
+            false);
+    }
+
+    private static boolean registerParsedProjection(ParsedProjection projection, ServerModelContext context,
+        CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress,
+        boolean clientLocal) {
         ModelData data = projection.dataFor(context.modelId);
         List<RawYsmModel.RawMetadata.Author> authors = projection.authors;
         Map<String, Integer> soundNamesAndSizes = projection.soundNamesAndSizes;
         Map<String, RawYsmModel.RawDataFile> functionFiles = projection.functionFiles;
         ResourceLocation modelId = new ResourceLocation(ysmu.MODID, context.modelId);
         ResourceLocation mainModelId = ModelIdUtil.getMainId(modelId);
-            Minecraft.getMinecraft()
-                .func_152344_a(() -> {
+        scheduleOnClientThread(() -> {
                     boolean registered = false;
                     try {
                         // This payload was parsed off the client thread, which takes long enough to outlive a
@@ -1424,12 +1718,23 @@ public final class OpenYsmModelSyncClient {
                             && !isCurrentSync(publicationProgress.sessionId, publicationProgress.sessionToken))) {
                             return;
                         }
+                        if (clientLocal && ClientModelManager.isModelRegisteredByConnection(modelId)) {
+                            // The server registered a payload for this shared id after the local task bound its
+                            // generation. The remote catalog is authoritative while connected; overwriting it here
+                            // would make the next draw show the local copy of a server model.
+                            return;
+                        }
+                        if (registerFailureForTest != null && registerFailureForTest.equals(context.modelId)) {
+                            throw new RuntimeException("fixture injected payload registration failure");
+                        }
                         // The server-derived hash pair is this payload's content identity: a hash of the model itself
                         // plus the bake version. It replaces the whole-payload MD5 this funnel used to compute on the
                         // client thread, and it keys the client's baked-geometry cache.
                         ClientModelManager.registerAll(
                             data,
-                            "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2));
+                            "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2),
+                            false,
+                            !clientLocal);
                         YSMSoundManager.registerModelSoundNames(mainModelId, soundNamesAndSizes);
                         ClientModelMetadataRegistry.acceptStructuredAuthors(modelId, authors);
                         // Record the encrypted client cache file this payload was parsed from (relative to
@@ -1443,7 +1748,8 @@ public final class OpenYsmModelSyncClient {
                             .generateCacheFileName(context.hash1, context.hash2, cacheContext.contextClientKey);
                         if (cacheFileName != null) {
                             String folder = cacheContext.cacheFolderName == null ? "0" : cacheContext.cacheFolderName;
-                            ClientModelManager.rememberOpenYsmModelCache(modelId, folder + "/" + cacheFileName);
+                            ClientModelManager.rememberOpenYsmModelCache(modelId, folder + "/" + cacheFileName,
+                                clientLocal);
                             // 评审 16：内容已有可重读的客户端缓存，目录态可以丢掉压缩载荷。
                             ClientModelManager.markCatalogContentReloadable(modelId);
                         }
@@ -1659,6 +1965,11 @@ public final class OpenYsmModelSyncClient {
         if (info == null) {
             return false;
         }
+        // Bind the generation before the expensive read. A remote sync can replace this catalog while the cache is
+        // being read and parsed; sampling the generation afterwards would stamp the stale local payload as if it
+        // belonged to the new round and let it overwrite a model the server just delivered.
+        long generation = ClientModelManager.currentGeneration();
+        passLocalRegistrationFenceForTest();
         byte[] localKey = localClientKey();
         if (localKey == null) {
             return false;
@@ -1679,7 +1990,7 @@ public final class OpenYsmModelSyncClient {
                 clearBytes,
                 context,
                 ctx,
-                ClientModelManager.currentGeneration(),
+                generation,
                 registeredModel -> {},
                 null,
                 LOCAL_SOURCE_KEY);
@@ -1751,6 +2062,10 @@ public final class OpenYsmModelSyncClient {
         if (info == null || serverCacheBytes == null || serverCacheBytes.length == 0) {
             return false;
         }
+        // Same rule as tryRegisterLocalModelFromClientCache: the generation belongs to the attempt, not to the
+        // moment the transcode happens to finish. A remote round that starts during the transcode must win.
+        long generation = ClientModelManager.currentGeneration();
+        passLocalRegistrationFenceForTest();
         byte[] localKey = localClientKey();
         if (localKey == null) {
             return false;
@@ -1780,7 +2095,7 @@ public final class OpenYsmModelSyncClient {
                 clearBytes,
                 context,
                 ctx,
-                ClientModelManager.currentGeneration(),
+                generation,
                 registeredModel -> {},
                 null,
                 LOCAL_SOURCE_KEY);
@@ -1810,26 +2125,30 @@ public final class OpenYsmModelSyncClient {
         Path temporary = Files.createTempFile(directory, target.getName(), ".tmp");
         try {
             Files.write(temporary, bytes);
-            for (int attempt = 0;; attempt++) {
-                try {
+            // Share the target's per-path lock with ClientModelManager's cache invalidation. Identity reads and the
+            // delete see either the old or the new complete file, never a version change between check and delete.
+            synchronized (ClientModelManager.cacheFileLockFor(target.toPath())) {
+                for (int attempt = 0;; attempt++) {
                     try {
-                        Files.move(
-                            temporary,
-                            target.toPath(),
-                            StandardCopyOption.REPLACE_EXISTING,
-                            StandardCopyOption.ATOMIC_MOVE);
-                    } catch (IOException atomicUnsupported) {
-                        Files.move(temporary, target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                    }
-                    return;
-                } catch (IOException occupied) {
-                    if (attempt >= 3) throw occupied;
-                    try {
-                        Thread.sleep(20L << attempt);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread()
-                            .interrupt();
-                        throw new IOException("Interrupted while replacing client cache " + target, interrupted);
+                        try {
+                            Files.move(
+                                temporary,
+                                target.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING,
+                                StandardCopyOption.ATOMIC_MOVE);
+                        } catch (IOException atomicUnsupported) {
+                            Files.move(temporary, target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                        }
+                        return;
+                    } catch (IOException occupied) {
+                        if (attempt >= 3) throw occupied;
+                        try {
+                            Thread.sleep(20L << attempt);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread()
+                                .interrupt();
+                            throw new IOException("Interrupted while replacing client cache " + target, interrupted);
+                        }
                     }
                 }
             }
@@ -1839,6 +2158,11 @@ public final class OpenYsmModelSyncClient {
     }
 
     private static void sendPayload(int sessionId, byte[] payload) {
+        Consumer<byte[]> sink = payloadSink;
+        if (sink != null) {
+            sink.accept(payload);
+            return;
+        }
         NetworkHandler.CHANNEL.sendToServer(new C2SModelSyncPayload17(sessionId, payload));
     }
 
@@ -1862,12 +2186,16 @@ public final class OpenYsmModelSyncClient {
         // Parsing, cache IO and packet handling run on workers. Minecraft player/chat state and connection teardown
         // are finalized on the client executor, like the queued registerAll publication above. Capturing the
         // progress object fences this task from a disconnect/rejoin or a newer round.
-        Minecraft mc = Minecraft.getMinecraft();
         Runnable completion = () -> finalizeCompletion(progress, status, message);
-        if (mc != null) {
-            mc.func_152344_a(completion);
+        if (clientTaskDispatcher != null) {
+            scheduleOnClientThread(completion);
         } else {
-            ysmu.LOG.warn("Cannot schedule OpenYSM sync completion without a Minecraft client");
+            Minecraft mc = Minecraft.getMinecraft();
+            if (mc != null) {
+                mc.func_152344_a(completion);
+            } else {
+                ysmu.LOG.warn("Cannot schedule OpenYSM sync completion without a Minecraft client");
+            }
         }
     }
 
@@ -1890,8 +2218,11 @@ public final class OpenYsmModelSyncClient {
             total = progress.totalModels;
             startedMs = progress.startedMs;
         }
-        NetworkHandler.CHANNEL
-            .sendToServer(new C2SCompleteFeedback17(finishedSession, status, loaded, downloaded, cacheHits, message));
+        lastCompletion = new CompletionFeedback(status, loaded, downloaded, cacheHits, total);
+        if (!isTestTransport()) {
+            NetworkHandler.CHANNEL
+                .sendToServer(new C2SCompleteFeedback17(finishedSession, status, loaded, downloaded, cacheHits, message));
+        }
         if (status == C2SCompleteFeedback17.STATUS_SUCCESS) {
             ysmu.LOG.info(
                 "OpenYSM client sync complete: loaded={}, downloaded={}, cacheHits={}, catalogSidecars={}, session={}",
