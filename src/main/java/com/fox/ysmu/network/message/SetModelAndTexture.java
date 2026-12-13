@@ -10,6 +10,7 @@ import com.fox.ysmu.Config;
 import com.fox.ysmu.api.ModelAuthorization;
 import com.fox.ysmu.data.NPCData;
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.util.ModelIdUtil;
@@ -70,6 +71,58 @@ public class SetModelAndTexture implements IMessage {
         buf.writeLong(intentId);
     }
 
+    /**
+     * Applies one client selection through the shared token and authorization gate.
+     * <p>
+     * Called by the packet task after its connection re-check. This is split out of the handler so the delayed
+     * startup path runs the exact live rules (intent token, texture-only resend, authorization reset) instead of a
+     * second implementation. It must only run with a published catalog: {@code ModelAuthorization} reads
+     * {@code ServerModelManager.accessOf} at this point.
+     */
+    public static boolean applyFromClient(EntityPlayerMP sender, String model, String texture, long intent) {
+        return applyFromClient(sender, model, texture, intent, false);
+    }
+
+    /**
+     * The parameterised form used by the startup replay. With {@code quiet} the selection and its authorization
+     * outcome are written, but the NPC/vehicle/roaming propagation is left to
+     * {@link #publishSelectionPropagation(EntityPlayerMP, boolean)}, so phase 2 of the global replay cannot emit a
+     * FULL before every peer selection has been decided.
+     */
+    /**
+     * @return whether this call changed the player's selection or reset it to the intrinsic default. The startup
+     *         replay uses this to avoid publishing NPC/vehicle side effects for an ordinary login that had no
+     *         selection to apply; the live packet handler ignores the result.
+     */
+    public static boolean applyFromClient(EntityPlayerMP sender, String model, String texture, long intent,
+        boolean quiet) {
+        ExtendedModelInfo info = ExtendedModelInfo.get(sender);
+        ResourceLocation requestedModel = new ResourceLocation(model);
+        ResourceLocation requestedTexture = new ResourceLocation(texture);
+        ResourceLocation beforeModel = info == null ? null : info.getModelId();
+        ResourceLocation beforeTexture = info == null ? null : info.getSelectTexture();
+        boolean textureOnly = info != null && intent > 0
+            && intent == info.getSelectionIntent()
+            && requestedModel.equals(info.getModelId())
+            && !requestedTexture.equals(info.getSelectTexture());
+        if (info != null && intent > 0 && intent <= info.getSelectionIntent() && !textureOnly) {
+            return false;
+        }
+        // Only an authorized, valid selection may advance the producer token. Rejected requests
+        // deliberately leave the authority reset (intent 0); otherwise an unauthorized packet would
+        // resurrect its client token after handleEEP() had selected the intrinsic default.
+        boolean accepted = Handler.handleEEP(sender, model, texture, quiet);
+        if (accepted && info != null && intent > 0) {
+            info.setSelectionIntent(intent);
+        }
+        // An unauthorized request returns false from handleEEP after resetting to the default; that reset is still a
+        // selection-side effect and must publish its NPC/vehicle consequence. A rejected switch/incomplete packet
+        // leaves the model untouched and therefore returns false.
+        return accepted
+            || (info != null && (!Objects.equals(beforeModel, info.getModelId())
+                || !Objects.equals(beforeTexture, info.getSelectTexture())));
+    }
+
     public static class Handler implements IMessageHandler<SetModelAndTexture, IMessage> {
 
         @Override
@@ -85,22 +138,19 @@ public class SetModelAndTexture implements IMessage {
                 String texture = message.selectTexture;
                 long intent = message.intentId;
                 DeferredWork.server(() -> {
-                    ExtendedModelInfo info = ExtendedModelInfo.get(sender);
-                    ResourceLocation requestedModel = new ResourceLocation(model);
-                    ResourceLocation requestedTexture = new ResourceLocation(texture);
-                    boolean textureOnly = info != null && intent > 0
-                        && intent == info.getSelectionIntent()
-                        && requestedModel.equals(info.getModelId())
-                        && !requestedTexture.equals(info.getSelectTexture());
-                    if (info != null && intent > 0 && intent <= info.getSelectionIntent() && !textureOnly) {
+                    // The sender may have logged out between the packet arriving on the netty thread and this
+                    // task running on the server thread. 1.7.10 cannot answer that with a reference compare
+                    // (Entity.equals uses only entityId), so ask the connection identity instead.
+                    if (!ServerModelManager.isCurrentConnection(sender)) {
                         return;
                     }
-                    // Only an authorized, valid selection may advance the producer token. Rejected requests
-                    // deliberately leave the authority reset (intent 0); otherwise an unauthorized packet would
-                    // resurrect its client token after handleEEP() had selected the intrinsic default.
-                    if (handleEEP(sender, model, texture) && info != null && intent > 0) {
-                        info.setSelectionIntent(intent);
+                    // The startup scan is still running, so the live registration table cannot answer accessOf()
+                    // yet: a model this scan is about to move into the auth root would look unknown and therefore
+                    // PUBLIC. Keep only the newest intent and apply it after publication.
+                    if (ServerModelManager.deferStartupSelection(sender, model, texture, intent)) {
+                        return;
                     }
+                    applyFromClient(sender, model, texture, intent);
                 });
             } catch (Exception e) {
                 ysmu.LOG.warn("Ignoring malformed YSM set-model packet", e);
@@ -127,7 +177,7 @@ public class SetModelAndTexture implements IMessage {
          * decision - "public, or granted" - and the model's access comes from the live registration table, i.e. a
          * model is restricted exactly when its effective source is {@code config/ysmu/auth}.
          */
-        private static boolean handleEEP(EntityPlayerMP sender, String model, String texture) {
+        private static boolean handleEEP(EntityPlayerMP sender, String model, String texture, boolean quiet) {
             // Upstream's first decision in the select handler (network/forge/SessionProtocolHandler.java:563-565):
             // `selection == null || !ServerConfig.CAN_SWITCH_MODEL.get()` answers INVALID_REQUEST and never reaches
             // session.select, i.e. the current selection stays exactly as it is. The client ignores that result
@@ -157,7 +207,7 @@ public class SetModelAndTexture implements IMessage {
                     new ChatComponentTranslation(
                         "message.yes_steve_model.auth.denied",
                         ModelIdUtil.getModelDisplayName(modelLoc)));
-                applySelection(sender, defaultModel, ExtendedModelInfo.defaultTextureId(defaultModel));
+                applySelection(sender, defaultModel, ExtendedModelInfo.defaultTextureId(defaultModel), quiet);
                 // Upstream's selectDefault/selectBuiltinDefault both drop the forced-selection exception
                 // (capability/ModelSelectionService.java:48,61,70). The EEP's own keep-rule already drops it when the
                 // model id changes (setModelAndTexture), but the reset must not depend on that coincidence.
@@ -167,7 +217,7 @@ public class SetModelAndTexture implements IMessage {
                 }
                 return false;
             }
-            applySelection(sender, modelLoc, textureLoc);
+            applySelection(sender, modelLoc, textureLoc, quiet);
             return true;
         }
     }
@@ -186,6 +236,18 @@ public class SetModelAndTexture implements IMessage {
      * texture-only change leaves it alone - the model, hence its animation vocabulary, is the same one.
      */
     public static void applySelection(EntityPlayerMP sender, ResourceLocation modelLoc, ResourceLocation textureLoc) {
+        applySelection(sender, modelLoc, textureLoc, false);
+    }
+
+    /**
+     * The parameterised form for the startup replay. {@code quiet} writes the selection (and the animation reset that
+     * belongs to it) but leaves the propagation to {@link #publishSelectionPropagation(EntityPlayerMP, boolean)},
+     * which runs in the world-state phase after every connection's selection has been decided. Without that split a
+     * reset selection in phase 2 would broadcast a roaming FULL / vehicle state before a tracked peer's own selection
+     * was applied, which is the ordering this replay exists to fix.
+     */
+    public static void applySelection(EntityPlayerMP sender, ResourceLocation modelLoc, ResourceLocation textureLoc,
+        boolean quiet) {
         ExtendedModelInfo modelInfo = ExtendedModelInfo.get(sender);
         if (modelInfo != null) {
             // Read before the write: setModelAndTexture overwrites the id (ExtendedModelInfo.java:72).
@@ -220,6 +282,18 @@ public class SetModelAndTexture implements IMessage {
                 modelInfo.stopAnimation();
             }
         }
+        if (quiet) {
+            return;
+        }
+        publishSelectionPropagation(sender, true);
+    }
+
+    /**
+     * Publishes the NPC, vehicle and roaming consequences of a selection that was applied (quietly or not) to
+     * {@code sender}. The live path calls this immediately; the startup replay calls it in the global world-state
+     * phase, after every connection's selection and authorization result are settled.
+     */
+    public static void publishSelectionPropagation(EntityPlayerMP sender, boolean roamingFull) {
         // The renderer lets an NPC override win over the player's own selection, so an explicit self
         // selection must drop any stale override for the same player or the picker looks broken.
         if (NPCData.contains(sender)) {
@@ -230,6 +304,9 @@ public class SetModelAndTexture implements IMessage {
         // riding has to rewrite it - upstream re-runs onVehicleSetModel from its own model-update path
         // (event/CapabilityEvent.java:198-211).
         S2CVehicleModelState.onOwnerModelChanged(sender);
+        if (!roamingFull) {
+            return;
+        }
         // phase78: a model change rebuilds the roaming baseline. Upstream broadcasts a FULL player state after an
         // accepted selection (network/forge/ControlHandler.java:169-193 -> PlayerStateHandler.sendAuthoritativeFull),
         // and the client needs that self FULL before it may report DELTAs (ServerModelSession:98-119); this port has no

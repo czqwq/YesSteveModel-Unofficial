@@ -7,6 +7,8 @@ import java.util.function.IntPredicate;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityTracker;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.server.MinecraftServer;
@@ -39,6 +41,9 @@ import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.eep.ExtendedRoamingVariables;
 import com.fox.ysmu.eep.ExtendedStarModels;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.ServerModelManager.ReplayPhase;
+import com.fox.ysmu.model.ServerModelManager.ReplayStep;
+import com.fox.ysmu.model.ServerModelManager.StartupWork;
 import com.fox.ysmu.network.ModelGrantSync;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.S2CRoamingState;
@@ -77,40 +82,59 @@ public class CommonEventHandler {
 
     @SubscribeEvent
     public static void onPlayerLoggedIn(cpw.mods.fml.common.gameevent.PlayerEvent.PlayerLoggedInEvent event) {
-        if (event.player != null) {
-            // The persisted selection is re-evaluated before anything is published, so every sync below carries the
-            // settled state - the same order the reload path uses (YsmCommand#republishAuthorizationAfterReload resets
-            // first, then ModelGrantSync.sendAll).
-            resetSelectionIfUnauthorized(event.player);
-            requestModelSync(event.player);
-            // The authorization facts: which models are restricted and what this player may wear. Upstream refreshes
-            // them when the player joins the world (event/CapabilityEvent.java:177-178 ->
-            // network/forge/SessionProtocolHandler.java:339-341); this port has no session to hold a published
-            // catalog, so the packet carries the full state and login is its first sender. The EEP is already
-            // attached and read by then (onEntityConstructing / onPlayerClone above), so the grants it publishes are
-            // the ones the player's save data holds.
-            ModelGrantSync.send(event.player);
-            syncNpcModels(event.player);
-            // SHOW_MODEL_LOAD_CHAT（行 46）的服务端半边：登录时报告服务端模型缓存的构建耗时。
-            // 参考分支 event/CommonEventHandler.java:36-44 读 ServerModelManager.LAST_LOAD_TIME_MS，
-            // 同一个接缝。与 /ysm reload 那条消息不同：这条只有耗时，没有跳过计数（参考的注释也是这么说的）。
-            // 两处按本仓/1.7.10 改写：语言串只能用 %s（ChatComponentTranslation.java:121-124 对其它的格式串
-            // 直接抛 ChatComponentTranslationFormatException），所以耗时先格式化再传；开关默认关闭，
-            // 所以默认不会每个玩家登录都刷一条。
-            long loadTimeMs = ServerModelManager.LAST_LOAD_TIME_MS;
-            if (loadTimeMs > 0 && Config.SHOW_MODEL_LOAD_CHAT) {
-                event.player.addChatMessage(
-                    new net.minecraft.util.ChatComponentTranslation(
-                        "message.yes_steve_model.model.reload.ready",
-                        String.format(java.util.Locale.ROOT, "%.2f", (double) loadTimeMs)));
+        if (event.player == null) {
+            return;
+        }
+        if (event.player instanceof EntityPlayerMP serverPlayer && ServerModelManager.isStartupReloading()) {
+            ensureStartupReplayHook();
+            // Queued by connection: a respawn before publication runs this on the new instance, a reconnect gets a
+            // new connection and cannot inherit it. A false answer means publication won the race, so run now.
+            if (ServerModelManager.deferStartupLogin(serverPlayer)) {
+                return;
             }
-            // phase78：登录是本连接的 roaming baseline 起点。上游在会话接受时发自身 FULL
-            // （network/forge/SessionProtocolHandler.java:468-513），客户端据此建立"可以上报 DELTA"的资格；本仓没有
-            // 会话层，所以在 EEP 已注册、选择已重估之后显式推一次，并先清掉该 UUID 上一连接留下的 baseline。
-            if (event.player instanceof EntityPlayerMP serverPlayer) {
-                S2CRoamingState.forgetBaseline(serverPlayer.getUniqueID());
-                S2CRoamingState.broadcastFull(serverPlayer);
-            }
+        }
+        finishPlayerLogin(event.player);
+    }
+
+    private static void finishPlayerLogin(EntityPlayer player) {
+        // The persisted selection is re-evaluated before anything is published, so every sync below carries the
+        // settled state - the same order the reload path uses (YsmCommand#republishAuthorizationAfterReload resets
+        // first, then ModelGrantSync.sendAll).
+        resetSelectionIfUnauthorized(player);
+        requestModelSync(player);
+        // The authorization facts: which models are restricted and what this player may wear. Upstream refreshes
+        // them when the player joins the world (event/CapabilityEvent.java:177-178 ->
+        // network/forge/SessionProtocolHandler.java:339-341); this port has no session to hold a published
+        // catalog, so the packet carries the full state and login is its first sender. The EEP is already
+        // attached and read by then (onEntityConstructing / onPlayerClone above), so the grants it publishes are
+        // the ones the player's save data holds.
+        ModelGrantSync.send(player);
+        syncNpcModels(player);
+        sendModelLoadReadyMessage(player);
+        // phase78：登录是本连接的 roaming baseline 起点。上游在会话接受时发自身 FULL
+        // （network/forge/SessionProtocolHandler.java:468-513），客户端据此建立"可以上报 DELTA"的资格；本仓没有
+        // 会话层，所以在 EEP 已注册、选择已重估之后显式推一次，并先清掉该 UUID 上一连接留下的 baseline。
+        if (player instanceof EntityPlayerMP serverPlayer) {
+            S2CRoamingState.forgetBaseline(serverPlayer.getUniqueID());
+            S2CRoamingState.broadcastFull(serverPlayer);
+        }
+    }
+
+    /**
+     * SHOW_MODEL_LOAD_CHAT（行 46）的服务端半边：登录时报告服务端模型缓存的构建耗时。
+     * <p>
+     * 参考分支 event/CommonEventHandler.java:36-44 读 ServerModelManager.LAST_LOAD_TIME_MS，同一个接缝。与
+     * /ysm reload 那条消息不同：这条只有耗时，没有跳过计数（参考的注释也是这么说的）。两处按本仓/1.7.10 改写：
+     * 语言串只能用 %s（ChatComponentTranslation.java:121-124 对其它的格式串直接抛
+     * ChatComponentTranslationFormatException），所以耗时先格式化再传；开关默认关闭，所以默认不会每个玩家登录都刷一条。
+     */
+    private static void sendModelLoadReadyMessage(EntityPlayer player) {
+        long loadTimeMs = ServerModelManager.LAST_LOAD_TIME_MS;
+        if (loadTimeMs > 0 && Config.SHOW_MODEL_LOAD_CHAT) {
+            player.addChatMessage(
+                new net.minecraft.util.ChatComponentTranslation(
+                    "message.yes_steve_model.model.reload.ready",
+                    String.format(java.util.Locale.ROOT, "%.2f", (double) loadTimeMs)));
         }
     }
 
@@ -198,6 +222,9 @@ public class CommonEventHandler {
     public static void onPlayerLoggedOut(cpw.mods.fml.common.gameevent.PlayerEvent.PlayerLoggedOutEvent event) {
         if (event.player instanceof EntityPlayerMP) {
             LAST_MOTION_STATES.remove(event.player.getUniqueID());
+            // A connection that ends must not leave startup work behind: the next connection for the same UUID has
+            // its own handler and must perform login fresh (review 13 P2).
+            ServerModelManager.forgetStartupWork((EntityPlayerMP) event.player);
             // phase78: the roaming FULL baseline is connection-scoped (upstream ServerModelSession), so a relog must
             // not inherit the DELTA eligibility of the session that just ended.
             S2CRoamingState.forgetBaseline(event.player.getUniqueID());
@@ -253,7 +280,12 @@ public class CommonEventHandler {
         // on the same connection. Upstream moves the capability to the clone and re-publishes a FULL state
         // (event/CapabilityEvent.java:124-142,204-229), which restarts the report lifetime; this port has no session,
         // so the same thing is expressed as "drop the old FULL baseline, push a fresh FULL from the copied save data".
-        if (event.entityPlayer instanceof EntityPlayerMP serverPlayer) {
+        // During the startup window the clone is always followed by an EntityJoinWorldEvent for the same new instance
+        // (ServerConfigurationManager.respawnPlayer -> worldserver.spawnEntityInWorld), and that join is queued with
+        // the connection; publishing a FULL here would carry the not-yet-re-evaluated selection, so the queued join
+        // emits the single FULL after publication instead.
+        if (event.entityPlayer instanceof EntityPlayerMP serverPlayer
+            && !ServerModelManager.isStartupReloading()) {
             S2CRoamingState.forgetBaseline(serverPlayer.getUniqueID());
             S2CRoamingState.broadcastFull(serverPlayer);
         }
@@ -261,58 +293,88 @@ public class CommonEventHandler {
 
     @SubscribeEvent
     public static void onStartTracking(PlayerEvent.StartTracking event) {
-        if (event.target instanceof EntityPlayer trackPlayer) {
-            syncTrackedPlayerModelInfo(event.entityPlayer, trackPlayer);
-            syncTrackedPlayerMotionState(event.entityPlayer, trackPlayer);
-            // phase78 评审 RB-4a：新观察者必须拿到被观察玩家当前模型的 roaming 全量。服务端换模型时先广播 FULL、
-            // 观察端的 EEP 随后才由 dirty SyncModelInfo 更新，所以那条 FULL 在观察端会因为"key != 当前模型"被门控
-            // 丢弃；新进入视野的客户端则根本没有补发点，只能等被观察玩家的 30 s 周期 FULL（对方低带宽时永远不补）。
-            // 上游在开始追踪实体时补发该实体的当前状态（event/CapabilityEvent.java:144-158；服务端驱动属性 tracker
-            // 也在 tracking start 推当前值），所以这里对 subject 补发一次只给 tracker 的 FULL（不动 tracker 自己的
-            // DELTA baseline）。SendModelInfo 之类的模型状态先发，roaming FULL 后到，观察端按同一顺序应用。
-            if (event.entityPlayer instanceof EntityPlayerMP tracker && trackPlayer instanceof EntityPlayerMP tracked) {
-                S2CRoamingState.sendFullTo(tracker, tracked);
+        EntityPlayer trackingPlayer = event.entityPlayer;
+        Entity trackedTarget = event.target;
+        boolean startupWaiting = trackingPlayer instanceof EntityPlayerMP
+            && ServerModelManager.isStartupReloading();
+        if (startupWaiting) {
+            ensureStartupReplayHook();
+        }
+        if (trackedTarget instanceof EntityPlayer trackPlayer) {
+            // Motion has no catalog dependency, so every tracking start keeps the ordinary synchronisation even
+            // while the startup scan is running. Only the model/roaming half waits (review 13 P1).
+            syncTrackedPlayerMotionState(trackingPlayer, trackPlayer);
+            if (!startupWaiting || !(trackingPlayer instanceof EntityPlayerMP tracker)
+                || !(trackPlayer instanceof EntityPlayerMP tracked)
+                || !ServerModelManager.deferStartupPlayerTracking(tracker, tracked)) {
+                syncTrackedPlayerModelInfo(trackingPlayer, trackPlayer);
+                // phase78 评审 RB-4a：新观察者必须拿到被观察玩家当前模型的 roaming 全量。服务端换模型时先广播 FULL、
+                // 观察端的 EEP 随后才由 dirty SyncModelInfo 更新，所以那条 FULL 在观察端会因为"key != 当前模型"被门控
+                // 丢弃；新进入视野的客户端则根本没有补发点，只能等被观察玩家的 30 s 周期 FULL（对方低带宽时永远不补）。
+                // 上游在开始追踪实体时补发该实体的当前状态（event/CapabilityEvent.java:144-158；服务端驱动属性 tracker
+                // 也在 tracking start 推当前值），所以这里对 subject 补发一次只给 tracker 的 FULL（不动 tracker 自己的
+                // DELTA baseline）。SendModelInfo 之类的模型状态先发，roaming FULL 后到，观察端按同一顺序应用。
+                if (trackingPlayer instanceof EntityPlayerMP viewer && trackPlayer instanceof EntityPlayerMP subject) {
+                    S2CRoamingState.sendFullTo(viewer, subject);
+                }
             }
-        } else if (event.entityPlayer instanceof EntityPlayerMP viewer && NPCData.contains(event.target)) {
+        } else if (trackingPlayer instanceof EntityPlayerMP viewer && NPCData.contains(trackedTarget)) {
             // A player who was out of range when the override was broadcast still needs it when their client
             // starts tracking the entity, otherwise it only applies on the next login.
-            EntityModelData data = NPCData.getData(event.target);
-            if (data != null) {
-                NetworkHandler.sendNpcData(viewer, event.target.getEntityId(), data.getModelId(), data.getTextureId());
+            if (!startupWaiting || !ServerModelManager.deferStartupEntityTracking(viewer, trackedTarget, true, false)) {
+                EntityModelData data = NPCData.getData(trackedTarget);
+                if (data != null) {
+                    NetworkHandler
+                        .sendNpcData(viewer, trackedTarget.getEntityId(), data.getModelId(), data.getTextureId());
+                }
             }
         }
         // The same gap exists for vehicles, and upstream closes it on this very event
         // (event/CapabilityEvent.java:152-159): the state is broadcast when the owner mounts, which is before this
         // client could see the vehicle, so a late tracker is resent it here.
-        if (event.entityPlayer instanceof EntityPlayerMP vehicleViewer) {
-            S2CVehicleModelState.resendTo(vehicleViewer, event.target);
+        if (trackingPlayer instanceof EntityPlayerMP vehicleViewer) {
+            if (!startupWaiting
+                || !ServerModelManager.deferStartupEntityTracking(vehicleViewer, trackedTarget, false, true)) {
+                S2CVehicleModelState.resendTo(vehicleViewer, trackedTarget);
+            }
         }
     }
 
     @SubscribeEvent
     public static void onEntityJoinWorld(EntityJoinWorldEvent event) {
-        if (event.entity instanceof EntityPlayer player) {
-            // The persisted selection is re-evaluated *here*, before it is published, because for a joining player
-            // this event fires before FML's PlayerLoggedInEvent: ServerConfigurationManager reads the player's NBT at
-            // :123, calls playerLoggedIn -> worldserver.spawnEntityInWorld at :170 -> :322 (which fires this event),
-            // and only then fires PlayerLoggedInEvent at :189. Upstream has the same order on its side - it resets the
-            // selection while it accepts the session (SessionProtocolHandler.java:407-420) and publishes the authority
-            // only afterwards (:437-440) - so its client never receives a selection the server has already refused.
-            // Without this call the SyncModelInfo below would carry the stale selection and the correction would only
-            // arrive one player tick later, from broadcastDirtyModelInfo. Server-only by construction: the helper's
-            // EntityPlayerMP guard skips the client-side player (EntityClientPlayerMP), so this is a no-op on the
-            // client half of a single-player world.
-            resetSelectionIfUnauthorized(player);
-            stopJoinedAnimationState(player);
-            syncJoinedPlayerState(player);
-            // phase78: joining a world (login, dimension change, respawn) rebuilds the roaming baseline with a FULL
-            // push of the current model's namespace. Upstream publishes an authoritative FULL when the player enters
-            // the level and after a clone (event/CapabilityEvent.java:144-174,204-229); the EEP is already present
-            // here (EntityConstructing/onPlayerClone), and broadcastFull is a no-op for a client-side player or a
-            // missing model/declarations.
-            if (player instanceof EntityPlayerMP serverPlayer) {
-                S2CRoamingState.broadcastFull(serverPlayer);
+        if (!(event.entity instanceof EntityPlayer player)) {
+            return;
+        }
+        if (player instanceof EntityPlayerMP serverPlayer && ServerModelManager.isStartupReloading()) {
+            ensureStartupReplayHook();
+            if (ServerModelManager.deferStartupJoinWorld(serverPlayer)) {
+                return;
             }
+        }
+        finishEntityJoinWorld(player);
+    }
+
+    private static void finishEntityJoinWorld(EntityPlayer player) {
+        // The persisted selection is re-evaluated *here*, before it is published, because for a joining player
+        // this event fires before FML's PlayerLoggedInEvent: ServerConfigurationManager reads the player's NBT at
+        // :123, calls playerLoggedIn -> worldserver.spawnEntityInWorld at :170 -> :322 (which fires this event),
+        // and only then fires PlayerLoggedInEvent at :189. Upstream has the same order on its side - it resets the
+        // selection while it accepts the session (SessionProtocolHandler.java:407-420) and publishes the authority
+        // only afterwards (:437-440) - so its client never receives a selection the server has already refused.
+        // Without this call the SyncModelInfo below would carry the stale selection and the correction would only
+        // arrive one player tick later, from broadcastDirtyModelInfo. Server-only by construction: the helper's
+        // EntityPlayerMP guard skips the client-side player (EntityClientPlayerMP), so this is a no-op on the
+        // client half of a single-player world.
+        resetSelectionIfUnauthorized(player);
+        stopJoinedAnimationState(player);
+        syncJoinedPlayerState(player);
+        // phase78: joining a world (login, dimension change, respawn) rebuilds the roaming baseline with a FULL
+        // push of the current model's namespace. Upstream publishes an authoritative FULL when the player enters
+        // the level and after a clone (event/CapabilityEvent.java:144-174,204-229); the EEP is already present
+        // here (EntityConstructing/onPlayerClone), and broadcastFull is a no-op for a client-side player or a
+        // missing model/declarations.
+        if (player instanceof EntityPlayerMP serverPlayer) {
+            S2CRoamingState.broadcastFull(serverPlayer);
         }
     }
 
@@ -374,13 +436,167 @@ public class CommonEventHandler {
     @SubscribeEvent
     public static void onPlayerTick(TickEvent.PlayerTickEvent event) {
         if (shouldHandleServerEndPlayerTick(event)) {
+            // Motion keeps flowing during the startup scan; it carries no catalog fact. The model-info drain waits,
+            // because publishing it now would expose a selection the catalog has not re-evaluated yet - and the
+            // queued per-connection replay sends the settled state instead of letting this tick clear the dirty flag.
             syncDirtyMotionState(event.player);
-            broadcastDirtyModelInfo(event.player);
+            if (!ServerModelManager.isStartupReloading()) {
+                broadcastDirtyModelInfo(event.player);
+            }
         }
     }
 
     private static void requestModelSync(EntityPlayer player) {
         ServerModelManager.sendRequestSyncModelMessage(player);
+    }
+
+    /**
+     * Registers the post-publication replay with {@link ServerModelManager}, which owns the connection-keyed queue.
+     * Called from every path that can queue work; the setter is a plain volatile write, so re-registering is a
+     * no-op in practice. The model package cannot reference this class directly without inverting the dependency.
+     */
+    private static void ensureStartupReplayHook() {
+        ServerModelManager.setStartupReplayHook(CommonEventHandler::replayStartupWork);
+    }
+
+    /**
+     * Publishes one connection's settled state after the startup catalog is ready, in the global phase order driven by
+     * {@link ServerModelManager#replayStartupWorkStaged}.
+     * <p>
+     * {@code player} is the instance the server currently holds for this connection, resolved by
+     * {@link ServerModelManager#currentPlayerFor(Object)} - not the one captured when the events fired. The pending
+     * client selection has already been applied quietly by the caller, so every phase below carries the settled
+     * model. Nothing catalog-dependent is sent in {@link ReplayPhase#PREPARE}; model info/FULLs only start in
+     * {@link ReplayPhase#SELF_STATE}, {@link ReplayPhase#TRACKED_STATE} and {@link ReplayPhase#WORLD_STATE}, after
+     * every connection's selection and authorization result are settled.
+     */
+    private static void replayStartupWork(ReplayPhase phase, EntityPlayerMP player, StartupWork work) {
+        switch (phase) {
+            case PREPARE:
+                // Quiet: this reset may call applySelection, whose NPC/vehicle/roaming propagation now runs in the
+                // world-state phase instead of emitting a FULL before peer selections are settled. A reset is a real
+                // selection-side effect, so record it for that phase; an ordinary login is not.
+                if (resetSelectionIfUnauthorized(player, true)) {
+                    work.selectionApplied = true;
+                }
+                if (work.joinedWorld) {
+                    stopJoinedAnimationState(player);
+                }
+                break;
+            case SELF_STATE:
+                if (work.joinedWorld) {
+                    syncJoinedPlayerState(player);
+                }
+                break;
+            case TRACKED_STATE:
+                replayTrackedModelInfo(player, work);
+                break;
+            case WORLD_STATE:
+                replayTrackedEntities(player, work);
+                replayTrackedRoaming(player, work);
+                boolean roamingFull = work.joinedWorld || work.loggedIn || work.selectionApplied
+                    || plansStep(work, ReplayStep.ROAMING_FULL);
+                if (roamingFull && work.loggedIn) {
+                    S2CRoamingState.forgetBaseline(player.getUniqueID());
+                }
+                if (ServerModelManager.selectionPropagationApplies(work)) {
+                    // Only a real selection or authorization reset may remove an NPC override / rewrite the owned
+                    // vehicle. An ordinary login/join keeps the existing override and only refreshes the roaming
+                    // baseline below.
+                    SetModelAndTexture.publishSelectionPropagation(player, true);
+                } else if (roamingFull) {
+                    S2CRoamingState.broadcastFull(player);
+                }
+                break;
+            case AUTHORITY:
+                if (work.loggedIn) {
+                    ModelGrantSync.send(player);
+                    syncNpcModels(player);
+                    sendModelLoadReadyMessage(player);
+                }
+                if (work.loggedIn || work.syncRequested) {
+                    requestModelSync(player);
+                }
+                break;
+            case CLEANUP:
+                // Every observer that started tracking during the wait was re-sent this player's model info in
+                // SELF_STATE/TRACKED_STATE, so the per-tick dirty broadcast would only duplicate it. Only a joined
+                // player has received its own SyncModelInfo; a connection that failed an earlier phase never reaches
+                // here.
+                if (work.joinedWorld) {
+                    ExtendedModelInfo info = ExtendedModelInfo.get(player);
+                    if (info != null) {
+                        info.setDirty(false);
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    private static boolean plansStep(StartupWork work, ReplayStep step) {
+        return work.replayPlan()
+            .contains(step);
+    }
+
+    /** Re-sends the model info of every observed player this connection started tracking. */
+    private static void replayTrackedModelInfo(EntityPlayerMP tracker, StartupWork work) {
+        for (StartupWork.TrackedPlayer tracked : work.trackedPlayers) {
+            EntityPlayerMP target = ServerModelManager.currentPlayerByUniqueId(tracked.playerId);
+            if (target == null || target == tracker || !isStillTracked(tracker, target)) {
+                continue;
+            }
+            syncTrackedPlayerModelInfo(tracker, target);
+        }
+    }
+
+    /** Re-sends the roaming FULL of every observed player this connection started tracking (world-state phase). */
+    private static void replayTrackedRoaming(EntityPlayerMP tracker, StartupWork work) {
+        for (StartupWork.TrackedPlayer tracked : work.trackedPlayers) {
+            EntityPlayerMP target = ServerModelManager.currentPlayerByUniqueId(tracked.playerId);
+            if (target == null || target == tracker || !isStillTracked(tracker, target)) {
+                continue;
+            }
+            S2CRoamingState.sendFullTo(tracker, target);
+        }
+    }
+
+    /** Re-sends NPC overrides and vehicle state for the entities this connection started tracking. */
+    private static void replayTrackedEntities(EntityPlayerMP tracker, StartupWork work) {
+        for (StartupWork.TrackedEntity tracked : work.trackedEntities) {
+            Entity target = ServerModelManager.serverEntityById(tracked.entityId);
+            if (target == null || !isStillTracked(tracker, target)) {
+                continue;
+            }
+            if (tracked.npc) {
+                EntityModelData data = NPCData.getData(target);
+                if (data != null) {
+                    NetworkHandler.sendNpcData(tracker, target.getEntityId(), data.getModelId(), data.getTextureId());
+                }
+            }
+            if (tracked.vehicle) {
+                S2CVehicleModelState.resendTo(tracker, target);
+            }
+        }
+    }
+
+    /**
+     * Whether the client still tracks {@code target}. The tracker set is 1.7.10's own distance bookkeeping, so this
+     * answers "would this client still accept the message" at replay time instead of assuming the relation from
+     * queue time survived. The comparison is by reference because {@code Entity.equals} only compares entity ids.
+     */
+    private static boolean isStillTracked(EntityPlayerMP tracker, Entity target) {
+        if (target.worldObj == null || !(target.worldObj instanceof WorldServer world)) {
+            return false;
+        }
+        EntityTracker entityTracker = world.getEntityTracker();
+        for (EntityPlayer candidate : entityTracker.getTrackingPlayers(target)) {
+            if (candidate == tracker) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -416,26 +632,38 @@ public class CommonEventHandler {
      * selectable ({@code api/ModelAuthorization:52-59}, and the reload path records the same divergence at
      * {@code command/YsmCommand.java:1050-1059}).
      * <p>
-     * <b>Two call sites, one reset.</b> {@link #onEntityJoinWorld} calls this before it publishes the joined player's
-     * selection, and {@link #onPlayerLoggedIn} calls it again as the authoritative login step. The second call is
-     * always a no-op when the first reset: the selection it wrote is the intrinsic default, which
+     * <b>Three call sites, one reset per login.</b> {@link #onEntityJoinWorld} calls this before it publishes the
+     * joined player's selection, {@link #onPlayerLoggedIn} calls it again as the authoritative login step, and the
+     * startup replay's {@link ReplayPhase#PREPARE} runs it for a connection whose join/login were deferred. The
+     * repeated calls are no-ops once a reset happened: the selection it wrote is the intrinsic default, which
      * {@code api/ModelAuthorization.canSelect} always allows, so the reset (and its chat line) happens exactly once
-     * per login.
+     * per login. The replay calls the quiet overload because its propagation is published in a later global phase.
      */
-    private static void resetSelectionIfUnauthorized(EntityPlayer player) {
+    private static boolean resetSelectionIfUnauthorized(EntityPlayer player) {
+        return resetSelectionIfUnauthorized(player, false);
+    }
+
+    /**
+     * The startup replay calls this with {@code quiet = true} in its PREPARE phase: the selection write and the
+     * ignore-grants reset still happen, but the NPC/vehicle/roaming propagation is deferred to
+     * {@link SetModelAndTexture#publishSelectionPropagation(EntityPlayerMP, boolean)} in the later world-state phase.
+     * Every other caller keeps the immediate publication.
+     */
+    private static boolean resetSelectionIfUnauthorized(EntityPlayer player, boolean quiet) {
         if (!(player instanceof EntityPlayerMP serverPlayer)) {
-            return;
+            return false;
         }
         ExtendedModelInfo info = ExtendedModelInfo.get(serverPlayer);
         if (info == null) {
-            return;
+            return false;
         }
         ResourceLocation current = info.getModelId();
         if (current == null || ModelAuthorization.maySelect(serverPlayer, current) || info.ignoresGrantsFor(current)) {
-            return;
+            return false;
         }
         ResourceLocation defaultModel = ExtendedModelInfo.defaultModelId();
-        SetModelAndTexture.applySelection(serverPlayer, defaultModel, ExtendedModelInfo.defaultTextureId(defaultModel));
+        SetModelAndTexture
+            .applySelection(serverPlayer, defaultModel, ExtendedModelInfo.defaultTextureId(defaultModel), quiet);
         // Upstream's selectIntrinsicDefault writes ignoreGrants false (ServerModelSession.java:338-341) and its
         // authority refuses to hold an intrinsic default that ignores grants (:388-391); the EEP's own keep-rule
         // would drop it here anyway because the model id changes, but the reset must not depend on that coincidence
@@ -451,6 +679,7 @@ public class CommonEventHandler {
             new ChatComponentTranslation(
                 "message.yes_steve_model.auth.reset",
                 ModelIdUtil.getModelDisplayName(current)));
+        return true;
     }
 
     private static void syncNpcModels(EntityPlayer player) {

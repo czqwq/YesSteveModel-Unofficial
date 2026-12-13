@@ -50,6 +50,12 @@ public final class ModelGrantSync {
         if (!(player instanceof EntityPlayerMP)) {
             return;
         }
+        if (ServerModelManager.isStartupReloading()) {
+            // The published catalog is still empty, so the restricted set would be incomplete. A login that lands
+            // in this window is queued per connection by CommonEventHandler and its post-publication replay calls
+            // this method again; ModelGrantSync.sendAll() is likewise re-run by /ysm reload's completion.
+            return;
+        }
         NetworkHandler.sendToClientPlayer(new S2CModelGrants(restrictedIds(), grantedIds(player)), player);
     }
 
