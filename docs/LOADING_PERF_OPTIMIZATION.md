@@ -175,7 +175,7 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 - `nativeModelCheck` 在当前工作区跑到 64 个 fixture 全过后，因缺少
   `run/client/config/ysmu/builtin/{default,wine_fox/...}` 夹具而失败；这是本地客户端运行目录
   尚未生成，不是本轮改动的编译/行为失败。上述 fixture 已覆盖历史二进制解码与 native 投影。
-- 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图和帧时间；尚未用独立 `runServer` 做同会话断线重连压力，`gpuMb` 因 `TEXTURE_VRAM_BUDGET_MB=0` 未单独记录。
+- 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图和帧时间；尚未用独立 `runServer` 做同会话断线重连压力，`gpuMb` 本次为 0（计数链路未给出非零值），GPU 字节数仍需核对。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
 - 12 只做了 owned 解压路径，未实现范围哈希/复用工作区；没有 63/64/65 字节边界的独立计时。
 - 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃；不可重建来源仍保留载荷，真正的协议级目录/内容分离仍未实施。
@@ -283,7 +283,7 @@ SCAN_BENCH coldMs=7436 hotMs=1148 models=90 modern=24
 - 本地模型注册 25 个全部命中客户端缓存，`serverReads=0`，验证评审 06a。
 - 缓存登记完成后约 4.0 s 完成所选模型首次正确绘制（`51463 - 47420`）。
 - 首绘后 600 帧：p95 ≈ 6.52 ms，p99 ≈ 22.11 ms，Java 堆约 956 MiB（运行参数 1.5 GiB）。
-- `gpuMb=0` 是因为 `TEXTURE_VRAM_BUDGET_MB=0` 时注册表不记录显存字节；截图证明贴图已上传，但没有独立 GPU 字节数字。
+- 本次 `gpuMb=0` 说明该运行没有把模型纹理显存计入诊断字段（`TextureVramBudget` 配置为 256，但计数链路未给出非零值）；不能当作零显存。截图证明贴图已上传，GPU 字节数仍需单独核对。
 - 7 张相机截图、4 项头部姿态检查通过，证明真实 GL 绘制和贴图上传完成。
 - 第一轮冷启动 `Local model load ... cacheHits=0 serverReads=25 elapsedMs=5032`，第二轮热启动
   `cacheHits=25 serverReads=0`，两者对照验证缓存复用路径。
