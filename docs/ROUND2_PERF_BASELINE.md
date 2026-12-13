@@ -87,6 +87,20 @@ deserializeMs=5814.9 bridgeMs=7.7 publishMs=0.03 totalMs=5832.2 bytes=625049
 **YSMBinaryDeserializer 反序列化**，不是磁盘读取、解密或 SHA-256 身份读取。下一轮应拆
 native decode、几何、动画、贴图和 footer 的反序列化阶段，并优先考虑延迟动画解析/首次展示只准备几何。
 
+### 二进制反序列化（Phase 1b）
+
+目标 AK_Rosmontis 的 native 解码 profile：
+
+```text
+native=yes totalMs=3622.1 nativeMs=3622.0
+nativeDecodeMs=40.7 nativeProjectMs=1.5 nativeValidateMs=3579.7
+bytes=1524227
+```
+
+native decode 与投影很快，`nativeValidate` 占 98.8%；其中 `validateImages` 对目标贴图走
+ImageIO 严格解码（PNG probe 返回 0 时的 fallback），与后续纹理上传重复解码。下一轮优先让 PNG
+校验使用 native probe/decode，或把完整像素校验延迟到首次纹理构建；不能跳过非 PNG 的转换语义。
+
 ### 热启动固定成本
 
 Phase 0 已确认热启动 `processing` 约 239 ms；固定成本主要在 discovery（约 560 ms）、builtinVerify（约 269 ms）

@@ -37,6 +37,7 @@ import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
@@ -355,6 +356,15 @@ public final class CatalogLifecycleCheck {
         check(profile.publishNanos() >= 0L, "B2 profile: publish time is measured");
         check(profile.bytes() > 0L, "B2 profile: the cache byte count is recorded");
         check(profile.totalNanos() == stageSum(profile), "B2 profile: success total equals the sum of its stages");
+
+        YSMBinaryDeserializer.DeserializeProfileSnapshot binary = YSMBinaryDeserializer.lastProfileForTest();
+        check(binary != null, "B2 binary profile: the real OpenYSM re-read records a deserialize profile");
+        check(binary.bytes > 0, "B2 binary profile: input bytes are recorded");
+        check(binary.format == FORMAT, "B2 binary profile: the sync format is recorded");
+        check(binary.totalNanos >= 0L, "B2 binary profile: total time is measured");
+        check(
+            binary.stageSumNanos() == binary.totalNanos,
+            "B2 binary profile: total equals the sum of its phases");
 
         reset("reload_profile_fail");
         ResourceLocation failedId = id("reload_profile_fail");

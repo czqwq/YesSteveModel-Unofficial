@@ -37,6 +37,11 @@ public final class NativeModel {
 
     private static final String MODULE = "model";
     private static final Cleaner CLEANER = Cleaner.create();
+    /**
+     * Timing of the most recent {@link #decode} on the current thread. The binary deserializer reads it immediately
+     * after the call, on the same thread; a thread-local keeps concurrent reload workers from overwriting each other.
+     */
+    private static final ThreadLocal<DecodeProfile> LAST_DECODE = new ThreadLocal<>();
 
     private record Member(Field field, Type type) {}
 
@@ -71,48 +76,107 @@ public final class NativeModel {
 
     /** null means native module unavailable; malformed content throws and must never silently retry. */
     public static RawYsmModel decode(byte[] bytes, int syncFormat) {
-        if (!NativeLoader.moduleUsable(MODULE)) return null;
-        long handle;
-        try {
-            handle = decodeNative(bytes, syncFormat);
-        } catch (IllegalArgumentException malformed) {
-            throw malformed;
-        } catch (LinkageError unavailable) {
-            NativeLoader.onModuleFailure(MODULE, unavailable);
+        long started = System.nanoTime();
+        if (!NativeLoader.moduleUsable(MODULE)) {
+            LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, -1L, -1L, -1L, "unavailable"));
             return null;
         }
-        if (handle == 0) throw new IllegalStateException("Native model decoder returned no owner");
-        NativeModel owner;
-        // NativeObject.adopt:49-62 returns ownership even when Java adoption fails (including OOM).
+        long decodeNanos = -1L;
+        long projectNanos = -1L;
+        long validateNanos = -1L;
+        String stage = "decode";
+        NativeModel owner = null;
         try {
-            owner = new NativeModel(handle);
-        } catch (RuntimeException | Error failure) {
-            freeNative(handle);
-            throw failure;
-        }
-        try {
-            RawYsmModel raw = owner.read("", RawYsmModel.class, true);
-            raw.nativeOwner = owner;
-            Object index = owner.value("/properties/originIndex", false);
-            if (index instanceof Number n && !Boolean.TRUE.equals(owner.value("/properties/exactOriginVersion", false)))
-                raw.properties.originVer = ModelOriginVersion.toModVersion(n.intValue());
-            validateImages(raw);
-            // Audio admission remains the upstream host codec probe (decoder.cc:775-844). Native retains
-            // the encoded bytes; rejected unknown files are omitted, corrupt declared Ogg rejects content.
-            Iterator<Map.Entry<String, RawYsmModel.RawDataFile>> sounds = raw.soundFiles.entrySet()
-                .iterator();
-            while (sounds.hasNext()) {
-                RawYsmModel.RawDataFile sound = sounds.next()
-                    .getValue();
-                SupportedAudioProbe.Inspection inspection = SupportedAudioProbe.inspect(ByteBuffer.wrap(sound.data));
-                if (inspection.disposition() == SupportedAudioProbe.Disposition.CORRUPT_SUPPORTED)
-                    throw new IllegalArgumentException("Corrupt supported Ogg: " + inspection.diagnostic());
-                if (!inspection.playable()) sounds.remove();
+            long decodeStart = System.nanoTime();
+            long handle;
+            try {
+                handle = decodeNative(bytes, syncFormat);
+            } catch (IllegalArgumentException malformed) {
+                decodeNanos = System.nanoTime() - decodeStart;
+                throw malformed;
+            } catch (LinkageError unavailable) {
+                decodeNanos = System.nanoTime() - decodeStart;
+                NativeLoader.onModuleFailure(MODULE, unavailable);
+                LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, decodeNanos, -1L, -1L, "linkage"));
+                return null;
             }
+            decodeNanos = System.nanoTime() - decodeStart;
+            if (handle == 0) throw new IllegalStateException("Native model decoder returned no owner");
+
+            stage = "project";
+            // NativeObject.adopt:49-62 returns ownership even when Java adoption fails (including OOM).
+            RawYsmModel raw;
+            long projectStart = System.nanoTime();
+            try {
+                try {
+                    owner = new NativeModel(handle);
+                } catch (RuntimeException | Error failure) {
+                    freeNative(handle);
+                    throw failure;
+                }
+                raw = owner.read("", RawYsmModel.class, true);
+                raw.nativeOwner = owner;
+                Object index = owner.value("/properties/originIndex", false);
+                if (index instanceof Number n && !Boolean.TRUE.equals(owner.value("/properties/exactOriginVersion", false)))
+                    raw.properties.originVer = ModelOriginVersion.toModVersion(n.intValue());
+            } finally {
+                projectNanos = System.nanoTime() - projectStart;
+            }
+
+            stage = "validate";
+            long validateStart = System.nanoTime();
+            try {
+                validateImages(raw);
+                // Audio admission remains the upstream host codec probe (decoder.cc:775-844). Native retains
+                // the encoded bytes; rejected unknown files are omitted, corrupt declared Ogg rejects content.
+                Iterator<Map.Entry<String, RawYsmModel.RawDataFile>> sounds = raw.soundFiles.entrySet()
+                    .iterator();
+                while (sounds.hasNext()) {
+                    RawYsmModel.RawDataFile sound = sounds.next()
+                        .getValue();
+                    SupportedAudioProbe.Inspection inspection = SupportedAudioProbe
+                        .inspect(ByteBuffer.wrap(sound.data));
+                    if (inspection.disposition() == SupportedAudioProbe.Disposition.CORRUPT_SUPPORTED)
+                        throw new IllegalArgumentException("Corrupt supported Ogg: " + inspection.diagnostic());
+                    if (!inspection.playable()) sounds.remove();
+                }
+            } finally {
+                validateNanos = System.nanoTime() - validateStart;
+            }
+            LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, decodeNanos, projectNanos,
+                validateNanos, null));
             return raw;
         } catch (RuntimeException | Error failure) {
-            owner.cleanup.clean();
+            if (owner != null) owner.cleanup.clean();
+            LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, decodeNanos, projectNanos, validateNanos,
+                stage));
             throw failure;
+        }
+    }
+
+    /** Takes and clears the timing of the last native decode on this thread; {@code null} outside a call. */
+    public static DecodeProfile takeDecodeProfile() {
+        DecodeProfile profile = LAST_DECODE.get();
+        LAST_DECODE.remove();
+        return profile;
+    }
+
+    /** Timing-only view of one native decode; {@code -1} marks a phase that did not run. */
+    public static final class DecodeProfile {
+
+        public final long totalNanos;
+        public final long decodeNanos;
+        public final long projectNanos;
+        public final long validateNanos;
+        public final String failure;
+
+        private DecodeProfile(long totalNanos, long decodeNanos, long projectNanos, long validateNanos,
+            String failure) {
+            this.totalNanos = totalNanos;
+            this.decodeNanos = decodeNanos;
+            this.projectNanos = projectNanos;
+            this.validateNanos = validateNanos;
+            this.failure = failure;
         }
     }
 
