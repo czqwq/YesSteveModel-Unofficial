@@ -844,6 +844,7 @@ public class ClientEventHandler {
      */
     private static void clearClientRuntimeState() {
         ClientModelManager.clearConnectionState();
+        ClientPerfTimeline.resetForConnection();
         RequestLoadModel.clearPendingLoads();
         com.fox.ysmu.util.TickScheduler.client()
             .clear();

@@ -4,6 +4,7 @@ import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import net.minecraft.util.ResourceLocation;
 
@@ -26,6 +27,7 @@ public final class ClientPerfTimeline {
     private static volatile long frameStart;
     private static int frameSamples;
     private static boolean frameReported;
+    private static final AtomicInteger SYNC_COMPLETIONS = new AtomicInteger();
 
     private ClientPerfTimeline() {}
 
@@ -35,12 +37,30 @@ public final class ClientPerfTimeline {
     }
 
     public static void markSyncComplete(int loaded, int downloaded, int cacheHits) {
+        SYNC_COMPLETIONS.incrementAndGet();
         ysmu.LOG.info(
             "[YSMU-PERF] cache registration complete elapsedMs={} loaded={} downloaded={} cacheHits={}",
             millisSinceStart(),
             loaded,
             downloaded,
             cacheHits);
+    }
+
+    /** 诊断计数：本轮进程内完成的同步轮数；同会话断线重连夹具用它区分两次进服。 */
+    public static int syncCompletionCount() {
+        return SYNC_COMPLETIONS.get();
+    }
+
+    /**
+     * 连接边界重置逐会话诊断：同一进程重连时应再次记录“首绘”和 600 帧统计，而不是被上一轮的
+     * 去重集合吞掉。只影响日志，不参与加载决策。
+     */
+    public static void resetForConnection() {
+        FIRST_DRAWS.clear();
+        firstDrawAt = 0L;
+        frameStart = 0L;
+        frameSamples = 0;
+        frameReported = false;
     }
 
     public static void markFirstDraw(ResourceLocation modelId) {

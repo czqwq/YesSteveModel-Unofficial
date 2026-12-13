@@ -176,10 +176,10 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 - `nativeModelCheck` 在当前工作区跑到 64 个 fixture 全过后，因缺少
   `run/client/config/ysmu/builtin/{default,wine_fox/...}` 夹具而失败；这是本地客户端运行目录
   尚未生成，不是本轮改动的编译/行为失败。上述 fixture 已覆盖历史二进制解码与 native 投影。
-- 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图、帧时间与首绘纹理字节；尚未用独立 `runServer` 做同会话断线重连压力。`frames` 行的 `gpuMb=0` 是采样点在默认模型首绘，目标模型首绘的 `gpuKb` 已单独记录。
+- 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图、帧时间与首绘纹理字节；另一轮用独立 `runServer` 做了同进程断线重连（见下）。`frames` 行的 `gpuMb=0` 是采样点在默认模型首绘，目标模型首绘的 `gpuKb` 已单独记录。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
 - 12 只做了 owned 解压路径，未实现范围哈希/复用工作区；没有 63/64/65 字节边界的独立计时。
-- 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃，以及侧车 v2 的完整目录字段与子实体索引；packet 03 仍未携带目录元数据，服务端索引级协议分离仍未实施。
+- 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃、侧车 v2 的完整目录字段与子实体索引，以及独立 runServer 同会话重连验证；packet 03 仍未携带目录元数据，服务端索引级协议分离仍未实施。
 - 10 的预算是按 PNG IHDR/载荷字节估算，非 PNG 仍用保守倍数；没有实机测峰值堆、GC 和超大单模型。
 - 06a/06b 的本地命中与转码清楚载荷有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
 - 07 首次打开作者页/模型选择页会支付解码上传，需单独测首次翻页耗时。
@@ -341,6 +341,42 @@ LEGACY_CATALOG_RELOAD_RESULT pass=5 fail=0
 PASS 16 legacy cache association is reloadable
 PASS 16 legacy catalog content is dropped once reloadable
 ```
+
+### 独立 runServer + 同会话断线重连（runClient25 第 5 轮）
+
+用 `YSMU_DEBUG_SERVER=127.0.0.1:25565 YSMU_DEBUG_RECONNECT=1` 启动真实 Forge 客户端，连接独立
+`runServer`；第一次同步完成后客户端主动断开并重新连回同一服务器，第二次同步完成后再执行正常截图/姿态检查。
+
+```text
+[10:03:16] [YSMU-PERF] client init complete elapsedMs=20247
+[10:03:31] [YSMU-DEBUG] initial join: connecting to 127.0.0.1:25565
+[10:03:40] [YSMU-PERF] first correct draw model=ysmu:default/main
+             sinceInitMs=24258 elapsedMs=44506 gpuKb=357
+[10:03:46] OpenYSM client sync complete: loaded=25, downloaded=25, cacheHits=0,
+             catalogSidecars=0, session=359849466
+[10:03:46] [YSMU-PERF] cache registration complete elapsedMs=50909
+[10:03:46] [YSMU-DEBUG] same-session reconnect: first sync complete count=1; disconnecting
+[10:03:49] [YSMU-DEBUG] same-session reconnect: connecting to 127.0.0.1:25565
+[10:03:52] OpenYSM client sync complete: loaded=25, downloaded=0, cacheHits=25,
+             catalogSidecars=25, session=1991849529
+[10:03:52] [YSMU-PERF] cache registration complete elapsedMs=57043
+[10:03:52] [YSMU-DEBUG] same-session reconnect: second sync complete count=2
+[10:03:52] [YSMU-PERF] first correct draw model=ysmu:default/main
+             sinceInitMs=36096 elapsedMs=56343 gpuKb=586
+[10:03:55] [YSMU-PERF] frames samples=600 p95Ms=3.9495 p99Ms=6.9832
+             heapUsedMb=721 gpuMb=0
+[10:03:58] [YSMU-PERF] first correct draw model=ysmu:_name_414b5f.../main
+             sinceInitMs=41927 elapsedMs=62175 gpuKb=70218
+[10:04:12] [YSMU-DEBUG][SUMMARY] cameraShots=7 headPass=4 headFail=0
+```
+
+第一次进服是冷缓存：`downloaded=25 cacheHits=0 catalogSidecars=0`。断线重连后 `downloaded=0`、
+`cacheHits=25`、`catalogSidecars=25`，说明同一客户端进程第二次同步只读加密侧车建立目录，没有重新下载
+或反序列化完整载荷；第二次同步在 `cache registration complete` 上比第一次晚 **6.1 s**（含 3 s 主动等待），
+所选模型在第二次同步登记后约 **5.1 s** 完成首次正确绘制。重连后 600 帧 p95 **3.95 ms**、p99 **6.98 ms**，
+堆约 **721 MiB**；所选模型首绘纹理显存 `gpuKb=70218`（约 **68.6 MiB**）。7 张截图、4 项头部检查通过。
+
+`frames` 行仍早于所选模型首绘，因此 `gpuMb=0`；最终显存以紧随其后的 `first correct draw ... gpuKb=70218` 为准。
 
 ## 实机验收清单（集中一次跑完）
 
