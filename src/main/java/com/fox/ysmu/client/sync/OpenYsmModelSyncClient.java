@@ -87,6 +87,8 @@ public final class OpenYsmModelSyncClient {
     private static final int MAX_PACK_TRANSLATIONS = 512;
 
     private static final Map<UUID, ServerModelContext> SERVER_MODELS = Maps.newConcurrentMap();
+    /** 评审 16：本轮用加密目录侧车登记、未解析内容的模型数。 */
+    private static final AtomicInteger SIDECAR_HITS = new AtomicInteger();
 
     /**
      * Cache verification, decryption and model parsing can take seconds for a large catalog. Keep this work away
@@ -420,6 +422,7 @@ public final class OpenYsmModelSyncClient {
         // 行 46：完成时聊天统计的两个输入（参考分支 :236 / :245 在同一步骤打点）。
         syncTotalModels = serverModelCount;
         syncStartMs = System.currentTimeMillis();
+        SIDECAR_HITS.set(0);
         SyncProgress progress = currentProgress;
         if (progress == null || progress.sessionToken != syncToken || progress.sessionId != currentSessionId) {
             progress = new SyncProgress(currentSessionId, syncToken, serverModelCount);
@@ -697,7 +700,26 @@ public final class OpenYsmModelSyncClient {
         if (!isCurrentSync(progress.sessionId, progress.sessionToken)) {
             return;
         }
-        // 评审 16：同一受信来源已经解析/验证过的内容投影直接复用，不重读/解密/反序列化文件。
+        // 评审 16：优先使用加密目录侧车；贴图/预览/语言/作者/脚本/声音名称都在侧车里，内容留到首次展示。
+        CatalogSidecar.StoredCatalog catalog = CatalogSidecar.read(
+            candidate.context.hash1,
+            candidate.context.hash2);
+        if (catalog != null && candidate.file.isFile()) {
+            SIDECAR_HITS.incrementAndGet();
+            boolean queued = queueCatalogOnly(
+                catalog,
+                candidate.context,
+                cacheContext,
+                generation,
+                progress,
+                true,
+                false);
+            if (!queued) {
+                finishModelGroup(progress, candidate.context, false, false, false);
+            }
+            return;
+        }
+        // 同一受信来源已经解析/验证过的内容投影直接复用，不重读/解密/反序列化文件。
         ParsedProjection projection = projectionFor(currentSourceKey, candidate.context);
         if (projection != null) {
             boolean queued = queueProjectedModel(
@@ -861,6 +883,56 @@ public final class OpenYsmModelSyncClient {
         CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
         if (progress == null || projection == null) return false;
         return queueParsedProjection(projection, context, cacheContext, generation, progress, cacheHit, downloaded);
+    }
+
+    /** 评审 16：只把加密目录侧车登记成目录；内容载荷在第一次 ensureGeometry 时从缓存重读。 */
+    private static boolean queueCatalogOnly(CatalogSidecar.StoredCatalog catalog, ServerModelContext context,
+        CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
+        if (catalog == null || context == null || progress == null) return false;
+        progress.pendingRegistrations.incrementAndGet();
+        try {
+            Minecraft.getMinecraft()
+                .func_152344_a(() -> {
+                    boolean registered = false;
+                    try {
+                        if (generation != ClientModelManager.currentGeneration() || (progress != null
+                            && !isCurrentSync(progress.sessionId, progress.sessionToken))) {
+                            return;
+                        }
+                        ModelData data = catalog.toCatalogData()
+                            .withModelId(context.modelId);
+                        ClientModelManager.registerAll(
+                            data,
+                            "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2));
+                        catalog.applyAuxiliary(context.modelId);
+                        String cacheFileName = YSMClientCache
+                            .generateCacheFileName(context.hash1, context.hash2, cacheContext.contextClientKey);
+                        if (cacheFileName != null) {
+                            String folder = cacheContext.cacheFolderName == null ? "0" : cacheContext.cacheFolderName;
+                            ClientModelManager.rememberOpenYsmModelCache(
+                                new ResourceLocation(ysmu.MODID, context.modelId),
+                                folder + "/" + cacheFileName);
+                            ClientModelManager.markCatalogContentReloadable(
+                                new ResourceLocation(ysmu.MODID, context.modelId));
+                        }
+                        registered = true;
+                    } catch (Exception failure) {
+                        ysmu.LOG.warn("Failed to apply catalog sidecar for {}", context.modelId, failure);
+                    } finally {
+                        progress.pendingRegistrations.decrementAndGet();
+                        try {
+                            finishModel(progress, context, registered, registered && cacheHit, downloaded);
+                        } finally {
+                            completeIfDrained(progress);
+                        }
+                    }
+                });
+            return true;
+        } catch (RuntimeException rejected) {
+            progress.pendingRegistrations.decrementAndGet();
+            ysmu.LOG.warn("Catalog sidecar registration queue rejected {}", context.modelId, rejected);
+            return false;
+        }
     }
 
     private static boolean queueParsedProjection(ParsedProjection projection, ServerModelContext context,
@@ -1317,6 +1389,7 @@ public final class OpenYsmModelSyncClient {
                 }
             }
             Map<String, RawYsmModel.RawDataFile> functionFiles = new LinkedHashMap<>(raw.functionFiles);
+            CatalogSidecar.write(context.hash1, context.hash2, data, authors, soundNamesAndSizes, functionFiles);
             return new ParsedProjection(data, authors, soundNamesAndSizes, functionFiles);
         } catch (Exception | LinkageError failure) {
             ysmu.LOG.warn("Failed to parse OpenYSM synced model " + context.modelId, failure);
@@ -1565,7 +1638,7 @@ public final class OpenYsmModelSyncClient {
      * The client's own local cache key (derived from the local server_index key),
      * used for local model fallback registration.
      */
-    private static byte[] localClientKey() {
+    static byte[] localClientKey() {
         byte[] serverKey = ServerModelManager.OPEN_YSM_SERVER_KEY;
         if (serverKey == null || serverKey.length != 56) return null;
         return OpenYsmModelSyncServer.createClientCacheKey(serverKey);
@@ -1820,10 +1893,11 @@ public final class OpenYsmModelSyncClient {
             .sendToServer(new C2SCompleteFeedback17(finishedSession, status, loaded, downloaded, cacheHits, message));
         if (status == C2SCompleteFeedback17.STATUS_SUCCESS) {
             ysmu.LOG.info(
-                "OpenYSM client sync complete: loaded={}, downloaded={}, cacheHits={}, session={}",
+                "OpenYSM client sync complete: loaded={}, downloaded={}, cacheHits={}, catalogSidecars={}, session={}",
                 loaded,
                 downloaded,
                 cacheHits,
+                SIDECAR_HITS.get(),
                 finishedSession);
             ClientPerfTimeline.markSyncComplete(loaded, downloaded, cacheHits);
             // SHOW_MODEL_LOAD_CHAT: report the completed catalog only after every client-thread registration callback.

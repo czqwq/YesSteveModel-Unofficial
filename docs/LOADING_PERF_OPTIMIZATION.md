@@ -27,7 +27,7 @@
 | 13 扫描/冷烘焙 | 基本完成 | `ModelScanWork.ScanTree`、`BuiltinModelIndex` stat 摘要缓存、`ModelIndexCache.save`、`ModelCacheWriter.pruneUnregisteredCaches`、`FolderFormat.isNotBlankFile` | 每个扫描根只 capture 一次目录树，Pack/OpenYSM/ZIP/legacy folder/legacy ysm 共享回放；保留各 visitor 的包根/嵌套/SKIP_SUBTREE 语义；侧车未变跳过重写、清理建集合、空白流式判定、进度按完成顺序、内置契约 stat 未变时复用 sha256。冷烘焙与缓存投影未做 |
 | 14 default 准备/安装分离 | 基本完成 | `ClientModelManager.loadDefaultModel/loadDefaultModelData/installPreparedDefaultModel` | 后台线程只读解析/桥接并缓存内置 default；客户端 tick 重新登记、urgent 构建并发布，失败走原 refuse/回滚路径；资源重载复用解析缓存。动画准备仍可能在 tick 内 inline 回退 |
 | 15 次级路径 | 基本完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync`、`CACHE_VERIFICATIONS` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台；已验签缓存按路径/长度/mtime 复用 MD5 结果；当前玩家模型音效在后台预暖。逐模型音效播放记账未改 |
-| 16 目录/模型内容分离 | 第四安全步骤完成 | `CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存重读、source-scoped `PROJECTIONS`、`ModelData.withModelId` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。内容投影按“来源 + hash 对”缓存，同一来源同步/重连复用；换来源清空。仍保留不可重建来源的原载荷 |
+| 16 目录/模型内容分离 | 加密目录侧车完成 | `CatalogSidecar`、`CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存重读、source-scoped `PROJECTIONS` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。目录侧车保存贴图名、预览/语言/链接、作者、函数与声音名称，用本机稳定 local key 加密；后续同步只读侧车并延迟内容解析，第一次展示再从缓存重读。同一来源投影复用、换来源清空；不可重建来源仍保留原载荷 |
 | 12 解密/解压临时分配 | 基本完成 | `YsmZstd.decompressOwned`、`YsmCrypt` 区间哈希/区间解密 | 私有压缩帧直接解压；校验用 `CityHash.hash64WithSeed(data,start,len,seed)`；解密直接在源数组区间进行，省掉密文副本；公共入口仍保证不修改调用方数组。逐操作工作区复用未做 |
 
 ## 关键实现说明
@@ -113,6 +113,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `loadingPerfCheck` | `LOADING_PERF_RESULT pass=27 fail=0`
 | `defaultModelLoadCheck` | `DEFAULT_MODEL_LOAD_RESULT pass=11 fail=0` |
 | `projectionCacheCheck` | `PROJECTION_CACHE_RESULT pass=9 fail=0` |
+| `catalogSidecarCheck` | `CATALOG_SIDECAR_RESULT pass=8 fail=0` |
 | `catalogProjectionCheck` | `CATALOG_PROJECTION_RESULT pass=9 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=42 fail=0 models=28` |
 | `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=176–222` |
@@ -293,6 +294,32 @@ SCAN_BENCH coldMs=7436 hotMs=1148 models=90 modern=24
 已知非本次性能改动引入的残余：该真实模型的 projectile 子实体在 native 几何 blob 上报告
 `bad quad count 570`，Java 回退仍完成绘制；第一轮 projectile 检查为 `PASS`。这属于后续 native
 投影问题，不是加载性能回归。
+
+
+
+### 加密目录侧车（runClient25 第 4 轮）
+
+本轮让本地注册写加密目录侧车，服务器同步只读侧车建立目录，首次展示再从缓存解析：
+
+```text
+[YSMU-PERF] client init complete elapsedMs=26744
+[YSMU-LOCAL] Local model load complete: registered=25, skipped=0, failed=0
+             cacheHits=25, serverReads=0, elapsedMs=6026
+[YSMU-PERF] first correct draw model=ysmu:default/main
+             sinceInitMs=17977 elapsedMs=44721
+OpenYSM client sync complete: loaded=25, downloaded=0, cacheHits=25,
+             catalogSidecars=25, session=1918412538
+[YSMU-PERF] cache registration complete elapsedMs=45296
+[YSMU-PERF] frames samples=600 p95Ms=7.1963 p99Ms=16.6915
+             heapUsedMb=1065 gpuMb=0
+[YSMU-PERF] first correct draw model=ysmu:_name_414b5f526f736d6f6e7469735f76312e30/main
+             sinceInitMs=23325 elapsedMs=50070
+[YSMU-DEBUG][SUMMARY] cameraShots=7 headPass=4 headFail=0
+```
+
+`catalogSidecars=25` 证明本轮 25 个模型都走了“只读加密侧车、延迟内容解析”的路径；所选模型仍在
+缓存登记后约 **4.8 s** 完成首次正确绘制，7 张截图和 4 项头部姿态检查通过。帧 p95 7.20 ms、p99 16.69 ms，
+堆约 1065 MiB。
 
 ## 实机验收清单（集中一次跑完）
 
