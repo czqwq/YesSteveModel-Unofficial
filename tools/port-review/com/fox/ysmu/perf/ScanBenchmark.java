@@ -20,6 +20,12 @@ public final class ScanBenchmark {
     public static void main(String[] args) throws Exception {
         boolean detailed = Boolean.getBoolean(DETAIL_PROPERTY) || "1".equals(System.getenv(DETAIL_ENV));
 
+        // A real mod is constructed and logged before ServerModelManager.reloadPacks(). Loading ysmu here keeps
+        // the benchmark's cold number from charging Log4j2's first classpath scan to openYsmIndex.
+        long preinitStart = System.nanoTime();
+        Class.forName("com.fox.ysmu.ysmu", true, ScanBenchmark.class.getClassLoader());
+        long classInitMs = (System.nanoTime() - preinitStart) / 1_000_000L;
+
         long coldStart = System.nanoTime();
         ServerModelManager.reloadPacks();
         long coldMs = (System.nanoTime() - coldStart) / 1_000_000L;
@@ -38,6 +44,7 @@ public final class ScanBenchmark {
         ScanPhaseProfile.print("hot", hotReport, detailed);
         ScanPhaseProfile.printTable(cold, hot, detailed);
 
+        System.out.println("SCAN_PREINIT classInitMs=" + classInitMs);
         System.out.println(
             "SCAN_BENCH coldMs=" + coldMs
                 + " hotMs=" + hotMs
