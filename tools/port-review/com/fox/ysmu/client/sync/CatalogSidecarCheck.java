@@ -1,5 +1,8 @@
 package com.fox.ysmu.client.sync;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -14,6 +17,9 @@ import com.fox.ysmu.data.WheelDeclarations;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.ysmu;
+
+import rip.ysm.security.YsmCrypt;
 
 /** 评审 16：加密目录侧车的加密往返、完整目录字段和子实体索引夹具。 */
 public final class CatalogSidecarCheck {
@@ -39,7 +45,7 @@ public final class CatalogSidecarCheck {
         }
     }
 
-    private static void run() {
+    private static void run() throws Exception {
         Map<String, byte[]> geometry = new LinkedHashMap<>();
         geometry.put("main", new byte[] { 2 });
         geometry.put("projectile_arrow", new byte[] { 3 });
@@ -111,6 +117,32 @@ public final class CatalogSidecarCheck {
             ClientModelManager.VEHICLE_MODEL_IDS.remove(modelId);
             ClientModelManager.VEHICLE_TEXTURE_IDS.remove(modelId);
             CatalogSidecar.delete(11L, 22L);
+        }
+        checkOldVersionFallsBack();
+    }
+
+    /** v1 sidecars written by the previous build must be rejected once, then rewritten by the full parse. */
+    private static void checkOldVersionFallsBack() throws Exception {
+        byte[] key = OpenYsmModelSyncClient.localClientKey();
+        check(key != null, "16 local client key is available for the sidecar");
+        Map<String, Object> old = new LinkedHashMap<>();
+        old.put("version", 1);
+        old.put("modelId", "old_sidecar");
+        Path directory = ServerModelManager.CACHE_CLIENT.resolve("catalog");
+        Files.createDirectories(directory);
+        Path file = directory.resolve(String.format("%016x%016x.ysmc", 11L, 22L));
+        Files.write(
+            file,
+            YsmCrypt.encrypt(
+                ysmu.GSON.toJson(old)
+                    .getBytes(StandardCharsets.UTF_8),
+                key,
+                false)
+                .data());
+        try {
+            check(CatalogSidecar.read(11L, 22L) == null, "16 old sidecar version falls back to a full parse");
+        } finally {
+            Files.deleteIfExists(file);
         }
     }
 

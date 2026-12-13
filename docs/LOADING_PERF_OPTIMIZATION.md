@@ -331,10 +331,11 @@ OpenYSM client sync complete: loaded=25, downloaded=0, cacheHits=25,
 同步后同样丢弃 `CATALOG_CONTENT`。
 
 ```text
-CATALOG_SIDECAR_RESULT pass=15 fail=0
+CATALOG_SIDECAR_RESULT pass=17 fail=0
 PASS 16 sidecar keeps sub-entity texture names
 PASS 16 sidecar keeps projectile matches
 PASS 16 sidecar keeps vehicle matches
+PASS 16 old sidecar version falls back to a full parse
 PASS 16 catalog restores projectile match index
 PASS 16 catalog restores vehicle match index
 LEGACY_CATALOG_RELOAD_RESULT pass=5 fail=0
