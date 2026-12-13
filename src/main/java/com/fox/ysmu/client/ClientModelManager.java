@@ -741,27 +741,88 @@ public class ClientModelManager {
     static int cacheFileIdentityReadsForTest() {
         return CACHE_FILE_IDENTITY_READS.get();
     }
+
+    /**
+     * Stage attribution for one lazily re-read catalog payload. {@code totalNanos} is the sum of the measured stages,
+     * not a wall-clock span: gaps that are not instrumented (for example failure cleanup) are deliberately excluded
+     * instead of being folded into a stage. An unmeasured stage stays {@code -1}.
+     */
+    private static final class CatalogReloadProfile {
+
+        private final String model;
+        private final long submittedAt;
+        private long startedAt = -1L;
+        private long identityNanos = -1L;
+        private long readNanos = -1L;
+        private long decryptNanos = -1L;
+        private long deserializeNanos = -1L;
+        private long bridgeNanos = -1L;
+        private long publishNanos = -1L;
+        private long bytes = -1L;
+        private String source = "unknown";
+        private boolean published;
+
+        private CatalogReloadProfile(ResourceLocation modelId) {
+            this.model = String.valueOf(modelId);
+            this.submittedAt = System.nanoTime();
+        }
+
+        private long queueNanos() {
+            return startedAt < 0L ? -1L : Math.max(0L, startedAt - submittedAt);
+        }
+
+        private long totalNanos() {
+            long total = 0L;
+            long[] stages = { queueNanos(), identityNanos, readNanos, decryptNanos, deserializeNanos, bridgeNanos,
+                publishNanos };
+            for (long stage : stages) {
+                if (stage >= 0L) {
+                    total += stage;
+                }
+            }
+            return total;
+        }
+    }
+
+    /** Read-only view of the last finished catalog reload, for the offline fixture. */
+    record CatalogReloadProfileSnapshot(String model, String source, long queueNanos, long identityNanos,
+        long readNanos, long decryptNanos, long deserializeNanos, long bridgeNanos, long publishNanos,
+        long totalNanos, long bytes, String result) {}
+
+    private static final ThreadLocal<CatalogReloadProfile> CATALOG_RELOAD_PROFILE = new ThreadLocal<>();
+    @Nullable
+    private static volatile CatalogReloadProfileSnapshot lastCatalogReloadProfile;
+
+    @Nullable
+    static CatalogReloadProfileSnapshot lastCatalogReloadProfileForTest() {
+        return lastCatalogReloadProfile;
+    }
+
     private static final class CatalogReloadTask {
 
         private final long generation;
         private final long epoch;
         private final ResourceLocation cacheKey;
         private final String cachePath;
+        private final CatalogReloadProfile profile;
         /** Captured once on the loader thread, before the model is read. */
         @Nullable
         private volatile CacheFileIdentity identity;
 
-        private CatalogReloadTask(long generation, long epoch, ResourceLocation cacheKey, String cachePath) {
+        private CatalogReloadTask(ResourceLocation modelId, long generation, long epoch, ResourceLocation cacheKey,
+            String cachePath) {
             this.generation = generation;
             this.epoch = epoch;
             this.cacheKey = cacheKey;
             this.cachePath = cachePath;
+            this.profile = new CatalogReloadProfile(modelId);
         }
 
         private void captureIdentity() {
             if (identity != null) {
                 return;
             }
+            long startedAt = System.nanoTime();
             Path root = ServerModelManager.CACHE_CLIENT.toAbsolutePath()
                 .normalize();
             Path file = root.resolve(cachePath)
@@ -772,6 +833,7 @@ public class ClientModelManager {
                     identity = readCacheFileIdentity(cachePath);
                 }
             }
+            profile.identityNanos = System.nanoTime() - startedAt;
         }
     }
 
@@ -4760,7 +4822,7 @@ public class ClientModelManager {
             return;
         }
         final long epoch = registrationEpoch(cacheKey);
-        final CatalogReloadTask task = new CatalogReloadTask(generation, epoch, cacheKey, cachePath);
+        final CatalogReloadTask task = new CatalogReloadTask(modelId, generation, epoch, cacheKey, cachePath);
         synchronized (GEOMETRY_STATE_LOCK) {
             if (generation != SYNC_GENERATION || registrationEpoch(cacheKey) != epoch
                 || !CATALOG_RELOADABLE.contains(modelId) || CATALOG_RELOAD_FAILED.contains(modelId)
@@ -4805,57 +4867,108 @@ public class ClientModelManager {
      * failure, and its cleanup must not remove the newer task's in-flight marker.
      */
     private static void runCatalogReload(ResourceLocation modelId, CatalogReloadTask task) {
+        CatalogReloadProfile profile = task.profile;
         try {
             runCatalogReloadBody(modelId, task);
         } finally {
-            CATALOG_RELOAD_COMPLETED.incrementAndGet();
+            try {
+                logCatalogReloadProfile(profile);
+            } finally {
+                CATALOG_RELOAD_COMPLETED.incrementAndGet();
+            }
         }
     }
 
     private static void runCatalogReloadBody(ResourceLocation modelId, CatalogReloadTask task) {
-        task.captureIdentity();
-        ModelData loaded = null;
-        Throwable failure = null;
+        CatalogReloadProfile profile = task.profile;
+        profile.startedAt = System.nanoTime();
+        CATALOG_RELOAD_PROFILE.set(profile);
         try {
-            loaded = loadCatalogContent(modelId);
-        } catch (Throwable thrown) {
-            failure = thrown;
-        }
-        boolean current;
-        boolean published = false;
-        synchronized (GEOMETRY_STATE_LOCK) {
-            current = isCurrentCatalogReload(modelId, task);
-            if (current) {
-                if (loaded != null) {
-                    CATALOG_CONTENT.put(modelId, loaded);
-                    CATALOG_RELOAD_FAILED.remove(modelId);
-                    published = true;
-                } else {
-                    CATALOG_RELOAD_FAILED.add(modelId);
-                }
+            task.captureIdentity();
+            ModelData loaded = null;
+            Throwable failure = null;
+            try {
+                loaded = loadCatalogContent(modelId);
+            } catch (Throwable thrown) {
+                failure = thrown;
             }
-            // remove(key, value) keeps a newer round's marker for the same id intact.
-            CATALOG_RELOADING.remove(modelId, task);
+            boolean current;
+            boolean published = false;
+            long publishStartedAt = System.nanoTime();
+            synchronized (GEOMETRY_STATE_LOCK) {
+                current = isCurrentCatalogReload(modelId, task);
+                if (current) {
+                    if (loaded != null) {
+                        CATALOG_CONTENT.put(modelId, loaded);
+                        CATALOG_RELOAD_FAILED.remove(modelId);
+                        published = true;
+                    } else {
+                        CATALOG_RELOAD_FAILED.add(modelId);
+                    }
+                }
+                // remove(key, value) keeps a newer round's marker for the same id intact.
+                CATALOG_RELOADING.remove(modelId, task);
+            }
+            profile.publishNanos = System.nanoTime() - publishStartedAt;
+            profile.published = published;
+            if (!current) {
+                return;
+            }
+            if (published) {
+                return;
+            }
+            if (failure != null) {
+                ysmu.LOG.warn("Failed to reload catalog content for {}", modelId, failure);
+            } else {
+                ysmu.LOG.warn("Catalog content for {} could not be re-read from the client cache", modelId);
+            }
+            // The sync round that delivered this id may already be complete, so no packet-04 may be sent from here.
+            // Drop the unreadable cache entry instead: that is the durable signal the next round reads as a cache miss.
+            // An Error (OOM, linkage) says nothing about the file's content, so a transient environment failure keeps
+            // it for the next round's normal sidecar path instead of forcing a re-download.
+            if (task.generation == SYNC_GENERATION && CATALOG_RELOAD_FAILED.contains(modelId)
+                && (failure == null || !(failure instanceof Error))) {
+                invalidateClientCacheFile(modelId, task);
+            }
+        } finally {
+            CATALOG_RELOAD_PROFILE.remove();
         }
-        if (!current) {
-            return;
-        }
-        if (published) {
-            return;
-        }
-        if (failure != null) {
-            ysmu.LOG.warn("Failed to reload catalog content for {}", modelId, failure);
-        } else {
-            ysmu.LOG.warn("Catalog content for {} could not be re-read from the client cache", modelId);
-        }
-        // The sync round that delivered this id may already be complete, so no packet-04 may be sent from here. Drop
-        // the unreadable cache entry instead: that is the durable signal the next round reads as a cache miss. An
-        // Error (OOM, linkage) says nothing about the file's content, so a transient environment failure keeps it for
-        // the next round's normal sidecar path instead of forcing a re-download.
-        if (task.generation == SYNC_GENERATION && CATALOG_RELOAD_FAILED.contains(modelId)
-            && (failure == null || !(failure instanceof Error))) {
-            invalidateClientCacheFile(modelId, task);
-        }
+    }
+
+    private static void logCatalogReloadProfile(CatalogReloadProfile profile) {
+        CatalogReloadProfileSnapshot snapshot = new CatalogReloadProfileSnapshot(
+            profile.model,
+            profile.source,
+            profile.queueNanos(),
+            profile.identityNanos,
+            profile.readNanos,
+            profile.decryptNanos,
+            profile.deserializeNanos,
+            profile.bridgeNanos,
+            profile.publishNanos,
+            profile.totalNanos(),
+            profile.bytes,
+            profile.published ? "ok" : "fail");
+        // Publish the read-only snapshot before the completion counter so a fixture that waits on the counter sees it.
+        lastCatalogReloadProfile = snapshot;
+        ysmu.LOG.info(
+            "[YSMU-PERF] catalog reload phases model={} source={} queueMs={} identityMs={} readMs={} decryptMs={} deserializeMs={} bridgeMs={} publishMs={} totalMs={} bytes={} result={}",
+            profile.model,
+            profile.source,
+            catalogMillis(snapshot.queueNanos()),
+            catalogMillis(snapshot.identityNanos()),
+            catalogMillis(snapshot.readNanos()),
+            catalogMillis(snapshot.decryptNanos()),
+            catalogMillis(snapshot.deserializeNanos()),
+            catalogMillis(snapshot.bridgeNanos()),
+            catalogMillis(snapshot.publishNanos()),
+            catalogMillis(snapshot.totalNanos()),
+            snapshot.bytes(),
+            snapshot.result());
+    }
+
+    private static double catalogMillis(long nanos) {
+        return nanos < 0L ? -1.0 : nanos / 1_000_000.0;
     }
 
     @Nullable
@@ -5282,13 +5395,35 @@ public class ClientModelManager {
             java.io.File cacheFile = ServerModelManager.CACHE_CLIENT.resolve(path)
                 .toFile();
             if (!cacheFile.isFile()) return null;
-            byte[] fileBytes = org.apache.commons.io.FileUtils.readFileToByteArray(cacheFile);
+            CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
+            byte[] fileBytes;
+            long readStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                fileBytes = org.apache.commons.io.FileUtils.readFileToByteArray(cacheFile);
+            } finally {
+                if (profile != null) {
+                    profile.readNanos = System.nanoTime() - readStartedAt;
+                }
+            }
+            if (profile != null) {
+                profile.bytes = fileBytes.length;
+            }
             passRawCacheReadFenceForTest();
             if (generation != currentGeneration()) {
                 return null;
             }
-            byte[] clearBytes = com.fox.ysmu.client.sync.OpenYsmModelSyncClient.readClientCacheToClearBytes(fileBytes);
+            byte[] clearBytes;
+            long decryptStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                clearBytes = com.fox.ysmu.client.sync.OpenYsmModelSyncClient
+                    .readClientCacheToClearBytes(fileBytes);
+            } finally {
+                if (profile != null) {
+                    profile.decryptNanos = System.nanoTime() - decryptStartedAt;
+                }
+            }
             if (clearBytes == null) return null;
+            long deserializeStartedAt = profile == null ? -1L : System.nanoTime();
             try (
                 com.fox.ysmu.model.resource.YSMBinaryDeserializer deserializer = new com.fox.ysmu.model.resource.YSMBinaryDeserializer(
                     clearBytes,
@@ -5306,6 +5441,10 @@ public class ClientModelManager {
                 // 使首播不再在主线程解密（消除 ~0.5s 卡顿）。
                 com.fox.ysmu.client.audio.YSMSoundManager.cacheModelSounds(mainModelId, raw);
                 return raw;
+            } finally {
+                if (profile != null) {
+                    profile.deserializeNanos = System.nanoTime() - deserializeStartedAt;
+                }
             }
         } catch (Exception e) {
             ysmu.LOG.warn("Failed to load raw model from cache for {}: {}", mainModelId, e.getMessage());
@@ -5333,7 +5472,12 @@ public class ClientModelManager {
             return null;
         }
         String cachePath = CACHED_MODEL_MD5.get(mainModelId);
-        if (cachePath != null && !OPENYSM_CACHE_FORMAT.contains(mainModelId)) {
+        CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
+        boolean openYsmCache = OPENYSM_CACHE_FORMAT.contains(mainModelId);
+        if (profile != null) {
+            profile.source = cachePath != null && !openYsmCache ? "legacy" : openYsmCache ? "openysm" : "unknown";
+        }
+        if (cachePath != null && !openYsmCache) {
             ModelData legacy = loadLegacyCachedModelData(mainModelId, cachePath);
             if (legacy != null) {
                 return legacy;
@@ -5344,7 +5488,15 @@ public class ClientModelManager {
             return null;
         }
         try {
-            ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, raw.modelId, true);
+            ModelData data;
+            long bridgeStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                data = RawYsmModelAdapter.toLegacyModelData(raw, raw.modelId, true);
+            } finally {
+                if (profile != null) {
+                    profile.bridgeNanos = System.nanoTime() - bridgeStartedAt;
+                }
+            }
             // Give the reload the same content identity the original registration used, so an evicted-then-reloaded
             // geometry can come back from the baked cache instead of being rebuilt from the payload.
             if (cachePath != null) {
@@ -5374,10 +5526,31 @@ public class ClientModelManager {
             if (!cacheFile.isFile()) {
                 return null;
             }
-            ModelData data = EncryptTools.decryptModel(
-                UuidUtils.asBytes(passwordUuid),
-                password,
-                FileUtils.readFileToByteArray(cacheFile));
+            CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
+            byte[] fileBytes;
+            long readStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                fileBytes = FileUtils.readFileToByteArray(cacheFile);
+            } finally {
+                if (profile != null) {
+                    profile.readNanos = System.nanoTime() - readStartedAt;
+                }
+            }
+            if (profile != null) {
+                profile.bytes = fileBytes.length;
+            }
+            ModelData data;
+            // EncryptTools.decryptModel performs AES, inflate and the container deserialization in one call and is
+            // outside this file's instrumentation scope. decryptNanos is that whole call; deserializeNanos stays -1
+            // rather than being guessed.
+            long decryptStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                data = EncryptTools.decryptModel(UuidUtils.asBytes(passwordUuid), password, fileBytes);
+            } finally {
+                if (profile != null) {
+                    profile.decryptNanos = System.nanoTime() - decryptStartedAt;
+                }
+            }
             if (data == null) {
                 return null;
             }
@@ -5825,6 +5998,7 @@ public class ClientModelManager {
      * reload does not change the server (see {@link #clearRuntimeModelCaches}, review RB-2).
      */
     public static void clearConnectionState() {
+        lastCatalogReloadProfile = null;
         PASSWORD = null;
         PASSWORD_UUID = null;
         // A reply still waiting for a world belongs to the connection that just ended, so drop it and invalidate the

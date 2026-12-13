@@ -74,6 +74,19 @@ localRegistrationMs=5250.2 clientInitMs=19137.9 preSyncMs=19540.4
 说明单纯前移请求不够，当前选择的本地注册顺序和 loader 队列才是下一个瓶颈。
 随后增加了 `LocalModelLoader` 的 selected-first 排序，正在复测真实客户端。
 
+### 目标模型 catalog 重读（Phase 1b）
+
+真实 AK_Rosmontis 目标重读：
+
+```text
+source=openysm queueMs=0.8 identityMs=1.6 readMs=0.7 decryptMs=6.6
+deserializeMs=5814.9 bridgeMs=7.7 publishMs=0.03 totalMs=5832.2 bytes=625049
+```
+
+同一轮 default 的懒重读只有 `totalMs=89.5`，其中 `deserializeMs=61.2`。目标首绘超时的主要成本是
+**YSMBinaryDeserializer 反序列化**，不是磁盘读取、解密或 SHA-256 身份读取。下一轮应拆
+native decode、几何、动画、贴图和 footer 的反序列化阶段，并优先考虑延迟动画解析/首次展示只准备几何。
+
 ### 热启动固定成本
 
 Phase 0 已确认热启动 `processing` 约 239 ms；固定成本主要在 discovery（约 560 ms）、builtinVerify（约 269 ms）

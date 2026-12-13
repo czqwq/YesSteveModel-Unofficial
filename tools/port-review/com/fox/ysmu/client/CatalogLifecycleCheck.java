@@ -102,6 +102,9 @@ public final class CatalogLifecycleCheck {
         deleteTree(WORK);
         ServerModelManager.OPEN_YSM_SERVER_KEY = key(7);
         resolveSeams();
+        // Initialize Log4j on the fixture's main thread: the new per-reload profile logs from the reload worker,
+        // and a first-time Log4j class scan there can exceed the fixture's completion timeout.
+        ysmu.LOG.info("YSMU catalog lifecycle fixture starting");
         installTestTransport();
         ClientModelManager.installModelLoaderForTest(BUILDS);
         ClientModelManager.installCatalogReloadHooksForTest(CatalogLifecycleCheck::runPlan, RELOADS);
@@ -119,6 +122,7 @@ public final class CatalogLifecycleCheck {
         waitingFramesReadFileIdentityOnce();
         rejectedSubmissionIsTerminal();
         lazyReloadFailureInvalidatesCache();
+        catalogReloadProfilePhases();
         staleBuildKeepsReplacementRequestMarker();
         localModelRebuildsAfterReconnect();
         remoteSameNameIsNotInherited();
@@ -159,7 +163,6 @@ public final class CatalogLifecycleCheck {
 
         int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
         planA.release.countDown();
-        await(planA.done, "B2 stale success: A finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 stale success: A's reload task finished");
         check(ClientModelManager.catalogContentForTest(id) == null,
@@ -172,7 +175,6 @@ public final class CatalogLifecycleCheck {
         check(planB.calls.get() == callsAfterA, "B2 stale success: B is not read twice");
 
         planB.release.countDown();
-        await(planB.done, "B2 stale success: B finished");
         waitUntil(() -> ClientModelManager.catalogContentForTest(id) == b, "B2 stale success: B publishes");
         check(!ClientModelManager.catalogReloadInFlightForTest(id), "B2 stale success: B releases its marker");
         check(!ClientModelManager.catalogReloadFailedForTest(id), "B2 stale success: no failure is recorded");
@@ -215,7 +217,6 @@ public final class CatalogLifecycleCheck {
 
         int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
         planA.release.countDown();
-        await(planA.done, "B2 " + name + ": A finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 " + name + ": A's reload task finished");
         check(!ClientModelManager.catalogReloadFailedForTest(id),
@@ -224,7 +225,6 @@ public final class CatalogLifecycleCheck {
             "B2 " + name + ": A's cleanup keeps B's in-flight marker");
 
         planB.release.countDown();
-        await(planB.done, "B2 " + name + ": B finished");
         waitUntil(() -> ClientModelManager.catalogContentForTest(id) == b, "B2 " + name + ": B publishes");
         check(!ClientModelManager.catalogReloadFailedForTest(id), "B2 " + name + ": B publishes without a failure");
     }
@@ -272,7 +272,6 @@ public final class CatalogLifecycleCheck {
         ClientModelManager.ensureGeometry(id);
         await(planB.entered, "B2 rejected: B starts after the rejected round ended");
         planB.release.countDown();
-        await(planB.done, "B2 rejected: B finished");
         waitUntil(() -> ClientModelManager.catalogContentForTest(id) == b, "B2 rejected: B publishes");
         check(planA.calls.get() == 0, "B2 rejected: the rejected task never ran");
     }
@@ -297,9 +296,21 @@ public final class CatalogLifecycleCheck {
         ClientModelManager.ensureGeometry(id);
         await(planA.entered, "B2 invalidate: the reload started");
         planA.release.countDown();
-        await(planA.done, "B2 invalidate: the reload failed");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 invalidate: the reload task finished");
+        ClientModelManager.CatalogReloadProfileSnapshot failedProfile = ClientModelManager
+            .lastCatalogReloadProfileForTest();
+        check(failedProfile != null, "B2 profile: a failed reload records a profile");
+        check("fail".equals(failedProfile.result()), "B2 profile: the failure result is reported");
+        check("unknown".equals(failedProfile.source()), "B2 profile: a test loader reports no cache source");
+        check(failedProfile.readNanos() == -1L && failedProfile.decryptNanos() == -1L,
+            "B2 profile: an uninstrumented test read leaves read/decrypt at -1");
+        check(failedProfile.deserializeNanos() == -1L && failedProfile.bridgeNanos() == -1L,
+            "B2 profile: an uninstrumented test bridge leaves deserialize/bridge at -1");
+        check(failedProfile.queueNanos() >= 0L && failedProfile.publishNanos() >= 0L,
+            "B2 profile: queue and publish are still measured");
+        check(failedProfile.totalNanos() == stageSum(failedProfile),
+            "B2 profile: failed total equals the sum of its measured stages");
         check(ClientModelManager.catalogReloadFailedForTest(id), "B2 invalidate: failure is recorded");
         check(!Files.exists(cacheFile), "B2 invalidate: the unreadable cache entry is deleted");
         check(!ClientModelManager.hasReloadableClientCache(id), "B2 invalidate: the file association is dropped");
@@ -311,6 +322,73 @@ public final class CatalogLifecycleCheck {
         Thread.sleep(100L);
         check(planA.calls.get() == calls, "B2 invalidate: a failed entry is not retried every frame");
         check(SENT_PAYLOADS.get() == sent, "B2 invalidate: no request is sent from the finished round");
+    }
+
+    /** A real OpenYSM cache re-read must report every phase and have total equal to the sum of those phases. */
+    private static void catalogReloadProfilePhases() throws Exception {
+        reset("reload_profile_success");
+        String name = "reload_profile_success";
+        ResourceLocation id = id(name);
+        String path = registerLocalCatalogueModel(name, hash(151), hash(152), localPayload());
+        ClientModelManager.rememberOpenYsmModelCache(id, path, true);
+        ClientModelManager.markCatalogContentReloadable(id);
+        ClientModelManager.installCatalogReloadHooksForTest(null, RELOADS);
+
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(id);
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 profile: the real reload finished");
+        waitUntil(() -> ClientModelManager.catalogHasContentForTest(id),
+            "B2 profile: the real reload published content");
+
+        ClientModelManager.CatalogReloadProfileSnapshot profile = ClientModelManager
+            .lastCatalogReloadProfileForTest();
+        check(profile != null, "B2 profile: a successful reload records a profile");
+        check("ok".equals(profile.result()), "B2 profile: the success result is reported");
+        check("openysm".equals(profile.source()), "B2 profile: the OpenYSM source is reported");
+        check(profile.queueNanos() >= 0L, "B2 profile: queue time is measured");
+        check(profile.identityNanos() >= 0L, "B2 profile: identity time is measured");
+        check(profile.readNanos() >= 0L, "B2 profile: cache read time is measured");
+        check(profile.decryptNanos() >= 0L, "B2 profile: decrypt time is measured");
+        check(profile.deserializeNanos() >= 0L, "B2 profile: deserialization time is measured");
+        check(profile.bridgeNanos() >= 0L, "B2 profile: bridge time is measured");
+        check(profile.publishNanos() >= 0L, "B2 profile: publish time is measured");
+        check(profile.bytes() > 0L, "B2 profile: the cache byte count is recorded");
+        check(profile.totalNanos() == stageSum(profile), "B2 profile: success total equals the sum of its stages");
+
+        reset("reload_profile_fail");
+        ResourceLocation failedId = id("reload_profile_fail");
+        ClientModelManager.rememberOpenYsmModelCache(failedId, "0/missing_profile.bin", true);
+        ClientModelManager.markCatalogContentReloadable(failedId);
+        ClientModelManager.installCatalogReloadHooksForTest(null, RELOADS);
+        int failedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(failedId);
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > failedBefore,
+            "B2 profile: the failing real reload finished");
+        ClientModelManager.CatalogReloadProfileSnapshot failure = ClientModelManager
+            .lastCatalogReloadProfileForTest();
+        check(failure != null && "fail".equals(failure.result()), "B2 profile: a real failure is reported as fail");
+        check("openysm".equals(failure.source()), "B2 profile: the failing real reload keeps its cache source");
+        check(failure.readNanos() == -1L && failure.decryptNanos() == -1L,
+            "B2 profile: a missing cache file leaves read/decrypt at -1");
+        check(failure.deserializeNanos() == -1L && failure.bridgeNanos() == -1L,
+            "B2 profile: a missing cache file leaves deserialize/bridge at -1");
+        check(failure.queueNanos() >= 0L && failure.publishNanos() >= 0L,
+            "B2 profile: a real failure still measures queue and publish");
+        check(failure.totalNanos() == stageSum(failure),
+            "B2 profile: failure total equals the sum of its measured stages");
+    }
+
+    private static long stageSum(ClientModelManager.CatalogReloadProfileSnapshot profile) {
+        long total = 0L;
+        long[] stages = { profile.queueNanos(), profile.identityNanos(), profile.readNanos(), profile.decryptNanos(),
+            profile.deserializeNanos(), profile.bridgeNanos(), profile.publishNanos() };
+        for (long stage : stages) {
+            if (stage >= 0L) {
+                total += stage;
+            }
+        }
+        return total;
     }
 
     /** A stale build's cleanup must not remove the replacement round's geometry request marker. */
@@ -468,7 +546,6 @@ public final class CatalogLifecycleCheck {
         bind(alias, model(alias.getResourcePath(), "b_only"), pathB, false);
 
         planA.release.countDown();
-        await(planA.done, "B2 same-round " + mode + ": A finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 same-round " + mode + ": A's reload task finished");
 
@@ -501,7 +578,6 @@ public final class CatalogLifecycleCheck {
         Files.write(file, new byte[] { 9, 8, 7 });
         Files.setLastModifiedTime(file, modified);
         planA.release.countDown();
-        await(planA.done, "B2 rewrite: the reload finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 rewrite: the reload task finished");
 
@@ -531,7 +607,6 @@ public final class CatalogLifecycleCheck {
             throw new IOException("fixture injected delete failure");
         });
         planA.release.countDown();
-        await(planA.done, "B2 delete failure: the reload finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 delete failure: the reload task finished");
 
@@ -607,7 +682,6 @@ public final class CatalogLifecycleCheck {
             "B2 identity: 600 waiting frames do not repeat file identity queries");
 
         plan.release.countDown();
-        await(plan.done, "B2 identity: the reload finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 identity: the reload task finished");
         check(ClientModelManager.cacheFileIdentityReadsForTest() == readsAfterStart,
