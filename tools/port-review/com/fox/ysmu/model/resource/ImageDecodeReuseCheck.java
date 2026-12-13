@@ -1,6 +1,8 @@
 package com.fox.ysmu.model.resource;
 
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferByte;
+import java.awt.image.WritableRaster;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -39,6 +41,7 @@ public final class ImageDecodeReuseCheck {
         byte[] png = pngBytes();
         byte[] plainPng = plainPngBytes();
         byte[] rgba = rgbaBytes(64, 64);
+        checkAbgrFastPath();
         for (boolean nativeEnabled : new boolean[] { false, true }) {
             boolean previous = Config.ENABLE_RUST_NATIVE;
             Config.ENABLE_RUST_NATIVE = nativeEnabled;
@@ -219,6 +222,20 @@ public final class ImageDecodeReuseCheck {
         }
         check(ModelImageConverter.decodeCallsForTest() == 1, "08 bridge-first serializer does not decode again");
         check(ModelImageConverter.pngEncodeCallsForTest() == 1, "08 bridge-first serializer does not encode again");
+    }
+
+    /** The WebP lossless decoder returns TYPE_4BYTE_ABGR; the fast raster read must equal getRGB exactly. */
+    private static void checkAbgrFastPath() {
+        BufferedImage image = new BufferedImage(7, 5, BufferedImage.TYPE_4BYTE_ABGR);
+        WritableRaster raster = image.getRaster();
+        byte[] data = ((DataBufferByte) raster.getDataBuffer()).getData();
+        new Random(0x08_04_04L).nextBytes(data);
+        int[] fast = ModelImageConverter.fastArgbForTest(image);
+        int[] expected = image.getRGB(0, 0, image.getWidth(), image.getHeight(), null, 0, image.getWidth());
+        check(Arrays.equals(fast, expected), "08 ABGR raster fast path matches getRGB pixel-for-pixel");
+        check(
+            ModelImageConverter.fastArgbForTest(new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB)) == null,
+            "08 non-ABGR images keep the generic getRGB path");
     }
 
     private static byte[] jpegBytes() throws Exception {

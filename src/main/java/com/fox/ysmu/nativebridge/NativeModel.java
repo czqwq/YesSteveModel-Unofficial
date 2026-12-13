@@ -197,40 +197,95 @@ public final class NativeModel {
     }
 
     private static void validateImages(RawYsmModel raw) {
-        validateTextures(raw.mainEntity.textures);
-        for (RawYsmModel.RawSubEntity sub : raw.vehicles.values()) validateTextures(sub.textures);
-        for (RawYsmModel.RawSubEntity sub : raw.projectiles.values()) validateTextures(sub.textures);
-        for (RawYsmModel.RawMetadata.Author author : raw.metadata.authors)
-            if (author.avatarImage != null) validateImageOnly(author.avatarImage);
-        for (RawYsmModel.RawImage image : raw.metadata.extraAvatars) validateImageOnly(image);
-        for (RawYsmModel.RawImage image : raw.properties.backgroundImages) validateImageForConversion(image);
+        NativeImages.ImageDiagnostics.begin(diagnosticModelName(raw));
+        try {
+            validateTextures("main", raw.mainEntity.textures);
+            for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.vehicles.entrySet())
+                validateTextures("vehicle:" + entry.getKey(), entry.getValue().textures);
+            for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.projectiles.entrySet())
+                validateTextures("projectile:" + entry.getKey(), entry.getValue().textures);
+            for (RawYsmModel.RawMetadata.Author author : raw.metadata.authors)
+                if (author.avatarImage != null) validateImage("avatar:" + author.name, author.avatarImage, false);
+            for (RawYsmModel.RawImage image : raw.metadata.extraAvatars)
+                validateImage("extraAvatar:" + image.name, image, false);
+            for (RawYsmModel.RawImage image : raw.properties.backgroundImages)
+                validateImage("background:" + image.name, image, true);
+        } finally {
+            NativeImages.ImageDiagnostics.end();
+        }
     }
 
-    private static void validateTextures(Map<String, RawYsmModel.RawTexture> textures) {
+    private static void validateTextures(String prefix, Map<String, RawYsmModel.RawTexture> textures) {
         for (RawYsmModel.RawTexture texture : textures.values()) {
+            validateTexture(prefix + ":" + texture.name, texture);
+            for (RawYsmModel.RawTexture.SubTexture sub : texture.subTextures) {
+                validateTexture(prefix + ":" + texture.name + "#sub" + sub.specularType, sub);
+            }
+        }
+    }
+
+    private static void validateTexture(String label, RawYsmModel.RawTexture texture) {
+        NativeImages.ImageDiagnostics.beginImage(label, texture.data, texture.imageFormat, texture.width,
+            texture.height);
+        try {
             texture.convertedPngData = ModelImageConverter.validateHistoricalImage(
                 texture.data,
                 texture.width,
                 texture.height,
                 texture.imageFormat,
                 texture.unknownFlag);
-            for (RawYsmModel.RawTexture.SubTexture sub : texture.subTextures) {
-                sub.convertedPngData = ModelImageConverter
-                    .validateHistoricalImage(sub.data, sub.width, sub.height, sub.imageFormat, sub.unknownFlag);
-            }
+        } catch (RuntimeException | Error failure) {
+            NativeImages.ImageDiagnostics.noteFailure(failure);
+            throw failure;
+        } finally {
+            NativeImages.ImageDiagnostics.endImage();
         }
     }
 
-    /** Author avatars are shipped as compressed bytes; validate and discard the pixels. */
-    private static void validateImageOnly(RawYsmModel.RawImage image) {
-        ModelImageConverter
-            .validateHistoricalImage(image.data, image.width, image.height, image.format, image.unknownFlag, false);
+    private static void validateTexture(String label, RawYsmModel.RawTexture.SubTexture texture) {
+        NativeImages.ImageDiagnostics.beginImage(label, texture.data, texture.imageFormat, texture.width,
+            texture.height);
+        try {
+            texture.convertedPngData = ModelImageConverter
+                .validateHistoricalImage(texture.data, texture.width, texture.height, texture.imageFormat,
+                    texture.unknownFlag);
+        } catch (RuntimeException | Error failure) {
+            NativeImages.ImageDiagnostics.noteFailure(failure);
+            throw failure;
+        } finally {
+            NativeImages.ImageDiagnostics.endImage();
+        }
     }
 
-    /** GUI backgrounds are shipped as PNG, so keep the one conversion result, not the decoded pixels. */
-    private static void validateImageForConversion(RawYsmModel.RawImage image) {
-        image.convertedPngData = ModelImageConverter
-            .validateHistoricalImage(image.data, image.width, image.height, image.format, image.unknownFlag);
+    private static void validateImage(String label, RawYsmModel.RawImage image, boolean convert) {
+        NativeImages.ImageDiagnostics.beginImage(label, image.data, image.format, image.width, image.height);
+        try {
+            byte[] png = ModelImageConverter
+                .validateHistoricalImage(image.data, image.width, image.height, image.format, image.unknownFlag,
+                    convert);
+            if (convert) {
+                image.convertedPngData = png;
+            }
+        } catch (RuntimeException | Error failure) {
+            NativeImages.ImageDiagnostics.noteFailure(failure);
+            throw failure;
+        } finally {
+            NativeImages.ImageDiagnostics.endImage();
+        }
+    }
+
+    private static String diagnosticModelName(RawYsmModel raw) {
+        String name = raw.properties == null ? null : raw.properties.stableModelId;
+        if ((name == null || name.isEmpty()) && raw.metadata != null) {
+            name = raw.metadata.name;
+        }
+        if (name == null || name.isEmpty()) {
+            name = raw.modelId;
+        }
+        if (name == null || name.isEmpty()) {
+            name = "-";
+        }
+        return name.replaceAll("\\s+", "_");
     }
 
     private record Release(long handle) implements Runnable {

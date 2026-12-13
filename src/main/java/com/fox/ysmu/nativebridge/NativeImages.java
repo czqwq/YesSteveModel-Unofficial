@@ -1,5 +1,18 @@
 package com.fox.ysmu.nativebridge;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.CRC32;
+
+import com.fox.ysmu.Config;
+import com.fox.ysmu.ysmu;
+
 /**
  * Rust PNG codec (module {@code image}).
  *
@@ -93,6 +106,631 @@ public final class NativeImages {
         } catch (Throwable failure) {
             NativeLoader.onModuleFailure(MODULE, failure);
             return null;
+        }
+    }
+
+    /** Diagnostics only: whether the additive PNG probe entry is missing from the loaded DLL (stale extraction). */
+    public static boolean probeUnavailable() {
+        return pngProbeUnavailable;
+    }
+
+    /**
+     * Compact PNG container shape for diagnostics. It walks chunk headers and CRCs only; it does not inflate IDAT or
+     * decode pixels, and it never changes what {@link #probePngDimensions(byte[])} or {@link #decodePng(byte[])} do.
+     */
+    public static String describePng(byte[] source) {
+        if (source == null || source.length < 8 || (source[0] & 0xFF) != 0x89 || source[1] != 'P' || source[2] != 'N'
+            || source[3] != 'G') {
+            return "sig=bad";
+        }
+        Map<String, Integer> kinds = new LinkedHashMap<>();
+        int offset = 8;
+        int idat = 0;
+        int chunks = 0;
+        boolean apng = false;
+        boolean unknownCritical = false;
+        boolean crcBad = false;
+        boolean truncated = false;
+        boolean iend = false;
+        CRC32 crc = new CRC32();
+        for (; chunks < 256; chunks++) {
+            if (offset + 12 > source.length) {
+                truncated = true;
+                break;
+            }
+            int length = bigEndian32(source, offset);
+            if (length < 0 || length > source.length - offset - 12) {
+                truncated = true;
+                break;
+            }
+            String kind = new String(source, offset + 4, 4, StandardCharsets.ISO_8859_1);
+            if ("IDAT".equals(kind)) {
+                idat++;
+            } else {
+                kinds.merge(kind, 1, Integer::sum);
+            }
+            if ("acTL".equals(kind) || "fcTL".equals(kind) || "fdAT".equals(kind)) {
+                apng = true;
+            }
+            char first = kind.charAt(0);
+            if (Character.isUpperCase(first) && !"IHDR".equals(kind) && !"PLTE".equals(kind) && !"IDAT".equals(kind)
+                && !"IEND".equals(kind)) {
+                unknownCritical = true;
+            }
+            crc.reset();
+            crc.update(source, offset + 4, 4 + length);
+            if (crc.getValue() != (bigEndian32(source, offset + 8 + length) & 0xFFFF_FFFFL)) {
+                crcBad = true;
+            }
+            offset += 12 + length;
+            if ("IEND".equals(kind)) {
+                iend = true;
+                break;
+            }
+        }
+        StringBuilder shape = new StringBuilder("chunks=");
+        for (Map.Entry<String, Integer> entry : kinds.entrySet()) {
+            if (shape.length() > 7) {
+                shape.append('/');
+            }
+            shape.append(entry.getKey());
+            if (entry.getValue() > 1) {
+                shape.append('x')
+                    .append(entry.getValue());
+            }
+        }
+        if (idat > 0) {
+            if (shape.length() > 7) {
+                shape.append('/');
+            }
+            shape.append("IDATx")
+                .append(idat);
+        }
+        return shape.append(" apng=")
+            .append(apng ? "yes" : "no")
+            .append(" critical=")
+            .append(unknownCritical ? "unknown" : "ok")
+            .append(" crc=")
+            .append(crcBad ? "bad" : "ok")
+            .append(" truncated=")
+            .append(truncated ? "yes" : "no")
+            .append(" iend=")
+            .append(iend ? "yes" : "no")
+            .append(" trailing=")
+            .append(iend ? source.length - offset : -1)
+            .append(" more=")
+            .append(chunks >= 256)
+            .toString();
+    }
+
+    private static int bigEndian32(byte[] source, int offset) {
+        return ((source[offset] & 0xFF) << 24) | ((source[offset + 1] & 0xFF) << 16)
+            | ((source[offset + 2] & 0xFF) << 8)
+            | (source[offset + 3] & 0xFF);
+    }
+
+    /** Diagnostics only: RIFF/WebP container shape (lossless/lossy, alpha, animation, chunk names). */
+    public static String describeWebp(byte[] source) {
+        if (source == null || source.length < 12 || source[0] != 'R' || source[1] != 'I' || source[2] != 'F'
+            || source[3] != 'F' || source[8] != 'W' || source[9] != 'E' || source[10] != 'B' || source[11] != 'P') {
+            return "sig=bad";
+        }
+        int declared = littleEndian32(source, 4);
+        int end = Math.max(12, Math.min(source.length, declared + 8));
+        Map<String, Integer> kinds = new LinkedHashMap<>();
+        int offset = 12;
+        boolean alpha = false;
+        boolean animated = false;
+        boolean truncated = false;
+        String mode = "-";
+        for (int chunks = 0; chunks < 256 && offset + 8 <= end; chunks++) {
+            String kind = new String(source, offset, 4, StandardCharsets.ISO_8859_1);
+            int size = littleEndian32(source, offset + 4);
+            if (size < 0 || size > end - offset - 8) {
+                truncated = true;
+                break;
+            }
+            kinds.merge(kind, 1, Integer::sum);
+            if ("VP8X".equals(kind) && size >= 1) {
+                int flags = source[offset + 8] & 0xFF;
+                alpha = alpha || (flags & 0x10) != 0;
+                animated = animated || (flags & 0x02) != 0;
+            } else if ("ALPH".equals(kind)) {
+                alpha = true;
+            } else if ("ANIM".equals(kind) || "ANMF".equals(kind)) {
+                animated = true;
+            } else if ("VP8L".equals(kind)) {
+                mode = "lossless";
+            } else if ("VP8 ".equals(kind)) {
+                mode = "lossy";
+            }
+            offset += 8 + size + (size & 1);
+        }
+        StringBuilder shape = new StringBuilder("webp=");
+        shape.append(mode)
+            .append(" alpha=")
+            .append(alpha ? "yes" : "no")
+            .append(" animated=")
+            .append(animated ? "yes" : "no")
+            .append(" truncated=")
+            .append(truncated ? "yes" : "no")
+            .append(" chunks=");
+        for (Map.Entry<String, Integer> entry : kinds.entrySet()) {
+            if (shape.charAt(shape.length() - 1) != '=') {
+                shape.append('/');
+            }
+            shape.append(entry.getKey());
+            if (entry.getValue() > 1) {
+                shape.append('x')
+                    .append(entry.getValue());
+            }
+        }
+        return shape.toString();
+    }
+
+    private static int littleEndian32(byte[] source, int offset) {
+        return (source[offset] & 0xFF) | ((source[offset + 1] & 0xFF) << 8) | ((source[offset + 2] & 0xFF) << 16)
+            | ((source[offset + 3] & 0xFF) << 24);
+    }
+
+    /**
+     * Low-noise diagnostics around one {@code NativeModel.validateImages} call.
+     * <p>
+     * The session is thread-local, collects at most {@link #MAX_SAMPLES} images, and logs one line per binary decode
+     * only when a non-PNG texture, a probe miss, a native-decode failure or an image failure appears. With
+     * {@code -Dysmu.perf.imageProbe=true}, {@code YSMU_PERF_IMAGE_PROBE=1} or {@code Config.DEBUG_MODEL_LOAD}, every
+     * image is listed. The snapshot is read-only and is used by the client lifecycle fixture.
+     */
+    public static final class ImageDiagnostics {
+
+        private static final int MAX_SAMPLES = 16;
+        private static final String DETAIL_PROPERTY = "ysmu.perf.imageProbe";
+        private static final String DETAIL_ENV = "YSMU_PERF_IMAGE_PROBE";
+        private static final AtomicReference<Snapshot> LAST = new AtomicReference<>();
+        private static final ThreadLocal<Session> CURRENT = new ThreadLocal<>();
+
+        private ImageDiagnostics() {}
+
+        private static boolean detailEnabled() {
+            return Boolean.getBoolean(DETAIL_PROPERTY) || "1".equals(System.getenv(DETAIL_ENV))
+                || Config.DEBUG_MODEL_LOAD;
+        }
+
+        public static void begin(String model) {
+            end();
+            CURRENT.set(new Session(model));
+        }
+
+        public static void beginImage(String label, byte[] data, int encoding, int width, int height) {
+            Session session = CURRENT.get();
+            if (session != null) {
+                session.beginImage(label, data, encoding, width, height);
+            }
+        }
+
+        public static void noteProbe(long probe) {
+            Sample sample = current();
+            if (sample != null) {
+                sample.probe = probe;
+            }
+        }
+
+        public static void noteNativeDecode(boolean succeeded) {
+            Sample sample = current();
+            if (sample != null) {
+                sample.nativeDecodeAttempted = true;
+                sample.nativeDecodeSucceeded = succeeded;
+            }
+        }
+
+        public static void noteJavaFallback() {
+            Sample sample = current();
+            if (sample != null) {
+                sample.javaFallback = true;
+            }
+        }
+
+        public static void noteConverted(byte[] png) {
+            Sample sample = current();
+            if (sample != null) {
+                sample.convertedBytes = png == null ? 0 : png.length;
+            }
+        }
+
+        public static void noteFailure(Throwable failure) {
+            Sample sample = current();
+            if (sample != null) {
+                sample.failure = failure.getClass()
+                    .getSimpleName();
+            }
+        }
+
+        public static void endImage() {
+            Session session = CURRENT.get();
+            if (session != null) {
+                session.endImage();
+            }
+        }
+
+        public static void end() {
+            Session session = CURRENT.get();
+            CURRENT.remove();
+            if (session == null) {
+                return;
+            }
+            session.endImage();
+            Snapshot snapshot = session.snapshot();
+            LAST.set(snapshot);
+            if (snapshot.interesting || detailEnabled()) {
+                ysmu.LOG.info(snapshot.line(detailEnabled()));
+            }
+        }
+
+        public static Snapshot lastProfileForTest() {
+            return LAST.get();
+        }
+
+        /** Diagnostic-only image count/format/timing snapshot; all times are nanoseconds. */
+        public static final class Snapshot {
+
+            public final String model;
+            public final int images;
+            public final int png;
+            public final int webp;
+            public final int jpeg;
+            public final int avif;
+            public final int rgba;
+            public final int other;
+            public final int probeHits;
+            public final int probeMisses;
+            public final int probeRejected;
+            public final int nativeDecodes;
+            public final int nativeDecodeFailures;
+            public final int javaFallbacks;
+            public final int failures;
+            public final long totalNanos;
+            public final boolean interesting;
+            public final List<Sample> samples;
+
+            private Snapshot(String model, int png, int webp, int jpeg, int avif, int rgba, int other, int probeHits,
+                int probeMisses, int probeRejected, int nativeDecodes, int nativeDecodeFailures, int javaFallbacks,
+                int failures, long totalNanos, boolean interesting, List<Sample> samples) {
+                this.model = model;
+                this.images = png + webp + jpeg + avif + rgba + other;
+                this.png = png;
+                this.webp = webp;
+                this.jpeg = jpeg;
+                this.avif = avif;
+                this.rgba = rgba;
+                this.other = other;
+                this.probeHits = probeHits;
+                this.probeMisses = probeMisses;
+                this.probeRejected = probeRejected;
+                this.nativeDecodes = nativeDecodes;
+                this.nativeDecodeFailures = nativeDecodeFailures;
+                this.javaFallbacks = javaFallbacks;
+                this.failures = failures;
+                this.totalNanos = totalNanos;
+                this.interesting = interesting;
+                this.samples = samples;
+            }
+
+            private String line(boolean detail) {
+                Sample largest = null;
+                for (Sample sample : samples) {
+                    if (largest == null || sample.durationNanos > largest.durationNanos) {
+                        largest = sample;
+                    }
+                }
+                StringBuilder line = new StringBuilder(256);
+                line.append("[YSMU-PERF] native image probe model=")
+                    .append(model)
+                    .append(" native=")
+                    .append(NativeLoader.moduleUsable(MODULE) ? "yes" : "no")
+                    .append(" probeUnavailable=")
+                    .append(pngProbeUnavailable ? "yes" : "no")
+                    .append(" images=")
+                    .append(images)
+                    .append(" png=")
+                    .append(png)
+                    .append(" webp=")
+                    .append(webp)
+                    .append(" jpeg=")
+                    .append(jpeg)
+                    .append(" avif=")
+                    .append(avif)
+                    .append(" rgba=")
+                    .append(rgba)
+                    .append(" other=")
+                    .append(other)
+                    .append(" probe=hits:")
+                    .append(probeHits)
+                    .append(" misses:")
+                    .append(probeMisses)
+                    .append(" rejected:")
+                    .append(probeRejected)
+                    .append(" nativeDecode=ok:")
+                    .append(nativeDecodes)
+                    .append(" fail:")
+                    .append(nativeDecodeFailures)
+                    .append(" fallback:")
+                    .append(javaFallbacks)
+                    .append(" failures:")
+                    .append(failures)
+                    .append(" totalMs=")
+                    .append(ms(totalNanos));
+                if (largest != null) {
+                    line.append(" largest=")
+                        .append(largest.label)
+                        .append(" fmt=")
+                        .append(formatName(largest.encoding))
+                        .append(' ')
+                        .append(largest.width)
+                        .append('x')
+                        .append(largest.height)
+                        .append(" bytes=")
+                        .append(largest.bytes)
+                        .append(" timeMs=")
+                        .append(ms(largest.durationNanos))
+                        .append(" probe=")
+                        .append(probeText(largest.probe, largest.encoding))
+                        .append(" nativeDecode=")
+                        .append(nativeDecodeText(largest))
+                        .append(' ')
+                        .append(chunkText(largest));
+                }
+                if (detail || samples.size() <= 4) {
+                    line.append(" samples=[");
+                    for (int i = 0; i < samples.size(); i++) {
+                        Sample sample = samples.get(i);
+                        if (i > 0) {
+                            line.append("; ");
+                        }
+                        line.append(sample.label)
+                            .append(" fmt=")
+                            .append(formatName(sample.encoding))
+                            .append(' ')
+                            .append(sample.width)
+                            .append('x')
+                            .append(sample.height)
+                            .append(" bytes=")
+                            .append(sample.bytes)
+                            .append(" probe=")
+                            .append(probeText(sample.probe, sample.encoding))
+                            .append(" nativeDecode=")
+                            .append(nativeDecodeText(sample))
+                            .append(" timeMs=")
+                            .append(ms(sample.durationNanos))
+                            .append(" converted=")
+                            .append(sample.convertedBytes)
+                            .append(' ')
+                            .append(chunkText(sample));
+                        if (sample.failure != null) {
+                            line.append(" failure=")
+                                .append(sample.failure);
+                        }
+                    }
+                    line.append(']');
+                }
+                return line.toString();
+            }
+        }
+
+        /** One image's diagnostic record; the data reference is cleared when the session ends. */
+        public static final class Sample {
+
+            public final String label;
+            public byte[] data;
+            public final int encoding;
+            public final int width;
+            public final int height;
+            public final int bytes;
+            public long probe = Long.MIN_VALUE;
+            public boolean nativeDecodeAttempted;
+            public boolean nativeDecodeSucceeded;
+            public boolean javaFallback;
+            public int convertedBytes;
+            public long durationNanos;
+            public String failure;
+            /** Chunk summary computed before {@link #data} is released; {@code null} when not requested. */
+            public String shape;
+
+            /** Shape summary that remains available after the session has released the image bytes. */
+            public String describeShape() {
+                return shape != null ? shape : chunkText(this);
+            }
+
+            private Sample(String label, byte[] data, int encoding, int width, int height) {
+                this.label = label;
+                this.data = data;
+                this.encoding = encoding;
+                this.width = width;
+                this.height = height;
+                this.bytes = data == null ? 0 : data.length;
+            }
+        }
+
+        private static final class Session {
+
+            private final String model;
+            private final List<Sample> samples = new ArrayList<>(MAX_SAMPLES);
+            private Sample current;
+            private int imageCount;
+            private long startedAt;
+            private int png;
+            private int webp;
+            private int jpeg;
+            private int avif;
+            private int rgba;
+            private int other;
+            private int probeHits;
+            private int probeMisses;
+            private int probeRejected;
+            private int nativeDecodes;
+            private int nativeDecodeFailures;
+            private int javaFallbacks;
+            private int failures;
+            private long totalNanos;
+
+            private Session(String model) {
+                this.model = model;
+            }
+
+            private void beginImage(String label, byte[] data, int encoding, int width, int height) {
+                endImage();
+                current = new Sample(label, data, encoding, width, height);
+                startedAt = System.nanoTime();
+            }
+
+            private void endImage() {
+                if (current == null) {
+                    return;
+                }
+                current.durationNanos = System.nanoTime() - startedAt;
+                totalNanos += current.durationNanos;
+                imageCount++;
+                if (samples.size() < MAX_SAMPLES) {
+                    samples.add(current);
+                }
+                switch (current.encoding) {
+                    case 2:
+                        png++;
+                        break;
+                    case 3:
+                        jpeg++;
+                        break;
+                    case 4:
+                        webp++;
+                        break;
+                    case 5:
+                        avif++;
+                        break;
+                    case 1:
+                        rgba++;
+                        break;
+                    default:
+                        other++;
+                        break;
+                }
+                if (current.encoding == 2) {
+                    if (current.probe > 0) {
+                        probeHits++;
+                    } else if (current.probe == 0) {
+                        probeMisses++;
+                    } else if (current.probe < 0) {
+                        probeRejected++;
+                    }
+                }
+                if (current.nativeDecodeAttempted) {
+                    if (current.nativeDecodeSucceeded) {
+                        nativeDecodes++;
+                    } else {
+                        nativeDecodeFailures++;
+                    }
+                }
+                if (current.javaFallback) {
+                    javaFallbacks++;
+                }
+                if (current.failure != null) {
+                    failures++;
+                }
+                if (detailEnabled() || current.encoding != 2 || current.failure != null) {
+                    current.shape = chunkText(current);
+                }
+                // LAST is process-wide: keep only counters and the compact shape, never the image payload.
+                current.data = null;
+                current = null;
+            }
+
+            private Snapshot snapshot() {
+                // Non-PNG is normal in shipped packs; log it only when the caller asked for image details. Failures,
+                // probe misses/rejections and fallbacks stay loud because they change either admission or cost.
+                boolean interesting = probeMisses > 0 || probeRejected > 0 || nativeDecodeFailures > 0
+                    || javaFallbacks > 0 || failures > 0;
+                return new Snapshot(
+                    model,
+                    png,
+                    webp,
+                    jpeg,
+                    avif,
+                    rgba,
+                    other,
+                    probeHits,
+                    probeMisses,
+                    probeRejected,
+                    nativeDecodes,
+                    nativeDecodeFailures,
+                    javaFallbacks,
+                    failures,
+                    totalNanos,
+                    interesting,
+                    Collections.unmodifiableList(new ArrayList<>(samples)));
+            }
+        }
+
+        private static Sample current() {
+            Session session = CURRENT.get();
+            return session == null ? null : session.current;
+        }
+
+        private static String formatName(int encoding) {
+            switch (encoding) {
+                case 1:
+                    return "rgba";
+                case 2:
+                    return "png";
+                case 3:
+                    return "jpeg";
+                case 4:
+                    return "webp";
+                case 5:
+                    return "avif";
+                default:
+                    return "fmt" + encoding;
+            }
+        }
+
+        private static String probeText(long probe, int encoding) {
+            if (encoding != 2) {
+                return "n/a";
+            }
+            if (probe > 0) {
+                return "hit";
+            }
+            if (probe < 0) {
+                return "-1";
+            }
+            if (probe == 0) {
+                return "0";
+            }
+            return "?";
+        }
+
+        private static String nativeDecodeText(Sample sample) {
+            if (sample.encoding != 2) {
+                return "-";
+            }
+            if (!sample.nativeDecodeAttempted) {
+                return "not-needed";
+            }
+            return sample.nativeDecodeSucceeded ? "ok" : "fail";
+        }
+
+        private static String chunkText(Sample sample) {
+            if (sample.data == null) {
+                return sample.shape != null ? sample.shape : "-";
+            }
+            if (sample.encoding == 2) {
+                return describePng(sample.data);
+            }
+            if (sample.encoding == 4) {
+                return describeWebp(sample.data);
+            }
+            return "-";
+        }
+
+        private static String ms(long nanos) {
+            return String.format(Locale.ROOT, "%.3f", nanos / 1_000_000.0d);
         }
     }
 

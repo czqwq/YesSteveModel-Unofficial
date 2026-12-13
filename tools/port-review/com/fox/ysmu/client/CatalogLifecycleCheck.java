@@ -41,6 +41,8 @@ import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.nativebridge.NativeImages;
+import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
@@ -123,7 +125,17 @@ public final class CatalogLifecycleCheck {
         waitingFramesReadFileIdentityOnce();
         rejectedSubmissionIsTerminal();
         lazyReloadFailureInvalidatesCache();
-        catalogReloadProfilePhases();
+        String previousImageProbe = System.getProperty("ysmu.perf.imageProbe");
+        System.setProperty("ysmu.perf.imageProbe", "true");
+        try {
+            catalogReloadProfilePhases();
+        } finally {
+            if (previousImageProbe == null) {
+                System.clearProperty("ysmu.perf.imageProbe");
+            } else {
+                System.setProperty("ysmu.perf.imageProbe", previousImageProbe);
+            }
+        }
         staleBuildKeepsReplacementRequestMarker();
         localModelRebuildsAfterReconnect();
         remoteSameNameIsNotInherited();
@@ -365,6 +377,27 @@ public final class CatalogLifecycleCheck {
         check(
             binary.stageSumNanos() == binary.totalNanos,
             "B2 binary profile: total equals the sum of its phases");
+        NativeImages.ImageDiagnostics.Snapshot imageProfile = NativeImages.ImageDiagnostics.lastProfileForTest();
+        if (imageProfile != null) {
+            check(imageProfile.images > 0, "B2 image profile: at least one image was validated");
+            check(imageProfile.totalNanos >= 0L, "B2 image profile: total image time is measured");
+            boolean pngSample = false;
+            for (NativeImages.ImageDiagnostics.Sample sample : imageProfile.samples) {
+                if (sample.encoding == 2) {
+                    pngSample = true;
+                    String shape = sample.describeShape();
+                    check(
+                        shape.startsWith("chunks=") && shape.contains("IHDR") && shape.contains("crc=ok"),
+                        "B2 image profile: PNG chunk summary is complete");
+                    break;
+                }
+            }
+            check(pngSample, "B2 image profile: the PNG fixture texture is recorded");
+        } else {
+            check(
+                !NativeLoader.moduleUsable("model"),
+                "B2 image profile: the native model path records a profile");
+        }
 
         reset("reload_profile_fail");
         ResourceLocation failedId = id("reload_profile_fail");
