@@ -310,16 +310,17 @@ SCAN_BENCH coldMs=7436 hotMs=1148 models=90 modern=24
 OpenYSM client sync complete: loaded=25, downloaded=0, cacheHits=25,
              catalogSidecars=25, session=1918412538
 [YSMU-PERF] cache registration complete elapsedMs=45296
-[YSMU-PERF] frames samples=600 p95Ms=7.1963 p99Ms=16.6915
-             heapUsedMb=1065 gpuMb=0
+[YSMU-PERF] frames samples=600 p95Ms=7.2301 p99Ms=14.8587
+             heapUsedMb=921 gpuMb=0
 [YSMU-PERF] first correct draw model=ysmu:_name_414b5f526f736d6f6e7469735f76312e30/main
-             sinceInitMs=23325 elapsedMs=50070
+             sinceInitMs=23609 elapsedMs=49659 gpuKb=69989
 [YSMU-DEBUG][SUMMARY] cameraShots=7 headPass=4 headFail=0
 ```
 
 `catalogSidecars=25` 证明本轮 25 个模型都走了“只读加密侧车、延迟内容解析”的路径；所选模型仍在
-缓存登记后约 **4.8 s** 完成首次正确绘制，7 张截图和 4 项头部姿态检查通过。帧 p95 7.20 ms、p99 16.69 ms，
-堆约 1065 MiB。
+缓存登记后约 **4.4 s** 完成首次正确绘制，7 张截图和 4 项头部姿态检查通过。帧 p95 7.23 ms、p99 14.86 ms，
+堆约 921 MiB；所选模型首次绘制时纹理显存记账 `gpuKb=69989`（约 68.3 MiB），默认模型为 `gpuKb=357`。
+`frames` 行的 `gpuMb=0` 是首绘默认模型时尚未计入所选模型纹理，不能作为最终显存。
 
 ## 实机验收清单（集中一次跑完）
 

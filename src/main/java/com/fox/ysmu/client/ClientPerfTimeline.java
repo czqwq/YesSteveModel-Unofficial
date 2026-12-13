@@ -52,10 +52,11 @@ public final class ClientPerfTimeline {
         }
         long sinceInit = clientInitAt == 0L ? -1L : (System.nanoTime() - clientInitAt) / 1_000_000L;
         ysmu.LOG.info(
-            "[YSMU-PERF] first correct draw model={} sinceInitMs={} elapsedMs={}",
+            "[YSMU-PERF] first correct draw model={} sinceInitMs={} elapsedMs={} gpuKb={}",
             modelId,
             sinceInit,
-            millisSinceStart());
+            millisSinceStart(),
+            ModelTextureRegistry.residentGpuBytes() / 1024L);
     }
 
     /** Render tick START. */
