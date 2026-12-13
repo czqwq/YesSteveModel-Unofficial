@@ -1060,13 +1060,16 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         public final long nativeDecodeNanos;
         public final long nativeProjectNanos;
         public final long nativeValidateNanos;
+        public final long nativeImageNanos;
+        public final long nativeAudioNanos;
         public final int bytes;
         public final String failure;
 
         private DeserializeProfileSnapshot(String model, int format, boolean nativeBacked, long totalNanos,
             long nativeNanos, long historicalNanos, long soundNanos, long functionNanos, long languageNanos,
             long geometryNanos, long animationNanos, long textureNanos, long footerNanos, long otherNanos,
-            long nativeDecodeNanos, long nativeProjectNanos, long nativeValidateNanos, int bytes, String failure) {
+            long nativeDecodeNanos, long nativeProjectNanos, long nativeValidateNanos, long nativeImageNanos,
+            long nativeAudioNanos, int bytes, String failure) {
             this.model = model;
             this.format = format;
             this.nativeBacked = nativeBacked;
@@ -1084,6 +1087,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             this.nativeDecodeNanos = nativeDecodeNanos;
             this.nativeProjectNanos = nativeProjectNanos;
             this.nativeValidateNanos = nativeValidateNanos;
+            this.nativeImageNanos = nativeImageNanos;
+            this.nativeAudioNanos = nativeAudioNanos;
             this.bytes = bytes;
             this.failure = failure;
         }
@@ -1112,6 +1117,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         long nativeDecodeNanos = -1L;
         long nativeProjectNanos = -1L;
         long nativeValidateNanos = -1L;
+        long nativeImageNanos = -1L;
+        long nativeAudioNanos = -1L;
         String failure;
         boolean logged;
 
@@ -1126,6 +1133,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
                 nativeDecodeNanos = decodeProfile.decodeNanos;
                 nativeProjectNanos = decodeProfile.projectNanos;
                 nativeValidateNanos = decodeProfile.validateNanos;
+                nativeImageNanos = decodeProfile.imageValidateNanos;
+                nativeAudioNanos = decodeProfile.audioValidateNanos;
                 if (threw && decodeProfile.failure != null) {
                     failure = "native:" + decodeProfile.failure;
                 }
@@ -1209,6 +1218,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
                     nativeDecodeNanos,
                     nativeProjectNanos,
                     nativeValidateNanos,
+                    nativeImageNanos,
+                    nativeAudioNanos,
                     bytes,
                     failure);
                 LAST_PROFILE.set(snapshot);
@@ -1216,7 +1227,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
                     "[YSMU-PERF] binary deserialize phases model={} format={} native={} totalMs={} nativeMs={}"
                         + " historicalMs={} soundMs={} functionMs={} languageMs={} geometryMs={} animationMs={}"
                         + " textureMs={} footerMs={} otherMs={} bytes={} nativeDecodeMs={} nativeProjectMs={}"
-                        + " nativeValidateMs={} failure={}",
+                        + " nativeValidateMs={} nativeImageMs={} nativeAudioMs={} failure={}",
                     modelName,
                     format,
                     nativeBacked ? "yes" : "no",
@@ -1235,6 +1246,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
                     ms(nativeDecodeNanos),
                     ms(nativeProjectNanos),
                     ms(nativeValidateNanos),
+                    ms(nativeImageNanos),
+                    ms(nativeAudioNanos),
                     failure == null ? "-" : failure);
             } catch (Throwable ignored) {
                 // Diagnostics must never mask the deserialization result or its exception.

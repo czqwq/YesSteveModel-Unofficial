@@ -78,7 +78,7 @@ public final class NativeModel {
     public static RawYsmModel decode(byte[] bytes, int syncFormat) {
         long started = System.nanoTime();
         if (!NativeLoader.moduleUsable(MODULE)) {
-            LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, -1L, -1L, -1L, "unavailable"));
+            LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, -1L, -1L, -1L, -1L, -1L, "unavailable"));
             return null;
         }
         long decodeNanos = -1L;
@@ -97,7 +97,7 @@ public final class NativeModel {
             } catch (LinkageError unavailable) {
                 decodeNanos = System.nanoTime() - decodeStart;
                 NativeLoader.onModuleFailure(MODULE, unavailable);
-                LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, decodeNanos, -1L, -1L, "linkage"));
+                LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, decodeNanos, -1L, -1L, -1L, -1L, "linkage"));
                 return null;
             }
             decodeNanos = System.nanoTime() - decodeStart;
@@ -125,31 +125,43 @@ public final class NativeModel {
 
             stage = "validate";
             long validateStart = System.nanoTime();
+            long imageValidateNanos = -1L;
+            long audioValidateNanos = -1L;
             try {
-                validateImages(raw);
+                long imageStart = System.nanoTime();
+                try {
+                    validateImages(raw);
+                } finally {
+                    imageValidateNanos = System.nanoTime() - imageStart;
+                }
                 // Audio admission remains the upstream host codec probe (decoder.cc:775-844). Native retains
                 // the encoded bytes; rejected unknown files are omitted, corrupt declared Ogg rejects content.
-                Iterator<Map.Entry<String, RawYsmModel.RawDataFile>> sounds = raw.soundFiles.entrySet()
-                    .iterator();
-                while (sounds.hasNext()) {
-                    RawYsmModel.RawDataFile sound = sounds.next()
-                        .getValue();
-                    SupportedAudioProbe.Inspection inspection = SupportedAudioProbe
-                        .inspect(ByteBuffer.wrap(sound.data));
-                    if (inspection.disposition() == SupportedAudioProbe.Disposition.CORRUPT_SUPPORTED)
-                        throw new IllegalArgumentException("Corrupt supported Ogg: " + inspection.diagnostic());
-                    if (!inspection.playable()) sounds.remove();
+                long audioStart = System.nanoTime();
+                try {
+                    Iterator<Map.Entry<String, RawYsmModel.RawDataFile>> sounds = raw.soundFiles.entrySet()
+                        .iterator();
+                    while (sounds.hasNext()) {
+                        RawYsmModel.RawDataFile sound = sounds.next()
+                            .getValue();
+                        SupportedAudioProbe.Inspection inspection = SupportedAudioProbe
+                            .inspect(ByteBuffer.wrap(sound.data));
+                        if (inspection.disposition() == SupportedAudioProbe.Disposition.CORRUPT_SUPPORTED)
+                            throw new IllegalArgumentException("Corrupt supported Ogg: " + inspection.diagnostic());
+                        if (!inspection.playable()) sounds.remove();
+                    }
+                } finally {
+                    audioValidateNanos = System.nanoTime() - audioStart;
                 }
             } finally {
                 validateNanos = System.nanoTime() - validateStart;
             }
             LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, decodeNanos, projectNanos,
-                validateNanos, null));
+                validateNanos, imageValidateNanos, audioValidateNanos, null));
             return raw;
         } catch (RuntimeException | Error failure) {
             if (owner != null) owner.cleanup.clean();
             LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, decodeNanos, projectNanos, validateNanos,
-                stage));
+                -1L, -1L, stage));
             throw failure;
         }
     }
@@ -168,14 +180,18 @@ public final class NativeModel {
         public final long decodeNanos;
         public final long projectNanos;
         public final long validateNanos;
+        public final long imageValidateNanos;
+        public final long audioValidateNanos;
         public final String failure;
 
         private DecodeProfile(long totalNanos, long decodeNanos, long projectNanos, long validateNanos,
-            String failure) {
+            long imageValidateNanos, long audioValidateNanos, String failure) {
             this.totalNanos = totalNanos;
             this.decodeNanos = decodeNanos;
             this.projectNanos = projectNanos;
             this.validateNanos = validateNanos;
+            this.imageValidateNanos = imageValidateNanos;
+            this.audioValidateNanos = audioValidateNanos;
             this.failure = failure;
         }
     }

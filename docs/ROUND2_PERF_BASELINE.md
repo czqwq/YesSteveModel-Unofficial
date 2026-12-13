@@ -108,9 +108,16 @@ Phase 1c 尝试：probe 走不到 fast path 时先用 `NativeImages.decodePng` �
 进一步的 Rust probe：目标 PNG 带辅助 chunk，当前 `probe_png` 只接受 IHDR+IDAT+IEND，所以仍回落
 全像素解码。已扩展为允许 CRC 校验的辅助 chunk（拒绝 APNG/未知 critical chunk），经云端 CI 重建六平台
 native 库并合并。真实 AK 复跑仍显示 `nativeValidateMs` 约 2.5–3.0s，目标首绘约 4.7s；说明目标贴图
-仍不满足 probe 快路径，或校验时间里还包含音频探测。下一步必须把 `validateImages` 与
-`SupportedAudioProbe` 分开计时，再决定是扩展 probe 还是延迟图片/音频校验；不能把这次 Rust 变更
-误报为首绘收益。
+仍不满足 probe 快路径，或校验时间里还包含音频探测。拆分后实测目标：
+
+```text
+nativeValidateMs=2234.0  nativeImageMs=2234.0  nativeAudioMs=0.005
+nativeValidateMs=2877.4  nativeImageMs=2877.4  nativeAudioMs=0.002
+```
+
+音频探测可忽略，瓶颈确定在 `validateImages`。下一步要确认目标贴图的编码/chunk 形态（palette/APNG/JPEG
+等）是否根本不走 PNG probe；若是，改为延迟完整像素校验到纹理构建，或按实际格式选择 native 快路径。
+不能把这次 Rust 变更误报为首绘收益。
 
 ### 热启动固定成本
 
