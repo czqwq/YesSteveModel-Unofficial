@@ -501,6 +501,7 @@ public final class ServerModelManager {
         }
         Catalog candidate = new Catalog();
         candidate.session = session;
+        ModelCacheWriter.resetBakeStats();
         long started = System.nanoTime();
         BUILDING.set(candidate);
         try {
@@ -515,6 +516,14 @@ public final class ServerModelManager {
     static void publishCatalog(Catalog candidate) {
         publishedCatalog = candidate;
         LAST_LOAD_TIME_MS = candidate.loadTimeMillis;
+        ysmu.LOG.info(
+            "[YSMU-PERF] cold bake legacyWrites={} legacyReuses={} openYsmWrites={} openYsmReuses={} models={} elapsedMs={}",
+            ModelCacheWriter.legacyWrites(),
+            ModelCacheWriter.legacyReuses(),
+            ModelCacheWriter.openYsmWrites(),
+            ModelCacheWriter.openYsmReuses(),
+            candidate.models.size(),
+            candidate.loadTimeMillis);
     }
 
     private static void scanPacks() {

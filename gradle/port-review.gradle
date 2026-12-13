@@ -96,6 +96,18 @@ tasks.register('catalogSidecarCheck', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 
+tasks.register('coldBakeCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks cold reload bakes client payload caches, hot reload reuses them, and source changes re-bake.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.format.ColdBakeCheck')
+    systemProperty 'ysmu.repoRoot', projectDir.absolutePath
+    maxHeapSize = '1536m'
+    workingDir = file('tmp/cold-bake-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('indexLockScalingCheck', JavaExec) {
     group = 'verification'
     description = 'Measures ModelIndexCache record/hit wall time, lock wait and allocations at 1/2/4/8 threads.'

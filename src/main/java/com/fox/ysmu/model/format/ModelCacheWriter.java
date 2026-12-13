@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.data.EncryptTools;
@@ -28,6 +29,34 @@ import rip.ysm.security.YsmCrypt;
 public final class ModelCacheWriter {
 
     private static final int OPEN_YSM_SYNC_FORMAT = 32;
+    private static final AtomicLong LEGACY_WRITES = new AtomicLong();
+    private static final AtomicLong LEGACY_REUSES = new AtomicLong();
+    private static final AtomicLong OPEN_YSM_WRITES = new AtomicLong();
+    private static final AtomicLong OPEN_YSM_REUSES = new AtomicLong();
+
+    /** 评审 13：每轮 reload 的冷烘焙统计；reset 由 reload 起点调用，日志在发布后输出。 */
+    public static void resetBakeStats() {
+        LEGACY_WRITES.set(0L);
+        LEGACY_REUSES.set(0L);
+        OPEN_YSM_WRITES.set(0L);
+        OPEN_YSM_REUSES.set(0L);
+    }
+
+    public static long legacyWrites() {
+        return LEGACY_WRITES.get();
+    }
+
+    public static long legacyReuses() {
+        return LEGACY_REUSES.get();
+    }
+
+    public static long openYsmWrites() {
+        return OPEN_YSM_WRITES.get();
+    }
+
+    public static long openYsmReuses() {
+        return OPEN_YSM_REUSES.get();
+    }
 
     /**
      * Bump this whenever the baked payload changes meaning - the serializer, {@code RawYsmModelAdapter}, or which
@@ -131,10 +160,12 @@ public final class ModelCacheWriter {
             .toFile();
         // M-09:文件名就是内容 MD5,磁盘上已有同名且内容一致的文件时直接复用,不再重写。
         if (isStoredLegacyCacheValid(target, md5)) {
+            LEGACY_REUSES.incrementAndGet();
             return data.getInfo();
         }
 
         writeAtomically(target, dataBytes);
+        LEGACY_WRITES.incrementAndGet();
         return data.getInfo();
     }
 
@@ -152,6 +183,7 @@ public final class ModelCacheWriter {
         // M-09:复用磁盘上已通过签名校验(rip.ysm.security.YsmCrypt#verifyServerCache)的缓存,
         // 而不是每次 reload 都重算重写。
         if (isStoredOpenYsmCacheValid(target, hashes[0], hashes[1])) {
+            OPEN_YSM_REUSES.incrementAndGet();
             return new OpenYsmSyncInfo(modelId, cacheFileName, hashes[0], hashes[1], OPEN_YSM_SYNC_FORMAT, false);
         }
 
@@ -161,6 +193,7 @@ public final class ModelCacheWriter {
         }
         byte[] cacheBytes = YsmCrypt.encryptServerCache(clearBytes, OPEN_YSM_SERVER_KEY, hashes[0], hashes[1]);
         writeAtomically(target, cacheBytes);
+        OPEN_YSM_WRITES.incrementAndGet();
         return new OpenYsmSyncInfo(modelId, cacheFileName, hashes[0], hashes[1], OPEN_YSM_SYNC_FORMAT, false);
     }
 
