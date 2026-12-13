@@ -61,6 +61,11 @@ public final class ProjectionCacheCheck {
             cache.invoke(null, source, context, projection);
             check(lookup.invoke(null, source, context) == projection, "16 same source/content reuses projection");
             check(lookup.invoke(null, "other-source", context) == null, "16 different source cannot see projection");
+            OpenYsmModelSyncClient.resetConnectionState();
+            OpenYsmModelSyncClient.beginConnection(null);
+            check(
+                lookup.invoke(null, source, context) == projection,
+                "16 same source reconnect keeps the projection");
 
             Class<?> projectionType = projection.getClass();
             Method dataFor = projectionType.getDeclaredMethod("dataFor", String.class);
