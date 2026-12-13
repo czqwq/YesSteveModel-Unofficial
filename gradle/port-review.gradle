@@ -96,6 +96,17 @@ tasks.register('catalogSidecarCheck', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 
+tasks.register('indexLockScalingCheck', JavaExec) {
+    group = 'verification'
+    description = 'Measures ModelIndexCache record/hit wall time, lock wait and allocations at 1/2/4/8 threads.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.format.IndexLockScalingCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/index-lock-scaling-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('decryptWorkspaceCheck', JavaExec) {
     group = 'verification'
     description = 'Checks review 12 decrypt/decompress workspace reuse, boundaries and allocations.'

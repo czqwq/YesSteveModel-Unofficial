@@ -16,7 +16,7 @@
 | 02 旧轮归还许可不唤醒新轮 | 已完成 | `OpenYsmModelSyncClient` 的下载任务 finally | 归还 `DOWNLOAD_PARSE_SLOTS` 后推进 `currentProgress`，而不是已失效的旧 `progress` |
 | 03 声音开关未进入缓存身份 | 已完成 | `ModelCacheWriter.hashSourceFor` | `sound=true/false` 进入 OpenYSM 缓存哈希；切换 `ACCEPT_SOUND_FX` 后不会复用旧载荷 |
 | 04 现代 .ysm 重复整读 | 已完成 | `OpenYsmFormat` 短头分流、`YsmFormat` legacy 跳过、`MxcContainer.matchesPrefix` | 热启动有有效索引的现代 `.ysm`：1 次短头 + 1 次完整源读（指纹）；legacy 扫描器不再为它算指纹/解包 |
-| 05 索引锁覆盖整读 | 已完成 | `ModelIndexCache.hit/record/fingerprint` | 源指纹和缓存文件校验移出对象锁；锁内只查表、合并 `recorded` 与命中计数 |
+| 05 索引锁覆盖整读 | 已完成 + 量化 | `ModelIndexCache.hit/record/fingerprint`、`IndexLockScalingCheck` | 源指纹和缓存文件校验移出对象锁；锁内只查表、合并 `recorded` 与命中计数。400 模型 64 KiB：hit 1/2/4/8 线程 424/199/111/57 ms，record 187/107/58/38 ms，锁等待 0 ms（blockedCount 0–1） |
 | 06a 本地缓存复用 | 已完成 | `LocalModelLoader`、`OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache` | 有效 `cache/client/0` 命中时零服务端缓存读取、零转码、零重写；本地命中路径不加类锁 |
 | 06b/06c 转码内存与锁粒度 | 已完成 | `YsmCrypt.transcodeServerDataToClientCacheWithClear`、`OpenYsmModelSyncClient.registerLocalModel` | 转码直接返回清楚载荷，下载/本地重建不再“刚加密又解密”；本地重建路径移出类锁，只保留 generation 发布栅栏 |
 | 07 头像/封面按需加载 | 已完成 | `ClientModelMetadataRegistry.ensureAvatar`、`ClientPackRegistry.icon`、`AuthorButton`、`PlayerModelScreen` | 同步/注册阶段只保留压缩字节；打开作者页/模型选择页时才解码上传，失败只尝试一次 |
@@ -97,6 +97,27 @@ Owner 选择：**加密目录侧车作为评审 16 的最终范围**，packet 03
 
 不打开信息页/模型选择页时，这两类图片零解码、零 GL 上传。首次打开页面会支付一次解码/上传，
 这是把启动成本移到实际使用处，不是消除；下一轮需要单独测首次翻页耗时。
+
+### 05：索引锁线程扩展量化
+
+`IndexLockScalingCheck` 准备 400 个 64 KiB 源文件和对应的 legacy 缓存，分别在 1/2/4/8 线程上跑
+`ModelIndexCache.hit` 与 `record`，同时用 `ThreadMXBean` 记录 blocked time/count 和线程分配量：
+
+```text
+[YSMU-PERF] index lock scaling path=hit threads=1 models=400 wallMs=424 blockedMs=0 blockedCount=0 allocatedBytes=29163320
+[YSMU-PERF] index lock scaling path=hit threads=2 models=400 wallMs=199 blockedMs=0 blockedCount=1 allocatedBytes=29182832
+[YSMU-PERF] index lock scaling path=hit threads=4 models=400 wallMs=111 blockedMs=0 blockedCount=0 allocatedBytes=29225040
+[YSMU-PERF] index lock scaling path=hit threads=8 models=400 wallMs=57 blockedMs=0 blockedCount=1 allocatedBytes=29310032
+[YSMU-PERF] index lock scaling path=record threads=1 models=400 wallMs=187 blockedMs=0 blockedCount=0 allocatedBytes=27542288
+[YSMU-PERF] index lock scaling path=record threads=2 models=400 wallMs=107 blockedMs=0 blockedCount=0 allocatedBytes=27563536
+[YSMU-PERF] index lock scaling path=record threads=4 models=400 wallMs=58 blockedMs=0 blockedCount=0 allocatedBytes=27606000
+[YSMU-PERF] index lock scaling path=record threads=8 models=400 wallMs=38 blockedMs=0 blockedCount=0 allocatedBytes=27660656
+INDEX_LOCK_SCALING_RESULT pass=8 fail=0
+```
+
+`wallMs` 包含源指纹整读和缓存校验，属于并行 I/O；锁等待在 1–8 线程下都是 0 ms，说明
+`fingerprint`/缓存校验移出对象锁后，锁内只做表合并，不再随线程数放大。分配量随线程数略增，主要是
+每个线程的文件读取缓冲，不随模型数重复持有。
 
 ### 09：当前玩家优先
 
@@ -192,6 +213,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `catalogSidecarCheck` | `CATALOG_SIDECAR_RESULT pass=23 fail=0` |
 | `textureUploadBatchCheck` | `TEXTURE_UPLOAD_BATCH_RESULT pass=4 fail=0` |
 | `decryptWorkspaceCheck` | `DECRYPT_WORKSPACE_RESULT pass=33 fail=0` |
+| `indexLockScalingCheck` | `INDEX_LOCK_SCALING_RESULT pass=8 fail=0` |
 | `catalogProjectionCheck` | `CATALOG_PROJECTION_RESULT pass=9 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=42 fail=0 models=28` |
 | `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=176–222` |
@@ -254,7 +276,7 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 - `nativeModelCheck` 现覆盖 65 个模型、5345238 项检查（含 main/arm/projectile/vehicle 几何对照），全部通过；
   运行目录里的真实 `AK_Rosmontis_v1.0.ysm` 也在语料内。
 - 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图、帧时间与首绘纹理字节；另一轮用独立 `runServer` 做了同进程断线重连（见下）。`frames` 行的 `gpuMb=0` 是采样点在默认模型首绘，目标模型首绘的 `gpuKb` 已单独记录。
-- 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
+- 05 已量化：`IndexLockScalingCheck` 在 400 个 64 KiB 源上跑 hit/record 的 1/2/4/8 线程；hit 424/199/111/57 ms，record 187/107/58/38 ms，锁等待 0 ms，分配约 27.5–29.3 MB（含整读源文件）。
 - 12 已完成工作区复用与边界夹具：63/64/65、4095/4096/4097、8191/8192/8193 字节，native 开/关，8 线程并发；1 MiB 直接区间写分配 792 字节（旧路径每个 64 字节块 clone/keystream，约 5.5 MiB）。
 - 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃、侧车 v2 的完整目录字段与子实体索引，以及独立 dedicated server 同会话重连验证。按 2026-12-13 owner 裁决，侧车是评审 16 的最终范围；packet 03 保持哈希索引，不扩协议。
 - 10 的预算是按 PNG IHDR/载荷字节估算，非 PNG 仍用保守倍数；没有实机测峰值堆、GC 和超大单模型。
