@@ -243,6 +243,19 @@ PASS 13 async reload still performs the cold bake
 
 专服 `preInit` 141 ms 返回，后台扫描约 6.5 s 完成并发布 27 个模型；扫描仍完成冷烘焙。
 
+真实 `runClient25` 也确认了顺序：
+
+```text
+[21:08:30] [YSMU-NATIVE] loaded windows-x86_64 ysmu_native.dll (abi 3)
+[21:08:32] [YSMU-SCAN] tree root=...\config\ysmu\custom ...
+[21:08:38] [YSMU-SCAN] sources=27 workers=6 reused=0 elapsedMs=5856
+[21:08:40] [YSMU-PERF] client init complete elapsedMs=29051
+[21:08:57] [YSMU-PERF] first correct draw model=ysmu:default/main ...
+[21:09:03] [YSMU-PERF] first correct draw model=AK_Rosmontis/main ... gpuKb=69989
+[21:09:03] [YSMU-PERF] load frames samples=600 p95Ms=7.6091 p99Ms=12.9826 maxMs=60.9094
+[YSMU-DEBUG][SUMMARY] cameraShots=7 headPass=4 headFail=0
+```
+
 ## 验证证据
 
 ### 自动检查
