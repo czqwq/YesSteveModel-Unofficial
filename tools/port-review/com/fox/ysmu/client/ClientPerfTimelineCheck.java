@@ -1,0 +1,680 @@
+package com.fox.ysmu.client;
+
+import javax.annotation.Nullable;
+
+import net.minecraft.util.ResourceLocation;
+
+/**
+ * Offline regression fixture for the B3 client loading measurements.
+ *
+ * <p>
+ * It drives the package-private time/GC/snapshot seams of {@link ClientPerfTimeline} and asserts the measurement
+ * contract only; no Minecraft client, renderer or GL context is started. The scenarios pin the failures the old
+ * implementation had:
+ *
+ * <ul>
+ * <li>the default model and an applied model must not count as the target;</li>
+ * <li>the target is accepted only after the render returned, with the requested model and matching skin;</li>
+ * <li>a preview (GUI/HUD) draw is ignored even when it draws the requested model;</li>
+ * <li>default and null requests wait without becoming the target or consuming the target budget;</li>
+ * <li>a selection after the 600-frame waiting sample cap is still measured;</li>
+ * <li>no selection reports NO_SELECTION at the waiting cap and keeps that result if the round ends, while a
+ * non-default request that never draws is TIMEOUT;</li>
+ * <li>a skin mismatch and a connection reset each produce an explicit outcome;</li>
+ * <li>a new sync supersedes an unfinished round but not a round that already drew its target;</li>
+ * <li>the sync-to-target window stops at 600 frames and marks truncation;</li>
+ * <li>the 600 post-target frames include tail slow frames and adjacent frame-start intervals;</li>
+ * <li>peak heap and GC count/time deltas are recorded per window;</li>
+ * <li>publish and texture-upload statistics are recorded without changing the outcome;</li>
+ * <li>a frame START overwrites a stale start, so a missing END cannot accumulate.</li>
+ * </ul>
+ */
+public final class ClientPerfTimelineCheck {
+
+    private static final int MS = 1_000_000;
+    private static final long MB = 1024L * 1024L;
+    private static final TestClock CLOCK = new TestClock();
+    private static final TestGc GC = new TestGc();
+
+    private static int passed;
+
+    public static void main(String[] args) {
+        try {
+            run();
+            System.out.println("CLIENT_PERF_TIMELINE_RESULT pass=" + passed + " fail=0");
+            System.exit(0);
+        } catch (Throwable failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static void run() {
+        defaultAppliedThenTarget();
+        defaultRequestedThenTarget();
+        sameIdSecondRoundAndSupersede();
+        previewIsIgnored();
+        renderSuccessGate();
+        skinMismatch();
+        noSelection();
+        lateSelectionAfterWaitingCap();
+        timeoutAt600Frames();
+        connectionReset();
+        fewerThan600PostTargetFrames();
+        exactly600PostTargetFrames();
+        tailSlowFramesAndPostTruncation();
+        injectedHeapAndGc();
+        publishAndUploadStatistics();
+        missingEndDoesNotAccumulate();
+        syncStartMidFrameDoesNotLeak();
+        syncCompletionCountSemantics();
+    }
+
+    /** default -> old applied -> requested target: only the third frame terminates the round. */
+    private static void defaultAppliedThenTarget() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+
+        frameWithDraw(5, report("target/main", "default/main", ClientPerfTimeline.DrawnKind.FALLBACK, false, true));
+        ClientPerfTimeline.Snapshot afterDefault = require("default fallback");
+        check(afterDefault.outcome() == null, "default fallback is not a terminal outcome");
+        check(afterDefault.loadWindow().framesSeen() == 1, "default fallback frame is sampled");
+        check(afterDefault.target() == null, "default fallback does not name a target");
+
+        frameWithDraw(7, report("target/main", "old/main", ClientPerfTimeline.DrawnKind.APPLIED, false, true));
+        ClientPerfTimeline.Snapshot afterApplied = require("applied fallback");
+        check(afterApplied.outcome() == null, "applied model is not a terminal outcome");
+        check(afterApplied.loadWindow().framesSeen() == 2, "applied frame is sampled");
+
+        frameWithDraw(9, report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+        ClientPerfTimeline.Snapshot drawn = require("target draw");
+        check(drawn.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN, "target draw terminates the round");
+        check("target/main".equals(drawn.target().getResourcePath()), "target draw records the requested model");
+        check(drawn.loadWindow().framesSeen() == 3, "target frame is part of the sync-to-target window");
+        check(drawn.loadWindow().complete(), "target draw completes the loading window");
+        check(!drawn.loadWindow().truncated(), "target draw is not truncated");
+        check(drawn.postWindow().framesSeen() == 0, "post-target window starts after the target frame");
+
+        frame(3);
+        frame(4);
+        check(require("post frames").postWindow().framesSeen() == 2, "post-target frames are sampled");
+    }
+
+    /**
+     * The real client sequence: the first frame asks for the built-in default (REQUESTED and drawn), then the local
+     * selection arrives later, then the non-default target is drawn. Default/null frames are waiting samples, never
+     * the target, and they do not consume the target phase's 600-frame budget.
+     */
+    private static void defaultRequestedThenTarget() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+
+        frameWithDraw(5, defaultReport());
+        ClientPerfTimeline.Snapshot afterDefault = require("default requested");
+        check(afterDefault.outcome() == null, "requested default is not TARGET_DRAWN");
+        check(afterDefault.target() == null, "requested default names no target");
+        check(afterDefault.waitingWindow().framesSeen() == 1, "default request is sampled in the waiting window");
+        check(afterDefault.loadWindow().framesSeen() == 0, "default request does not start the target window");
+        check(afterDefault.postWindow().framesSeen() == 0, "default request does not start the post window");
+
+        frameWithDraw(6, defaultReport());
+        frameWithDraw(7, report(null, "default/main", ClientPerfTimeline.DrawnKind.FALLBACK, false, true));
+        ClientPerfTimeline.Snapshot waiting = require("default and null waiting");
+        check(waiting.outcome() == null, "null request does not end the round on the first frame");
+        check(waiting.target() == null, "null request names no target");
+        check(waiting.waitingWindow().framesSeen() == 3, "default and null frames are waiting samples");
+        check(waiting.loadWindow().framesSeen() == 0, "waiting frames do not consume the target window");
+        check(!waiting.waitingWindow().complete(), "the waiting window is still open before a selection");
+
+        frameWithDraw(8, report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+        ClientPerfTimeline.Snapshot drawn = require("target after late selection");
+        check(drawn.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN, "late non-default request reaches its target");
+        check("target/main".equals(drawn.target().getResourcePath()), "late target records the selected model");
+        check(drawn.waitingWindow().framesSeen() == 3, "default/null samples stay in the waiting window");
+        check(drawn.waitingWindow().complete(), "the waiting window completes when the selection is observed");
+        check(drawn.loadWindow().framesSeen() == 1, "the target frame is the first target-phase sample");
+        check(drawn.postWindow().framesSeen() == 0, "post window starts after the target frame");
+
+        frame(3);
+        frame(4);
+        ClientPerfTimeline.Snapshot post = require("post after late selection");
+        check(post.postWindow().framesSeen() == 2, "post window samples only frames after the target");
+        check(post.waitingWindow().framesSeen() == 3, "later post frames do not mutate the waiting window");
+    }
+
+    /** A second sync for the same id measures its own round; only an unfinished round is SUPERSEDED. */
+    private static void sameIdSecondRoundAndSupersede() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        drawTargetInFrame("target/main", 5);
+        check(
+            require("first target").outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN,
+            "first same-id round reaches the target");
+
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.Snapshot firstClosed = ClientPerfTimeline.lastClosedSnapshot();
+        check(firstClosed != null, "closing the first round publishes a read-only snapshot");
+        check(
+            firstClosed.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN,
+            "a finished round is not SUPERSEDED by the next sync");
+        check(firstClosed.postWindow().framesSeen() == 0, "closed target round reports its empty post window");
+        check(!firstClosed.postWindow().complete(), "closed target round reports an incomplete post window");
+
+        drawTargetInFrame("target/main", 6);
+        ClientPerfTimeline.Snapshot second = require("second target");
+        check(second.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN, "same id draws again in the second round");
+        check(second.roundId() > firstClosed.roundId(), "the second round has its own round id");
+
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.Snapshot waitingClosed = ClientPerfTimeline.lastClosedSnapshot();
+        check(waitingClosed != null, "superseding a waiting round publishes a snapshot");
+        check(
+            waitingClosed.outcome() == ClientPerfTimeline.Outcome.SUPERSEDED,
+            "an unfinished round is explicitly SUPERSEDED");
+        check(!waitingClosed.loadWindow().complete(), "superseded loading window is incomplete");
+        check(!waitingClosed.loadWindow().truncated(), "supersede is not reported as the 600-frame truncation");
+    }
+
+    /** A preview that draws the requested model must not satisfy the world-pass target. */
+    private static void previewIsIgnored() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        frameWithDraw(5, report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, true, true));
+        ClientPerfTimeline.Snapshot preview = require("preview");
+        check(preview.outcome() == null, "preview draw is ignored");
+        check(preview.target() == null, "preview draw does not name a target");
+        check(preview.waitingWindow().framesSeen() == 1, "the frame around a preview is still sampled");
+        check(preview.loadWindow().framesSeen() == 0, "a preview does not start the target window");
+
+        frameWithDraw(6, report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+        ClientPerfTimeline.Snapshot drawn = require("world target after preview");
+        check(drawn.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN, "world draw after a preview still reaches the target");
+        check(drawn.loadWindow().framesSeen() == 1, "the world target frame is the first target-phase sample");
+    }
+
+    /** A draw that did not return from the engine, or that drew another model under the requested kind, is ignored. */
+    private static void renderSuccessGate() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        // The parent renderer returns normally for an invisible entity and catches a body exception, so the timeline
+        // must receive rendered=false for both. The renderer's completed-body-draw counter supplies that flag.
+        frameWithDraw(
+            5,
+            new ClientPerfTimeline.DrawReport(
+                location("target/main"),
+                location("target/main"),
+                ClientPerfTimeline.DrawnKind.REQUESTED,
+                false,
+                true,
+                false));
+        frameWithDraw(
+            5,
+            new ClientPerfTimeline.DrawReport(
+                location("target/main"),
+                location("target/main"),
+                ClientPerfTimeline.DrawnKind.REQUESTED,
+                false,
+                true,
+                false));
+        ClientPerfTimeline.Snapshot failed = require("failed render");
+        check(failed.outcome() == null, "a render that did not return cannot be the target");
+        check(failed.target() == null, "a failed render names no target");
+        check(failed.loadWindow().framesSeen() == 2, "both invisible and throwing body passes stay in the load window");
+        check(failed.postWindow().framesSeen() == 0, "a failed body pass does not start the post-target window");
+
+        frameWithDraw(
+            5,
+            new ClientPerfTimeline.DrawReport(
+                location("target/main"),
+                location("other/main"),
+                ClientPerfTimeline.DrawnKind.REQUESTED,
+                false,
+                true,
+                true));
+        ClientPerfTimeline.Snapshot mismatchedModel = require("mismatched drawn model");
+        check(mismatchedModel.outcome() == null, "drawn model must equal the requested model");
+
+        drawTargetInFrame("target/main", 5);
+        check(
+            require("target after gates").outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN,
+            "the first eligible target after the gates terminates the round");
+    }
+
+    /** The requested model is drawn, but its selected skin was replaced by the model's own texture. */
+    private static void skinMismatch() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        frameWithDraw(5, report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, false));
+        ClientPerfTimeline.Snapshot snapshot = require("skin mismatch");
+        check(
+            snapshot.outcome() == ClientPerfTimeline.Outcome.TARGET_TEXTURE_MISMATCH,
+            "skin mismatch has its own outcome");
+        check("target/main".equals(snapshot.target().getResourcePath()), "skin mismatch records the model it refused");
+        check(snapshot.loadWindow().framesSeen() == 1, "skin mismatch frame is sampled");
+        check(!snapshot.loadWindow().complete(), "skin mismatch does not complete the loading window");
+        check(!snapshot.loadWindow().truncated(), "skin mismatch is not a timeout");
+        check(snapshot.postWindow().framesSeen() == 0, "skin mismatch does not start the post window");
+    }
+
+    /**
+     * No non-default request ever appears: null/default frames fill the waiting window. The sample cap marks the
+     * window truncated but leaves the round open for a late selection; ending the round without any selection is
+     * the explicit NO_SELECTION outcome - not TIMEOUT. The first frame alone must not conclude anything.
+     */
+    private static void noSelection() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        frameWithDraw(5, report(null, "default/main", ClientPerfTimeline.DrawnKind.FALLBACK, false, true));
+        ClientPerfTimeline.Snapshot first = require("first null request");
+        check(first.outcome() == null, "a null request does not end the round on the first frame");
+        check(first.target() == null, "a null request names no target");
+        check(first.waitingWindow().framesSeen() == 1, "a null request is a waiting sample");
+        check(first.loadWindow().framesSeen() == 0, "a null request does not start the target window");
+
+        for (int i = 1; i < 600; i++) {
+            frameWithDraw(1, defaultReport());
+        }
+        ClientPerfTimeline.Snapshot atCap = require("waiting cap");
+        check(
+            atCap.outcome() == ClientPerfTimeline.Outcome.NO_SELECTION,
+            "600 waiting frames report NO_SELECTION without a non-default request");
+        check(atCap.target() == null, "the waiting cap names no target");
+        check(atCap.waitingWindow().framesSeen() == 600, "the waiting cap keeps 600 samples");
+        check(atCap.waitingWindow().truncated(), "the waiting cap marks the window truncated");
+        check(!atCap.waitingWindow().complete(), "the waiting cap does not complete the waiting window");
+        check(atCap.loadWindow().framesSeen() == 0, "the waiting cap never starts the target window");
+        check(atCap.postWindow().framesSeen() == 0, "the waiting cap never starts the post window");
+
+        // If the round ends here, the cap result stands as the final NO_SELECTION outcome.
+        ClientPerfTimeline.resetForConnection();
+        ClientPerfTimeline.Snapshot snapshot = ClientPerfTimeline.lastClosedSnapshot();
+        check(snapshot != null, "the full waiting round publishes a closed snapshot");
+        check(snapshot.outcome() == ClientPerfTimeline.Outcome.NO_SELECTION, "no selection ends as NO_SELECTION");
+        check(snapshot.target() == null, "no selection names no target");
+        check(snapshot.waitingWindow().framesSeen() == 600, "no selection keeps 600 waiting samples");
+        check(snapshot.waitingWindow().truncated(), "no selection keeps the truncated waiting window");
+        check(!snapshot.waitingWindow().complete(), "no selection does not complete the waiting window");
+        check(snapshot.loadWindow().framesSeen() == 0, "no selection never starts the target window");
+        check(snapshot.postWindow().framesSeen() == 0, "no selection never starts the post window");
+    }
+
+    /**
+     * A late selection after the waiting sample cap must still start a fresh target window; this is the real-client
+     * case where the selected model becomes selectable only after the first default frames.
+     */
+    private static void lateSelectionAfterWaitingCap() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        for (int i = 0; i < 600; i++) {
+            frameWithDraw(1, defaultReport());
+        }
+        ClientPerfTimeline.Snapshot cap = require("late selection cap");
+        check(
+            cap.outcome() == ClientPerfTimeline.Outcome.NO_SELECTION,
+            "the waiting cap reports NO_SELECTION before the late selection");
+        check(cap.target() == null, "the late-selection cap names no target");
+        check(cap.waitingWindow().truncated(), "the late-selection waiting window is truncated");
+
+        frameWithDraw(5, report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+        ClientPerfTimeline.Snapshot drawn = require("late selection target");
+        check(
+            drawn.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN,
+            "a selection after the waiting cap is still measured");
+        check("target/main".equals(drawn.target().getResourcePath()), "late selection records its target");
+        check(drawn.waitingWindow().framesSeen() == 600, "late selection keeps the capped waiting samples");
+        check(drawn.waitingWindow().truncated(), "late selection keeps the waiting truncation");
+        check(drawn.waitingWindow().complete(), "late selection completes the waiting window on arrival");
+        check(drawn.loadWindow().framesSeen() == 1, "late selection starts a fresh target window");
+        check(drawn.postWindow().framesSeen() == 0, "late selection has no post frames before the next frame");
+    }
+
+    /** A non-default request that keeps falling back to the target cap is TIMEOUT, not NO_SELECTION. */
+    private static void timeoutAt600Frames() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        for (int i = 0; i < 599; i++) {
+            frameWithDraw(1, targetFallback());
+        }
+        ClientPerfTimeline.Snapshot waiting = require("before timeout");
+        check(waiting.outcome() == null, "599 target-phase frames are still waiting");
+        check(waiting.waitingWindow().framesSeen() == 0, "the target request starts no waiting frames");
+        check(waiting.waitingWindow().complete(), "the waiting window completes at the first target request");
+        check(waiting.loadWindow().framesSeen() == 599, "599 target frames are sampled before the cap");
+        check(!waiting.loadWindow().truncated(), "the target window is not truncated before the cap");
+
+        frameWithDraw(1, targetFallback());
+        ClientPerfTimeline.Snapshot timeout = require("timeout");
+        check(timeout.outcome() == ClientPerfTimeline.Outcome.TIMEOUT, "600 target frames without a draw time out");
+        check(timeout.loadWindow().framesSeen() == 600, "timeout keeps exactly 600 target frame samples");
+        check(timeout.loadWindow().truncated(), "timeout marks the target window as truncated");
+        check(!timeout.loadWindow().complete(), "timeout does not complete the target window");
+        check(timeout.postWindow().framesSeen() == 0, "timeout does not start the post window");
+
+        frameWithDraw(1, targetFallback());
+        check(
+            require("after timeout").loadWindow().framesSeen() == 600,
+            "frames after a timeout do not grow the target window");
+    }
+
+    /** A disconnect while waiting is an explicit CONNECTION_RESET and leaves the process-wide sync count alone. */
+    private static void connectionReset() {
+        reset();
+        int completionsBefore = ClientPerfTimeline.syncCompletionCount();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSyncComplete(1, 2, 3);
+        frame(5);
+        frame(5);
+        check(
+            ClientPerfTimeline.syncCompletionCount() == completionsBefore + 1,
+            "sync completion is counted once");
+        ClientPerfTimeline.resetForConnection();
+        ClientPerfTimeline.Snapshot closed = ClientPerfTimeline.lastClosedSnapshot();
+        check(closed != null, "connection reset publishes the closed round");
+        check(
+            closed.outcome() == ClientPerfTimeline.Outcome.CONNECTION_RESET,
+            "disconnect while waiting is CONNECTION_RESET");
+        check(closed.waitingWindow().framesSeen() == 2, "connection reset keeps the waiting frames it saw");
+        check(!closed.waitingWindow().complete(), "connection reset does not complete the waiting window");
+        check(!closed.waitingWindow().truncated(), "connection reset is not the selection cap");
+        check(closed.loadWindow().framesSeen() == 0, "connection reset never started the target window");
+        check(closed.syncCompleted(), "connection reset snapshot remembers the sync had completed");
+        check(ClientPerfTimeline.snapshot() == null, "connection reset clears the active round");
+        check(
+            ClientPerfTimeline.syncCompletionCount() == completionsBefore + 1,
+            "connection reset does not reset the sync count");
+    }
+
+    /** A target followed by fewer than 600 frames is reported as an incomplete post-target window. */
+    private static void fewerThan600PostTargetFrames() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        drawTargetInFrame("target/main", 5);
+        for (int i = 0; i < 10; i++) {
+            frame(1);
+        }
+        ClientPerfTimeline.resetForConnection();
+        ClientPerfTimeline.Snapshot closed = ClientPerfTimeline.lastClosedSnapshot();
+        check(closed != null, "short post window publishes a closed round");
+        check(closed.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN, "short post window keeps the target outcome");
+        check(closed.postWindow().framesSeen() == 10, "short post window keeps its samples");
+        check(!closed.postWindow().complete(), "short post window is not complete");
+        check(!closed.postWindow().truncated(), "short post window is not the 600-frame truncation");
+    }
+
+    /** Closing a round exactly at 600 post-target frames reports a complete, untruncated window. */
+    private static void exactly600PostTargetFrames() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        drawTargetInFrame("target/main", 5);
+        for (int i = 0; i < 600; i++) {
+            frame(1);
+        }
+        ClientPerfTimeline.resetForConnection();
+        ClientPerfTimeline.Snapshot closed = ClientPerfTimeline.lastClosedSnapshot();
+        check(closed != null, "exactly 600 post frames publishes a closed round");
+        check(closed.postWindow().framesSeen() == 600, "exactly 600 post frames are kept");
+        check(closed.postWindow().complete(), "exactly 600 post frames complete the window");
+        check(!closed.postWindow().truncated(), "exactly 600 post frames are not truncated");
+    }
+
+    /** 600 post-target frames are complete; a 601st marks the window truncated. Tail slow frames stay in the data. */
+    private static void tailSlowFramesAndPostTruncation() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        drawTargetInFrame("target/main", 5);
+        for (int i = 0; i < 599; i++) {
+            frame(1);
+        }
+        // A slow frame is both a long duration and a long gap between adjacent frame starts.
+        CLOCK.advanceMillis(250);
+        frame(250);
+        ClientPerfTimeline.Snapshot complete = require("600 post frames");
+        check(complete.postWindow().framesSeen() == 600, "600 post-target frames are sampled");
+        check(complete.postWindow().complete(), "600 post-target frames complete the window");
+        check(!complete.postWindow().truncated(), "exactly 600 frames are not truncated");
+        check(complete.postWindow().maxNanos() == 250L * MS, "tail slow frame is the post-window maximum");
+        check(
+            complete.postWindow().intervalMaxNanos() >= 250L * MS,
+            "tail slow frame is visible in start intervals");
+
+        ClientPerfTimeline.beginFrame();
+        ClientPerfTimeline.Snapshot truncated = require("601st post frame");
+        check(truncated.postWindow().truncated(), "a 601st post-target frame marks the window truncated");
+        check(truncated.postWindow().complete(), "the 600-frame window stays complete when truncated");
+        check(truncated.postWindow().framesSeen() == 600, "truncation does not add a 601st sample");
+        ClientPerfTimeline.endFrame();
+    }
+
+    /** Injected heap/GC observations must land in the right window and in the round total. */
+    private static void injectedHeapAndGc() {
+        reset();
+        GC.set(100L * MB, 5L, 20L);
+        ClientPerfTimeline.markSyncStart();
+
+        ClientPerfTimeline.beginFrame();
+        GC.set(150L * MB, 6L, 25L);
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.endFrame();
+        ClientPerfTimeline.Snapshot first = require("gc first frame");
+        check(first.waitingWindow().framesSeen() == 1, "the no-request frame is a waiting frame");
+        check(first.waitingWindow().peakHeapBytes() == 150L * MB, "waiting window records injected peak heap");
+        check(first.waitingWindow().gcCountDelta() == 1L, "waiting window records injected GC count delta");
+        check(first.waitingWindow().gcTimeDeltaMillis() == 5L, "waiting window records injected GC time delta");
+        check(first.loadWindow().framesSeen() == 0, "the waiting frame does not enter the target window");
+
+        ClientPerfTimeline.beginFrame();
+        CLOCK.advanceMillis(2);
+        GC.set(180L * MB, 7L, 30L);
+        ClientPerfTimeline.markDrawnModel(
+            report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+        CLOCK.advanceMillis(2);
+        ClientPerfTimeline.endFrame();
+        ClientPerfTimeline.Snapshot target = require("gc target");
+        check(target.loadWindow().framesSeen() == 1, "the target frame is the first target-phase sample");
+        check(target.loadWindow().peakHeapBytes() == 180L * MB, "target frame peak heap is included");
+        check(target.loadWindow().gcCountDelta() == 0L, "target window GC baseline starts at the selection");
+        check(target.loadWindow().gcTimeDeltaMillis() == 0L, "target window GC time baseline starts at the selection");
+        check(target.gcCountDelta() == 2L, "round total keeps the waiting and target GC deltas");
+        check(target.gcTimeDeltaMillis() == 10L, "round total keeps the waiting and target GC time");
+
+        ClientPerfTimeline.beginFrame();
+        GC.set(200L * MB, 8L, 40L);
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.endFrame();
+        ClientPerfTimeline.Snapshot post = require("gc post");
+        check(post.postWindow().peakHeapBytes() == 200L * MB, "post window records its own peak heap");
+        check(post.postWindow().gcCountDelta() == 1L, "post window counts GCs after the target");
+        check(post.postWindow().gcTimeDeltaMillis() == 10L, "post window counts GC time after the target");
+        check(post.peakHeapBytes() == 200L * MB, "round total keeps the overall peak heap");
+        check(post.gcCountDelta() == 3L, "round total keeps the overall GC count delta");
+        check(post.gcTimeDeltaMillis() == 20L, "round total keeps the overall GC time delta");
+    }
+
+    /** Publish/upload records are statistics only and must not terminate or otherwise steer the round. */
+    private static void publishAndUploadStatistics() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markPublish(2L * MS, 1);
+        ClientPerfTimeline.markPublish(5L * MS, 3);
+        ClientPerfTimeline.markTextureUploads(10L * MS, 4, 2);
+        ClientPerfTimeline.markTextureUploads(20L * MS, 6, 7);
+        ClientPerfTimeline.Snapshot snapshot = require("publish stats");
+        check(snapshot.outcome() == null, "publish/upload records do not decide the outcome");
+        check(snapshot.publishCalls() == 2L, "publish calls are counted");
+        check(snapshot.publishedTotal() == 4L, "published models are summed");
+        check(snapshot.publishNanosTotal() == 7L * MS, "publish time is summed");
+        check(snapshot.publishNanosMax() == 5L * MS, "publish time maximum is kept");
+        check(snapshot.uploadCalls() == 2L, "upload batches are counted");
+        check(snapshot.uploadsTotal() == 10L, "uploaded textures are summed");
+        check(snapshot.uploadNanosTotal() == 30L * MS, "upload time is summed");
+        check(snapshot.uploadNanosMax() == 20L * MS, "upload time maximum is kept");
+        check(snapshot.pendingModelsMax() == 7, "pending upload models maximum is kept");
+    }
+
+    /** START always replaces the previous start; a missing END must not become a 1005 ms frame. */
+    private static void missingEndDoesNotAccumulate() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.beginFrame();
+        CLOCK.advanceMillis(1000);
+        ClientPerfTimeline.beginFrame();
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.endFrame();
+        ClientPerfTimeline.Snapshot snapshot = require("missing end");
+        check(snapshot.waitingWindow().framesSeen() == 1, "only the frame with an END is counted");
+        check(snapshot.waitingWindow().maxNanos() == 5L * MS, "missing END does not accumulate into the next frame");
+        check(snapshot.waitingWindow().intervalMaxNanos() == 1000L * MS, "adjacent frame starts still see the gap");
+        check(snapshot.loadWindow().framesSeen() == 0, "a no-request frame stays out of the target window");
+    }
+
+    /** A sync start in the middle of a frame closes that frame into the old round instead of leaking it forward. */
+    private static void syncStartMidFrameDoesNotLeak() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.beginFrame();
+        CLOCK.advanceMillis(100);
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(50);
+        ClientPerfTimeline.endFrame();
+        ClientPerfTimeline.Snapshot active = require("mid-frame sync");
+        check(active.waitingWindow().framesSeen() == 0, "the new round does not inherit the open frame");
+        check(active.loadWindow().framesSeen() == 0, "the new round starts no target window");
+        ClientPerfTimeline.Snapshot closed = ClientPerfTimeline.lastClosedSnapshot();
+        check(closed != null, "mid-frame sync closes the old round");
+        check(closed.outcome() == ClientPerfTimeline.Outcome.SUPERSEDED, "mid-frame sync supersedes the old round");
+        check(closed.waitingWindow().framesSeen() == 1, "the old round keeps the waiting frame it had started");
+        check(closed.waitingWindow().maxNanos() == 100L * MS, "the closed frame keeps its partial duration");
+        check(closed.loadWindow().framesSeen() == 0, "the old round never started a target window");
+    }
+
+    /** syncCompletionCount keeps its old meaning: successful syncs only, never reset by a connection boundary. */
+    private static void syncCompletionCountSemantics() {
+        reset();
+        int baseline = ClientPerfTimeline.syncCompletionCount();
+        ClientPerfTimeline.markSyncComplete(1, 0, 0);
+        check(ClientPerfTimeline.syncCompletionCount() == baseline + 1, "sync completion increments once");
+        ClientPerfTimeline.markSyncComplete(1, 0, 0);
+        check(ClientPerfTimeline.syncCompletionCount() == baseline + 2, "every completion increments");
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.resetForConnection();
+        check(ClientPerfTimeline.syncCompletionCount() == baseline + 2, "connection reset keeps the sync count");
+        check(ClientPerfTimeline.snapshot() == null, "completion without a draw keeps no active round after reset");
+    }
+
+    private static void reset() {
+        CLOCK.reset();
+        GC.reset();
+        ClientPerfTimeline.resetTestState();
+        ClientPerfTimeline.installTestClock(CLOCK);
+        ClientPerfTimeline.installTestGcSource(GC);
+    }
+
+    private static void frame(long durationMillis) {
+        ClientPerfTimeline.beginFrame();
+        CLOCK.advanceMillis(durationMillis);
+        ClientPerfTimeline.endFrame();
+    }
+
+    private static void frameWithDraw(long durationMillis, ClientPerfTimeline.DrawReport report) {
+        ClientPerfTimeline.beginFrame();
+        CLOCK.advanceMillis(durationMillis / 2L);
+        ClientPerfTimeline.markDrawnModel(report);
+        CLOCK.advanceMillis(durationMillis - durationMillis / 2L);
+        ClientPerfTimeline.endFrame();
+    }
+
+    private static void drawTargetInFrame(String model, long durationMillis) {
+        frameWithDraw(
+            durationMillis,
+            report(model, model, ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+    }
+
+    /** The built-in fallback reported as a requested model, exactly as the real client's first frames do. */
+    private static ClientPerfTimeline.DrawReport defaultReport() {
+        return new ClientPerfTimeline.DrawReport(
+            ClientPerfTimeline.DEFAULT_MAIN_MODEL,
+            ClientPerfTimeline.DEFAULT_MAIN_MODEL,
+            ClientPerfTimeline.DrawnKind.REQUESTED,
+            false,
+            true,
+            true);
+    }
+
+    /** A non-default request that keeps drawing the fallback model; it must end as TIMEOUT, not NO_SELECTION. */
+    private static ClientPerfTimeline.DrawReport targetFallback() {
+        return report("target/main", "default/main", ClientPerfTimeline.DrawnKind.FALLBACK, false, true);
+    }
+
+    private static ClientPerfTimeline.DrawReport report(@Nullable String requestedModel, @Nullable String drawnModel,
+        ClientPerfTimeline.DrawnKind kind, boolean preview, boolean textureMatched) {
+        return new ClientPerfTimeline.DrawReport(
+            location(requestedModel),
+            location(drawnModel),
+            kind,
+            preview,
+            textureMatched,
+            true);
+    }
+
+    @Nullable
+    private static ResourceLocation location(@Nullable String path) {
+        return path == null ? null : new ResourceLocation("ysmu", path);
+    }
+
+    private static ClientPerfTimeline.Snapshot require(String label) {
+        ClientPerfTimeline.Snapshot snapshot = ClientPerfTimeline.snapshot();
+        if (snapshot == null) {
+            throw new AssertionError(label + ": no active round");
+        }
+        return snapshot;
+    }
+
+    private static void check(boolean condition, String label) {
+        if (!condition) {
+            throw new AssertionError(label);
+        }
+        passed++;
+        System.out.println("PASS " + label);
+    }
+
+    private static final class TestClock implements ClientPerfTimeline.NanoClock {
+
+        private long now = 5_000_000_000L;
+
+        @Override
+        public long nanoTime() {
+            return now;
+        }
+
+        private void advanceMillis(long millis) {
+            now += millis * MS;
+        }
+
+        private void reset() {
+            now = 5_000_000_000L;
+        }
+    }
+
+    private static final class TestGc implements ClientPerfTimeline.GcSource {
+
+        private long heap;
+        private long count;
+        private long time;
+
+        @Override
+        public ClientPerfTimeline.GcSnapshot snapshot() {
+            return new ClientPerfTimeline.GcSnapshot(heap, count, time);
+        }
+
+        private void set(long usedHeapBytes, long collectionCount, long collectionTimeMillis) {
+            heap = usedHeapBytes;
+            count = collectionCount;
+            time = collectionTimeMillis;
+        }
+
+        private void reset() {
+            set(64L * MB, 0L, 0L);
+        }
+    }
+}

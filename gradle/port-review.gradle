@@ -96,6 +96,17 @@ tasks.register('catalogSidecarCheck', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 
+tasks.register('clientPerfTimelineCheck', JavaExec) {
+    group = 'verification'
+    description = 'B3a: client loading-window measurement state machine, without Minecraft/GL.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.ClientPerfTimelineCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/client-perf-timeline-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('imageDecodeReuseCheck', JavaExec) {
     group = 'verification'
     description = 'Checks review 08 image decode/encode reuse for JPEG validation and binary RGBA, native on/off.'

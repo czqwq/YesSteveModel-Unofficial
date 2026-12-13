@@ -1,39 +1,155 @@
 package com.fox.ysmu.client;
 
+import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.Arrays;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.annotation.Nullable;
 
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.texture.ModelTextureRegistry;
+import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
 /**
- * 评审 00/16 实机验收用的三个客户端时间点。诊断只写日志，不参与任何加载决策：
- * 客户端 init 完成、同步/缓存登记完成、当前玩家模型首次真正绘制。
+ * Client-side loading measurements for the review 00/16 and B3 acceptance runs. Diagnostics only: nothing here is
+ * consulted by a loading, rendering or scheduling decision.
+ *
+ * <p>
+ * The old shape kept every measurement in an independent static field: packet 03 set the sync start, the render
+ * thread set the first-draw flag, and {@code beginFrame}/{@code endFrame} stretched a single "load frame" start across
+ * frames when a render tick END was missed. A round could therefore be read half-old/half-new, the default model and
+ * an applied model both counted as "first correct draw", and a player who never got the selected model produced no
+ * terminal result at all.
+ *
+ * <p>
+ * This version keeps all mutable state of one sync round in a single {@link Round} object, swapped under
+ * {@link #LOCK}. Packet 03 starts a round; the render thread only ever sees the round it was handed at frame START.
+ * A round always ends with one explicit {@link Outcome}: {@code TARGET_DRAWN}, {@code TARGET_TEXTURE_MISMATCH},
+ * {@code NO_SELECTION}, {@code TIMEOUT}, {@code CONNECTION_RESET} or {@code SUPERSEDED}.
+ *
+ * <p>
+ * <b>Selection and target windows.</b> The built-in {@code ysmu:default/main} model is a fallback, never a selected
+ * target, and the local selection can arrive later than the first world frame. The loading measurement therefore has
+ * two phases:
+ *
+ * <ul>
+ * <li><b>waiting</b> (sync to the first non-default {@code requested}): null requests and default-model frames are
+ * sampled here, capped at 600 frames. The cap reports {@code NO_SELECTION} and marks the window {@code truncated} but
+ * does <b>not</b> close the round: a selection arriving after the cap revives the target phase and the round's final
+ * outcome becomes {@code TARGET_DRAWN} or {@code TIMEOUT}. If no selection ever arrives, the cap result stands and a
+ * boundary keeps it as {@code NO_SELECTION}.</li>
+ * <li><b>target</b> (first non-default {@code requested} to its first successful draw): this phase gets its own 600
+ * frame budget, so default waiting frames can never consume it. Reaching the cap without the target is
+ * {@code TIMEOUT}.</li>
+ * </ul>
+ *
+ * Both phases retain {@code framesSeen}, {@code truncated}, the raw frame arrays and GC/heap samples. The post-target
+ * window is 600 frames after the target, as before. The log line for an outcome reports the phase that ended
+ * ({@code waiting} or {@code target}). A waiting cap milestone is logged separately when it is reached.
  */
 public final class ClientPerfTimeline {
 
     private static final long STARTED_MILLIS = ManagementFactory.getRuntimeMXBean()
         .getStartTime();
-    private static volatile long clientInitAt;
-    private static final Set<String> FIRST_DRAWS = ConcurrentHashMap.newKeySet();
-    private static final int FRAME_SAMPLE_LIMIT = 600;
-    private static final long[] FRAME_SAMPLES = new long[FRAME_SAMPLE_LIMIT];
-    private static volatile long firstDrawAt;
-    private static volatile long frameStart;
-    private static int frameSamples;
-    private static boolean frameReported;
-    private static volatile long syncStartedAt;
-    private static volatile long loadFrameStart;
-    private static final long[] LOAD_FRAME_SAMPLES = new long[FRAME_SAMPLE_LIMIT];
-    private static int loadFrameSamples;
-    private static boolean loadFramesReported;
-    private static volatile boolean firstDrawAfterSync;
+    private static final int WINDOW_LIMIT = 600;
+    private static final Object LOCK = new Object();
+    private static final List<GarbageCollectorMXBean> GC_BEANS = ManagementFactory.getGarbageCollectorMXBeans();
+    private static final GcSource SYSTEM_GC = ClientPerfTimeline::systemGcSnapshot;
+    private static final NanoClock SYSTEM_CLOCK = System::nanoTime;
     private static final AtomicInteger SYNC_COMPLETIONS = new AtomicInteger();
+
+    /**
+     * The built-in fallback main model. This mirrors {@code CustomPlayerModel.DEFAULT_MAIN_MODEL}; it is duplicated
+     * here because that class extends the engine renderer and this diagnostics-only class must stay loadable by the
+     * offline check without GeckoLib or Minecraft classes.
+     */
+    static final ResourceLocation DEFAULT_MAIN_MODEL = ModelIdUtil
+        .getMainId(new ResourceLocation(ysmu.MODID, "default"));
+
+    /** What a frame drew; mirrors {@code CustomPlayerRenderer.Drawn} without exposing the renderer's decision. */
+    public enum DrawnKind {
+        REQUESTED,
+        APPLIED,
+        FALLBACK,
+        NONE
+    }
+
+    /** One world-pass draw report; the renderer fills this only after {@code super.doRender} returned. */
+    public record DrawReport(@Nullable ResourceLocation requestedModel,
+        @Nullable ResourceLocation drawnModel, DrawnKind kind, boolean preview, boolean textureMatched,
+        boolean rendered) {}
+
+    /** Terminal result of one sync round. */
+    enum Outcome {
+        TARGET_DRAWN,
+        TARGET_TEXTURE_MISMATCH,
+        NO_SELECTION,
+        TIMEOUT,
+        CONNECTION_RESET,
+        SUPERSEDED
+    }
+
+    /** Which sampling window a render frame belongs to; chosen once at frame START. */
+    private enum FrameWindow {
+        NONE,
+        WAITING,
+        LOAD,
+        POST
+    }
+
+    /** A single GC/heap observation; the injected seam makes the offline check deterministic. */
+    record GcSnapshot(long usedHeapBytes, long collectionCount, long collectionTimeMillis) {}
+
+    @FunctionalInterface
+    interface GcSource {
+
+        GcSnapshot snapshot();
+    }
+
+    @FunctionalInterface
+    interface NanoClock {
+
+        long nanoTime();
+    }
+
+    /**
+     * One 600-frame window, frozen into an immutable view for the offline check. For the waiting window
+     * {@code complete} means a non-default request was observed and {@code truncated} means the 600-frame selection
+     * cap was reached first; both can be true when a late selection arrives after the cap. For the target window
+     * {@code complete} means the target was drawn and {@code truncated}
+     * means its own 600-frame budget was reached first. For the post-target window {@code complete} means 600 frames
+     * were collected and {@code truncated} means a 601st frame existed. {@code framesSeen} never exceeds 600.
+     */
+    record WindowSnapshot(int framesSeen, boolean truncated, boolean complete, long p95Nanos, long p99Nanos,
+        long maxNanos, long intervalP95Nanos, long intervalP99Nanos, long intervalMaxNanos, long peakHeapBytes,
+        long gcCountDelta, long gcTimeDeltaMillis) {}
+
+    /** Read-only view of the current (or last closed) round. */
+    record Snapshot(long roundId, Outcome outcome, @Nullable ResourceLocation target, boolean syncCompleted,
+        long sinceSyncNanos, long sinceTargetNanos, WindowSnapshot waitingWindow, WindowSnapshot loadWindow,
+        WindowSnapshot postWindow, long publishCalls, long publishedTotal, long publishNanosTotal,
+        long publishNanosMax, long uploadCalls, long uploadsTotal, long uploadNanosTotal, long uploadNanosMax,
+        int pendingModelsMax, long peakHeapBytes, long gcCountDelta, long gcTimeDeltaMillis) {}
+
+    private static volatile long clientInitAt;
+    private static volatile NanoClock clock = SYSTEM_CLOCK;
+    private static volatile GcSource gcSource = SYSTEM_GC;
+
+    /** The whole per-round state; replaced under {@link #LOCK} by {@link #markSyncStart()}. */
+    private static Round round;
+    private static Snapshot lastClosedSnapshot;
+    private static long nextRoundId;
+
+    // Frame state is render-thread only, but it is read by the connection boundary, so it lives under LOCK too.
+    private static long frameStart;
+    private static long lastFrameStart;
+    private static long frameStartInterval;
+    private static Round frameRound;
+    private static FrameWindow frameWindow = FrameWindow.NONE;
 
     private ClientPerfTimeline() {}
 
@@ -42,144 +158,738 @@ public final class ClientPerfTimeline {
         ysmu.LOG.info("[YSMU-PERF] client init complete elapsedMs={}", millisSinceStart());
     }
 
-    /** Packet 03 received: start the loading-window frame samples (before the first model is drawable). */
+    /**
+     * Packet 03 received: start a new measurement round. A previous round that never reached a terminal outcome is
+     * reported as {@code SUPERSEDED} instead of being silently dropped.
+     */
     public static void markSyncStart() {
-        syncStartedAt = System.nanoTime();
-        loadFrameStart = 0L;
-        loadFrameSamples = 0;
-        loadFramesReported = false;
-        firstDrawAfterSync = false;
+        synchronized (LOCK) {
+            long now = clock.nanoTime();
+            closeOpenFrame(now);
+            Round previous = round;
+            if (previous != null) {
+                if (previous.outcome == null) {
+                    // A full waiting window with no non-default request is the no-selection conclusion. Until a
+                    // boundary, the round is still allowed to accept a late selection after the sample cap.
+                    previous.outcome = !previous.selectionSeen && previous.waitingTruncated
+                        ? Outcome.NO_SELECTION
+                        : Outcome.SUPERSEDED;
+                    clearPhaseCompletion(previous);
+                    finishOutcome(previous, now);
+                } else if (previous.outcome == Outcome.TARGET_DRAWN && !previous.postReported) {
+                    reportPost(previous);
+                }
+                closeRound(previous, now);
+            }
+            Round next = new Round(++nextRoundId, now, gcSource.snapshot());
+            round = next;
+            ysmu.LOG.info("[YSMU-PERF] sync round started round={}", next.id);
+        }
     }
 
+    /**
+     * Cache registration finished. This is a marker, not a terminal condition: the selected model may still be
+     * building or uploading, so the round keeps waiting for its target draw, timeout or connection boundary.
+     */
     public static void markSyncComplete(int loaded, int downloaded, int cacheHits) {
-        SYNC_COMPLETIONS.incrementAndGet();
+        int completions;
+        synchronized (LOCK) {
+            // Semantics unchanged: every completed sync increments exactly once, regardless of the measurement
+            // round. The increment and the round marker are one step so a sync start cannot slip between them.
+            completions = SYNC_COMPLETIONS.incrementAndGet();
+            if (round != null) {
+                round.syncCompleted = true;
+            }
+        }
         ysmu.LOG.info(
-            "[YSMU-PERF] cache registration complete elapsedMs={} loaded={} downloaded={} cacheHits={}",
+            "[YSMU-PERF] cache registration complete elapsedMs={} loaded={} downloaded={} cacheHits={} completions={}",
             millisSinceStart(),
             loaded,
             downloaded,
-            cacheHits);
+            cacheHits,
+            completions);
     }
 
-    /** 诊断计数：本轮进程内完成的同步轮数；同会话断线重连夹具用它区分两次进服。 */
+    /** Diagnostic count of completed syncs in this process; same meaning and lifetime as before. */
     public static int syncCompletionCount() {
         return SYNC_COMPLETIONS.get();
     }
 
     /**
-     * 连接边界重置逐会话诊断：同一进程重连时应再次记录“首绘”和 600 帧统计，而不是被上一轮的
-     * 去重集合吞掉。只影响日志，不参与加载决策。
+     * Connection boundary: report whatever the current round was doing and reset the per-connection frame state.
+     * The process-wide sync completion count is deliberately not reset.
      */
     public static void resetForConnection() {
-        FIRST_DRAWS.clear();
-        firstDrawAt = 0L;
-        frameStart = 0L;
-        frameSamples = 0;
-        frameReported = false;
-        syncStartedAt = 0L;
-        loadFrameStart = 0L;
-        loadFrameSamples = 0;
-        loadFramesReported = false;
-        firstDrawAfterSync = false;
+        synchronized (LOCK) {
+            long now = clock.nanoTime();
+            closeOpenFrame(now);
+            Round current = round;
+            if (current != null) {
+                if (current.outcome == null) {
+                    current.outcome = !current.selectionSeen && current.waitingTruncated
+                        ? Outcome.NO_SELECTION
+                        : Outcome.CONNECTION_RESET;
+                    clearPhaseCompletion(current);
+                    finishOutcome(current, now);
+                } else if (current.outcome == Outcome.TARGET_DRAWN && !current.postReported) {
+                    reportPost(current);
+                }
+                closeRound(current, now);
+            }
+            round = null;
+            frameStart = 0L;
+            lastFrameStart = 0L;
+            frameStartInterval = 0L;
+            frameRound = null;
+            frameWindow = FrameWindow.NONE;
+        }
     }
 
-    public static void markFirstDraw(ResourceLocation modelId) {
-        if (modelId == null || !FIRST_DRAWS.add(modelId.toString())) {
+    /**
+     * One world-pass draw result. A default or null request is a waiting frame, not a terminal result: the local
+     * selection can be applied after the first world frame. Only a non-default requested model that was really drawn
+     * with a matching skin after the engine's render call returned can complete the round.
+     */
+    public static void markDrawnModel(DrawReport report) {
+        if (report == null || report.preview()) {
             return;
         }
-        if (firstDrawAt == 0L) {
-            firstDrawAt = System.nanoTime();
+        synchronized (LOCK) {
+            Round current = round;
+            if (current == null) {
+                return;
+            }
+            boolean provisionalNoSelection = current.outcome == Outcome.NO_SELECTION && !current.selectionSeen;
+            if (current.outcome != null && !provisionalNoSelection) {
+                return;
+            }
+            long now = clock.nanoTime();
+            ResourceLocation requested = report.requestedModel();
+            if (requested == null || DEFAULT_MAIN_MODEL.equals(requested)) {
+                // The default model (or no request at all) can be drawn for as long as the real selection is
+                // pending. Its frame stays in the waiting window and can never start the post-target window.
+                return;
+            }
+            if (provisionalNoSelection) {
+                reviveAfterNoSelection(current, requested);
+            }
+            if (!current.selectionSeen) {
+                beginTargetPhase(current);
+                // The frame that first reports a non-default request belongs to the target window even when its
+                // draw was a fallback/applied substitute or failed: the request itself is what starts the budget.
+                // NONE is the overflow frame after the waiting sample cap; it is reclassified the same way.
+                if (frameStart != 0L && frameRound == current
+                    && (frameWindow == FrameWindow.WAITING || frameWindow == FrameWindow.NONE)) {
+                    frameWindow = FrameWindow.LOAD;
+                }
+            }
+            if (!report.rendered()) {
+                return;
+            }
+            if (report.kind() != DrawnKind.REQUESTED
+                || !requested.equals(report.drawnModel())) {
+                // A fallback or an applied model is normal while the target is pending; keep waiting without
+                // pretending a frame was the target.
+                return;
+            }
+            if (!report.textureMatched()) {
+                conclude(current, Outcome.TARGET_TEXTURE_MISMATCH, requested, now);
+                return;
+            }
+            conclude(current, Outcome.TARGET_DRAWN, requested, now);
         }
-        if (syncStartedAt != 0L && System.nanoTime() >= syncStartedAt) {
-            firstDrawAfterSync = true;
-        }
-        long sinceInit = clientInitAt == 0L ? -1L : (System.nanoTime() - clientInitAt) / 1_000_000L;
-        ysmu.LOG.info(
-            "[YSMU-PERF] first correct draw model={} sinceInitMs={} elapsedMs={} gpuKb={}",
-            modelId,
-            sinceInit,
-            millisSinceStart(),
-            ModelTextureRegistry.residentGpuBytes() / 1024L);
     }
 
-    /** Render tick START. */
+    /** Render tick START. Always overwrites the previous start, so a missing END cannot accumulate into this frame. */
     public static void beginFrame() {
-        if (syncStartedAt != 0L && !firstDrawAfterSync && loadFrameStart == 0L) {
-            loadFrameStart = System.nanoTime();
-        }
-        if (firstDrawAt != 0L && !frameReported && frameStart == 0L) {
-            frameStart = System.nanoTime();
-        }
-    }
+        synchronized (LOCK) {
+            long now = clock.nanoTime();
+            long interval = lastFrameStart == 0L ? -1L : now - lastFrameStart;
+            frameStart = now;
+            lastFrameStart = now;
+            frameStartInterval = interval;
 
-    /** Render tick END: keep the first 600 post-first-draw frames, then report p95/p99 once. */
-    public static void endFrame() {
-        long loadStarted = loadFrameStart;
-        if (loadStarted != 0L) {
-            loadFrameStart = 0L;
-            if (loadFrameSamples < FRAME_SAMPLE_LIMIT) {
-                LOAD_FRAME_SAMPLES[loadFrameSamples++] = System.nanoTime() - loadStarted;
+            Round current = round;
+            FrameWindow window = FrameWindow.NONE;
+            if (current != null) {
+                if (current.outcome == null) {
+                    if (!current.selectionSeen) {
+                        if (current.waitingFrames < WINDOW_LIMIT) {
+                            window = FrameWindow.WAITING;
+                        }
+                    } else if (current.loadFrames < WINDOW_LIMIT) {
+                        window = FrameWindow.LOAD;
+                    }
+                } else if (current.outcome == Outcome.TARGET_DRAWN && !current.postReported) {
+                    if (current.postFrames < WINDOW_LIMIT) {
+                        window = FrameWindow.POST;
+                    } else {
+                        current.postTruncated = true;
+                        current.postComplete = true;
+                        reportPost(current);
+                    }
+                }
+            }
+            frameRound = current;
+            frameWindow = window;
+            if (current != null && window != FrameWindow.NONE) {
+                sample(current, window);
             }
         }
-        if (firstDrawAfterSync && !loadFramesReported) {
-            loadFramesReported = true;
-            reportLoadFrames();
+    }
+
+    /** Render tick END: attribute the frame to the window chosen at START and close/publish windows when due. */
+    public static void endFrame() {
+        synchronized (LOCK) {
+            if (frameStart == 0L) {
+                return;
+            }
+            long now = clock.nanoTime();
+            long duration = now - frameStart;
+            Round current = frameRound;
+            FrameWindow window = frameWindow;
+            frameStart = 0L;
+            frameRound = null;
+            frameWindow = FrameWindow.NONE;
+            if (current == null || window == FrameWindow.NONE) {
+                return;
+            }
+            recordFrame(current, window, duration, frameStartInterval);
+            if (window == FrameWindow.WAITING) {
+                if (!current.selectionSeen && current.waitingFrames >= WINDOW_LIMIT) {
+                    // The sample window is full. Report NO_SELECTION now, but keep the round open: the real client
+                    // can select its model after this cap, and losing that target is exactly the failure this
+                    // measurement must avoid. A later non-default request revives the round into the target phase
+                    // and the final outcome becomes TARGET_DRAWN or TIMEOUT.
+                    current.outcome = Outcome.NO_SELECTION;
+                    current.target = null;
+                    current.targetAt = 0L;
+                    current.waitingComplete = false;
+                    current.waitingTruncated = true;
+                    current.loadComplete = false;
+                    current.loadTruncated = false;
+                    finishOutcome(current, now);
+                }
+            } else if (window == FrameWindow.LOAD) {
+                if (current.outcome == null && current.loadFrames >= WINDOW_LIMIT) {
+                    current.outcome = Outcome.TIMEOUT;
+                    current.target = null;
+                    current.targetAt = 0L;
+                    current.waitingComplete = true;
+                    current.loadComplete = false;
+                    current.loadTruncated = true;
+                    finishOutcome(current, now);
+                } else if (current.loadReportPending) {
+                    finishOutcome(current, now);
+                }
+            }
         }
-        long started = frameStart;
-        if (started == 0L) {
+    }
+
+    /**
+     * B3b seam: a publish step finished. Diagnostics only; it never changes a round's outcome or the publish policy.
+     */
+    public static void markPublish(long nanos, int published) {
+        synchronized (LOCK) {
+            Round current = round;
+            if (current == null) {
+                return;
+            }
+            current.publishCalls++;
+            current.publishedTotal += Math.max(0, published);
+            if (nanos >= 0L) {
+                current.publishNanosTotal += nanos;
+                current.publishNanosMax = Math.max(current.publishNanosMax, nanos);
+            }
+        }
+    }
+
+    /**
+     * B3b seam: a texture upload batch finished. {@code pendingModels} is the number of models still waiting for
+     * uploads after this batch; it is only recorded, never used to schedule anything.
+     */
+    public static void markTextureUploads(long nanos, int uploads, int pendingModels) {
+        synchronized (LOCK) {
+            Round current = round;
+            if (current == null) {
+                return;
+            }
+            current.uploadCalls++;
+            current.uploadsTotal += Math.max(0, uploads);
+            current.pendingModelsMax = Math.max(current.pendingModelsMax, Math.max(0, pendingModels));
+            if (nanos >= 0L) {
+                current.uploadNanosTotal += nanos;
+                current.uploadNanosMax = Math.max(current.uploadNanosMax, nanos);
+            }
+        }
+    }
+
+    /** Package-private seam for {@code ClientPerfTimelineCheck}: deterministic time. */
+    static void installTestClock(NanoClock testClock) {
+        clock = testClock == null ? SYSTEM_CLOCK : testClock;
+    }
+
+    /** Package-private seam for {@code ClientPerfTimelineCheck}: deterministic heap/GC observations. */
+    static void installTestGcSource(GcSource testSource) {
+        gcSource = testSource == null ? SYSTEM_GC : testSource;
+    }
+
+    /** Package-private seam: clear the measurement round and the test seams. The sync count keeps its semantics. */
+    static void resetTestState() {
+        synchronized (LOCK) {
+            round = null;
+            lastClosedSnapshot = null;
+            nextRoundId = 0L;
+            clientInitAt = 0L;
+            frameStart = 0L;
+            lastFrameStart = 0L;
+            frameStartInterval = 0L;
+            frameRound = null;
+            frameWindow = FrameWindow.NONE;
+            clock = SYSTEM_CLOCK;
+            gcSource = SYSTEM_GC;
+        }
+    }
+
+    /** Package-private read-only view of the current round, or {@code null} when no round is active. */
+    @Nullable
+    static Snapshot snapshot() {
+        synchronized (LOCK) {
+            return round == null ? null : buildSnapshot(round, clock.nanoTime());
+        }
+    }
+
+    /** Package-private read-only view of the last round closed by a sync start or a connection reset. */
+    @Nullable
+    static Snapshot lastClosedSnapshot() {
+        synchronized (LOCK) {
+            return lastClosedSnapshot;
+        }
+    }
+
+    /**
+     * A non-default request arrived after the waiting cap reported NO_SELECTION. Keep the capped waiting samples,
+     * clear the provisional outcome, and let the target phase measure the late selection. The earlier
+     * NO_SELECTION log remains as the cap milestone; the round's final outcome is the target-phase one.
+     */
+    private static void reviveAfterNoSelection(Round current, ResourceLocation requested) {
+        current.outcome = null;
+        current.outcomeReported = false;
+        current.target = null;
+        current.targetAt = 0L;
+        current.loadComplete = false;
+        current.loadTruncated = false;
+        ysmu.LOG.info(
+            "[YSMU-PERF] late selection after NO_SELECTION round={} model={}; target phase started",
+            current.id,
+            requested);
+    }
+
+    /** Starts the target phase on the first non-default requested model. */
+    private static void beginTargetPhase(Round current) {
+        current.selectionSeen = true;
+        current.waitingComplete = true;
+        if (!current.waitingWindowReported && current.waitingFrames > 0) {
+            // The default/null render segment is part of the loading measurement; report it when the target phase
+            // starts, including the common case where the waiting window is far below its cap.
+            current.waitingWindowReported = true;
+            logWindow("waiting", current.id, windowSnapshot(current, FrameWindow.WAITING));
+        }
+        GcSnapshot gc = gcSource.snapshot();
+        current.loadGcBaselineCount = gc.collectionCount();
+        current.loadGcBaselineTime = gc.collectionTimeMillis();
+        current.loadPeakHeap = gc.usedHeapBytes();
+        current.loadGcCount = 0L;
+        current.loadGcTime = 0L;
+    }
+
+    /**
+     * Ends the current round with an explicit target-phase outcome. If a target frame is still open, the outcome line
+     * and window are deferred to END so that frame's duration is part of the target window.
+     */
+    private static void conclude(Round current, Outcome outcome, @Nullable ResourceLocation target, long now) {
+        if (current.outcome != null) {
             return;
         }
+        current.outcome = outcome;
+        current.target = target;
+        current.targetAt = target == null ? 0L : now;
+        current.waitingComplete = true;
+        current.loadComplete = outcome == Outcome.TARGET_DRAWN;
+        current.loadTruncated = false;
+        sample(current, FrameWindow.LOAD);
+        if (frameStart != 0L && frameRound == current && frameWindow == FrameWindow.LOAD) {
+            current.loadReportPending = true;
+        } else {
+            finishOutcome(current, now);
+        }
+    }
+
+    /** Emits the outcome and the window that ended it exactly once. */
+    private static void finishOutcome(Round current, long now) {
+        if (current.outcomeReported) {
+            return;
+        }
+        current.outcomeReported = true;
+        current.loadReportPending = false;
+        boolean targetPhase = current.selectionSeen;
+        FrameWindow phase = targetPhase ? FrameWindow.LOAD : FrameWindow.WAITING;
+        sample(current, phase);
+        WindowSnapshot window = windowSnapshot(current, phase);
+        long eventAt = current.targetAt != 0L ? current.targetAt : now;
+        long sinceSyncMs = (eventAt - current.syncStartedAt) / 1_000_000L;
+        long sinceInitMs = clientInitAt == 0L ? -1L : (eventAt - clientInitAt) / 1_000_000L;
+        ysmu.LOG.info(
+            "[YSMU-PERF] load outcome={} round={} phase={} model={} framesSeen={} truncated={} windowComplete={} syncComplete={} sinceSyncMs={} sinceInitMs={} skinMatched={} gpuKb={}",
+            current.outcome,
+            current.id,
+            targetPhase ? "target" : "waiting",
+            current.target == null ? "none" : current.target,
+            window.framesSeen(),
+            window.truncated(),
+            window.complete(),
+            current.syncCompleted,
+            sinceSyncMs,
+            sinceInitMs,
+            current.outcome == Outcome.TARGET_DRAWN,
+            ModelTextureRegistry.residentGpuBytes() / 1024L);
+        if (targetPhase || !current.waitingWindowReported) {
+            logWindow(targetPhase ? "load" : "waiting", current.id, window);
+            if (!targetPhase) {
+                current.waitingWindowReported = true;
+            }
+        }
+        if (current.outcome == Outcome.TARGET_DRAWN) {
+            GcSnapshot baseline = gcSource.snapshot();
+            current.postGcBaselineCount = baseline.collectionCount();
+            current.postGcBaselineTime = baseline.collectionTimeMillis();
+            current.postPeakHeap = baseline.usedHeapBytes();
+            current.postGcCount = 0L;
+            current.postGcTime = 0L;
+        }
+    }
+
+    /** Emits the post-target window once (at the 601st frame or when the round closes earlier). */
+    private static void reportPost(Round current) {
+        if (current.postReported) {
+            return;
+        }
+        current.postReported = true;
+        if (current.postFrames >= WINDOW_LIMIT) {
+            current.postComplete = true;
+        }
+        logWindow("post", current.id, windowSnapshot(current, FrameWindow.POST));
+    }
+
+    /** Records one completed frame; END is the only place a frame count and a duration are committed. */
+    private static void recordFrame(Round current, FrameWindow window, long duration, long interval) {
+        if (window == FrameWindow.WAITING) {
+            if (current.waitingFrames < WINDOW_LIMIT) {
+                int index = current.waitingFrames++;
+                current.waitingDurations[index] = duration;
+                current.waitingIntervals[index] = interval;
+            }
+        } else if (window == FrameWindow.LOAD) {
+            if (current.loadFrames < WINDOW_LIMIT) {
+                int index = current.loadFrames++;
+                current.loadDurations[index] = duration;
+                current.loadIntervals[index] = interval;
+            }
+        } else if (window == FrameWindow.POST) {
+            if (current.postFrames < WINDOW_LIMIT) {
+                int index = current.postFrames++;
+                current.postDurations[index] = duration;
+                current.postIntervals[index] = interval;
+            }
+            if (current.postFrames >= WINDOW_LIMIT) {
+                current.postComplete = true;
+            }
+        }
+        sample(current, window);
+    }
+
+    /** Samples heap and GC counters for a window and for the round total. */
+    private static void sample(Round current, FrameWindow window) {
+        GcSnapshot gc = gcSource.snapshot();
+        current.totalPeakHeap = Math.max(current.totalPeakHeap, gc.usedHeapBytes());
+        current.totalGcCount = Math.max(0L, gc.collectionCount() - current.syncGcBaselineCount);
+        current.totalGcTime = Math.max(0L, gc.collectionTimeMillis() - current.syncGcBaselineTime);
+        if (window == FrameWindow.WAITING) {
+            current.waitingPeakHeap = Math.max(current.waitingPeakHeap, gc.usedHeapBytes());
+            current.waitingGcCount = Math.max(0L, gc.collectionCount() - current.syncGcBaselineCount);
+            current.waitingGcTime = Math.max(0L, gc.collectionTimeMillis() - current.syncGcBaselineTime);
+        } else if (window == FrameWindow.LOAD) {
+            current.loadPeakHeap = Math.max(current.loadPeakHeap, gc.usedHeapBytes());
+            current.loadGcCount = Math.max(0L, gc.collectionCount() - current.loadGcBaselineCount);
+            current.loadGcTime = Math.max(0L, gc.collectionTimeMillis() - current.loadGcBaselineTime);
+        } else if (window == FrameWindow.POST) {
+            current.postPeakHeap = Math.max(current.postPeakHeap, gc.usedHeapBytes());
+            current.postGcCount = Math.max(0L, gc.collectionCount() - current.postGcBaselineCount);
+            current.postGcTime = Math.max(0L, gc.collectionTimeMillis() - current.postGcBaselineTime);
+        }
+    }
+
+    /** Next sync start or connection reset while a frame is open: commit that frame, then leave END a no-op. */
+    private static void closeOpenFrame(long now) {
+        if (frameStart == 0L) {
+            return;
+        }
+        long duration = now - frameStart;
+        Round current = frameRound;
+        FrameWindow window = frameWindow;
         frameStart = 0L;
-        if (frameSamples >= FRAME_SAMPLE_LIMIT) {
+        frameRound = null;
+        frameWindow = FrameWindow.NONE;
+        if (current == null || window == FrameWindow.NONE) {
             return;
         }
-        FRAME_SAMPLES[frameSamples++] = System.nanoTime() - started;
-        if (frameSamples >= FRAME_SAMPLE_LIMIT) {
-            reportFrames();
+        recordFrame(current, window, duration, frameStartInterval);
+        if (window == FrameWindow.WAITING && !current.selectionSeen && current.waitingFrames >= WINDOW_LIMIT) {
+            // The boundary closed the 600th waiting frame. The round is about to end, so the full waiting window
+            // is the NO_SELECTION condition rather than an unfinished connection.
+            current.waitingTruncated = true;
+        } else if (window == FrameWindow.LOAD && current.loadReportPending) {
+            finishOutcome(current, now);
         }
     }
 
-    /** Frames from packet 03 to the first correct draw; this is the window texture batching is meant to smooth. */
-    private static synchronized void reportLoadFrames() {
-        if (loadFrameSamples == 0) {
-            return;
+    /** Clears both phase-completion flags before a boundary outcome; the active phase is then reported incomplete. */
+    private static void clearPhaseCompletion(Round current) {
+        if (current.selectionSeen) {
+            current.waitingComplete = true;
+            current.loadComplete = false;
+            current.loadTruncated = false;
+        } else {
+            // waitingTruncated is kept: it is what makes a boundary after a full waiting window NO_SELECTION.
+            current.waitingComplete = false;
+            current.loadComplete = false;
+            current.loadTruncated = false;
         }
-        long[] sorted = Arrays.copyOf(LOAD_FRAME_SAMPLES, loadFrameSamples);
-        Arrays.sort(sorted);
-        long p95 = sorted[Math.min(sorted.length - 1, (int) Math.ceil(sorted.length * 0.95) - 1)];
-        long p99 = sorted[Math.min(sorted.length - 1, (int) Math.ceil(sorted.length * 0.99) - 1)];
-        long max = sorted[sorted.length - 1];
-        long sinceSync = syncStartedAt == 0L ? -1L : (System.nanoTime() - syncStartedAt) / 1_000_000L;
-        ysmu.LOG.info(
-            "[YSMU-PERF] load frames samples={} p95Ms={} p99Ms={} maxMs={} sinceSyncMs={}",
-            sorted.length,
-            p95 / 1_000_000.0,
-            p99 / 1_000_000.0,
-            max / 1_000_000.0,
-            sinceSync);
     }
 
-    private static synchronized void reportFrames() {
-        if (frameReported) {
-            return;
-        }
-        frameReported = true;
-        long[] sorted = Arrays.copyOf(FRAME_SAMPLES, frameSamples);
-        Arrays.sort(sorted);
-        long p95 = sorted[Math.min(sorted.length - 1, (int) Math.ceil(sorted.length * 0.95) - 1)];
-        long p99 = sorted[Math.min(sorted.length - 1, (int) Math.ceil(sorted.length * 0.99) - 1)];
-        Runtime runtime = Runtime.getRuntime();
-        long heapUsed = runtime.totalMemory() - runtime.freeMemory();
+    private static void closeRound(Round current, long now) {
+        lastClosedSnapshot = buildSnapshot(current, now);
         ysmu.LOG.info(
-            "[YSMU-PERF] frames samples={} p95Ms={} p99Ms={} heapUsedMb={} gpuMb={}",
-            sorted.length,
-            p95 / 1_000_000.0,
-            p99 / 1_000_000.0,
-            heapUsed / (1024L * 1024L),
+            "[YSMU-PERF] round stats round={} publishCalls={} published={} publishTotalMs={} publishMaxMs={} uploadCalls={} uploaded={} uploadTotalMs={} uploadMaxMs={} pendingMax={}",
+            current.id,
+            current.publishCalls,
+            current.publishedTotal,
+            current.publishNanosTotal / 1_000_000.0,
+            current.publishNanosMax / 1_000_000.0,
+            current.uploadCalls,
+            current.uploadsTotal,
+            current.uploadNanosTotal / 1_000_000.0,
+            current.uploadNanosMax / 1_000_000.0,
+            current.pendingModelsMax);
+    }
+
+    private static Snapshot buildSnapshot(Round current, long now) {
+        return new Snapshot(
+            current.id,
+            current.outcome,
+            current.target,
+            current.syncCompleted,
+            now - current.syncStartedAt,
+            current.targetAt == 0L ? -1L : Math.max(0L, now - current.targetAt),
+            windowSnapshot(current, FrameWindow.WAITING),
+            windowSnapshot(current, FrameWindow.LOAD),
+            windowSnapshot(current, FrameWindow.POST),
+            current.publishCalls,
+            current.publishedTotal,
+            current.publishNanosTotal,
+            current.publishNanosMax,
+            current.uploadCalls,
+            current.uploadsTotal,
+            current.uploadNanosTotal,
+            current.uploadNanosMax,
+            current.pendingModelsMax,
+            current.totalPeakHeap,
+            current.totalGcCount,
+            current.totalGcTime);
+    }
+
+    private static WindowSnapshot windowSnapshot(Round current, FrameWindow window) {
+        return switch (window) {
+            case WAITING -> new WindowSnapshot(
+                current.waitingFrames,
+                current.waitingTruncated,
+                current.waitingComplete,
+                percentile(current.waitingDurations, current.waitingFrames, 0.95D),
+                percentile(current.waitingDurations, current.waitingFrames, 0.99D),
+                maximum(current.waitingDurations, current.waitingFrames),
+                percentile(current.waitingIntervals, current.waitingFrames, 0.95D),
+                percentile(current.waitingIntervals, current.waitingFrames, 0.99D),
+                maximum(current.waitingIntervals, current.waitingFrames),
+                current.waitingPeakHeap,
+                current.waitingGcCount,
+                current.waitingGcTime);
+            case LOAD -> new WindowSnapshot(
+                current.loadFrames,
+                current.loadTruncated,
+                current.loadComplete,
+                percentile(current.loadDurations, current.loadFrames, 0.95D),
+                percentile(current.loadDurations, current.loadFrames, 0.99D),
+                maximum(current.loadDurations, current.loadFrames),
+                percentile(current.loadIntervals, current.loadFrames, 0.95D),
+                percentile(current.loadIntervals, current.loadFrames, 0.99D),
+                maximum(current.loadIntervals, current.loadFrames),
+                current.loadPeakHeap,
+                current.loadGcCount,
+                current.loadGcTime);
+            case POST -> new WindowSnapshot(
+                current.postFrames,
+                current.postTruncated,
+                current.postComplete,
+                percentile(current.postDurations, current.postFrames, 0.95D),
+                percentile(current.postDurations, current.postFrames, 0.99D),
+                maximum(current.postDurations, current.postFrames),
+                percentile(current.postIntervals, current.postFrames, 0.95D),
+                percentile(current.postIntervals, current.postFrames, 0.99D),
+                maximum(current.postIntervals, current.postFrames),
+                current.postPeakHeap,
+                current.postGcCount,
+                current.postGcTime);
+            default -> new WindowSnapshot(0, false, false, -1L, -1L, -1L, -1L, -1L, -1L, 0L, 0L, 0L);
+        };
+    }
+
+    private static long percentile(long[] values, int count, double percentile) {
+        if (count <= 0) {
+            return -1L;
+        }
+        long[] sorted = Arrays.copyOf(values, count);
+        Arrays.sort(sorted);
+        int index = (int) Math.ceil(sorted.length * percentile) - 1;
+        if (index < 0) {
+            index = 0;
+        }
+        if (index >= sorted.length) {
+            index = sorted.length - 1;
+        }
+        return sorted[index];
+    }
+
+    private static long maximum(long[] values, int count) {
+        long max = -1L;
+        for (int i = 0; i < count; i++) {
+            max = Math.max(max, values[i]);
+        }
+        return max;
+    }
+
+    private static void logWindow(String label, long roundId, WindowSnapshot window) {
+        ysmu.LOG.info(
+            "[YSMU-PERF] {} window round={} samples={} truncated={} complete={} p95Ms={} p99Ms={} maxMs={} startIntervalP95Ms={} startIntervalP99Ms={} startIntervalMaxMs={} peakHeapMb={} gcCount={} gcTimeMs={} gpuMb={}",
+            label,
+            roundId,
+            window.framesSeen(),
+            window.truncated(),
+            window.complete(),
+            nanosToMillis(window.p95Nanos()),
+            nanosToMillis(window.p99Nanos()),
+            nanosToMillis(window.maxNanos()),
+            nanosToMillis(window.intervalP95Nanos()),
+            nanosToMillis(window.intervalP99Nanos()),
+            nanosToMillis(window.intervalMaxNanos()),
+            window.peakHeapBytes() / (1024L * 1024L),
+            window.gcCountDelta(),
+            window.gcTimeDeltaMillis(),
             ModelTextureRegistry.residentGpuBytes() / (1024L * 1024L));
+    }
+
+    private static double nanosToMillis(long nanos) {
+        return nanos < 0L ? -1.0D : nanos / 1_000_000.0D;
+    }
+
+    private static GcSnapshot systemGcSnapshot() {
+        long count = 0L;
+        long time = 0L;
+        for (GarbageCollectorMXBean bean : GC_BEANS) {
+            if (bean.getCollectionCount() > 0L) {
+                count += bean.getCollectionCount();
+            }
+            if (bean.getCollectionTime() > 0L) {
+                time += bean.getCollectionTime();
+            }
+        }
+        Runtime runtime = Runtime.getRuntime();
+        return new GcSnapshot(runtime.totalMemory() - runtime.freeMemory(), count, time);
     }
 
     private static long millisSinceStart() {
         return System.currentTimeMillis() - STARTED_MILLIS;
+    }
+
+    /** All mutable state of one sync round. Only touched while {@link #LOCK} is held. */
+    private static final class Round {
+
+        private final long id;
+        private final long syncStartedAt;
+        private final long[] waitingDurations = new long[WINDOW_LIMIT];
+        private final long[] waitingIntervals = new long[WINDOW_LIMIT];
+        private final long[] loadDurations = new long[WINDOW_LIMIT];
+        private final long[] loadIntervals = new long[WINDOW_LIMIT];
+        private final long[] postDurations = new long[WINDOW_LIMIT];
+        private final long[] postIntervals = new long[WINDOW_LIMIT];
+
+        private boolean syncCompleted;
+        private Outcome outcome;
+        private ResourceLocation target;
+        private long targetAt;
+        private boolean outcomeReported;
+
+        private boolean selectionSeen;
+        private int waitingFrames;
+        private boolean waitingComplete;
+        private boolean waitingTruncated;
+        private boolean waitingWindowReported;
+        private long waitingPeakHeap;
+        private long waitingGcCount;
+        private long waitingGcTime;
+
+        private int loadFrames;
+        private boolean loadComplete;
+        private boolean loadTruncated;
+        private boolean loadReportPending;
+        private long loadGcBaselineCount;
+        private long loadGcBaselineTime;
+        private long loadPeakHeap;
+        private long loadGcCount;
+        private long loadGcTime;
+
+        private int postFrames;
+        private boolean postComplete;
+        private boolean postTruncated;
+        private boolean postReported;
+        private long postGcBaselineCount;
+        private long postGcBaselineTime;
+        private long postPeakHeap;
+        private long postGcCount;
+        private long postGcTime;
+
+        private long syncGcBaselineCount;
+        private long syncGcBaselineTime;
+        private long totalPeakHeap;
+        private long totalGcCount;
+        private long totalGcTime;
+
+        private long publishCalls;
+        private long publishedTotal;
+        private long publishNanosTotal;
+        private long publishNanosMax;
+        private long uploadCalls;
+        private long uploadsTotal;
+        private long uploadNanosTotal;
+        private long uploadNanosMax;
+        private int pendingModelsMax;
+
+        private Round(long id, long syncStartedAt, GcSnapshot gc) {
+            this.id = id;
+            this.syncStartedAt = syncStartedAt;
+            this.syncGcBaselineCount = gc.collectionCount();
+            this.syncGcBaselineTime = gc.collectionTimeMillis();
+            this.waitingPeakHeap = gc.usedHeapBytes();
+            this.totalPeakHeap = gc.usedHeapBytes();
+        }
     }
 }
