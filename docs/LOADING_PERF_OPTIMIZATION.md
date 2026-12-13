@@ -29,7 +29,7 @@
 | 14 default 准备/安装分离 | 基本完成 | `ClientModelManager.loadDefaultModel/loadDefaultModelData/installPreparedDefaultModel` | 后台线程只读解析/桥接并缓存内置 default；客户端 tick 重新登记、urgent 构建并发布，失败走原 refuse/回滚路径；资源重载复用解析缓存。动画准备仍可能在 tick 内 inline 回退 |
 | 15 次级路径 | 基本完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync`、`CACHE_VERIFICATIONS` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台；已验签缓存按路径/长度/mtime 复用 MD5 结果；当前玩家模型音效在后台预暖。逐模型音效播放记账未改 |
 | 16 目录/模型内容分离 | 加密目录侧车 v2（最终范围） | `CatalogSidecar`、`CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存关联、source-scoped `PROJECTIONS` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。侧车 v2 保存完整贴图键表（含 projectile/vehicle 子实体）、子实体 match id、预览/语言/链接、作者、函数与声音名称，用本机稳定 local key 加密；后续同步只读侧车并延迟内容解析。缺少文件关联的来源仍保留载荷 |
-| 12 解密/解压临时分配 | 基本完成 | `YsmZstd.decompressOwned`、`YsmCrypt` 区间哈希/区间解密 | 私有压缩帧直接解压；校验用 `CityHash.hash64WithSeed(data,start,len,seed)`；解密直接在源数组区间进行，省掉密文副本；公共入口仍保证不修改调用方数组。逐操作工作区复用未做 |
+| 12 解密/解压临时分配 | 已完成 | `ChaCha20Base.processBlock(byte[],int)`、`XChaCha20.processBytes(...,out,outOffset)`、`YsmCrypt` 原地 MT19937 XOR/区间解密、`YsmZstd.decompressOwned` | 每个 XChaCha20 实例复用 `workingState`/`keystream`，不再每 64 字节分配 clone 和 byte[64]；解密把 XOR/ChaCha 写进调用方独占数组，`decryptYsmFile`/`read` 省掉整段中间副本；公共入口仍保证不修改调用方数组。1 MiB/20 轮直接区间写分配 792 字节，`processBytes` 1,049,384 字节，`decryptYsmFile` 5,274,632 字节 |
 
 ### 评审 16 范围裁决（2026-12-13）
 
@@ -136,6 +136,38 @@ Owner 选择：**加密目录侧车作为评审 16 的最终范围**，packet 03
 代价是该 130 MiB 纹理集的首次绘制晚约 **0.4 s**。小纹理模型不进入队列，首绘与基线一致
 （05_magical 同步后约 0.7 s）。这是“平滑加载帧”而不是“减少总上传量”的取舍，已按阈值限制影响面。
 
+### 12：解密/解压工作区复用
+
+- `ChaCha20Base` 为每个实例复用 16-int `workingState` 和 64-byte `keystream`；`processBlock(byte[],int)`
+  直接写调用方数组，不再每个 64 字节块 `state.clone()` + `toByteArray`。
+- `XChaCha20.processBytes(in, offset, length, out, outOffset)` 直接写目标区间；
+  `processBytesInPlace` 供调用方独占数组使用。
+- `YsmCrypt.modifiedChaChaDecrypt` / `modifiedChaChaEncrypt` 直接写结果区间，分段哈希改为对结果区间
+  `hash64WithSeed(data, offset, length, seed)`，不再每段分配 `decChunk` 再复制。
+- `decrypt`/`read`/`decryptYsmFile` 在私有数组上原地完成 MT19937 XOR；公共 `decompress` 入口仍克隆输入。
+- `YsmZstd.decompressOwned` 保留“调用方独占压缩帧”的语义，公共 API 不改入参。
+
+夹具 `DecryptWorkspaceCheck`（`DECRYPT_WORKSPACE_RESULT pass=33 fail=0`）覆盖：
+
+```text
+63/64/65、127/128/129、4095/4096/4097、8191/8192/8193 字节
+服务端缓存 encryptServerCache -> transcode -> read
+native 开/关两种状态
+8 线程 × 20 次并发往返
+1 MiB / 20 轮分配测量
+```
+
+实测：
+
+```text
+direct range write allocation = 792 bytes
+processBytes allocation = 1,049,384 bytes
+decryptYsmFile allocation = 5,274,632 bytes
+```
+
+旧路径每 64 字节块都分配 working state 和 keystream；1 MiB/20 轮约 5.5 MiB（评审报告数据）。现在直接
+区间写的分配降到 792 字节，`decryptYsmFile` 也从 6,322,960 降到 5,274,632 字节。
+
 ## 验证证据
 
 ### 自动检查
@@ -159,6 +191,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `projectionCacheCheck` | `PROJECTION_CACHE_RESULT pass=9 fail=0` |
 | `catalogSidecarCheck` | `CATALOG_SIDECAR_RESULT pass=23 fail=0` |
 | `textureUploadBatchCheck` | `TEXTURE_UPLOAD_BATCH_RESULT pass=4 fail=0` |
+| `decryptWorkspaceCheck` | `DECRYPT_WORKSPACE_RESULT pass=33 fail=0` |
 | `catalogProjectionCheck` | `CATALOG_PROJECTION_RESULT pass=9 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=42 fail=0 models=28` |
 | `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=176–222` |
@@ -222,7 +255,7 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
   运行目录里的真实 `AK_Rosmontis_v1.0.ysm` 也在语料内。
 - 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图、帧时间与首绘纹理字节；另一轮用独立 `runServer` 做了同进程断线重连（见下）。`frames` 行的 `gpuMb=0` 是采样点在默认模型首绘，目标模型首绘的 `gpuKb` 已单独记录。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
-- 12 只做了 owned 解压路径，未实现范围哈希/复用工作区；没有 63/64/65 字节边界的独立计时。
+- 12 已完成工作区复用与边界夹具：63/64/65、4095/4096/4097、8191/8192/8193 字节，native 开/关，8 线程并发；1 MiB 直接区间写分配 792 字节（旧路径每个 64 字节块 clone/keystream，约 5.5 MiB）。
 - 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃、侧车 v2 的完整目录字段与子实体索引，以及独立 dedicated server 同会话重连验证。按 2026-12-13 owner 裁决，侧车是评审 16 的最终范围；packet 03 保持哈希索引，不扩协议。
 - 10 的预算是按 PNG IHDR/载荷字节估算，非 PNG 仍用保守倍数；没有实机测峰值堆、GC 和超大单模型。
 - 06a/06b 的本地命中与转码清楚载荷有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。

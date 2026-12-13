@@ -10,6 +10,10 @@ public abstract class ChaCha20Base {
         new byte[] { 101, 120, 112, 97, 110, 100, 32, 51, 50, 45, 98, 121, 116, 101, 32, 107 });
     public final int[] state = new int[16];
     public int rounds;
+    /** Per-instance scratch; a block is processed in place instead of allocating a clone and a byte[64]. */
+    private final int[] workingState = new int[16];
+    /** One 64-byte keystream buffer per instance, reused by {@link XChaCha20}'s range writes. */
+    protected final byte[] keystream = new byte[64];
 
     protected static int rotateLeft(int i, int i2) {
         return (i >>> (-i2)) | (i << i2);
@@ -58,12 +62,30 @@ public abstract class ChaCha20Base {
     }
 
     public byte[] processBlock() {
-        int[] workingState = state.clone();
+        byte[] out = new byte[64];
+        processBlock(out, 0);
+        return out;
+    }
+
+    /** Writes one 64-byte keystream block without allocating a working array or a byte[64]. */
+    public void processBlock(byte[] out, int offset) {
+        System.arraycopy(state, 0, workingState, 0, 16);
         shuffleState(workingState, this.rounds);
         for (int i = 0; i < 16; i++) {
             workingState[i] += state[i];
         }
-        return toByteArray(workingState);
+        writeIntsLE(workingState, out, offset);
+    }
+
+    private static void writeIntsLE(int[] ints, byte[] out, int offset) {
+        for (int i = 0; i < ints.length; i++) {
+            int value = ints[i];
+            int at = offset + i * 4;
+            out[at] = (byte) value;
+            out[at + 1] = (byte) (value >>> 8);
+            out[at + 2] = (byte) (value >>> 16);
+            out[at + 3] = (byte) (value >>> 24);
+        }
     }
 
     public void incrementCounter() {

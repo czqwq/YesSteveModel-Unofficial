@@ -73,7 +73,8 @@ public class YsmCrypt {
         System.arraycopy(zstdData, 0, payloadToEncrypt, 2 + paddingLength, zstdData.length);
         byte[] chachaKeyS = Arrays.copyOfRange(serverKey, 0, 32);
         byte[] chachaIvS = Arrays.copyOfRange(serverKey, 32, 56);
-        byte[] xoredS = mt19937Xor(payloadToEncrypt, serverKey, SEED_KEY_DERIVATION);
+        byte[] xoredS = payloadToEncrypt;
+        mt19937XorInPlace(xoredS, 0, xoredS.length, serverKey, SEED_KEY_DERIVATION, xoredS, 0);
         byte[] encryptedPayload = modifiedChaChaEncrypt(xoredS, chachaKeyS, chachaIvS, SEED_CACHE_DECRYPTION);
         try (YSMByteBuf headerBuf = new YSMByteBuf(Unpooled.buffer());) {
             headerBuf.writeVarInt(1);
@@ -142,7 +143,8 @@ public class YsmCrypt {
         theRandom.nextBytes(padding);
         System.arraycopy(padding, 0, payloadToEncrypt, 2, paddingLength);
         System.arraycopy(zstdData, 0, payloadToEncrypt, 2 + paddingLength, zstdData.length);
-        byte[] xoredData = mt19937Xor(payloadToEncrypt, keyIv, SEED_KEY_DERIVATION);
+        byte[] xoredData = payloadToEncrypt;
+        mt19937XorInPlace(xoredData, 0, xoredData.length, keyIv, SEED_KEY_DERIVATION, xoredData, 0);
         byte[] encryptedBinaryData = modifiedChaChaEncrypt(xoredData, key, iv, SEED_RES_VERIFICATION);
         byte[] prefix = new byte[] { (byte) 0xEF, (byte) 0xBB, (byte) 0xBF, 0x59, 0x53, 0x47, 0x50 };
         byte[] data = new byte[0];
@@ -301,8 +303,7 @@ public class YsmCrypt {
 
             int chunkStart = blockPointer;
             int chunkLength = nextRoundSize;
-            byte[] encChunk = ctx.processBytes(plainText, chunkStart, chunkLength);
-            System.arraycopy(encChunk, 0, result, blockPointer, chunkLength);
+            ctx.processBytes(plainText, chunkStart, chunkLength, result, blockPointer);
 
             blockPointer += chunkLength;
 
@@ -366,7 +367,9 @@ public class YsmCrypt {
         byte[] keyIv = new byte[56];
         System.arraycopy(key, 0, keyIv, 0, 32);
         System.arraycopy(iv, 0, keyIv, 32, 24);
-        byte[] xorredData = mt19937Xor(chachaDecrypted, keyIv, SEED_KEY_DERIVATION);
+        // chachaDecrypted is this call's private output, so the XOR can reuse it instead of allocating a second copy.
+        byte[] xorredData = chachaDecrypted;
+        mt19937XorInPlace(xorredData, 0, xorredData.length, keyIv, SEED_KEY_DERIVATION, xorredData, 0);
 
         // uint16_t n = xorred_data[0] | (xorred_data[1] << 8); n &= 0x3ff;
         int n = ((xorredData[0] & 0xFF) | ((xorredData[1] & 0xFF) << 8)) & 0x3FF;
@@ -407,12 +410,11 @@ public class YsmCrypt {
             if (blockPointer + nextRoundSize > length) {
                 nextRoundSize = length - blockPointer;
             }
-            byte[] decChunk = ctx.processBytes(data, offset + blockPointer, nextRoundSize);
-            System.arraycopy(decChunk, 0, result, blockPointer, nextRoundSize);
+            ctx.processBytes(data, offset + blockPointer, nextRoundSize, result, blockPointer);
             blockPointer += nextRoundSize;
 
             if (blockPointer < length) {
-                long resHash = ch.hash64WithSeed(decChunk, seed);
+                long resHash = ch.hash64WithSeed(result, blockPointer - nextRoundSize, nextRoundSize, seed);
                 nextRoundSize = ctx.updateStateYSM(resHash);
             }
         }
@@ -432,13 +434,15 @@ public class YsmCrypt {
         long calculatedHash = ch.hash64WithSeed(packet, 0, payloadLen, SEED_PACKET_VERIFICATION);
         if (calculatedHash != packetHash) throw new RuntimeException("Integrity compromised");
 
-        byte[] xoredData = mt19937Xor(packet, 0, payloadLen, key, SEED_KEY_DERIVATION);
+        // 评审 12：packet 是调用方输入，先切出独占副本，再在原位完成 XOR 与 ChaCha，省掉第二份整段输出。
+        byte[] out = Arrays.copyOfRange(packet, 0, payloadLen);
+        mt19937XorInPlace(out, 0, out.length, key, SEED_KEY_DERIVATION, out, 0);
 
         byte[] chachaKey = Arrays.copyOfRange(key, 0, 32);
         byte[] chachaIv = Arrays.copyOfRange(key, 32, 56);
         XChaCha20 chacha = new XChaCha20(chachaKey, chachaIv, 30);
-
-        return chacha.processBytes(xoredData, 0, xoredData.length);
+        chacha.processBytesInPlace(out, 0, out.length);
+        return out;
     }
 
     public static EncryptedPacket encrypt(byte[] payload, byte[] currentKeyIv, boolean appendNextKey) throws Exception {
@@ -458,7 +462,8 @@ public class YsmCrypt {
         byte[] key = Arrays.copyOfRange(currentKeyIv, 0, 32);
         byte[] iv = Arrays.copyOfRange(currentKeyIv, 32, 56);
         byte[] step1Encrypted = new XChaCha20(key, iv, 30).processBytes(fullPlaintext, 0, fullPlaintext.length);
-        byte[] step2Xorred = mt19937Xor(step1Encrypted, currentKeyIv, SEED_KEY_DERIVATION);
+        byte[] step2Xorred = step1Encrypted;
+        mt19937XorInPlace(step2Xorred, 0, step2Xorred.length, currentKeyIv, SEED_KEY_DERIVATION, step2Xorred, 0);
 
         long hash = new CityHash().hash64WithSeed(step2Xorred, SEED_PACKET_VERIFICATION);
 
@@ -475,20 +480,26 @@ public class YsmCrypt {
     }
 
     private static byte[] mt19937Xor(byte[] data, int offset, int length, byte[] currentKeyIv, long seedDerivation) {
+        byte[] result = new byte[length];
+        mt19937XorInPlace(data, offset, length, currentKeyIv, seedDerivation, result, 0);
+        return result;
+    }
+
+    /** 评审 12：把 MT19937 流异或进调用方独占的数组，省掉一份整段临时结果。 */
+    private static void mt19937XorInPlace(byte[] data, int offset, int length, byte[] currentKeyIv,
+        long seedDerivation, byte[] out, int outOffset) {
         long mtSeed = new CityHash().hash64WithSeed(currentKeyIv, seedDerivation);
         MT19937 mt = new MT19937(mtSeed);
-        byte[] result = new byte[length];
 
         int i = 0;
         while (i < length) {
             long rnd = mt.extract_number();
             for (int j = 0; j < 8 && i < length; ++j) {
                 byte keystreamByte = (byte) ((rnd >>> (j * 8)) & 0xFF);
-                result[i] = (byte) (data[offset + i] ^ keystreamByte);
+                out[outOffset + i] = (byte) (data[offset + i] ^ keystreamByte);
                 i++;
             }
         }
-        return result;
     }
 
     public static byte[] read(byte[] cacheFileData, byte[] clientKey) throws Exception {
@@ -519,8 +530,8 @@ public class YsmCrypt {
                 chachaKeyC,
                 chachaIvC,
                 SEED_CACHE_DECRYPTION);
-            byte[] plainText = mt19937Xor(chachaDec, clientKey, SEED_KEY_DERIVATION);
-            return decompressClientPlaintext(plainText);
+            mt19937XorInPlace(chachaDec, 0, chachaDec.length, clientKey, SEED_KEY_DERIVATION, chachaDec, 0);
+            return decompressClientPlaintext(chachaDec);
         }
     }
 }

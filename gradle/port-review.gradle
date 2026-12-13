@@ -96,6 +96,17 @@ tasks.register('catalogSidecarCheck', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 
+tasks.register('decryptWorkspaceCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks review 12 decrypt/decompress workspace reuse, boundaries and allocations.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.security.DecryptWorkspaceCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/decrypt-workspace-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('textureUploadBatchCheck', JavaExec) {
     group = 'verification'
     description = 'Checks the review 11b texture batching policy boundary without GL.'
