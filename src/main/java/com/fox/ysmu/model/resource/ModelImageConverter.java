@@ -116,8 +116,17 @@ public final class ModelImageConverter {
                     throw new IllegalArgumentException("Inconsistent encoded image dimensions");
                 return null;
             }
-            // A JNI/native-module failure is not a content verdict. Preserve the strict ImageIO fallback, but still
-            // return null: a PNG that passed the probe-less check is shipped byte-for-byte, not re-encoded.
+            // The metadata probe is deliberately narrow. For a PNG outside that fast path, use the native decoder as
+            // the strict fallback before ImageIO: it returns complete ARGB pixels (so a malformed image is rejected)
+            // without paying the Java ImageIO path for large textures. A JNI/native-module failure is not a content
+            // verdict, so a null result still falls through to the original ImageIO validation.
+            int[] nativePixels = NativeImages.decodePng(data);
+            if (nativePixels != null) {
+                if (nativePixels.length < 2 || nativePixels[0] != width || nativePixels[1] != height) {
+                    throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+                }
+                return null;
+            }
             try {
                 BufferedImage image = decode(data, FORMAT_PNG);
                 if (image == null || image.getWidth() != width || image.getHeight() != height)

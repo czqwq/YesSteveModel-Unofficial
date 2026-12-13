@@ -98,8 +98,16 @@ bytes=1524227
 ```
 
 native decode 与投影很快，`nativeValidate` 占 98.8%；其中 `validateImages` 对目标贴图走
-ImageIO 严格解码（PNG probe 返回 0 时的 fallback），与后续纹理上传重复解码。下一轮优先让 PNG
-校验使用 native probe/decode，或把完整像素校验延迟到首次纹理构建；不能跳过非 PNG 的转换语义。
+ImageIO 严格解码（PNG probe 返回 0 时的 fallback），与后续纹理上传重复解码。
+
+Phase 1c 尝试：probe 走不到 fast path 时先用 `NativeImages.decodePng` 做严格像素校验，只有 native
+不可用才回落 ImageIO。真实客户端目标 `deserializeMs` 从 **3622.1 ms 降到 2845.5 ms**，首绘从
+`sinceSync=6751 ms` 降到 **4691 ms**，目标在 485 帧内 draw（不再 TIMEOUT）；`nativeValidate` 仍约
+2.85s，说明 native 全像素解码仍是主要成本。
+
+进一步的 Rust probe：目标 PNG 带辅助 chunk，当前 `probe_png` 只接受 IHDR+IDAT+IEND，所以仍回落
+全像素解码。已扩展为允许 CRC 校验的辅助 chunk（拒绝 APNG/未知 critical chunk），需云端 CI 重建六平台
+native 库后再实测；本地没有 Rust 工具链。
 
 ### 热启动固定成本
 
