@@ -379,6 +379,18 @@ PASS 16 legacy catalog content is dropped once reloadable
 
 `frames` 行仍早于所选模型首绘，因此 `gpuMb=0`；最终显存以紧随其后的 `first correct draw ... gpuKb=70218` 为准。
 
+复现命令（服务端与客户端分两个 Gradle 进程；服务端 `runServer` 需先接受 EULA 并放入模型）：
+
+```bash
+# 终端 1
+./gradlew runServer --console=plain
+
+# 终端 2
+YSMU_DEBUG_CAPTURE="D:/.../tmp/live-reconnect" \nYSMU_DEBUG_MODELS="AK_Rosmontis" YSMU_DEBUG_FEATURES=0 \nYSMU_DEBUG_SERVER="127.0.0.1:25565" YSMU_DEBUG_RECONNECT=1 \n./gradlew runClient25 --username=YSMUPerf --console=plain
+```
+
+该夹具只影响 `runClient` 调试进程；未设置 `YSMU_DEBUG_CAPTURE` 时不注册。
+
 ## 实机验收清单（集中一次跑完）
 
 1. **启动热缓存**：安装至少一个现代 `.ysm` 和一个目录模型，第一次启动后重启客户端；
