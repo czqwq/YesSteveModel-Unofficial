@@ -39,7 +39,7 @@ import rip.ysm.security.YsmCrypt;
  */
 final class CatalogSidecar {
 
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
     private static final String DIRECTORY = "catalog";
 
     private CatalogSidecar() {}
@@ -54,7 +54,11 @@ final class CatalogSidecar {
             StoredCatalog stored = new StoredCatalog();
             stored.version = VERSION;
             stored.modelId = data.getModelId();
-            stored.textures = new ArrayList<>(data.getPlayerTextureNames());
+            // 整张贴图键表，而不是玩家皮肤子集：目录阶段也要回答“这个模型有没有 arrow/boat 子实体贴图”。
+            stored.textures = new ArrayList<>(data.getTexture()
+                .keySet());
+            stored.projectileMatchIds = subEntityMatchIds(data, ModelData.PROJECTILE_KEY_PREFIX);
+            stored.vehicleMatchIds = subEntityMatchIds(data, ModelData.VEHICLE_KEY_PREFIX);
             stored.previewAnimation = data.getPreviewAnimation();
             stored.disablePreviewRotation = data.isDisablePreviewRotation();
             stored.links = new LinkedHashMap<>(data.getLinks());
@@ -96,6 +100,36 @@ final class CatalogSidecar {
         }
     }
 
+    /** 子实体 match id 在几何键与预解析几何键里二选一，与 ClientModelManager.geometryKeys 的口径一致。 */
+    private static List<String> subEntityMatchIds(ModelData data, String prefix) {
+        List<String> matchIds = new ArrayList<>();
+        collectSubEntityMatchIds(matchIds, data.getModel()
+            .keySet(), prefix);
+        collectSubEntityMatchIds(matchIds, data.getPreParsedGeometry()
+            .keySet(), prefix);
+        return matchIds;
+    }
+
+    private static void collectSubEntityMatchIds(List<String> matchIds, Iterable<String> keys, String prefix) {
+        for (String key : keys) {
+            if (key.startsWith(prefix)) {
+                String matchId = key.substring(prefix.length());
+                if (!matchId.isEmpty() && !matchIds.contains(matchId)) {
+                    matchIds.add(matchId);
+                }
+            }
+        }
+    }
+
+    /** 夹具清理；生产路径不做删除，侧车按内容 hash 命名，旧 hash 不会命中。 */
+    static void delete(long hash1, long hash2) {
+        try {
+            Files.deleteIfExists(file(hash1, hash2));
+        } catch (Exception ignored) {
+            // best effort
+        }
+    }
+
     private static Path file(long hash1, long hash2) {
         return ServerModelManager.CACHE_CLIENT.resolve(DIRECTORY)
             .resolve(String.format("%016x%016x.ysmc", hash1, hash2));
@@ -124,6 +158,9 @@ final class CatalogSidecar {
         int version;
         String modelId;
         List<String> textures;
+        /** 子实体 match id；目录阶段没有几何键，必须单独带过来才能恢复箭头/载具的替换索引。 */
+        List<String> projectileMatchIds;
+        List<String> vehicleMatchIds;
         String previewAnimation;
         boolean disablePreviewRotation;
         Map<String, String> links;
@@ -161,7 +198,10 @@ final class CatalogSidecar {
                 languageFiles);
         }
 
-        /** 目录阶段登记作者、声音名称和脚本；这些在真正内容解析之前也必须可用。 */
+        /**
+         * 目录阶段登记作者、声音名称、子实体替换索引和脚本；这些在真正内容解析之前也必须可用。
+         * {@code registerAll} 因为没有几何键会清掉子实体索引，所以这里必须补回。
+         */
         void applyAuxiliary(String modelIdPath) {
             ResourceLocation modelId = new ResourceLocation(ysmu.MODID, modelIdPath);
             ResourceLocation mainModelId = ModelIdUtil.getMainId(modelId);
@@ -171,6 +211,18 @@ final class CatalogSidecar {
             if (soundNames != null && !soundNames.isEmpty()) {
                 YSMSoundManager.registerModelSoundNames(mainModelId, soundNames);
             }
+            applySubEntityIndex(
+                modelId,
+                projectileMatchIds,
+                ModelData.PROJECTILE_KEY_PREFIX,
+                ClientModelManager.PROJECTILE_MODEL_IDS,
+                ClientModelManager.PROJECTILE_TEXTURE_IDS);
+            applySubEntityIndex(
+                modelId,
+                vehicleMatchIds,
+                ModelData.VEHICLE_KEY_PREFIX,
+                ClientModelManager.VEHICLE_MODEL_IDS,
+                ClientModelManager.VEHICLE_TEXTURE_IDS);
             if (functionFiles == null || functionFiles.isEmpty()) {
                 return;
             }
@@ -209,6 +261,29 @@ final class CatalogSidecar {
             }
             PackUserFunctions.register(modelId, functionFiles);
             MolangScriptRegistry.register(mainModelId, scriptFunctions, scriptEvents, scriptControls);
+        }
+
+        private void applySubEntityIndex(ResourceLocation modelId, List<String> matchIds, String prefix,
+            Map<ResourceLocation, List<String>> modelIndex, Map<ResourceLocation, List<ResourceLocation>> textureIndex) {
+            if (matchIds == null || matchIds.isEmpty()) {
+                modelIndex.remove(modelId);
+                textureIndex.remove(modelId);
+                return;
+            }
+            modelIndex.put(modelId, new ArrayList<>(matchIds));
+            List<ResourceLocation> textureIds = new ArrayList<>();
+            if (textures != null) {
+                for (String name : textures) {
+                    if (name.startsWith(prefix)) {
+                        textureIds.add(ModelIdUtil.getSubModelId(modelId, name));
+                    }
+                }
+            }
+            if (textureIds.isEmpty()) {
+                textureIndex.remove(modelId);
+            } else {
+                textureIndex.put(modelId, textureIds);
+            }
         }
     }
 }

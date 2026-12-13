@@ -8,6 +8,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.util.ResourceLocation;
 
 import org.apache.commons.io.FileUtils;
 
@@ -223,6 +224,9 @@ public class RequestLoadModel implements IMessage {
                         // so it can replace the whole-payload hash this funnel would otherwise compute, and it keys
                         // the client's baked-geometry cache.
                         ClientModelManager.registerAll(data, "l:" + fileName);
+                        ClientModelManager.rememberLegacyModelCache(
+                            new ResourceLocation(ysmu.MODID, data.getModelId()),
+                            fileName);
                         ClientModelManager.markCatalogContentReloadable(data);
                     });
             } else {

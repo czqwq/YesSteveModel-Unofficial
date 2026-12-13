@@ -5,7 +5,7 @@
 并让当前玩家模型更早进入加载队列。
 
 所有改动都保留原 Java 回退路径；任何缓存命中失败、指纹失败、图片无法解码时仍走旧路径。
-本轮没有改协议版本、没有改磁盘缓存格式、没有接真实支付或公网。
+本轮没有改线协议版本；新增客户端加密目录侧车（缺失/损坏时回退完整解析），没有接真实支付或公网。
 
 ## 已实施项
 
@@ -27,7 +27,7 @@
 | 13 扫描/冷烘焙 | 基本完成 | `ModelScanWork.ScanTree`、`BuiltinModelIndex` stat 摘要缓存、`ModelIndexCache.save`、`ModelCacheWriter.pruneUnregisteredCaches`、`FolderFormat.isNotBlankFile` | 每个扫描根只 capture 一次目录树，Pack/OpenYSM/ZIP/legacy folder/legacy ysm 共享回放；保留各 visitor 的包根/嵌套/SKIP_SUBTREE 语义；侧车未变跳过重写、清理建集合、空白流式判定、进度按完成顺序、内置契约 stat 未变时复用 sha256。冷烘焙与缓存投影未做 |
 | 14 default 准备/安装分离 | 基本完成 | `ClientModelManager.loadDefaultModel/loadDefaultModelData/installPreparedDefaultModel` | 后台线程只读解析/桥接并缓存内置 default；客户端 tick 重新登记、urgent 构建并发布，失败走原 refuse/回滚路径；资源重载复用解析缓存。动画准备仍可能在 tick 内 inline 回退 |
 | 15 次级路径 | 基本完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync`、`CACHE_VERIFICATIONS` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台；已验签缓存按路径/长度/mtime 复用 MD5 结果；当前玩家模型音效在后台预暖。逐模型音效播放记账未改 |
-| 16 目录/模型内容分离 | 加密目录侧车完成 | `CatalogSidecar`、`CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存重读、source-scoped `PROJECTIONS` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。目录侧车保存贴图名、预览/语言/链接、作者、函数与声音名称，用本机稳定 local key 加密；后续同步只读侧车并延迟内容解析，第一次展示再从缓存重读。同一来源投影复用、换来源清空；不可重建来源仍保留原载荷 |
+| 16 目录/模型内容分离 | 加密目录侧车 v2 | `CatalogSidecar`、`CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存关联、source-scoped `PROJECTIONS` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。侧车 v2 保存完整贴图键表（含 projectile/vehicle 子实体）、子实体 match id、预览/语言/链接、作者、函数与声音名称，用本机稳定 local key 加密；后续同步只读侧车并延迟内容解析。缺少文件关联的来源仍保留载荷 |
 | 12 解密/解压临时分配 | 基本完成 | `YsmZstd.decompressOwned`、`YsmCrypt` 区间哈希/区间解密 | 私有压缩帧直接解压；校验用 `CityHash.hash64WithSeed(data,start,len,seed)`；解密直接在源数组区间进行，省掉密文副本；公共入口仍保证不修改调用方数组。逐操作工作区复用未做 |
 
 ## 关键实现说明
@@ -176,10 +176,10 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 - `nativeModelCheck` 在当前工作区跑到 64 个 fixture 全过后，因缺少
   `run/client/config/ysmu/builtin/{default,wine_fox/...}` 夹具而失败；这是本地客户端运行目录
   尚未生成，不是本轮改动的编译/行为失败。上述 fixture 已覆盖历史二进制解码与 native 投影。
-- 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图和帧时间；尚未用独立 `runServer` 做同会话断线重连压力，`gpuMb` 本次为 0（计数链路未给出非零值），GPU 字节数仍需核对。
+- 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图、帧时间与首绘纹理字节；尚未用独立 `runServer` 做同会话断线重连压力。`frames` 行的 `gpuMb=0` 是采样点在默认模型首绘，目标模型首绘的 `gpuKb` 已单独记录。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
 - 12 只做了 owned 解压路径，未实现范围哈希/复用工作区；没有 63/64/65 字节边界的独立计时。
-- 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃；不可重建来源仍保留载荷，真正的协议级目录/内容分离仍未实施。
+- 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃，以及侧车 v2 的完整目录字段与子实体索引；packet 03 仍未携带目录元数据，服务端索引级协议分离仍未实施。
 - 10 的预算是按 PNG IHDR/载荷字节估算，非 PNG 仍用保守倍数；没有实机测峰值堆、GC 和超大单模型。
 - 06a/06b 的本地命中与转码清楚载荷有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
 - 07 首次打开作者页/模型选择页会支付解码上传，需单独测首次翻页耗时。
@@ -321,6 +321,26 @@ OpenYSM client sync complete: loaded=25, downloaded=0, cacheHits=25,
 缓存登记后约 **4.4 s** 完成首次正确绘制，7 张截图和 4 项头部姿态检查通过。帧 p95 7.23 ms、p99 14.86 ms，
 堆约 921 MiB；所选模型首次绘制时纹理显存记账 `gpuKb=69989`（约 68.3 MiB），默认模型为 `gpuKb=357`。
 `frames` 行的 `gpuMb=0` 是首绘默认模型时尚未计入所选模型纹理，不能作为最终显存。
+
+### 侧车 v2 与 legacy 可重建（本轮补充）
+
+侧车版本升到 2：贴图表从“玩家皮肤子集”改成完整键表，并新增 projectile/vehicle 的 match id。
+目录阶段没有几何键，`registerAll` 会清掉子实体替换索引，所以 `applyAuxiliary` 在登记后显式补回；
+旧 v1 侧车因版本不符自动回退一次完整解析并重写。legacy 加密缓存现在通过
+`rememberLegacyModelCache` 记录文件关联，与 OpenYSM 缓存一起进入 `hasReloadableClientCache`，
+同步后同样丢弃 `CATALOG_CONTENT`。
+
+```text
+CATALOG_SIDECAR_RESULT pass=15 fail=0
+PASS 16 sidecar keeps sub-entity texture names
+PASS 16 sidecar keeps projectile matches
+PASS 16 sidecar keeps vehicle matches
+PASS 16 catalog restores projectile match index
+PASS 16 catalog restores vehicle match index
+LEGACY_CATALOG_RELOAD_RESULT pass=5 fail=0
+PASS 16 legacy cache association is reloadable
+PASS 16 legacy catalog content is dropped once reloadable
+```
 
 ## 实机验收清单（集中一次跑完）
 

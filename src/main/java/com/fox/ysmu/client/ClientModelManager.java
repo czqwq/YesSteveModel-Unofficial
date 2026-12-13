@@ -448,24 +448,19 @@ public class ClientModelManager {
      * Whether this model's payload can be re-read from the encrypted client cache — the
      * precondition for the lazy asset eviction's reload half.
      * <p>
-     * Port-specific addition, with a port-specific reason: the reference's
-     * {@code loadLegacyModelData} ({@code ClientModelManager.java:1484-1508}) re-reads both the
-     * legacy ({@code EncryptTools.decryptModel}) and the OpenYSM format, and the reference calls
-     * it from every provider {@code load}. This port's {@link #loadLegacyModelData} is that bridge
-     * minus the legacy channel ({@link #loadRawModelFromCache}, {@code :2200-2227}) because the
-     * model → cache-file association for the legacy channel is recorded inside
-     * {@code network/message/RequestLoadModel}, which this task may not edit. Registering a
-     * geometry or an animation the reload cannot restore would mean evicting it into a permanent
-     * fallback to the built-in default, so the eviction must not adopt those models at all — see
-     * {@code .agent/phase32-asset-eviction-subsystem.md} and
-     * {@code .agent/phase40-eviction-members.md} (the animation half uses this same gate).
+     * Both client-cache dialects now record their own file association: the OpenYSM path through
+     * {@link #rememberOpenYsmModelCache} and the legacy encrypted path through
+     * {@link #rememberLegacyModelCache}, and {@link #loadLegacyModelData} re-reads either one.
+     * Registering a geometry or an animation the reload cannot restore would mean evicting it into
+     * a permanent fallback to the built-in default, so this gate must stay false for any model
+     * whose file association is missing.
      */
     public static boolean hasReloadableClientCache(@Nullable ResourceLocation modelOrSubId) {
         if (modelOrSubId == null) {
             return false;
         }
         ResourceLocation mainId = ModelIdUtil.getMainId(ModelIdUtil.getParentModelId(modelOrSubId));
-        return CACHED_MODEL_MD5.containsKey(mainId) && OPENYSM_CACHE_FORMAT.contains(mainId);
+        return CACHED_MODEL_MD5.containsKey(mainId);
     }
 
     /** Layout versions already reported, so an unsupported geometry format is logged once instead of 150 times. */
@@ -4005,7 +4000,8 @@ public class ClientModelManager {
 
     /**
      * 评审 16：目录内容已经记下可从客户端缓存重读的 ID，允许把压缩载荷从内存目录里丢掉。
-     * 只有 OpenYSM 客户端缓存可重建的模型会走到这里；旧 legacy 通道没有这条重建路径，保持原样。
+     * OpenYSM 缓存和 legacy 加密缓存都通过各自的 {@code remember*ModelCache} 记录文件关联；
+     * 没有文件关联、无法重建的来源不调用这里，继续保留载荷。
      */
     public static void markCatalogContentReloadable(@Nullable ModelData data) {
         if (data == null) {
@@ -4751,6 +4747,15 @@ public class ClientModelManager {
      * that carried them is gone. Called from the sync parse path with the relative path
      * the payload's file was written under.
      */
+    /** 评审 16：legacy 加密缓存路径；与 OpenYSM 格式分开，loadLegacyModelData 才能走对应解密器。 */
+    public static void rememberLegacyModelCache(ResourceLocation modelId, String cachePath) {
+        if (modelId != null && cachePath != null && !cachePath.isEmpty()) {
+            ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
+            CACHED_MODEL_MD5.put(mainId, cachePath);
+            OPENYSM_CACHE_FORMAT.remove(mainId);
+        }
+    }
+
     public static void rememberOpenYsmModelCache(ResourceLocation modelId, String cachePath) {
         if (modelId != null && cachePath != null && !cachePath.isEmpty()) {
             ResourceLocation mainId = ModelIdUtil.getMainId(modelId);

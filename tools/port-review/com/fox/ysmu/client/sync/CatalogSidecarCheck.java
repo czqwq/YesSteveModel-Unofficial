@@ -1,19 +1,21 @@
 package com.fox.ysmu.client.sync;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import net.minecraft.util.ResourceLocation;
+
+import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.data.WheelDeclarations;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 
-/** 评审 16：加密目录侧车的加密往返、目录字段和轻量 ModelData 夹具。 */
+/** 评审 16：加密目录侧车的加密往返、完整目录字段和子实体索引夹具。 */
 public final class CatalogSidecarCheck {
 
     private static int passed;
@@ -38,11 +40,19 @@ public final class CatalogSidecarCheck {
     }
 
     private static void run() {
+        Map<String, byte[]> geometry = new LinkedHashMap<>();
+        geometry.put("main", new byte[] { 2 });
+        geometry.put("projectile_arrow", new byte[] { 3 });
+        geometry.put("vehicle_boat", new byte[] { 4 });
+        Map<String, byte[]> textures = new LinkedHashMap<>();
+        textures.put("skin.png", new byte[] { 1 });
+        textures.put("projectile_arrow_arrow.png", new byte[] { 5 });
+        textures.put("vehicle_boat_boat.png", new byte[] { 6 });
         ModelData data = new ModelData(
             "sidecar_model",
             Type.FOLDER,
-            Collections.emptyMap(),
-            new LinkedHashMap<>(Map.of("skin.png", new byte[] { 1 })),
+            geometry,
+            textures,
             Collections.emptyMap(),
             Collections.emptyMap(),
             WheelDeclarations.empty(),
@@ -61,6 +71,10 @@ public final class CatalogSidecarCheck {
         check(read != null, "16 encrypted sidecar round trips");
         check("sidecar_model".equals(read.modelId), "16 sidecar keeps model id");
         check(read.textures.contains("skin.png"), "16 sidecar keeps texture names");
+        check(read.textures.contains("projectile_arrow_arrow.png"),
+            "16 sidecar keeps sub-entity texture names");
+        check(read.projectileMatchIds.contains("arrow"), "16 sidecar keeps projectile matches");
+        check(read.vehicleMatchIds.contains("boat"), "16 sidecar keeps vehicle matches");
         check("idle".equals(read.previewAnimation) && read.disablePreviewRotation,
             "16 sidecar keeps preview metadata");
         check(read.soundNames.get("attack") == 128, "16 sidecar keeps sound names");
@@ -69,9 +83,35 @@ public final class CatalogSidecarCheck {
         check("sidecar_model".equals(catalog.getModelId()), "16 catalog model id");
         check(catalog.getPlayerTextureNames()
             .contains("skin.png"), "16 catalog texture list");
+        check(!catalog.getPlayerTextureNames()
+            .contains("projectile_arrow_arrow.png"), "16 catalog hides sub-entity textures from skins");
         check(catalog.getModel()
             .isEmpty() && catalog.getAnimation()
                 .isEmpty(), "16 catalog payload has no geometry/animation");
+
+        ResourceLocation modelId = new ResourceLocation("ysmu", "sidecar_model");
+        read.soundNames = null;
+        read.authors = null;
+        read.functionFiles = null;
+        try {
+            read.applyAuxiliary("sidecar_model");
+            check(
+                read.projectileMatchIds.equals(ClientModelManager.PROJECTILE_MODEL_IDS.get(modelId)),
+                "16 catalog restores projectile match index");
+            check(
+                read.vehicleMatchIds.equals(ClientModelManager.VEHICLE_MODEL_IDS.get(modelId)),
+                "16 catalog restores vehicle match index");
+            check(
+                ClientModelManager.PROJECTILE_TEXTURE_IDS.get(modelId)
+                    .contains(new ResourceLocation("ysmu", "sidecar_model/projectile_arrow_arrow.png")),
+                "16 catalog restores projectile texture index");
+        } finally {
+            ClientModelManager.PROJECTILE_MODEL_IDS.remove(modelId);
+            ClientModelManager.PROJECTILE_TEXTURE_IDS.remove(modelId);
+            ClientModelManager.VEHICLE_MODEL_IDS.remove(modelId);
+            ClientModelManager.VEHICLE_TEXTURE_IDS.remove(modelId);
+            CatalogSidecar.delete(11L, 22L);
+        }
     }
 
     private static void check(boolean condition, String label) {

@@ -96,6 +96,17 @@ tasks.register('catalogSidecarCheck', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 
+tasks.register('legacyCatalogReloadCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks legacy and OpenYSM cache associations drop catalog content only when reloadable.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.LegacyCatalogReloadCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/legacy-catalog-reload-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('generateModernBenchmark', JavaExec) {
     group = 'verification'
     description = 'Generates modern .ysm fixtures for baseline/candidate scan timing.'
