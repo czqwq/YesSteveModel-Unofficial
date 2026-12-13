@@ -4077,6 +4077,10 @@ public class ClientModelManager {
         return pendingDefaultData != null;
     }
 
+    static boolean defaultPreparationInFlightForTest() {
+        return DEFAULT_PREPARE_IN_FLIGHT.get();
+    }
+
     @Nullable
     static ModelData takePendingDefaultModelForTest() {
         ModelData data = pendingDefaultData;

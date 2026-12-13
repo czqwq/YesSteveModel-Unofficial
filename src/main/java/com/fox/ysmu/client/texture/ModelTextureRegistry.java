@@ -303,6 +303,11 @@ public final class ModelTextureRegistry {
      * upload (positive) and on a GPU free (negative). Same shape and same clamp as the reference's
      * {@code onTextureGpuBytesChanged} (reference {@code ClientModelManager.java:1915-1920}).
      */
+    /** Approximate resident VRAM of the textures this registry owns, for diagnostics/tests. */
+    public static long residentGpuBytes() {
+        return textureGpuBytes;
+    }
+
     public static void onTextureGpuBytesChanged(long delta) {
         textureGpuBytes += delta;
         if (textureGpuBytes < 0L) {

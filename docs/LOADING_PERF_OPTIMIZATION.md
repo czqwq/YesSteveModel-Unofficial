@@ -175,7 +175,7 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 - `nativeModelCheck` 在当前工作区跑到 64 个 fixture 全过后，因缺少
   `run/client/config/ysmu/builtin/{default,wine_fox/...}` 夹具而失败；这是本地客户端运行目录
   尚未生成，不是本轮改动的编译/行为失败。上述 fixture 已覆盖历史二进制解码与 native 投影。
-- 未启动真实 Forge 客户端/专服，未测 GPU 上传、实际模型库、多人同模型、断线重连压力。
+- 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图和帧时间；尚未用独立 `runServer` 做同会话断线重连压力，`gpuMb` 因 `TEXTURE_VRAM_BUDGET_MB=0` 未单独记录。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
 - 12 只做了 owned 解压路径，未实现范围哈希/复用工作区；没有 63/64/65 字节边界的独立计时。
 - 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃；不可重建来源仍保留载荷，真正的协议级目录/内容分离仍未实施。
@@ -266,23 +266,24 @@ SCAN_BENCH coldMs=7436 hotMs=1148 models=90 modern=24
 ### 热客户端缓存（第二次启动）
 
 ```text
-[YSMU-PERF] client init complete elapsedMs=19311
+[YSMU-PERF] client init complete elapsedMs=26436
 [YSMU-LOCAL] Local model load complete: registered=25, skipped=0, failed=0
-             cacheHits=25, serverReads=0, elapsedMs=5086
+             cacheHits=25, serverReads=0, elapsedMs=4737
 [YSMU-PERF] first correct draw model=ysmu:default/main
-             sinceInitMs=18214 elapsedMs=37526
-[YSMU-PERF] cache registration complete elapsedMs=42136 loaded=25
+             sinceInitMs=16345 elapsedMs=42781
+[YSMU-PERF] cache registration complete elapsedMs=47420 loaded=25
              downloaded=0 cacheHits=25
+[YSMU-PERF] frames samples=600 p95Ms=6.5238 p99Ms=22.1126
+             heapUsedMb=956 gpuMb=0
 [YSMU-PERF] first correct draw model=ysmu:_name_414b5f526f736d6f6e7469735f76312e30/main
-             sinceInitMs=27634 elapsedMs=46947
-[YSMU-DEBUG][TIME] AK_Rosmontis model-ready 6712
+             sinceInitMs=25026 elapsedMs=51463
 [YSMU-DEBUG][SUMMARY] cameraShots=7 headPass=4 headFail=0
-[YSMU-DEBUG][TIME] AK_Rosmontis run-total 41886
 ```
 
 - 本地模型注册 25 个全部命中客户端缓存，`serverReads=0`，验证评审 06a。
-- 缓存登记完成后约 4.8 s 完成所选模型首次正确绘制（`46947 - 42136`）。
-- 实际 `<model-ready>` 耗时 6.7 s（包含截图夹具自身的 settle/screenshot 步骤）。
+- 缓存登记完成后约 4.0 s 完成所选模型首次正确绘制（`51463 - 47420`）。
+- 首绘后 600 帧：p95 ≈ 6.52 ms，p99 ≈ 22.11 ms，Java 堆约 956 MiB（运行参数 1.5 GiB）。
+- `gpuMb=0` 是因为 `TEXTURE_VRAM_BUDGET_MB=0` 时注册表不记录显存字节；截图证明贴图已上传，但没有独立 GPU 字节数字。
 - 7 张相机截图、4 项头部姿态检查通过，证明真实 GL 绘制和贴图上传完成。
 - 第一轮冷启动 `Local model load ... cacheHits=0 serverReads=25 elapsedMs=5032`，第二轮热启动
   `cacheHits=25 serverReads=0`，两者对照验证缓存复用路径。

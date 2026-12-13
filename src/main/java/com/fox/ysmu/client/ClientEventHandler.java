@@ -168,10 +168,12 @@ public class ClientEventHandler {
      */
     @SubscribeEvent
     public static void onRenderTick(TickEvent.RenderTickEvent event) {
-        if (event.phase != TickEvent.Phase.START) {
+        if (event.phase == TickEvent.Phase.START) {
+            ClientPerfTimeline.beginFrame();
+            ProjectileTimelineRuntime.beginRenderFrame();
             return;
         }
-        ProjectileTimelineRuntime.beginRenderFrame();
+        ClientPerfTimeline.endFrame();
     }
 
     @SubscribeEvent

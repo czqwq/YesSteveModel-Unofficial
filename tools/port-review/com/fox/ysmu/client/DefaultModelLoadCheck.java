@@ -66,6 +66,7 @@ public final class DefaultModelLoadCheck {
         check(first != null, "default parse reaches the client tick queue");
         check(ClientModelManager.defaultParseCount() == 1, "in-flight resource reload is coalesced");
         ClientModelManager.takePendingDefaultModelForTest();
+        waitForIdle();
 
         ClientModelManager.loadDefaultModel();
         ModelData second = waitForPending();
@@ -121,10 +122,12 @@ public final class DefaultModelLoadCheck {
     private static void waitForIdle() throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
         while (System.nanoTime() < deadline) {
-            if (!ClientModelManager.hasPendingDefaultModelForTest()) {
+            if (!ClientModelManager.hasPendingDefaultModelForTest()
+                && !ClientModelManager.defaultPreparationInFlightForTest()) {
                 // Give a failing worker one more scheduling window to publish a late pending value.
                 Thread.sleep(50L);
-                if (!ClientModelManager.hasPendingDefaultModelForTest()) return;
+                if (!ClientModelManager.hasPendingDefaultModelForTest()
+                    && !ClientModelManager.defaultPreparationInFlightForTest()) return;
             }
             Thread.sleep(5L);
         }
