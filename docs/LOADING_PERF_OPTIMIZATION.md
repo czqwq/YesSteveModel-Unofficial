@@ -20,12 +20,12 @@
 | 06a 本地缓存复用 | 已完成 | `LocalModelLoader`、`OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache` | 有效 `cache/client/0` 命中时零服务端缓存读取、零转码、零重写；本地命中路径不加类锁 |
 | 06b/06c 转码内存与锁粒度 | 已完成 | `YsmCrypt.transcodeServerDataToClientCacheWithClear`、`OpenYsmModelSyncClient.registerLocalModel` | 转码直接返回清楚载荷，下载/本地重建不再“刚加密又解密”；本地重建路径移出类锁，只保留 generation 发布栅栏 |
 | 07 头像/封面按需加载 | 已完成 | `ClientModelMetadataRegistry.ensureAvatar`、`ClientPackRegistry.icon`、`AuthorButton`、`PlayerModelScreen` | 同步/注册阶段只保留压缩字节；打开作者页/模型选择页时才解码上传，失败只尝试一次 |
-| 08 重复图片解码/编码 | 部分完成 | `RawYsmModel.RawTexture.convertedPngData`、`RawYsmModelAdapter`、`YSMBinarySerializer` | 同一解析对象内 RGBA/非 PNG 转 PNG 的结果被服务端信息、桥接和序列化共用，不再重复转换 |
+| 08 重复图片解码/编码 | 已完成 | `ModelImageConverter.validateHistoricalImage(...,convert)`、`convertedPngData`、`RawYsmModelAdapter.rgbaPngFor`、`YSMBinarySerializer` | JPEG/WebP/AVIF 在校验时解码并立即转 PNG，只保留 `convertedPngData`，不保留 `BufferedImage`；合法 PNG 在探测成功/探测为 0 两条路径都逐字节直通且零编码；作者头像/extraAvatars 只校验、不保留像素；二进制 RGBA 主图/子图在序列化器与桥接间共享 PNG。`IMAGE_DECODE_REUSE_RESULT pass=84 fail=0` |
 | 09 当前玩家优先 | 已完成（第一层） | `ClientEventHandler.onClientTick` 缓存选择、`OpenYsmModelSyncClient.prioritizeLocalPlayerModel` | packet 03 的缓存候选和下载请求把本地玩家当前模型稳定排到最前；选择未到达时顺序不变；未改服务端目录语义 |
 | 11a 透明分类像素复制 | 已完成 | `NativeFaces.samplesTranslucent(long, Pixels)`、`ClientModelManager.samplesTranslucentTexel` | 一张图的多几何透明采样共用一个 `Pixels`，不再每个 native 几何新建 4·w·h 副本 |
-| 11b 分批贴图上传 | 已完成（阈值） | `ClientModelManager.PENDING_TEXTURE_UPLOADS`、`uploadPendingTextures`、`shouldBatchTextures` | 单纹理同步上传；多纹理模型只有解码像素 ≥8M 才按 tick 预算排队（2 张/4M 像素每 tick），上传完最后一张才标记 ready；小纹理集保持同步，不增加首绘延迟 |
-| 10 在途构建内存上限 | 基本完成 | `ClientModelManager` 的 `OUTSTANDING_BUILDS`、`IN_FLIGHT_COMPRESSED_BYTES`、`IN_FLIGHT_PIXELS` | 排队 + 构建中的模型数限制 16；压缩字节预算 64 MiB、解码像素预算 512 MiB（PNG 只读 IHDR 估算）；超预算请求下一帧重试，单个超大模型可在队列为空时独占前进 |
-| 13 扫描/冷烘焙/启动 | 已完成 | `ModelScanWork.ScanTree`、`ModelCacheWriter` 冷烘焙统计、`ColdBakeCheck`、`StartupAsyncCheck`、`CommonProxy.preInit` | 每个扫描根只 capture 一次目录树；冷 reload 为所有发现模型写 legacy MD5 / OpenYSM 哈希客户端载荷缓存，热 reload 零重写，源字节变化重新烘焙。NativeLoader 在扫描派发前加载；专服 `startDedicatedReload` 立即返回、后台扫描，扫描期间登录的玩家先挂起，目录发布后补发同步；客户端/集成服仍同步以保护 `LocalModelLoader`。客户端几何/动画磁盘缓存按实测保持默认关闭 |
+| 11b 分批贴图上传 | 已完成 | `ClientModelManager.PENDING_TEXTURE_UPLOADS`、`uploadPendingTextures`、`shouldBatchTextures`、`BuildBudgetLease` | 单纹理同步上传；多纹理模型只有解码像素 ≥8M 才按 tick 预算排队（2 张/4M 像素每 tick），上传完最后一张才标记 ready；小纹理集保持同步。B3b 把构建预算租约延续到发布/分批上传终态，成功、失败、过期、清队列与断线都恰好释放一次。`TEXTURE_UPLOAD_BATCH_RESULT pass=99 fail=0` |
+| 10 在途构建内存上限 | 已完成 | `ClientModelManager` 的 `OUTSTANDING_BUILDS`、`IN_FLIGHT_COMPRESSED_BYTES`、`IN_FLIGHT_PIXELS`、`BuildBudgetLease` | 排队 + 构建中的模型数限制 16；压缩字节预算 64 MiB、解码像素预算 512 MiB（PNG 只读 IHDR 估算）；超预算请求下一帧重试，单个超大模型可在队列为空时独占前进。预算不再在 worker 结束即归还，而是随 `BuiltModel` 持有到发布/分批上传终态，失败、过期、清队列与断线均结算且计数不为负 |
+| 13 扫描/冷烘焙/启动 | 已完成 | `ModelScanWork.ScanTree`、`ModelCacheWriter` 冷烘焙统计、`ColdBakeCheck`、`StartupAsyncCheck`、`CommonProxy.preInit`、`CommonEventHandler` 登录栅栏 | 每根一次目录 capture；冷 reload 写 legacy/OpenYSM 客户端载荷缓存，热 reload 零重写，源字节变化只重建受影响模型。NativeLoader 在扫描派发前加载；专服 `startDedicatedReload` 立即返回，启动 async 允许源索引恢复（显式 `/ysm reload FULL` 仍关闭），扫描期间登录/入世界先挂起，发布后按当前连接对象重估选择、发授权、补同步；异步 reload 不清理旧缓存以保护 in-flight 传输，下一次同步启动再清理。客户端/集成服仍同步保护 `LocalModelLoader` |
 | 14 default 准备/安装分离 | 基本完成 | `ClientModelManager.loadDefaultModel/loadDefaultModelData/installPreparedDefaultModel` | 后台线程只读解析/桥接并缓存内置 default；客户端 tick 重新登记、urgent 构建并发布，失败走原 refuse/回滚路径；资源重载复用解析缓存。动画准备仍可能在 tick 内 inline 回退 |
 | 15 次级路径 | 基本完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync`、`CACHE_VERIFICATIONS` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台；已验签缓存按路径/长度/mtime 复用 MD5 结果；当前玩家模型音效在后台预暖。逐模型音效播放记账未改 |
 | 16 目录/模型内容分离 | 加密目录侧车 v2（最终范围） | `CatalogSidecar`、`CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存关联、source-scoped `PROJECTIONS` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。侧车 v2 保存完整贴图键表（含 projectile/vehicle 子实体）、子实体 match id、预览/语言/链接、作者、函数与声音名称，用本机稳定 local key 加密；后续同步只读侧车并延迟内容解析。缺少文件关联的来源仍保留载荷 |
@@ -119,6 +119,31 @@ INDEX_LOCK_SCALING_RESULT pass=8 fail=0
 `fingerprint`/缓存校验移出对象锁后，锁内只做表合并，不再随线程数放大。分配量随线程数略增，主要是
 每个线程的文件读取缓冲，不随模型数重复持有。
 
+### 08：图片解码/编码复用
+
+- `ModelImageConverter.validateHistoricalImage(..., convert)` 对 JPEG/WebP/AVIF **解码一次并立即转 PNG**，
+  返回 `convertedPngData`，不把 `BufferedImage` 留在解析对象上；转换失败则释放像素并保留原有失败结果；
+- `NativeModel.validateImages` 把转换结果写到 `RawTexture/SubTexture.convertedPngData`；GUI 背景写到
+  `RawImage.convertedPngData`；作者头像/extraAvatars 用 `convert=false` 只校验、不保留像素；
+- `RawYsmModelAdapter.getLegacyTextureData` 先判断 PNG 直通，再使用 `convertedPngData`；
+- `toLegacyImageData`（GUI 背景）先判断 PNG，再复用 `convertedPngData`；
+- 二进制 RGBA 主图和子图由 `rgbaPngFor` 在序列化器、目录信息和桥接之间共享；
+- 测试计数只在夹具 opt-in 时递增，生产热路径不做原子写。
+
+`ImageDecodeReuseCheck` 现在新增：
+
+```text
+普通 PNG / sRGB PNG、探测不可用时仍逐字节直通、零 PNG 编码
+无 native 探测/关闭 image 模块时截断 PNG、尺寸错配仍拒绝且不编码
+JPEG 校验一次解码/一次编码，桥接不再解码
+作者头像只校验、不编码
+RGBA 主图与子图编码一次并复用
+反射驱动 NativeModel.validateImages + 真实 YSMBinarySerializer + GUI 背景
+```
+
+串行结果：`IMAGE_DECODE_REUSE_RESULT pass=84 fail=0`。native 开/关两种状态都通过；native 实际执行由
+`nativeModelCheck` 的 5,345,238 项检查覆盖。
+
 ### 09：当前玩家优先
 
 客户端 tick 把本地玩家 `ExtendedModelInfo.getModelId()` 的 path 写入
@@ -141,6 +166,8 @@ INDEX_LOCK_SCALING_RESULT pass=8 fail=0
   **2 张 / 4M 像素每 tick** 的预算上传；最后一张完成后才 `indexTranslucentTextures` +
   `markGeometryReady`，所以未上传完的模型不会被渲染器绑定到缺失纹理。
 - 小纹理集（如内置 6×512²）不排队，避免无收益的首绘延迟。
+
+> 以下 `first correct draw` / `load frames samples` 是 B3a 之前的实机输出，保留作历史对比；新格式见“B3：测量窗口与上传预算”。
 
 临时大纹理夹具 `bigtex`（`05_magical` 复制 + 两张 4096² PNG，仅本地 `run/client`，不入库）：
 
@@ -224,24 +251,22 @@ changedMs=1116 writes=1 cacheFiles=29
   `config/ysmu/native/...`，不依赖 `reloadPacks`。
 - 专服（`Side.SERVER`）调用 `ServerModelManager.startDedicatedReload()`：目录/密码/OpenYSM key 同步准备好，
   普通目录扫描交给已有的后台 reload，`preInit` 立即返回。
-- 扫描期间登录的玩家由 `sendRequestSyncModelMessage` 放入 `STARTUP_PENDING_SYNC`，目录发布后统一补发
-  `RequestSyncModel`；异步失败则回退同步 `reloadPacks()`。
-- 客户端/集成服仍走同步 `reloadPacks()`，因为 `LocalModelLoader` 在客户端 init 就要读本机目录，不能看到空目录
-  后消耗一次性启动标记。
+- 启动期间登录/入世界/追踪/选模按 `playerNetServerHandler` 连接身份进入 `StartupPendingWork`，不保存玩家实体；
+  发布后由 replay 解析当前实例（同连接重生落到新对象，退出/新连接不继承），按“选择 → 入世界 →
+  被追踪玩家信息 → NPC/载具 → roaming FULL → 授权 → 同步请求 → 清 dirty”顺序补发。等待期保留运动同步，
+  跳过依赖目录的 dirty 广播和选模判定。
+- `ModelGrantSync.send` 在启动扫描期间直接返回，避免用空目录发布空受限/授权集合；发布后 replay 再发送。
+- 专服启动 async 使用 `Mode.FULL + allowIndexRestore=true`；显式 `/ysm reload FULL` 仍关闭源索引恢复。
+  异步 reload 不删除旧缓存文件，避免清掉仍在传输的旧缓存；同步启动仍按原路径清理。
+- 客户端/集成服仍走同步 `reloadPacks()`，因为 `LocalModelLoader` 在客户端 init 就要读本机目录。
 
-`StartupAsyncCheck`（`STARTUP_ASYNC_RESULT pass=6 fail=0`）：
-
-```text
-PASS 13 native preload has a status before scanning
-PASS 13 dedicated reload returns while scanning
-PASS 13 dedicated preInit does not wait for the full scan (141 ms)
-PASS 13 async startup reload completes
-PASS 13 async reload publishes the model catalog
-PASS 13 async reload still performs the cold bake
-[YSMU-PERF] startup async returnedMs=141 models=27 elapsedMs=6483
-```
-
-专服 `preInit` 141 ms 返回，后台扫描约 6.5 s 完成并发布 27 个模型；扫描仍完成冷烘焙。
+`StartupAsyncCheck` 串行结果：`STARTUP_ASYNC_RESULT pass=94 fail=0`。两道栅栏（扫描前、发布前）验证登录任务
+等待；新增夹具验证连接身份、同连接重生解析、退出/重连隔离、追踪/选模去重、replay 顺序和单连接失败隔离；
+Round3-followup 又把 replay 改为全局阶段：全部连接先完成 quiet 选择/授权/入世界整理，再统一发自身状态、
+被追踪玩家状态、NPC/载具/roaming、授权/同步，最后清 dirty。外部 `ReplayProbe` 输出
+`peerSelectionAppliedAtTracking=[true, true]`；两个互相追踪的玩家不会在对方选择裁决前收到旧状态。
+第二轮专服启动验证源索引恢复（`reused > 0`、零重写）；改一个来源只重建受影响模型。
+真实“扫描期间登录”窗口仍需隔离专服 + 稳定 jar 记录扫描开始、登录、发布、重审、补同步和完成。
 
 真实 `runClient25` 也确认了顺序：
 
@@ -274,21 +299,31 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | 任务 | 结果 |
 | --- | --- |
 | `compileJava` | BUILD SUCCESSFUL |
-| `loadingPerfCheck` | `LOADING_PERF_RESULT pass=27 fail=0`
+| `loadingPerfCheck` | `LOADING_PERF_RESULT pass=27 fail=0` |
+| `clientPerfTimelineCheck` | `CLIENT_PERF_TIMELINE_RESULT pass=168 fail=0` |
 | `defaultModelLoadCheck` | `DEFAULT_MODEL_LOAD_RESULT pass=11 fail=0` |
 | `projectionCacheCheck` | `PROJECTION_CACHE_RESULT pass=9 fail=0` |
 | `catalogSidecarCheck` | `CATALOG_SIDECAR_RESULT pass=23 fail=0` |
-| `textureUploadBatchCheck` | `TEXTURE_UPLOAD_BATCH_RESULT pass=4 fail=0` |
+| `textureUploadBatchCheck` | `TEXTURE_UPLOAD_BATCH_RESULT pass=99 fail=0` |
 | `decryptWorkspaceCheck` | `DECRYPT_WORKSPACE_RESULT pass=33 fail=0` |
 | `indexLockScalingCheck` | `INDEX_LOCK_SCALING_RESULT pass=8 fail=0` |
 | `coldBakeCheck` | `COLD_BAKE_RESULT pass=7 fail=0` |
-| `startupAsyncCheck` | `STARTUP_ASYNC_RESULT pass=6 fail=0` |
+| `startupAsyncCheck` | `STARTUP_ASYNC_RESULT pass=94 fail=0` |
+| `imageDecodeReuseCheck` | `IMAGE_DECODE_REUSE_RESULT pass=84 fail=0` |
 | `catalogProjectionCheck` | `CATALOG_PROJECTION_RESULT pass=9 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=42 fail=0 models=28` |
-| `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=176–222` |
+| `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=176–250` |
 | `reloadConnectionCheck` | `ASYNC_RELOAD_RESULT pass=23 fail=0` |
+| `sameHashHotReconnectCheck` | `SAME_HASH_HOT_RECONNECT_RESULT pass=199 fail=0` |
+| `catalogLifecycleCheck` | `CATALOG_LIFECYCLE_RESULT pass=87 fail=0` |
 | `performanceCheck` | `PERFORMANCE_RESULT pass=1119 fail=0 corpus=154`，动画检查 48972 项通过 |
 | `portReviewCheck` | `PORT_REVIEW_RESULT pass=58 fail=0` |
+
+Round3 外部探针（评审包，不在仓库内）：`ReviewProbe failedExpectations=0`（same-round success/null/throw、失败后重读、上传中断线、超大准入 6/6），`FormatProbe failures=0`（PNG/JPEG/WebP/AVIF × native 开关 8/8）。
+
+Round3-followup 外部探针：`old_success`/`old_failure` 的旧构建上传次数为 0 且不写 READY/FAILED，
+等长同 mtime 重写 `replacementPresent=true`，`ReplayProbe peerSelectionAppliedAtTracking=[true, true]`，
+`failedExpectations=0`。
 
 `loadingPerfCheck` 输出（节选）：
 
@@ -487,7 +522,9 @@ OpenYSM client sync complete: loaded=25, downloaded=0, cacheHits=25,
 [YSMU-DEBUG][SUMMARY] cameraShots=7 headPass=4 headFail=0
 ```
 
-`catalogSidecars=25` 证明本轮 25 个模型都走了“只读加密侧车、延迟内容解析”的路径；所选模型仍在
+`catalogSidecars=25` 证明本轮 25 个模型都走了“只读加密侧车、延迟内容解析”的路径。这里的“只读”是历史阶段描述：当前实现读取侧车前仍会读取并校验完整加密载荷（`OpenYsmModelSyncClient.java:844-871`），所以该计数只证明没有重复下载和同步阶段的全量解密反序列化，仍有载荷磁盘读取与校验成本；
+同哈希 A/B 热重连夹具 `SAME_HASH_HOT_RECONNECT_RESULT pass=199 fail=0` 也验证了逐 ID 终态与 alias 扇出；
+B2 缓存生命周期夹具 `CATALOG_LIFECYCLE_RESULT pass=87 fail=0` 覆盖损坏恢复、代次所有权和本地模型重连。所选模型仍在
 缓存登记后约 **4.4 s** 完成首次正确绘制，7 张截图和 4 项头部姿态检查通过。帧 p95 7.23 ms、p99 14.86 ms，
 堆约 921 MiB；所选模型首次绘制时纹理显存记账 `gpuKb=69989`（约 68.3 MiB），默认模型为 `gpuKb=357`。
 `frames` 行的 `gpuMb=0` 是首绘默认模型时尚未计入所选模型纹理，不能作为最终显存。
@@ -543,8 +580,8 @@ dedicated server（同一 `runServer` classpath；客户端并行构建时把 mo
 ```
 
 第一次进服是冷缓存：`downloaded=25 cacheHits=0 catalogSidecars=0`。断线重连后 `downloaded=0`、
-`cacheHits=25`、`catalogSidecars=25`，说明同一客户端进程第二次同步只读加密侧车建立目录，没有重新下载
-或反序列化完整载荷；第二次同步在 `cache registration complete` 上比第一次晚 **6.1 s**（含 3 s 主动等待），
+`cacheHits=25`、`catalogSidecars=25`，说明同一客户端进程第二次同步没有重新下载或反序列化完整载荷；
+当前实现读取侧车前仍会读取并校验完整加密载荷，仍有磁盘读取成本，不能把它理解为零 I/O；第二次同步在 `cache registration complete` 上比第一次晚 **6.1 s**（含 3 s 主动等待），
 所选模型在第二次同步登记后约 **5.1 s** 完成首次正确绘制。重连后 600 帧 p95 **3.95 ms**、p99 **6.98 ms**，
 堆约 **721 MiB**；所选模型首绘纹理显存 `gpuKb=70218`（约 **68.6 MiB**）。7 张截图、4 项头部检查通过。
 
@@ -582,6 +619,129 @@ YSMU_DEBUG_CAPTURE="D:/.../tmp/live-reconnect" \nYSMU_DEBUG_MODELS="AK_Rosmontis
 ```
 
 该夹具只影响 `runClient` 调试进程；未设置 `YSMU_DEBUG_CAPTURE` 时不注册。
+
+### B2：缓存损坏、代次与本地模型重连
+
+B2 串行结果：
+
+```text
+SAME_HASH_HOT_RECONNECT_RESULT pass=199 fail=0
+CATALOG_LIFECYCLE_RESULT pass=87 fail=0
+```
+
+覆盖：
+
+- 有效侧车 + 截断、等长损坏、读前删除、错误版本、合法大包热命中；
+- 侧车/投影登记前先做有界文件验签，不批量解密/反序列化；
+- 懒加载失败删除坏缓存并丢弃关联，不在已结束轮次发请求，也不每帧重试；
+- 旧轮成功/失败/null/提交拒绝不发布、不污染新轮失败集，不删除新轮同 ID 在途标记；
+- 旧代次几何构建不删除新代次请求标记；
+- 带斜杠的包内本地 id 在断线后仍可重建，远端同名项不被继承；
+- 本地注册在读/转码前绑定代次，发布前复核远端所有权；
+- 原始缓存读取在断线后返回 null，不把旧音效交给新连接。
+
+B2 验证过程中修正的两个问题：
+
+1. 失效夹具只等失败标记，未等删除完成；改为等 reload 任务完成计数。
+2. `hasReloadableClientCache` 对带斜杠 base id 使用 `getParentModelId` 误剥包名；改为先查完整 id/getMainId，再回退父模型。
+
+Round3 评审补强：
+
+- `CatalogReloadTask` 捕获 generation、每 main-id 注册 epoch、实际 cache key、cachePath 和文件 size/mtime；
+  同轮同 ID 替换会 retire 旧任务，旧任务的 success/null/throw 均不能发布或标记失败。
+- 失败失效只删除任务提交时捕获的文件版本；同路径重写（size/mtime 变化）跳过删除，删除 IOException 仍清理
+  旧关联，不误删替换文件或别名。
+- 相同内容重新登记后，`remember*` 在有效重绑时清除 `CATALOG_RELOAD_FAILED`，允许第二次读取；没有新绑定时
+  仍保持每帧不重试。
+- 夹具新增 same-round success/null/throw、同路径重写、删除异常、失败后重读；`CATALOG_LIFECYCLE_RESULT pass=87 fail=0`。
+
+### B3：测量窗口与上传预算
+
+B3 串行结果：
+
+```text
+CLIENT_PERF_TIMELINE_RESULT pass=168 fail=0
+TEXTURE_UPLOAD_BATCH_RESULT pass=99 fail=0
+```
+
+B3a 覆盖：
+
+- 轮次状态整体发布，packet 03 与渲染线程不再各读一组独立字段；同 ID 第二轮独立记录，未终结轮记 `SUPERSEDED`；
+- 只有世界 pass、非预览、非 default、`drawn == requested`、皮肤匹配且 `super.doRender` 成功返回才记目标首绘；default、旧 applied、HUD 纸娃娃与 GUI 预览不再结束加载窗口；
+- default/null 帧进入 waiting（最多 600 帧）；waiting 满额先输出 `NO_SELECTION` 但轮次保持打开，晚到的非 default 选择会复活目标阶段，不会被 default 帧耗尽窗口；
+- 目标窗口从首次非 default `requested` 起算，独立 600 帧；目标后 600 帧；输出 `framesSeen` / `truncated` / `windowComplete`，并记录相邻帧起点间隔、峰值堆、GC 次数/耗时差、发布/上传 max 与 total；
+- 明确结局 `TARGET_DRAWN`、`TARGET_TEXTURE_MISMATCH`、`NO_SELECTION`、`TIMEOUT`、`CONNECTION_RESET`、`SUPERSEDED`；
+- 每帧 START 覆盖旧起点，缺失 END 不跨帧累计；`syncCompletionCount` 语义不变，B1 夹具仍通过。
+
+B3b 覆盖：
+
+- worker 结束只归还 `OUTSTANDING_BUILDS`，压缩/像素租约随 `BuiltModel` 进入 `COMPLETED_BUILDS` 和 `PENDING_TEXTURE_UPLOADS`；
+- 成功发布、同步上传、分批最后一张、上传失败回滚、过期项、`clearRuntimeModelCaches` 两队列与断线清理各自恰好释放一次，计数器不为负；
+- 保留 B2 反射依赖的 `BuiltModel` 7 参构造器与 `publishBuiltModelChecked`；
+- 夹具修正了一个 tick 假设：两张 2048² 图各 4,194,304 像素，正好等于每 tick 预算，因此分批模型至少需要 2 个 tick；现在用有界 tick 循环并断言 `drainTicks >= 2`，没有放宽终态断言。
+- Round3：`finishPublishedModel` 在最终提交锁内复核 generation 与 `PENDING_GEOMETRY` 的 payload 身份，再写透明度/READY；
+  同步上传、分批最后一张、断线和同 ID 替换都不会让旧构建写回新状态。
+- Round3：超大任务独占条件改为所有存活租约（构建、待发布、待上传）均为空；completed 128 MiB 租约存在时，
+  压缩/像素两种超大普通任务都被拒绝，urgent default 保持例外。
+- Round3：`CustomPlayerRenderer` 重写 body `render`，只有父渲染器实际调用本体并正常返回才把 `rendered=true`
+  交给时间线；不可见实体和父类捕获的 body 异常不会开启后窗口。
+- Round3-followup：非重复 `registerAll` 在真正替换内容时撤销旧 payload 的全部几何生命周期（PENDING/READY/
+  FAILED/REQUESTED、动画准备、透明纹理），但不提前 park 新目录模型；旧完成队列/分批上传中的构建只能释放租约，
+  不再上传、发布或把新 ID 标失败。新模型仍由首次 `ensureGeometry` 构建。
+- Round3-followup：缓存失效改用任务在 loader 线程捕获的文件内容摘要（长度 + SHA-256 前缀），不再依赖
+  size/mtime；等长且恢复 mtime 的重写不会误删。目标路径的写入/失效共享 per-path 锁，且摘要读取与删除不再
+  放在 `GEOMETRY_STATE_LOCK` 内。
+- Round3-followup：`scheduleCatalogReload` 先检查在途任务，再取任务所有权；文件身份只在 loader 线程读一次，
+  连续 600 帧等待不会重复查询文件系统。
+- Round3-final：packet 03 校验失败不再直接删除缓存文件，只清内存投影并请求重新下载，由成功后的原子替换修复；
+  路径失效只在已知内容身份一致时删除，`CacheFileIdentity.UNKNOWN` 不作为删除依据。
+- Round3-final：启动 replay 的 NPC/载具副作用只对真实应用的选择或授权重置发布；普通登录/入世界只刷新 roaming
+  baseline，保留已有 NPC 覆盖。`STARTUP_ASYNC_RESULT pass=94 fail=0` 覆盖门控组合。
+
+真实客户端结果（`runClient25`，选择 AK_Rosmontis）：
+
+```text
+waiting window round=1 samples=165 truncated=false complete=true p95Ms=8.041 p99Ms=43.0788 maxMs=114.251
+texture upload queued model=ysmu:_name_414b5f... textures=2 pendingModels=1
+texture upload complete model=ysmu:_name_414b5f... textures=2
+load outcome=TARGET_DRAWN phase=target model=ysmu:_name_414b5f.../main framesSeen=542
+            truncated=false windowComplete=true sinceSyncMs=4204 skinMatched=true gpuKb=69989
+load window samples=542 p95Ms=2.7212 p99Ms=12.7386 maxMs=181.5097 peakHeapMb=1850 gcCount=4
+post window samples=600 truncated=true p95Ms=2.7054 p99Ms=3.5394 maxMs=10.7106 peakHeapMb=1872
+```
+
+首帧 `requested=ysmu:default/main` 只进入 waiting，不再被当成目标；目标窗口从非 default 选择起算，
+`TARGET_DRAWN` 落在实际选择模型。AK 的 waiting 阶段 p99 43.08 ms（含进服/纹理上传），目标后 600 帧
+p99 3.54 ms、max 10.71 ms。
+
+加入 body `render` 实际返回计数后复跑同一场景：waiting 161 帧，`TARGET_DRAWN` 在 `sinceSyncMs=4131`，
+后窗口 600 帧 p99 **3.0474 ms**、max **8.6259 ms**，`BUILD SUCCESSFUL / EXIT=0`。
+
+Round3-followup 又复跑两次，暴露了 600 帧目标预算的临界性：一次 `sinceSyncMs=4149` 时目标窗口已满 600 帧，
+记 `TIMEOUT`，但目标纹理随后仍完成上传并 `published=2`；另一次 `sinceSyncMs=4238`、568 帧时正常
+`TARGET_DRAWN`，后窗口 600 帧 p99 **4.1045 ms**、max **5.0191 ms**。两次 `EXIT=0`，说明目标发布路径没有回归；
+600 帧约等于高帧率下的 4 秒，是否扩大目标预算或增加时间下限属于后续统计口径决策。
+
+大纹理真实分批（`bigtex` = 05_magical + 两张 4096²，8 张纹理，仅本地 `run/client`，不入库）：
+
+```text
+waiting window round=1 samples=158 truncated=false complete=true
+texture upload queued model=ysmu:bigtex textures=8 pendingModels=1
+texture upload complete model=ysmu:bigtex textures=8
+load outcome=TARGET_DRAWN phase=target model=ysmu:bigtex/main framesSeen=30
+            truncated=false windowComplete=true sinceSyncMs=2268 skinMatched=true gpuKb=132965
+post window samples=600 truncated=true p95Ms=3.9102 p99Ms=5.0802 maxMs=8.9854 gpuMb=129
+round stats round=1 publishCalls=326 published=1 uploadCalls=326 uploaded=8
+            uploadTotalMs=469.0151 uploadMaxMs=438.7404 pendingMax=1
+```
+
+8 张纹理按 tick 预算分批完成，`uploadMaxMs=438.74`，目标首绘在同步后约 2.27 s；目标后 600 帧
+p99 5.08 ms、max 8.99 ms，显存约 129 MiB。`uploadMaxMs` 覆盖待上传队列处理，包含末张上传后的透明度
+处理和发布工作，不能把这 438.74 ms 归因于 GPU 驱动压缩；438.74 ms 与首绘后 p99 5.08 ms 可以同时成立。
+定位卡顿应把同一轮的 upload/publish、相邻帧起点间隔和 GC 对齐看。真实 GL 上传耗时、GPU 驱动压缩和
+超大包峰值仍以本机为准，不能从夹具推断。
+
+B3a 起日志改为 `load outcome=...`、`waiting window ...`、`load window ...`、`post window ...`、`round stats ...`；前文保留的 `first correct draw`、`frames samples` 是改动前的历史实机输出。
 
 ## 实机验收清单（集中一次跑完）
 
