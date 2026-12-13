@@ -57,3 +57,24 @@ localRegistrationMs=5250.2 clientInitMs=19137.9 preSyncMs=19540.4
 - 冷启动主要成本是 openYsmIndex、builtinExtract（首次）、processing 和 verify；需要先做流水线/读取合并，
   而不是继续微调单个解析函数。
 - 首次展示的 profile 必须按目标模型归属，default 的 build/upload 不能作为目标阶段。
+
+## Phase 1 尝试记录
+
+### 扫描源文本缓存（已回退）
+
+在 `BuiltinModelIndex` 验签、`ModelIndexCache` 指纹、`YSMFolderDeserializer` 解析之间共享扫描期文本字节。
+实测冷跑 `cacheHits=670`、避免约 88 MB 重复读，但 `processing` 约 2953 ms（对比 3095 ms），总冷启动
+8162 ms（对比 8178 ms）；热跑 `cacheHits=0`，缓存峰值约 44 MB。总收益不足以抵消内存和生命周期复杂度，
+已回退，保留 Phase 0 阶段计时。
+
+### 本地选择预取（待最终复测）
+
+`ClientEventHandler` 在本地选择到达时直接调用 `ensureGeometry`，把请求从渲染首个 draw 前移。
+第一次复测 `selection→prewarm=0.03 ms`，但 `prewarm→buildStart=5154 ms`，请求转入了本地注册/loader 队列；
+说明单纯前移请求不够，当前选择的本地注册顺序和 loader 队列才是下一个瓶颈。
+随后增加了 `LocalModelLoader` 的 selected-first 排序，正在复测真实客户端。
+
+### 热启动固定成本
+
+Phase 0 已确认热启动 `processing` 约 239 ms；固定成本主要在 discovery（约 560 ms）、builtinVerify（约 269 ms）
+和初始化。文本缓存的负结果说明下一步应优先拆 discovery/verify，而不是继续做文本 I/O 缓存。
