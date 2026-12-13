@@ -176,6 +176,10 @@ public final class OpenYsmModelSyncClient {
     /** 评审 16：当前连接的受信来源标识；同一地址重连才允许复用内容投影。 */
     private static volatile String currentSourceKey = "unbound";
     private static final String LOCAL_SOURCE_KEY = "local";
+
+    static String currentSourceKeyForTest() {
+        return currentSourceKey;
+    }
     /** 内容身份 -> 已解析、不可变的客户端投影；按来源隔离，处处有界。 */
     private static final int MAX_PROJECTIONS = 256;
     private static final long MAX_PROJECTION_BYTES = 128L * 1024 * 1024;

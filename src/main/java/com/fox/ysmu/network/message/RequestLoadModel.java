@@ -223,6 +223,7 @@ public class RequestLoadModel implements IMessage {
                         // so it can replace the whole-payload hash this funnel would otherwise compute, and it keys
                         // the client's baked-geometry cache.
                         ClientModelManager.registerAll(data, "l:" + fileName);
+                        ClientModelManager.markCatalogContentReloadable(data);
                     });
             } else {
                 ysmu.LOG.warn("Failed to decrypt YSM model cache file {}", fileName);

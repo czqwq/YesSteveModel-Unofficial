@@ -11,6 +11,8 @@ import java.util.Comparator;
 
 import javax.imageio.ImageIO;
 
+import net.minecraft.network.NetworkManager;
+
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
@@ -55,7 +57,7 @@ public final class ProjectionCacheCheck {
             lookup.setAccessible(true);
 
             OpenYsmModelSyncClient.beginConnection(null);
-            String source = "unknown";
+            String source = OpenYsmModelSyncClient.currentSourceKeyForTest();
             Object projection = parse.invoke(null, clear, context);
             check(projection != null, "16 projection parses a sync payload");
             cache.invoke(null, source, context, projection);
@@ -66,6 +68,20 @@ public final class ProjectionCacheCheck {
             check(
                 lookup.invoke(null, source, context) == projection,
                 "16 same source reconnect keeps the projection");
+
+            NetworkManager firstConnection = new NetworkManager(true);
+            NetworkManager secondConnection = new NetworkManager(true);
+            OpenYsmModelSyncClient.beginConnection(firstConnection);
+            String firstKey = OpenYsmModelSyncClient.currentSourceKeyForTest();
+            cache.invoke(null, firstKey, context, projection);
+            OpenYsmModelSyncClient.beginConnection(firstConnection);
+            check(
+                lookup.invoke(null, firstKey, context) == projection,
+                "16 reconnecting the same NetworkManager keeps the projection");
+            OpenYsmModelSyncClient.beginConnection(secondConnection);
+            check(
+                lookup.invoke(null, firstKey, context) == null,
+                "16 switching source clears the old projection");
 
             Class<?> projectionType = projection.getClass();
             Method dataFor = projectionType.getDeclaredMethod("dataFor", String.class);

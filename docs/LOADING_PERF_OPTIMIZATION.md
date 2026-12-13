@@ -27,7 +27,7 @@
 | 13 扫描/冷烘焙 | 基本完成 | `ModelScanWork.ScanTree`、`BuiltinModelIndex` stat 摘要缓存、`ModelIndexCache.save`、`ModelCacheWriter.pruneUnregisteredCaches`、`FolderFormat.isNotBlankFile` | 每个扫描根只 capture 一次目录树，Pack/OpenYSM/ZIP/legacy folder/legacy ysm 共享回放；保留各 visitor 的包根/嵌套/SKIP_SUBTREE 语义；侧车未变跳过重写、清理建集合、空白流式判定、进度按完成顺序、内置契约 stat 未变时复用 sha256。冷烘焙与缓存投影未做 |
 | 14 default 准备/安装分离 | 基本完成 | `ClientModelManager.loadDefaultModel/loadDefaultModelData/installPreparedDefaultModel` | 后台线程只读解析/桥接并缓存内置 default；客户端 tick 重新登记、urgent 构建并发布，失败走原 refuse/回滚路径；资源重载复用解析缓存。动画准备仍可能在 tick 内 inline 回退 |
 | 15 次级路径 | 基本完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync`、`CACHE_VERIFICATIONS` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台；已验签缓存按路径/长度/mtime 复用 MD5 结果；当前玩家模型音效在后台预暖。逐模型音效播放记账未改 |
-| 16 目录/模型内容分离 | 第三安全步骤完成 | `CATALOG_CONTENT`/`CATALOG_RELOADABLE`、source-scoped `PROJECTIONS`、`ModelData.withModelId` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。内容投影按“来源 + hash 对”缓存，同一来源同步/重连复用；不同的 legacy/不可重建来源保留原载荷 |
+| 16 目录/模型内容分离 | 第四安全步骤完成 | `CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存重读、source-scoped `PROJECTIONS`、`ModelData.withModelId` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。内容投影按“来源 + hash 对”缓存，同一来源同步/重连复用；换来源清空。仍保留不可重建来源的原载荷 |
 | 12 解密/解压临时分配 | 基本完成 | `YsmZstd.decompressOwned`、`YsmCrypt` 区间哈希/区间解密 | 私有压缩帧直接解压；校验用 `CityHash.hash64WithSeed(data,start,len,seed)`；解密直接在源数组区间进行，省掉密文副本；公共入口仍保证不修改调用方数组。逐操作工作区复用未做 |
 
 ## 关键实现说明
@@ -112,7 +112,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `compileJava` | BUILD SUCCESSFUL |
 | `loadingPerfCheck` | `LOADING_PERF_RESULT pass=27 fail=0`
 | `defaultModelLoadCheck` | `DEFAULT_MODEL_LOAD_RESULT pass=11 fail=0` |
-| `projectionCacheCheck` | `PROJECTION_CACHE_RESULT pass=7 fail=0` |
+| `projectionCacheCheck` | `PROJECTION_CACHE_RESULT pass=9 fail=0` |
 | `catalogProjectionCheck` | `CATALOG_PROJECTION_RESULT pass=9 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=42 fail=0 models=28` |
 | `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=176–222` |
@@ -178,7 +178,7 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 - 未启动真实 Forge 客户端/专服，未测 GPU 上传、实际模型库、多人同模型、断线重连压力。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
 - 12 只做了 owned 解压路径，未实现范围哈希/复用工作区；没有 63/64/65 字节边界的独立计时。
-- 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离和 OpenYSM 目录载荷丢弃；不可重建的 legacy 载荷仍常驻，真正的协议级目录/内容分离仍未实施。
+- 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃；不可重建来源仍保留载荷，真正的协议级目录/内容分离仍未实施。
 - 10 的预算是按 PNG IHDR/载荷字节估算，非 PNG 仍用保守倍数；没有实机测峰值堆、GC 和超大单模型。
 - 06a/06b 的本地命中与转码清楚载荷有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
 - 07 首次打开作者页/模型选择页会支付解码上传，需单独测首次翻页耗时。

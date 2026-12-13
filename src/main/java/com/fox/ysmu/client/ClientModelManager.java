@@ -70,6 +70,7 @@ import com.fox.ysmu.client.texture.CustomTextureManager;
 import com.fox.ysmu.client.texture.ModelTextureRegistry;
 import com.fox.ysmu.client.texture.OuterFileTexture;
 import com.fox.ysmu.client.texture.TextureHolder;
+import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.ModelIdentities;
@@ -89,6 +90,7 @@ import com.fox.ysmu.network.message.SyncModelFiles;
 import com.fox.ysmu.util.GsonHelper;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.UuidUtils;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Lists;
@@ -4005,6 +4007,13 @@ public class ClientModelManager {
      * 评审 16：目录内容已经记下可从客户端缓存重读的 ID，允许把压缩载荷从内存目录里丢掉。
      * 只有 OpenYSM 客户端缓存可重建的模型会走到这里；旧 legacy 通道没有这条重建路径，保持原样。
      */
+    public static void markCatalogContentReloadable(@Nullable ModelData data) {
+        if (data == null) {
+            return;
+        }
+        markCatalogContentReloadable(getModelId(data));
+    }
+
     public static void markCatalogContentReloadable(ResourceLocation modelId) {
         if (modelId == null) {
             return;
@@ -4019,11 +4028,18 @@ public class ClientModelManager {
         if (modelId == null || !CATALOG_RELOADING.add(modelId)) {
             return;
         }
+        long generation = currentGeneration();
         modelLoader().submit(() -> {
             try {
+                if (generation != currentGeneration()) {
+                    return;
+                }
                 ModelData loaded = loadLegacyModelData(ModelIdUtil.getMainId(modelId));
                 if (loaded == null) {
                     CATALOG_RELOAD_FAILED.add(modelId);
+                    return;
+                }
+                if (generation != currentGeneration()) {
                     return;
                 }
                 CATALOG_CONTENT.put(modelId, loaded);
@@ -4384,6 +4400,13 @@ public class ClientModelManager {
         if (mainModelId == null) {
             return null;
         }
+        String cachePath = CACHED_MODEL_MD5.get(mainModelId);
+        if (cachePath != null && !OPENYSM_CACHE_FORMAT.contains(mainModelId)) {
+            ModelData legacy = loadLegacyCachedModelData(mainModelId, cachePath);
+            if (legacy != null) {
+                return legacy;
+            }
+        }
         com.fox.ysmu.model.resource.pojo.RawYsmModel raw = loadRawModelFromCache(mainModelId);
         if (raw == null) {
             return null;
@@ -4392,13 +4415,46 @@ public class ClientModelManager {
             ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, raw.modelId, true);
             // Give the reload the same content identity the original registration used, so an evicted-then-reloaded
             // geometry can come back from the baked cache instead of being rebuilt from the payload.
-            String cachePath = CACHED_MODEL_MD5.get(mainModelId);
             if (cachePath != null) {
                 data.setBakeIdentity("l:" + cachePath);
             }
             return data;
         } catch (Exception e) {
             ysmu.LOG.warn("Failed to bridge cached model data for {}: {}", mainModelId, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 评审 16：legacy 加密客户端缓存的按需重读。密码/UUID 由同一次连接的 SendModelPassword 提供，
+     * 文件本身按 MD5 内容命名；这一条路径只运行在模型 loader 后台线程。
+     */
+    @Nullable
+    private static ModelData loadLegacyCachedModelData(ResourceLocation mainModelId, String cachePath) {
+        byte[] password = PASSWORD;
+        UUID passwordUuid = PASSWORD_UUID;
+        if (password == null || passwordUuid == null) {
+            return null;
+        }
+        try {
+            File cacheFile = ServerModelManager.CACHE_CLIENT.resolve(cachePath)
+                .toFile();
+            if (!cacheFile.isFile()) {
+                return null;
+            }
+            ModelData data = EncryptTools.decryptModel(
+                UuidUtils.asBytes(passwordUuid),
+                password,
+                FileUtils.readFileToByteArray(cacheFile));
+            if (data == null) {
+                return null;
+            }
+            ResourceLocation baseId = ModelIdUtil.getModelIdFromMainId(mainModelId);
+            ModelData rebound = data.withModelId(baseId.getResourcePath());
+            rebound.setBakeIdentity("l:" + cachePath);
+            return rebound;
+        } catch (Exception e) {
+            ysmu.LOG.warn("Failed to reload legacy cached model {}: {}", mainModelId, e.getMessage());
             return null;
         }
     }
