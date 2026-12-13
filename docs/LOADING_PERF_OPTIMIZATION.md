@@ -23,6 +23,7 @@
 | 08 重复图片解码/编码 | 部分完成 | `RawYsmModel.RawTexture.convertedPngData`、`RawYsmModelAdapter`、`YSMBinarySerializer` | 同一解析对象内 RGBA/非 PNG 转 PNG 的结果被服务端信息、桥接和序列化共用，不再重复转换 |
 | 09 当前玩家优先 | 已完成（第一层） | `ClientEventHandler.onClientTick` 缓存选择、`OpenYsmModelSyncClient.prioritizeLocalPlayerModel` | packet 03 的缓存候选和下载请求把本地玩家当前模型稳定排到最前；选择未到达时顺序不变；未改服务端目录语义 |
 | 11a 透明分类像素复制 | 已完成 | `NativeFaces.samplesTranslucent(long, Pixels)`、`ClientModelManager.samplesTranslucentTexel` | 一张图的多几何透明采样共用一个 `Pixels`，不再每个 native 几何新建 4·w·h 副本 |
+| 11b 分批贴图上传 | 已完成（阈值） | `ClientModelManager.PENDING_TEXTURE_UPLOADS`、`uploadPendingTextures`、`shouldBatchTextures` | 单纹理同步上传；多纹理模型只有解码像素 ≥8M 才按 tick 预算排队（2 张/4M 像素每 tick），上传完最后一张才标记 ready；小纹理集保持同步，不增加首绘延迟 |
 | 10 在途构建内存上限 | 基本完成 | `ClientModelManager` 的 `OUTSTANDING_BUILDS`、`IN_FLIGHT_COMPRESSED_BYTES`、`IN_FLIGHT_PIXELS` | 排队 + 构建中的模型数限制 16；压缩字节预算 64 MiB、解码像素预算 512 MiB（PNG 只读 IHDR 估算）；超预算请求下一帧重试，单个超大模型可在队列为空时独占前进 |
 | 13 扫描/冷烘焙 | 基本完成 | `ModelScanWork.ScanTree`、`BuiltinModelIndex` stat 摘要缓存、`ModelIndexCache.save`、`ModelCacheWriter.pruneUnregisteredCaches`、`FolderFormat.isNotBlankFile` | 每个扫描根只 capture 一次目录树，Pack/OpenYSM/ZIP/legacy folder/legacy ysm 共享回放；保留各 visitor 的包根/嵌套/SKIP_SUBTREE 语义；侧车未变跳过重写、清理建集合、空白流式判定、进度按完成顺序、内置契约 stat 未变时复用 sha256。冷烘焙与缓存投影未做 |
 | 14 default 准备/安装分离 | 基本完成 | `ClientModelManager.loadDefaultModel/loadDefaultModelData/installPreparedDefaultModel` | 后台线程只读解析/桥接并缓存内置 default；客户端 tick 重新登记、urgent 构建并发布，失败走原 refuse/回滚路径；资源重载复用解析缓存。动画准备仍可能在 tick 内 inline 回退 |
@@ -110,6 +111,31 @@ Owner 选择：**加密目录侧车作为评审 16 的最终范围**，packet 03
 存在时只创建一个 `NativeFaces.Pixels`，所有 native 几何共用，Java 几何仍走原采样。
 旧路径每个 native 几何都新建并关闭一份纹理副本。
 
+### 11b：多纹理模型按 tick 预算上传
+
+`publishBuiltModelChecked` 仍先发布几何，但纹理分两种路径：
+
+- 单纹理模型：同步上传，保持“这一 tick 就能画”的旧语义；
+- 多纹理模型且解码像素 ≥ 8M：把 `BuiltModel` 放进 `PENDING_TEXTURE_UPLOADS`，`tick()` 开头按
+  **2 张 / 4M 像素每 tick** 的预算上传；最后一张完成后才 `indexTranslucentTextures` +
+  `markGeometryReady`，所以未上传完的模型不会被渲染器绑定到缺失纹理。
+- 小纹理集（如内置 6×512²）不排队，避免无收益的首绘延迟。
+
+临时大纹理夹具 `bigtex`（`05_magical` 复制 + 两张 4096² PNG，仅本地 `run/client`，不入库）：
+
+```text
+基线   load frames samples=199 p95Ms=10.9161 p99Ms=33.5768 maxMs=43.7948
+       first correct draw bigtex/main sinceSync≈1334 ms
+分批   load frames samples=252 p95Ms=9.8286 p99Ms=23.4406 maxMs=34.9287
+       first correct draw bigtex/main sinceSync≈1752 ms
+       texture upload queued model=ysmu:bigtex textures=8
+       texture upload complete model=ysmu:bigtex textures=8
+```
+
+结论：加载窗口 p99 从 **33.58 ms** 降到 **23.44 ms**，max 从 **43.79 ms** 降到 **34.93 ms**；
+代价是该 130 MiB 纹理集的首次绘制晚约 **0.4 s**。小纹理模型不进入队列，首绘与基线一致
+（05_magical 同步后约 0.7 s）。这是“平滑加载帧”而不是“减少总上传量”的取舍，已按阈值限制影响面。
+
 ## 验证证据
 
 ### 自动检查
@@ -131,7 +157,8 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `loadingPerfCheck` | `LOADING_PERF_RESULT pass=27 fail=0`
 | `defaultModelLoadCheck` | `DEFAULT_MODEL_LOAD_RESULT pass=11 fail=0` |
 | `projectionCacheCheck` | `PROJECTION_CACHE_RESULT pass=9 fail=0` |
-| `catalogSidecarCheck` | `CATALOG_SIDECAR_RESULT pass=8 fail=0` |
+| `catalogSidecarCheck` | `CATALOG_SIDECAR_RESULT pass=23 fail=0` |
+| `textureUploadBatchCheck` | `TEXTURE_UPLOAD_BATCH_RESULT pass=4 fail=0` |
 | `catalogProjectionCheck` | `CATALOG_PROJECTION_RESULT pass=9 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=42 fail=0 models=28` |
 | `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=176–222` |

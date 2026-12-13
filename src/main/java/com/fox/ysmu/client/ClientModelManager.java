@@ -11,9 +11,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -629,6 +631,25 @@ public class ClientModelManager {
      * thirty-three model catalog in under half a second while leaving the frame time alone.
      */
     private static final int MAX_PUBLISH_PER_TICK = 4;
+
+    /**
+     * 评审 11b：多纹理模型的 GL 上传按 tick 预算排队。单纹理模型仍同步上传（见
+     * {@link #publishBuiltModelChecked}），所以“模型只有一张皮肤”的常见路径不增加一帧延迟；多纹理模型把
+     * 上传拆到后续 tick，避免一个模型的所有大图在同一次发布里占满一帧。像素预算按解码后的尺寸计，避免
+     * 两张 2048² 在同一个 tick 上传；计数预算保证小图不会拖太多 tick。
+     */
+    private static final int MAX_TEXTURE_UPLOADS_PER_TICK = 2;
+    private static final long MAX_TEXTURE_UPLOAD_PIXELS_PER_TICK = 4L * 1024 * 1024;
+    /**
+     * Only multi-texture models above this decoded-pixel total are batched. The built-in corpus' 6×512² models
+     * upload in one tick with no measurable p99 cost, so queueing them would only add a first-draw delay; the
+     * budget is for the large multi-skin packs where the same tick can otherwise carry several 2048²/4096² uploads.
+     */
+    private static final long MIN_BATCHED_TEXTURE_PIXELS = 8L * 1024 * 1024;
+    /** 队列里最多挂多少个模型；满了就先暂停发布，避免已发布几何的模型把解码图无限期留在堆里。 */
+    private static final int MAX_PENDING_TEXTURE_MODELS = 8;
+    /** Client thread only: publishBuiltModelChecked enqueues, tick drains. */
+    private static final Deque<PendingTextureUpload> PENDING_TEXTURE_UPLOADS = new ArrayDeque<>();
 
     /**
      * How far the loader may run ahead of the publisher, derived from the publish budget rather than chosen: four
@@ -1485,7 +1506,13 @@ public class ClientModelManager {
         // the same call from its client tick (upstream client/event/ClientTickEvent.java:28 ->
         // CustomTextureManager.tick, upstream :38-41). No-op when nothing is registered.
         ModelTextureRegistry.tick();
+        // Drain last tick's queued uploads before publishing new models, so a multi-texture publish cannot spend
+        // this tick's whole texture budget on the model it just installed.
+        uploadPendingTextures();
         for (int published = 0; published < MAX_PUBLISH_PER_TICK; published++) {
+            if (PENDING_TEXTURE_UPLOADS.size() >= MAX_PENDING_TEXTURE_MODELS) {
+                break;
+            }
             BuiltModel built = COMPLETED_BUILDS.poll();
             if (built == null) {
                 break;
@@ -1603,19 +1630,114 @@ public class ClientModelManager {
         // never reached the texture manager, which is the resource-pack fallback and the shared missing texture.
         // TextureManager absorbs an ordinary bad image by substituting the missing texture and still registering the
         // id, so this only triggers on something abnormal.
-        if (!uploadTextures(
-            built.modelId,
-            built.textures,
-            built.textureImages,
-            built.data.getPbrComponents(),
-            built.componentImages)) {
-            ysmu.LOG.warn(
-                "YSM client cannot draw model {}: one of its textures could not be uploaded; it is quarantined",
-                built.modelId);
-            rollbackPublishedGeometry(built.modelId);
-            refuseGeometry(built.modelId);
+        //
+        // 评审 11b: a model with one texture keeps the synchronous path, so the common "one skin" case is drawable in
+        // this tick. A multi-texture model is queued only when its decoded pixels exceed the threshold; it is not
+        // marked ready until the last texture has reached the texture manager.
+        long totalTexturePixels = 0L;
+        for (Map.Entry<String, byte[]> entry : built.textures.entrySet()) {
+            totalTexturePixels += texturePixels(built, entry);
+        }
+        if (!shouldBatchTextures(built.textures.size(), totalTexturePixels)) {
+            if (!uploadTextures(
+                built.modelId,
+                built.textures,
+                built.textureImages,
+                built.data.getPbrComponents(),
+                built.componentImages)) {
+                failTextureUpload(built.modelId);
+                return;
+            }
+            finishPublishedModel(built);
+        } else {
+            PENDING_TEXTURE_UPLOADS.addLast(new PendingTextureUpload(built));
+            ysmu.LOG.info(
+                "[YSMU-PERF] texture upload queued model={} textures={} pendingModels={}",
+                built.modelId,
+                built.textures.size(),
+                PENDING_TEXTURE_UPLOADS.size());
+        }
+    }
+
+    /**
+     * 评审 11b：按 tick 预算上传队列里的纹理。队首模型不抢占新发布模型的预算：本方法在发布循环之前运行，
+     * 所以这一 tick 新入队的模型最早下一 tick 才开始上传。一个纹理即使超过像素预算也至少上传一个，保证
+     * 队列不会因为单张大图停滞。
+     */
+    private static void uploadPendingTextures() {
+        int uploads = 0;
+        long pixelBudget = MAX_TEXTURE_UPLOAD_PIXELS_PER_TICK;
+        while (!PENDING_TEXTURE_UPLOADS.isEmpty() && uploads < MAX_TEXTURE_UPLOADS_PER_TICK) {
+            PendingTextureUpload pending = PENDING_TEXTURE_UPLOADS.peekFirst();
+            if (pending.isStale()) {
+                PENDING_TEXTURE_UPLOADS.removeFirst();
+                continue;
+            }
+            if (pending.index >= pending.entries.size()) {
+                PENDING_TEXTURE_UPLOADS.removeFirst();
+                finishPendingTextureUpload(pending);
+                continue;
+            }
+            Map.Entry<String, byte[]> entry = pending.entries.get(pending.index);
+            long pixels = texturePixels(pending.built, entry);
+            if (uploads > 0 && pixels > pixelBudget) {
+                break;
+            }
+            if (!uploadTexture(
+                pending.built.modelId,
+                entry,
+                pending.built.textureImages,
+                pending.built.data.getPbrComponents(),
+                pending.built.componentImages)) {
+                pending.failed = true;
+            }
+            pending.index++;
+            uploads++;
+            pixelBudget = Math.max(0L, pixelBudget - pixels);
+            if (pending.index >= pending.entries.size()) {
+                PENDING_TEXTURE_UPLOADS.removeFirst();
+                finishPendingTextureUpload(pending);
+            }
+        }
+    }
+
+    /** 评审 11b policy: single-texture models stay synchronous; only large multi-texture sets are queued. */
+    static boolean shouldBatchTextures(int textureCount, long totalPixels) {
+        return textureCount > 1 && totalPixels >= MIN_BATCHED_TEXTURE_PIXELS;
+    }
+
+    private static long texturePixels(BuiltModel built, Map.Entry<String, byte[]> entry) {
+        BufferedImage image = built.textureImages.get(entry.getKey());
+        if (image != null) {
+            return (long) image.getWidth() * image.getHeight();
+        }
+        return estimatePixelBytes(entry.getValue());
+    }
+
+    private static void finishPendingTextureUpload(PendingTextureUpload pending) {
+        if (pending.isStale()) {
             return;
         }
+        if (pending.failed) {
+            failTextureUpload(pending.built.modelId);
+            return;
+        }
+        ysmu.LOG.info(
+            "[YSMU-PERF] texture upload complete model={} textures={}",
+            pending.built.modelId,
+            pending.entries.size());
+        finishPublishedModel(pending.built);
+    }
+
+    private static void failTextureUpload(ResourceLocation modelId) {
+        ysmu.LOG.warn(
+            "YSM client cannot draw model {}: one of its textures could not be uploaded; it is quarantined",
+            modelId);
+        rollbackPublishedGeometry(modelId);
+        refuseGeometry(modelId);
+    }
+
+    private static void finishPublishedModel(BuiltModel built) {
         // Which of this model's textures upstream would draw as translucent, decided from the same input its bake uses
         // (the texture's pixels). Assigned, not merely added, so a re-registration that changes the art corrects it.
         indexTranslucentTextures(built);
@@ -1625,6 +1747,27 @@ public class ClientModelManager {
             ensureAnimationsImmediately(ModelIdUtil.getMainId(built.modelId));
         }
         ysmu.LOG.info("YSM client built model {} on demand: pending={}", built.modelId, PENDING_GEOMETRY.size());
+    }
+
+    /** 评审 11b：一个已发布几何、等待纹理上传完成的模型。Client thread only. */
+    private static final class PendingTextureUpload {
+
+        private final BuiltModel built;
+        private final List<Map.Entry<String, byte[]>> entries;
+        private int index;
+        private boolean failed;
+
+        private PendingTextureUpload(BuiltModel built) {
+            this.built = built;
+            this.entries = new ArrayList<>(built.textures.entrySet());
+        }
+
+        private boolean isStale() {
+            if (!isDefaultModelId(built.modelId) && built.generation != SYNC_GENERATION) {
+                return true;
+            }
+            return PENDING_GEOMETRY.get(built.modelId) != built.data;
+        }
     }
 
     /**
@@ -3193,34 +3336,44 @@ public class ClientModelManager {
         Map<String, Map<Integer, BufferedImage>> componentImages) {
         boolean complete = true;
         for (Map.Entry<String, byte[]> entry : mapData.entrySet()) {
-            ResourceLocation textureId = ModelIdUtil.getSubModelId(id, entry.getKey());
-            try {
-                BufferedImage base = decoded.get(entry.getKey());
-                if (base != null && componentImages.containsKey(entry.getKey())) {
-                    ModelTextureRegistry
-                        .register(textureId, new OuterFileTexture(base, componentImages.get(entry.getKey())));
-                } else if (base != null && components.containsKey(entry.getKey())) {
-                    // A decoded base with only compressed PBR components: the no-host case (buildModel skipped the
-                    // component decode) or a component that failed to decode. Hand the texture its base image so it is
-                    // not decoded a second time, and keep the compressed bytes so the texture stays PBR-classified -
-                    // OuterFileTexture.uploadImage does not downscale while either component map is non-empty, and
-                    // preparePbr can still decode them if a host asks.
-                    OuterFileTexture texture = new OuterFileTexture(base);
-                    texture.setComponentData(components.get(entry.getKey()));
-                    ModelTextureRegistry.register(textureId, texture);
-                } else if (components.containsKey(entry.getKey())) {
-                    ModelTextureRegistry
-                        .register(textureId, new OuterFileTexture(entry.getValue(), components.get(entry.getKey())));
-                } else registerTexture(textureId, entry.getValue(), base);
-            } catch (Throwable failure) {
-                // Throwable, like the other publish steps: an Error escaping into the client tick would take the tick
-                // down, and there is nothing to do with this texture either way.
+            if (!uploadTexture(id, entry, decoded, components, componentImages)) {
                 complete = false;
-                ysmu.LOG.warn("Failed to register texture {} for model {}", textureId, id, failure);
             }
         }
         ysmu.LOG.info("YSM client registered textures for {}: {}", id, MODELS.get(id));
         return complete;
+    }
+
+    /** One texture of {@link #uploadTextures}; split out so the tick-budgeted queue uses the same rules. */
+    private static boolean uploadTexture(ResourceLocation id, Map.Entry<String, byte[]> entry,
+        Map<String, BufferedImage> decoded, Map<String, Map<Integer, byte[]>> components,
+        Map<String, Map<Integer, BufferedImage>> componentImages) {
+        ResourceLocation textureId = ModelIdUtil.getSubModelId(id, entry.getKey());
+        try {
+            BufferedImage base = decoded.get(entry.getKey());
+            if (base != null && componentImages.containsKey(entry.getKey())) {
+                ModelTextureRegistry
+                    .register(textureId, new OuterFileTexture(base, componentImages.get(entry.getKey())));
+            } else if (base != null && components.containsKey(entry.getKey())) {
+                // A decoded base with only compressed PBR components: the no-host case (buildModel skipped the
+                // component decode) or a component that failed to decode. Hand the texture its base image so it is
+                // not decoded a second time, and keep the compressed bytes so the texture stays PBR-classified -
+                // OuterFileTexture.uploadImage does not downscale while either component map is non-empty, and
+                // preparePbr can still decode them if a host asks.
+                OuterFileTexture texture = new OuterFileTexture(base);
+                texture.setComponentData(components.get(entry.getKey()));
+                ModelTextureRegistry.register(textureId, texture);
+            } else if (components.containsKey(entry.getKey())) {
+                ModelTextureRegistry
+                    .register(textureId, new OuterFileTexture(entry.getValue(), components.get(entry.getKey())));
+            } else registerTexture(textureId, entry.getValue(), base);
+            return true;
+        } catch (Throwable failure) {
+            // Throwable, like the other publish steps: an Error escaping into the client tick would take the tick
+            // down, and there is nothing to do with this texture either way.
+            ysmu.LOG.warn("Failed to register texture {} for model {}", textureId, id, failure);
+            return false;
+        }
     }
 
     /**
@@ -4557,6 +4710,7 @@ public class ClientModelManager {
             CATALOG_RELOADING.clear();
             CATALOG_RELOAD_FAILED.clear();
             COMPLETED_BUILDS.clear();
+            PENDING_TEXTURE_UPLOADS.clear();
             GEOMETRY_REQUESTED.clear();
             GEOMETRY_READY.clear();
             GEOMETRY_FAILED.clear();

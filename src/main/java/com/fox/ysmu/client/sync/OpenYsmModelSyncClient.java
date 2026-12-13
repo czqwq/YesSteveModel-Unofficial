@@ -395,6 +395,7 @@ public final class OpenYsmModelSyncClient {
         if (type != 3) {
             return;
         }
+        ClientPerfTimeline.markSyncStart();
 
         long folderHash = buf.readVarLong();
         currentCacheFolderName = Long.toHexString(folderHash);

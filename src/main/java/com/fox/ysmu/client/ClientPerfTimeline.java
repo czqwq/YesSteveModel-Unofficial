@@ -27,6 +27,12 @@ public final class ClientPerfTimeline {
     private static volatile long frameStart;
     private static int frameSamples;
     private static boolean frameReported;
+    private static volatile long syncStartedAt;
+    private static volatile long loadFrameStart;
+    private static final long[] LOAD_FRAME_SAMPLES = new long[FRAME_SAMPLE_LIMIT];
+    private static int loadFrameSamples;
+    private static boolean loadFramesReported;
+    private static volatile boolean firstDrawAfterSync;
     private static final AtomicInteger SYNC_COMPLETIONS = new AtomicInteger();
 
     private ClientPerfTimeline() {}
@@ -34,6 +40,15 @@ public final class ClientPerfTimeline {
     public static void markClientInit() {
         clientInitAt = System.nanoTime();
         ysmu.LOG.info("[YSMU-PERF] client init complete elapsedMs={}", millisSinceStart());
+    }
+
+    /** Packet 03 received: start the loading-window frame samples (before the first model is drawable). */
+    public static void markSyncStart() {
+        syncStartedAt = System.nanoTime();
+        loadFrameStart = 0L;
+        loadFrameSamples = 0;
+        loadFramesReported = false;
+        firstDrawAfterSync = false;
     }
 
     public static void markSyncComplete(int loaded, int downloaded, int cacheHits) {
@@ -61,6 +76,11 @@ public final class ClientPerfTimeline {
         frameStart = 0L;
         frameSamples = 0;
         frameReported = false;
+        syncStartedAt = 0L;
+        loadFrameStart = 0L;
+        loadFrameSamples = 0;
+        loadFramesReported = false;
+        firstDrawAfterSync = false;
     }
 
     public static void markFirstDraw(ResourceLocation modelId) {
@@ -69,6 +89,9 @@ public final class ClientPerfTimeline {
         }
         if (firstDrawAt == 0L) {
             firstDrawAt = System.nanoTime();
+        }
+        if (syncStartedAt != 0L && System.nanoTime() >= syncStartedAt) {
+            firstDrawAfterSync = true;
         }
         long sinceInit = clientInitAt == 0L ? -1L : (System.nanoTime() - clientInitAt) / 1_000_000L;
         ysmu.LOG.info(
@@ -81,6 +104,9 @@ public final class ClientPerfTimeline {
 
     /** Render tick START. */
     public static void beginFrame() {
+        if (syncStartedAt != 0L && !firstDrawAfterSync && loadFrameStart == 0L) {
+            loadFrameStart = System.nanoTime();
+        }
         if (firstDrawAt != 0L && !frameReported && frameStart == 0L) {
             frameStart = System.nanoTime();
         }
@@ -88,6 +114,17 @@ public final class ClientPerfTimeline {
 
     /** Render tick END: keep the first 600 post-first-draw frames, then report p95/p99 once. */
     public static void endFrame() {
+        long loadStarted = loadFrameStart;
+        if (loadStarted != 0L) {
+            loadFrameStart = 0L;
+            if (loadFrameSamples < FRAME_SAMPLE_LIMIT) {
+                LOAD_FRAME_SAMPLES[loadFrameSamples++] = System.nanoTime() - loadStarted;
+            }
+        }
+        if (firstDrawAfterSync && !loadFramesReported) {
+            loadFramesReported = true;
+            reportLoadFrames();
+        }
         long started = frameStart;
         if (started == 0L) {
             return;
@@ -100,6 +137,26 @@ public final class ClientPerfTimeline {
         if (frameSamples >= FRAME_SAMPLE_LIMIT) {
             reportFrames();
         }
+    }
+
+    /** Frames from packet 03 to the first correct draw; this is the window texture batching is meant to smooth. */
+    private static synchronized void reportLoadFrames() {
+        if (loadFrameSamples == 0) {
+            return;
+        }
+        long[] sorted = Arrays.copyOf(LOAD_FRAME_SAMPLES, loadFrameSamples);
+        Arrays.sort(sorted);
+        long p95 = sorted[Math.min(sorted.length - 1, (int) Math.ceil(sorted.length * 0.95) - 1)];
+        long p99 = sorted[Math.min(sorted.length - 1, (int) Math.ceil(sorted.length * 0.99) - 1)];
+        long max = sorted[sorted.length - 1];
+        long sinceSync = syncStartedAt == 0L ? -1L : (System.nanoTime() - syncStartedAt) / 1_000_000L;
+        ysmu.LOG.info(
+            "[YSMU-PERF] load frames samples={} p95Ms={} p99Ms={} maxMs={} sinceSyncMs={}",
+            sorted.length,
+            p95 / 1_000_000.0,
+            p99 / 1_000_000.0,
+            max / 1_000_000.0,
+            sinceSync);
     }
 
     private static synchronized void reportFrames() {
