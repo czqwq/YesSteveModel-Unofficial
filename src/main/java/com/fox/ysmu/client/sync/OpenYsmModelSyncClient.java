@@ -29,6 +29,7 @@ import java.util.function.Function;
 import javax.annotation.Nullable;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.NetworkManager;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.ResourceLocation;
 
@@ -171,6 +172,14 @@ public final class OpenYsmModelSyncClient {
     private static volatile byte[] serverKey;
     private static volatile byte[] clientKey;
     private static volatile String currentCacheFolderName;
+    /** 评审 16：当前连接的受信来源标识；同一地址重连才允许复用内容投影。 */
+    private static volatile String currentSourceKey = "unbound";
+    private static final String LOCAL_SOURCE_KEY = "local";
+    /** 内容身份 -> 已解析、不可变的客户端投影；按来源隔离，处处有界。 */
+    private static final int MAX_PROJECTIONS = 256;
+    private static final long MAX_PROJECTION_BYTES = 128L * 1024 * 1024;
+    private static final Map<String, ParsedProjection> PROJECTIONS = new LinkedHashMap<>(16, 0.75f, true);
+    private static long projectionBytes;
 
     private OpenYsmModelSyncClient() {}
 
@@ -178,8 +187,29 @@ public final class OpenYsmModelSyncClient {
         ThreadTools.THREAD_POOL.submit(() -> processServerData(sessionId, data));
     }
 
-    public static synchronized void resetConnectionState() {
-        SyncProgress previousProgress = currentProgress;
+    /**
+     * 评审 16：连接建立时冻结“受信来源”。同一远端地址视为同一来源，允许下次同步复用内容投影；
+     * 换服务器则清空，避免把上一个服务器的内容当成当前服务器的授权结果。
+     */
+    public static synchronized void beginConnection(@Nullable NetworkManager manager) {
+        String next;
+        if (manager == null) {
+            next = "unknown";
+        } else {
+            Object remote = manager.getSocketAddress();
+            next = remote == null ? "connection:" + System.identityHashCode(manager) : remote.toString();
+        }
+        if (!next.equals(currentSourceKey)) {
+            synchronized (PROJECTIONS) {
+                PROJECTIONS.clear();
+                projectionBytes = 0L;
+            }
+            currentSourceKey = next;
+            ysmu.LOG.info("YSM content projection source set to {}", next);
+        }
+    }
+
+    public static synchronized void resetConnectionState() {        SyncProgress previousProgress = currentProgress;
         if (previousProgress != null) {
             synchronized (previousProgress) {
                 previousProgress.downloadRequests.clear();
@@ -662,6 +692,22 @@ public final class OpenYsmModelSyncClient {
         if (!isCurrentSync(progress.sessionId, progress.sessionToken)) {
             return;
         }
+        // 评审 16：同一受信来源已经解析/验证过的内容投影直接复用，不重读/解密/反序列化文件。
+        ParsedProjection projection = projectionFor(currentSourceKey, candidate.context);
+        if (projection != null) {
+            boolean queued = queueProjectedModel(
+                projection,
+                candidate.context,
+                cacheContext,
+                generation,
+                progress,
+                true,
+                false);
+            if (!queued) {
+                finishModelGroup(progress, candidate.context, false, false, false);
+            }
+            return;
+        }
 
         byte[] cachedBytes = YSMClientCache
             .readVerifiedFileContent(candidate.file, candidate.context.hash1, candidate.context.hash2);
@@ -795,8 +841,27 @@ public final class OpenYsmModelSyncClient {
     private static boolean parseAndQueueModel(byte[] clearBytes, ServerModelContext context, CacheContext cacheContext,
         long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
         if (progress == null) return false;
-        boolean queued = parseAndQueueModelSingle(
-            clearBytes,
+        // Freeze the source before the parse: a reconnect can change currentSourceKey while this worker runs.
+        String sourceKey = currentSourceKey;
+        ParsedProjection projection = parseModel(clearBytes, context);
+        if (projection == null) {
+            return false;
+        }
+        cacheProjection(sourceKey, context, projection);
+        return queueParsedProjection(projection, context, cacheContext, generation, progress, cacheHit, downloaded);
+    }
+
+    /** 评审 16：命中的内容投影不重新解密/反序列化，但仍走当前轮的登记槽和 per-ID 终态结算。 */
+    private static boolean queueProjectedModel(ParsedProjection projection, ServerModelContext context,
+        CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
+        if (progress == null || projection == null) return false;
+        return queueParsedProjection(projection, context, cacheContext, generation, progress, cacheHit, downloaded);
+    }
+
+    private static boolean queueParsedProjection(ParsedProjection projection, ServerModelContext context,
+        CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
+        boolean queued = queueProjectionSingle(
+            projection,
             context,
             cacheContext,
             generation,
@@ -804,8 +869,8 @@ public final class OpenYsmModelSyncClient {
             cacheHit,
             downloaded);
         for (ServerModelContext alias : context.aliases) {
-            queued &= parseAndQueueModelSingle(
-                clearBytes,
+            queued &= queueProjectionSingle(
+                projection,
                 alias,
                 cacheContext,
                 generation,
@@ -816,7 +881,7 @@ public final class OpenYsmModelSyncClient {
         return queued;
     }
 
-    private static boolean parseAndQueueModelSingle(byte[] clearBytes, ServerModelContext context,
+    private static boolean queueProjectionSingle(ParsedProjection projection, ServerModelContext context,
         CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
         if (progress == null) return false;
         boolean acquired = false;
@@ -842,7 +907,7 @@ public final class OpenYsmModelSyncClient {
         progress.pendingRegistrations.incrementAndGet();
         boolean queued = false;
         try {
-            queued = parseAndRegisterModel(clearBytes, context, cacheContext, generation, registered -> {
+            queued = registerParsedProjection(projection, context, cacheContext, generation, registered -> {
                 try {
                     // Release registration admission before completion can schedule a reset.
                     progress.pendingRegistrations.decrementAndGet();
@@ -900,6 +965,98 @@ public final class OpenYsmModelSyncClient {
         CacheCandidate(ServerModelContext context, File file) {
             this.context = context;
             this.file = file;
+        }
+    }
+
+    /**
+     * 评审 16：一个内容身份对应的不可变客户端投影。只含内容（ModelData/作者/函数/音效名称），
+     * 不含渲染绑定、玩家变量、权限或会话状态；复用前由当前同步轮重新登记。
+     */
+    private static final class ParsedProjection {
+
+        final ModelData data;
+        final List<RawYsmModel.RawMetadata.Author> authors;
+        final Map<String, Integer> soundNamesAndSizes;
+        final Map<String, RawYsmModel.RawDataFile> functionFiles;
+        final long estimatedBytes;
+
+        ParsedProjection(ModelData data, List<RawYsmModel.RawMetadata.Author> authors,
+            Map<String, Integer> soundNamesAndSizes, Map<String, RawYsmModel.RawDataFile> functionFiles) {
+            this.data = data;
+            this.authors = authors;
+            this.soundNamesAndSizes = soundNamesAndSizes;
+            this.functionFiles = functionFiles;
+            long bytes = estimateModelBytes(data);
+            for (Map.Entry<String, RawYsmModel.RawDataFile> entry : functionFiles.entrySet()) {
+                RawYsmModel.RawDataFile file = entry.getValue();
+                if (file != null && file.data != null) bytes += file.data.length;
+            }
+            for (RawYsmModel.RawMetadata.Author author : authors) {
+                if (author != null && author.avatarImage != null && author.avatarImage.data != null) {
+                    bytes += author.avatarImage.data.length;
+                }
+            }
+            this.estimatedBytes = bytes;
+        }
+
+        ModelData dataFor(String modelId) {
+            return data.withModelId(modelId);
+        }
+    }
+
+    private static long estimateModelBytes(ModelData data) {
+        long bytes = sumBytes(data.getModel());
+        bytes += sumBytes(data.getTexture());
+        bytes += sumBytes(data.getAnimation());
+        bytes += sumBytes(data.getGuiImages());
+        for (Map<Integer, byte[]> roles : data.getPbrComponents()
+            .values()) {
+            bytes += sumBytes(roles);
+        }
+        return bytes;
+    }
+
+    private static long sumBytes(Map<?, byte[]> files) {
+        long bytes = 0L;
+        for (byte[] file : files.values()) {
+            if (file != null) bytes += file.length;
+        }
+        return bytes;
+    }
+
+    private static String projectionKey(String sourceKey, ServerModelContext context) {
+        return sourceKey + '\0' + context.hash1 + ':' + context.hash2;
+    }
+
+    @Nullable
+    private static ParsedProjection projectionFor(String sourceKey, ServerModelContext context) {
+        if (context == null) {
+            return null;
+        }
+        synchronized (PROJECTIONS) {
+            return PROJECTIONS.get(projectionKey(sourceKey, context));
+        }
+    }
+
+    private static void cacheProjection(String sourceKey, ServerModelContext context, ParsedProjection projection) {
+        if (projection == null || projection.estimatedBytes > MAX_PROJECTION_BYTES) {
+            return;
+        }
+        String key = projectionKey(sourceKey, context);
+        synchronized (PROJECTIONS) {
+            ParsedProjection previous = PROJECTIONS.remove(key);
+            if (previous != null) projectionBytes -= previous.estimatedBytes;
+            PROJECTIONS.put(key, projection);
+            projectionBytes += projection.estimatedBytes;
+            while (PROJECTIONS.size() > MAX_PROJECTIONS || projectionBytes > MAX_PROJECTION_BYTES) {
+                var oldest = PROJECTIONS.entrySet()
+                    .iterator();
+                if (!oldest.hasNext()) break;
+                ParsedProjection removed = oldest.next()
+                    .getValue();
+                oldest.remove();
+                projectionBytes -= removed.estimatedBytes;
+            }
         }
     }
 
@@ -1103,29 +1260,48 @@ public final class OpenYsmModelSyncClient {
 
     private static boolean parseAndRegisterModel(byte[] clearBytes, ServerModelContext context,
         CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress) {
+        return parseAndRegisterModel(
+            clearBytes,
+            context,
+            cacheContext,
+            generation,
+            onRegistered,
+            publicationProgress,
+            currentSourceKey);
+    }
+
+    private static boolean parseAndRegisterModel(byte[] clearBytes, ServerModelContext context,
+        CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress,
+        String sourceKey) {
+        ParsedProjection projection = parseModel(clearBytes, context);
+        if (projection == null) {
+            return false;
+        }
+        cacheProjection(sourceKey, context, projection);
+        return registerParsedProjection(projection, context, cacheContext, generation, onRegistered, publicationProgress);
+    }
+
+    /**
+     * 评审 16 的只读解析半边：把 clear payload 变成不可变投影，不碰客户端线程、Minecraft 或 GL。
+     * 失败返回 {@code null}，调用方保持原来的“这一条无法桥接”结局。
+     */
+    @Nullable
+    private static ParsedProjection parseModel(byte[] clearBytes, ServerModelContext context) {
         try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(clearBytes, 32)) {
             RawYsmModel raw = deserializer.deserializeKeepOpen();
             deserializer.parseYSMFooter(raw);
             raw.modelId = context.modelId;
             if (!RawYsmModelAdapter.isBridgeable(raw)) {
                 ysmu.LOG.warn("OpenYSM synced model {} is not bridgeable to legacy ModelData", context.modelId);
-                return false;
+                return null;
             }
             // structured=true: this payload is the binary form, so its geometry is handed to the client as engine
             // POJOs instead of being flattened to pretty-printed JSON and parsed back (see
             // RawYsmModelAdapter.toLegacyModelData's three-argument overload). The legacy container and the folder
             // reader keep the two-argument call, because their payload really is JSON.
             ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, context.modelId, true);
-            // The information screen's author avatars are part of this payload; hand them over together with the
-            // model so the screen has them as soon as the model itself is selectable.
-            ResourceLocation modelId = new ResourceLocation(ysmu.MODID, context.modelId);
-            // The id the playback path asks under (CustomPlayerEntity.getMainModel()), and therefore the id a
-            // model sound has to be registered against.
-            ResourceLocation mainModelId = ModelIdUtil.getMainId(modelId);
             List<RawYsmModel.RawMetadata.Author> authors = raw.metadata == null ? Collections.emptyList()
                 : new ArrayList<>(raw.metadata.authors);
-            // Keep only sound name/size metadata across the client-thread hop. Publish after the session fence so an
-            // obsolete parse cannot repopulate SOUND_SOURCES after disconnect cleanup.
             Map<String, Integer> soundNamesAndSizes = new LinkedHashMap<>();
             if (raw.soundFiles != null) {
                 for (Map.Entry<String, RawYsmModel.RawDataFile> sound : raw.soundFiles.entrySet()) {
@@ -1135,12 +1311,26 @@ public final class OpenYsmModelSyncClient {
                     }
                 }
             }
-            // The client task below only needs the pack's function files out of the parsed model. Capturing that map
-            // rather than `raw` matters because the task can wait for a client tick: `raw` is the whole parsed payload
-            // (geometry, animation, texture and sound structures), and one registration is queued per synced model, so
-            // holding `raw` there would keep a payload-sized graph alive per queued model. See parseAndRegisterModel's
-            // caller, which loops over the whole catalog's cache hits.
-            Map<String, RawYsmModel.RawDataFile> functionFiles = raw.functionFiles;
+            Map<String, RawYsmModel.RawDataFile> functionFiles = new LinkedHashMap<>(raw.functionFiles);
+            return new ParsedProjection(data, authors, soundNamesAndSizes, functionFiles);
+        } catch (Exception | LinkageError failure) {
+            ysmu.LOG.warn("Failed to parse OpenYSM synced model " + context.modelId, failure);
+            return null;
+        }
+    }
+
+    /**
+     * 评审 16 的登记半边：每次都从当前轮 context/cacheContext 重新登记 ID、声音、作者、函数和控制脚本；
+     * 投影本身不含权限、渲染绑定或玩家变量，复用不会跳过当前服务端已经做出的授权筛选。
+     */
+    private static boolean registerParsedProjection(ParsedProjection projection, ServerModelContext context,
+        CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress) {
+        ModelData data = projection.dataFor(context.modelId);
+        List<RawYsmModel.RawMetadata.Author> authors = projection.authors;
+        Map<String, Integer> soundNamesAndSizes = projection.soundNamesAndSizes;
+        Map<String, RawYsmModel.RawDataFile> functionFiles = projection.functionFiles;
+        ResourceLocation modelId = new ResourceLocation(ysmu.MODID, context.modelId);
+        ResourceLocation mainModelId = ModelIdUtil.getMainId(modelId);
             Minecraft.getMinecraft()
                 .func_152344_a(() -> {
                     boolean registered = false;
@@ -1242,10 +1432,6 @@ public final class OpenYsmModelSyncClient {
                     }
                 });
             return true;
-        } catch (Exception e) {
-            ysmu.LOG.warn("Failed to parse OpenYSM synced model " + context.modelId, e);
-            return false;
-        }
     }
 
     /**
@@ -1408,7 +1594,14 @@ public final class OpenYsmModelSyncClient {
                 info.getModelId(),
                 info.isCustomSkinModel() ? 1 : 0,
                 info.getFormat());
-            boolean registered = parseAndRegisterModel(clearBytes, context, ctx);
+            boolean registered = parseAndRegisterModel(
+                clearBytes,
+                context,
+                ctx,
+                ClientModelManager.currentGeneration(),
+                registeredModel -> {},
+                null,
+                LOCAL_SOURCE_KEY);
             if (registered) {
                 ysmu.LOG.info(
                     "[YSMU-LOCAL] Reused verified client cache for {} ({})",
@@ -1502,7 +1695,14 @@ public final class OpenYsmModelSyncClient {
                 info.getModelId(),
                 info.isCustomSkinModel() ? 1 : 0,
                 info.getFormat());
-            return parseAndRegisterModel(clearBytes, context, ctx);
+            return parseAndRegisterModel(
+                clearBytes,
+                context,
+                ctx,
+                ClientModelManager.currentGeneration(),
+                registeredModel -> {},
+                null,
+                LOCAL_SOURCE_KEY);
         } catch (Exception e) {
             ysmu.LOG.warn("Failed to register local model {}: {}", info.getModelId(), e.getMessage());
             return false;

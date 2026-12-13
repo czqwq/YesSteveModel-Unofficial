@@ -278,6 +278,29 @@ public final class ModelData {
         return modelId;
     }
 
+    /**
+     * 同一份不可变内容换一个模型 ID。评审 16 的跨轮内容投影用：载荷 map 原样共享（只读），
+     * 只重建带 ID 的包装和 PBR/语言表的防御性副本。
+     */
+    public ModelData withModelId(String otherModelId) {
+        if (otherModelId == null || otherModelId.equals(modelId)) {
+            return this;
+        }
+        return new ModelData(
+            otherModelId,
+            info.getType(),
+            model,
+            texture,
+            animation,
+            guiImages,
+            wheelDeclarations,
+            pbrComponents,
+            links,
+            previewAnimation,
+            disablePreviewRotation,
+            languageFiles);
+    }
+
     public Map<String, byte[]> getModel() {
         return model;
     }

@@ -79,6 +79,7 @@ public class ClientEventHandler {
     public static void onClientConnected(FMLNetworkEvent.ClientConnectedToServerEvent event) {
         ClientReloadProgress.reset();
         ClientKeepAlive.install(event.manager);
+        OpenYsmModelSyncClient.beginConnection(event.manager);
     }
 
     private static boolean EXTRA_PLAYER = false;
