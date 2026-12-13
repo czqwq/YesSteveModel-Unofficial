@@ -42,6 +42,13 @@ public final class CatalogProjectionCheck {
             check(ClientModelManager.catalogHasContentForTest(secondId), "16 unviewed second model stays catalog-only");
             check(!ClientModelManager.pendingGeometryForTest(secondId), "16 unviewed second model stays unparked");
 
+            ModelData third = model("catalog_three", png);
+            ResourceLocation thirdId = new ResourceLocation("ysmu", "catalog_three");
+            ClientModelManager.registerAll(third, "o:catalog-three", false);
+            ClientModelManager.markCatalogContentReloadable(thirdId);
+            check(!ClientModelManager.catalogHasContentForTest(thirdId), "16 reloadable catalog content can be dropped");
+            check(ClientModelManager.isModelAvailable(thirdId), "16 dropped content still keeps the catalog ID available");
+
             System.out.println("CATALOG_PROJECTION_RESULT pass=" + passed + " fail=0");
             System.exit(0);
         } catch (Throwable failure) {

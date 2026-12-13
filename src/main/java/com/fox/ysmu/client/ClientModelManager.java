@@ -601,6 +601,10 @@ public class ClientModelManager {
     private static final Map<ResourceLocation, ModelData> CATALOG_CONTENT = Maps.newConcurrentMap();
     /** 已经为目录内容 park 过动画的模型；避免未声明动画的模型每帧重复 release/defer。 */
     private static final Set<ResourceLocation> CATALOG_ANIMATIONS_ACTIVATED = ConcurrentHashMap.newKeySet();
+    /** 评审 16：目录内容可从磁盘客户端缓存重建的 ID；这些 ID 的 CATALOG_CONTENT 在同步后丢弃。 */
+    private static final Set<ResourceLocation> CATALOG_RELOADABLE = ConcurrentHashMap.newKeySet();
+    private static final Set<ResourceLocation> CATALOG_RELOADING = ConcurrentHashMap.newKeySet();
+    private static final Set<ResourceLocation> CATALOG_RELOAD_FAILED = ConcurrentHashMap.newKeySet();
 
     /**
      * Models whose geometry and textures are installed and drawable. Read from the render path, written by the tick.
@@ -840,6 +844,7 @@ public class ClientModelManager {
             // 评审 16：目录投影只保存不可变内容；几何/动画在第一次实际展示时才 park+构建。
             CATALOG_CONTENT.put(modelId, data);
             CATALOG_ANIMATIONS_ACTIVATED.remove(modelId);
+            CATALOG_RELOAD_FAILED.remove(modelId);
         }
         if (com.fox.ysmu.Config.DEBUG_MODEL_LOAD && com.fox.ysmu.Config.DEBUG_MODEL_PARSE) {
             ysmu.LOG.info(
@@ -997,7 +1002,8 @@ public class ClientModelManager {
             return id != null;
         }
         ResourceLocation baseId = MODELS.containsKey(id) ? id : ModelIdUtil.getParentModelId(id);
-        return CATALOG_CONTENT.containsKey(baseId) && !GEOMETRY_FAILED.contains(baseId);
+        return (CATALOG_CONTENT.containsKey(baseId) || MODELS.containsKey(baseId))
+            && !GEOMETRY_FAILED.contains(baseId);
     }
 
     /**
@@ -1123,6 +1129,10 @@ public class ClientModelManager {
             ResourceLocation baseId = MODELS.containsKey(id) ? id : ModelIdUtil.getParentModelId(id);
             data = CATALOG_CONTENT.get(baseId);
             if (data == null) {
+                if (CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.contains(baseId)) {
+                    scheduleCatalogReload(baseId);
+                    return false;
+                }
                 // Not a model this manager knows about; nothing to wait for, so do not hold the caller back.
                 return true;
             }
@@ -3991,6 +4001,41 @@ public class ClientModelManager {
         ysmu.LOG.info("Queued built-in default model for client-tick installation");
     }
 
+    /**
+     * 评审 16：目录内容已经记下可从客户端缓存重读的 ID，允许把压缩载荷从内存目录里丢掉。
+     * 只有 OpenYSM 客户端缓存可重建的模型会走到这里；旧 legacy 通道没有这条重建路径，保持原样。
+     */
+    public static void markCatalogContentReloadable(ResourceLocation modelId) {
+        if (modelId == null) {
+            return;
+        }
+        CATALOG_RELOADABLE.add(modelId);
+        if (!PENDING_GEOMETRY.containsKey(modelId) && !GEOMETRY_READY.contains(modelId)) {
+            CATALOG_CONTENT.remove(modelId);
+        }
+    }
+
+    private static void scheduleCatalogReload(ResourceLocation modelId) {
+        if (modelId == null || !CATALOG_RELOADING.add(modelId)) {
+            return;
+        }
+        modelLoader().submit(() -> {
+            try {
+                ModelData loaded = loadLegacyModelData(ModelIdUtil.getMainId(modelId));
+                if (loaded == null) {
+                    CATALOG_RELOAD_FAILED.add(modelId);
+                    return;
+                }
+                CATALOG_CONTENT.put(modelId, loaded);
+            } catch (Throwable failure) {
+                CATALOG_RELOAD_FAILED.add(modelId);
+                ysmu.LOG.warn("Failed to reload catalog content for {}", modelId, failure);
+            } finally {
+                CATALOG_RELOADING.remove(modelId);
+            }
+        });
+    }
+
     /** Test hook: number of off-thread default parse attempts and tick install requests. */
     static int defaultParseCount() {
         return DEFAULT_PARSE_COUNT.get();
@@ -4452,6 +4497,9 @@ public class ClientModelManager {
             PENDING_GEOMETRY.clear();
             CATALOG_CONTENT.clear();
             CATALOG_ANIMATIONS_ACTIVATED.clear();
+            CATALOG_RELOADABLE.clear();
+            CATALOG_RELOADING.clear();
+            CATALOG_RELOAD_FAILED.clear();
             COMPLETED_BUILDS.clear();
             GEOMETRY_REQUESTED.clear();
             GEOMETRY_READY.clear();
@@ -4708,6 +4756,9 @@ public class ClientModelManager {
             dropConnectionDelivered(PENDING_GEOMETRY);
             dropConnectionDelivered(CATALOG_CONTENT);
             CATALOG_ANIMATIONS_ACTIVATED.clear();
+            CATALOG_RELOADABLE.clear();
+            CATALOG_RELOADING.clear();
+            CATALOG_RELOAD_FAILED.clear();
             dropConnectionDelivered(PENDING_ANIMATIONS);
             dropConnectionDelivered(PREPARED_ANIMATIONS);
             // Per-connection bookkeeping: a new connection gets a new preparation attempt, and a task still running

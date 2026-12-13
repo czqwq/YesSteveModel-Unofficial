@@ -1365,6 +1365,8 @@ public final class OpenYsmModelSyncClient {
                         if (cacheFileName != null) {
                             String folder = cacheContext.cacheFolderName == null ? "0" : cacheContext.cacheFolderName;
                             ClientModelManager.rememberOpenYsmModelCache(modelId, folder + "/" + cacheFileName);
+                            // 评审 16：内容已有可重读的客户端缓存，目录态可以丢掉压缩载荷。
+                            ClientModelManager.markCatalogContentReloadable(modelId);
                         }
                         // The pack's functions/*.molang bodies travel in this same payload; register them so the
                         // model's
