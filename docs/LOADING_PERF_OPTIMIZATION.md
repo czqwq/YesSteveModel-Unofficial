@@ -25,7 +25,7 @@
 | 11a 透明分类像素复制 | 已完成 | `NativeFaces.samplesTranslucent(long, Pixels)`、`ClientModelManager.samplesTranslucentTexel` | 一张图的多几何透明采样共用一个 `Pixels`，不再每个 native 几何新建 4·w·h 副本 |
 | 11b 分批贴图上传 | 已完成（阈值） | `ClientModelManager.PENDING_TEXTURE_UPLOADS`、`uploadPendingTextures`、`shouldBatchTextures` | 单纹理同步上传；多纹理模型只有解码像素 ≥8M 才按 tick 预算排队（2 张/4M 像素每 tick），上传完最后一张才标记 ready；小纹理集保持同步，不增加首绘延迟 |
 | 10 在途构建内存上限 | 基本完成 | `ClientModelManager` 的 `OUTSTANDING_BUILDS`、`IN_FLIGHT_COMPRESSED_BYTES`、`IN_FLIGHT_PIXELS` | 排队 + 构建中的模型数限制 16；压缩字节预算 64 MiB、解码像素预算 512 MiB（PNG 只读 IHDR 估算）；超预算请求下一帧重试，单个超大模型可在队列为空时独占前进 |
-| 13 扫描/冷烘焙 | 冷烘焙完成（服务端） | `ModelScanWork.ScanTree`、`BuiltinModelIndex`、`ModelIndexCache.save`、`ModelCacheWriter` 冷烘焙统计、`ColdBakeCheck` | 每个扫描根只 capture 一次目录树；冷 reload 为所有发现模型写 legacy MD5 / OpenYSM 哈希客户端载荷缓存，热 reload 索引命中零重写，源字节变化重新烘焙。客户端 `BakedGeometryCache`/`BakedAnimationCache` 保持默认关闭（实测读回慢于重建），不做冷启动预烘焙 |
+| 13 扫描/冷烘焙/启动 | 已完成 | `ModelScanWork.ScanTree`、`ModelCacheWriter` 冷烘焙统计、`ColdBakeCheck`、`StartupAsyncCheck`、`CommonProxy.preInit` | 每个扫描根只 capture 一次目录树；冷 reload 为所有发现模型写 legacy MD5 / OpenYSM 哈希客户端载荷缓存，热 reload 零重写，源字节变化重新烘焙。NativeLoader 在扫描派发前加载；专服 `startDedicatedReload` 立即返回、后台扫描，扫描期间登录的玩家先挂起，目录发布后补发同步；客户端/集成服仍同步以保护 `LocalModelLoader`。客户端几何/动画磁盘缓存按实测保持默认关闭 |
 | 14 default 准备/安装分离 | 基本完成 | `ClientModelManager.loadDefaultModel/loadDefaultModelData/installPreparedDefaultModel` | 后台线程只读解析/桥接并缓存内置 default；客户端 tick 重新登记、urgent 构建并发布，失败走原 refuse/回滚路径；资源重载复用解析缓存。动画准备仍可能在 tick 内 inline 回退 |
 | 15 次级路径 | 基本完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync`、`CACHE_VERIFICATIONS` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台；已验签缓存按路径/长度/mtime 复用 MD5 结果；当前玩家模型音效在后台预暖。逐模型音效播放记账未改 |
 | 16 目录/模型内容分离 | 加密目录侧车 v2（最终范围） | `CatalogSidecar`、`CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存关联、source-scoped `PROJECTIONS` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。侧车 v2 保存完整贴图键表（含 projectile/vehicle 子实体）、子实体 match id、预览/语言/链接、作者、函数与声音名称，用本机稳定 local key 加密；后续同步只读侧车并延迟内容解析。缺少文件关联的来源仍保留载荷 |
@@ -218,6 +218,31 @@ changedMs=1116 writes=1 cacheFiles=29
 冷 reload 写出 26 个客户端载荷缓存；热 reload 索引命中、零重写且文件数不变；改动一个源字节后只重新烘焙
 受影响的 1 个模型。
 
+### 13：native 预载与专服启动异步化
+
+- `CommonProxy.preInit` 现在先 `NativeLoader.ensureLoaded()`，再派发扫描；`NativeLoader.load` 自己创建
+  `config/ysmu/native/...`，不依赖 `reloadPacks`。
+- 专服（`Side.SERVER`）调用 `ServerModelManager.startDedicatedReload()`：目录/密码/OpenYSM key 同步准备好，
+  普通目录扫描交给已有的后台 reload，`preInit` 立即返回。
+- 扫描期间登录的玩家由 `sendRequestSyncModelMessage` 放入 `STARTUP_PENDING_SYNC`，目录发布后统一补发
+  `RequestSyncModel`；异步失败则回退同步 `reloadPacks()`。
+- 客户端/集成服仍走同步 `reloadPacks()`，因为 `LocalModelLoader` 在客户端 init 就要读本机目录，不能看到空目录
+  后消耗一次性启动标记。
+
+`StartupAsyncCheck`（`STARTUP_ASYNC_RESULT pass=6 fail=0`）：
+
+```text
+PASS 13 native preload has a status before scanning
+PASS 13 dedicated reload returns while scanning
+PASS 13 dedicated preInit does not wait for the full scan (141 ms)
+PASS 13 async startup reload completes
+PASS 13 async reload publishes the model catalog
+PASS 13 async reload still performs the cold bake
+[YSMU-PERF] startup async returnedMs=141 models=27 elapsedMs=6483
+```
+
+专服 `preInit` 141 ms 返回，后台扫描约 6.5 s 完成并发布 27 个模型；扫描仍完成冷烘焙。
+
 ## 验证证据
 
 ### 自动检查
@@ -244,6 +269,7 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `decryptWorkspaceCheck` | `DECRYPT_WORKSPACE_RESULT pass=33 fail=0` |
 | `indexLockScalingCheck` | `INDEX_LOCK_SCALING_RESULT pass=8 fail=0` |
 | `coldBakeCheck` | `COLD_BAKE_RESULT pass=7 fail=0` |
+| `startupAsyncCheck` | `STARTUP_ASYNC_RESULT pass=6 fail=0` |
 | `catalogProjectionCheck` | `CATALOG_PROJECTION_RESULT pass=9 fail=0` |
 | `reloadModesCheck` | `RELOAD_MODES_RESULT pass=42 fail=0 models=28` |
 | `catalogScanCheck` | `CATALOG_SCAN_RESULT pass=11 fail=0 models=26 ownerTurns=176–222` |
@@ -308,7 +334,7 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 - 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图、帧时间与首绘纹理字节；另一轮用独立 `runServer` 做了同进程断线重连（见下）。`frames` 行的 `gpuMb=0` 是采样点在默认模型首绘，目标模型首绘的 `gpuKb` 已单独记录。
 - 05 已量化：`IndexLockScalingCheck` 在 400 个 64 KiB 源上跑 hit/record 的 1/2/4/8 线程；hit 424/199/111/57 ms，record 187/107/58/38 ms，锁等待 0 ms，分配约 27.5–29.3 MB（含整读源文件）。
 - 12 已完成工作区复用与边界夹具：63/64/65、4095/4096/4097、8191/8192/8193 字节，native 开/关，8 线程并发；1 MiB 直接区间写分配 792 字节（旧路径每个 64 字节块 clone/keystream，约 5.5 MiB）。
-- 13 已做到每个根一次目录 capture；服务端冷烘焙（客户端载荷缓存）已完成并有 `ColdBakeCheck`；客户端几何/动画磁盘缓存按实测保持默认关闭，不做冷启动预烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃、侧车 v2 的完整目录字段与子实体索引，以及独立 dedicated server 同会话重连验证。按 2026-12-13 owner 裁决，侧车是评审 16 的最终范围；packet 03 保持哈希索引，不扩协议。
+- 13 已完成：每根一次目录 capture、服务端冷烘焙、native 扫描前预载、专服后台启动扫描；`ColdBakeCheck` 和 `StartupAsyncCheck` 覆盖。客户端几何/动画磁盘缓存按实测保持默认关闭。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃、侧车 v2 的完整目录字段与子实体索引，以及独立 dedicated server 同会话重连验证。按 2026-12-13 owner 裁决，侧车是评审 16 的最终范围；packet 03 保持哈希索引，不扩协议。
 - 10 的预算是按 PNG IHDR/载荷字节估算，非 PNG 仍用保守倍数；没有实机测峰值堆、GC 和超大单模型。
 - 06a/06b 的本地命中与转码清楚载荷有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
 - 07 首次打开作者页/模型选择页会支付解码上传，需单独测首次翻页耗时。

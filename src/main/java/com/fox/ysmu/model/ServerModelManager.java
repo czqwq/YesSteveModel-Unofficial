@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -414,6 +415,10 @@ public final class ServerModelManager {
         if (player == null) {
             return;
         }
+        if (STARTUP_RELOADING.get()) {
+            STARTUP_PENDING_SYNC.add(player);
+            return;
+        }
         if (Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
             NetworkHandler.sendToClientPlayer(new S2CVersionCheck17(NetworkHandler.PROTOCOL_VERSION), player);
         }
@@ -432,6 +437,57 @@ public final class ServerModelManager {
         Catalog candidate = prepareCatalog(ServerModelManager::scanPacks);
         publishCatalog(candidate);
         pruneCaches();
+    }
+
+    private static final AtomicBoolean STARTUP_RELOADING = new AtomicBoolean();
+    private static final Set<EntityPlayer> STARTUP_PENDING_SYNC = ConcurrentHashMap.newKeySet();
+
+    /**
+     * 评审 13：专服启动时先把目录/密钥准备好，再把整轮扫描交给已有后台 reload；登录发生在扫描期间时，
+     * 先记下玩家，目录发布后再补发 RequestSyncModel。集成服/客户端仍走同步 reload，因为 LocalModelLoader
+     * 在客户端 init 就要读本机目录。
+     */
+    public static void startDedicatedReload() {
+        createConfigDirectories();
+        initPassword();
+        initOpenYsmServerIndex();
+        STARTUP_RELOADING.set(true);
+        boolean started = reloadPacksAsync(() -> {}, elapsed -> {
+            STARTUP_RELOADING.set(false);
+            flushStartupSync();
+        }, failure -> {
+            ysmu.LOG.warn("Dedicated startup async reload failed; falling back to synchronous reload", failure);
+            STARTUP_RELOADING.set(false);
+            try {
+                reloadPacks();
+            } catch (Throwable fallbackFailure) {
+                ysmu.LOG.error("Synchronous fallback reload failed", fallbackFailure);
+            }
+            flushStartupSync();
+        });
+        if (!started) {
+            STARTUP_RELOADING.set(false);
+            reloadPacks();
+            flushStartupSync();
+        }
+    }
+
+    private static void flushStartupSync() {
+        if (STARTUP_PENDING_SYNC.isEmpty()) {
+            return;
+        }
+        for (EntityPlayer player : STARTUP_PENDING_SYNC) {
+            STARTUP_PENDING_SYNC.remove(player);
+            sendRequestSyncModelMessage(player);
+        }
+    }
+
+    static boolean isStartupReloadingForTest() {
+        return STARTUP_RELOADING.get();
+    }
+
+    static int pendingStartupSyncForTest() {
+        return STARTUP_PENDING_SYNC.size();
     }
 
     /** The validation callback performs disk work only; success/failure callbacks run on the server thread. */

@@ -96,6 +96,18 @@ tasks.register('catalogSidecarCheck', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 
+tasks.register('startupAsyncCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks dedicated-server startup returns before the background catalog scan and publishes it.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.StartupAsyncCheck')
+    systemProperty 'ysmu.repoRoot', projectDir.absolutePath
+    maxHeapSize = '1536m'
+    workingDir = file('tmp/startup-async-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('coldBakeCheck', JavaExec) {
     group = 'verification'
     description = 'Checks cold reload bakes client payload caches, hot reload reuses them, and source changes re-bake.'
