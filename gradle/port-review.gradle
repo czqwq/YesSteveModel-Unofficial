@@ -96,6 +96,18 @@ tasks.register('catalogSidecarCheck', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 
+tasks.register('imageDecodeReuseCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks review 08 image decode/encode reuse for JPEG validation and binary RGBA, native on/off.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.ImageDecodeReuseCheck')
+    systemProperty 'ysmu.repoRoot', projectDir.absolutePath
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/image-decode-reuse-check')
+    doFirst { workingDir.mkdirs() }
+}
+
 tasks.register('startupAsyncCheck', JavaExec) {
     group = 'verification'
     description = 'Checks dedicated-server startup returns before the background catalog scan and publishes it.'

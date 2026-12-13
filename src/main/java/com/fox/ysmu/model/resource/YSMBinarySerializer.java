@@ -112,7 +112,8 @@ public class YSMBinarySerializer {
             byte[] baseData = baseTex.data;
             int baseFormat = baseTex.imageFormat;
             if (baseFormat == -1) {
-                baseData = convertRgbaToPng(baseData, baseTex.width, baseTex.height);
+                byte[] png = RawYsmModelAdapter.rgbaPngFor(baseTex);
+                baseData = png != null ? png : convertRgbaToPng(baseData, baseTex.width, baseTex.height);
                 baseFormat = 2;
             }
             writeSpecialImage(buf, baseTex.hash, baseData);
@@ -126,7 +127,8 @@ public class YSMBinarySerializer {
                 byte[] subData = subTex.data;
                 int subFormat = subTex.imageFormat;
                 if (subFormat == -1) {
-                    subData = convertRgbaToPng(subData, subTex.width, subTex.height);
+                    byte[] png = RawYsmModelAdapter.rgbaPngFor(subTex);
+                    subData = png != null ? png : convertRgbaToPng(subData, subTex.width, subTex.height);
                     subFormat = 2;
                 }
                 writeSpecialImage(buf, subTex.hash, subData);
@@ -388,7 +390,7 @@ public class YSMBinarySerializer {
             byte[] texData = tex.data;
             int texFormat = tex.imageFormat;
             if (texFormat == -1) {
-                byte[] converted = RawYsmModelAdapter.convertedPngFor(tex);
+                byte[] converted = RawYsmModelAdapter.rgbaPngFor(tex);
                 texData = converted != null ? converted : convertRgbaToPng(texData, tex.width, tex.height);
                 texFormat = 2;
             }
@@ -404,7 +406,8 @@ public class YSMBinarySerializer {
                 byte[] subData = sub.data;
                 int subFormat = sub.imageFormat;
                 if (subFormat == -1) {
-                    subData = convertRgbaToPng(subData, sub.width, sub.height);
+                    byte[] png = RawYsmModelAdapter.rgbaPngFor(sub);
+                    subData = png != null ? png : convertRgbaToPng(subData, sub.width, sub.height);
                     subFormat = 2;
                 }
                 writeSpecialImage(buf, sub.hash, subData);

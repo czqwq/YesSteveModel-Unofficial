@@ -592,23 +592,25 @@ public final class RawYsmModelAdapter {
             component.imageFormat = sub.imageFormat;
             component.width = sub.width;
             component.height = sub.height;
+            component.convertedPngData = sub.convertedPngData;
             byte[] png = getLegacyTextureData(component);
+            sub.convertedPngData = component.convertedPngData;
             if (png != null) output.put(sub.specularType, png);
         }
         return output;
     }
 
-    private static byte[] getLegacyTextureData(RawYsmModel.RawTexture texture) {
+    static byte[] getLegacyTextureData(RawYsmModel.RawTexture texture) {
         if (texture == null || texture.data == null) {
             return null;
-        }
-        if (texture.convertedPngData != null) {
-            return texture.convertedPngData;
         }
         if (texture.imageFormat == PNG_FORMAT) {
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG
                 .info("[YSMU-MODEL]   getLegacyTextureData: PNG, returning as-is ({} bytes)", texture.data.length);
             return texture.data;
+        }
+        if (texture.convertedPngData != null) {
+            return texture.convertedPngData;
         }
         if (texture.imageFormat == RGBA_FORMAT && canConvertRgba(texture)) {
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE)
@@ -645,6 +647,31 @@ public final class RawYsmModelAdapter {
         return texture == null ? null : texture.convertedPngData;
     }
 
+    /** 评审 08：二进制 RGBA 在序列化器里转换一次并缓存，后面的目录/桥接直接复用。 */
+    static byte[] rgbaPngFor(RawYsmModel.RawTexture texture) {
+        if (texture == null || texture.data == null) return null;
+        if (texture.convertedPngData != null) return texture.convertedPngData;
+        try {
+            byte[] png = ModelImageConverter.rgbaToPng(texture.data, texture.width, texture.height);
+            if (png != null) texture.convertedPngData = png;
+            return png;
+        } catch (IOException failure) {
+            return null;
+        }
+    }
+
+    static byte[] rgbaPngFor(RawYsmModel.RawTexture.SubTexture texture) {
+        if (texture == null || texture.data == null) return null;
+        if (texture.convertedPngData != null) return texture.convertedPngData;
+        try {
+            byte[] png = ModelImageConverter.rgbaToPng(texture.data, texture.width, texture.height);
+            if (png != null) texture.convertedPngData = png;
+            return png;
+        } catch (IOException failure) {
+            return null;
+        }
+    }
+
     private static boolean canConvertRgba(RawYsmModel.RawTexture texture) {
         long requiredBytes = (long) texture.width * texture.height * 4L;
         return texture.width > 0 && texture.height > 0 && texture.data.length >= requiredBytes;
@@ -673,6 +700,12 @@ public final class RawYsmModelAdapter {
     private static byte[] toLegacyImageData(RawYsmModel.RawImage image) {
         if (image == null || image.data == null) {
             return null;
+        }
+        if (image.isPng || YSMFolderDeserializer.detectFormat(image.data) == ModelImageConverter.FORMAT_PNG) {
+            return image.data;
+        }
+        if (image.convertedPngData != null) {
+            return image.convertedPngData;
         }
         return ModelImageConverter.toPng(image.data, StringUtils.defaultIfBlank(image.name, "gui_image")).data;
     }

@@ -121,26 +121,35 @@ public final class NativeModel {
         for (RawYsmModel.RawSubEntity sub : raw.vehicles.values()) validateTextures(sub.textures);
         for (RawYsmModel.RawSubEntity sub : raw.projectiles.values()) validateTextures(sub.textures);
         for (RawYsmModel.RawMetadata.Author author : raw.metadata.authors)
-            if (author.avatarImage != null) validateImage(author.avatarImage);
-        for (RawYsmModel.RawImage image : raw.metadata.extraAvatars) validateImage(image);
-        for (RawYsmModel.RawImage image : raw.properties.backgroundImages) validateImage(image);
+            if (author.avatarImage != null) validateImageOnly(author.avatarImage);
+        for (RawYsmModel.RawImage image : raw.metadata.extraAvatars) validateImageOnly(image);
+        for (RawYsmModel.RawImage image : raw.properties.backgroundImages) validateImageForConversion(image);
     }
 
     private static void validateTextures(Map<String, RawYsmModel.RawTexture> textures) {
         for (RawYsmModel.RawTexture texture : textures.values()) {
-            ModelImageConverter.validateHistoricalImage(
+            texture.convertedPngData = ModelImageConverter.validateHistoricalImage(
                 texture.data,
                 texture.width,
                 texture.height,
                 texture.imageFormat,
                 texture.unknownFlag);
-            for (RawYsmModel.RawTexture.SubTexture sub : texture.subTextures) ModelImageConverter
-                .validateHistoricalImage(sub.data, sub.width, sub.height, sub.imageFormat, sub.unknownFlag);
+            for (RawYsmModel.RawTexture.SubTexture sub : texture.subTextures) {
+                sub.convertedPngData = ModelImageConverter
+                    .validateHistoricalImage(sub.data, sub.width, sub.height, sub.imageFormat, sub.unknownFlag);
+            }
         }
     }
 
-    private static void validateImage(RawYsmModel.RawImage image) {
+    /** Author avatars are shipped as compressed bytes; validate and discard the pixels. */
+    private static void validateImageOnly(RawYsmModel.RawImage image) {
         ModelImageConverter
+            .validateHistoricalImage(image.data, image.width, image.height, image.format, image.unknownFlag, false);
+    }
+
+    /** GUI backgrounds are shipped as PNG, so keep the one conversion result, not the decoded pixels. */
+    private static void validateImageForConversion(RawYsmModel.RawImage image) {
+        image.convertedPngData = ModelImageConverter
             .validateHistoricalImage(image.data, image.width, image.height, image.format, image.unknownFlag);
     }
 

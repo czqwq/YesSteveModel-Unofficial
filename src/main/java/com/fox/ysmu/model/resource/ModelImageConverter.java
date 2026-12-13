@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.imageio.ImageIO;
 
@@ -46,17 +47,62 @@ public final class ModelImageConverter {
 
     private static final Set<Integer> WARNED_FORMATS = Collections
         .newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
+    private static final AtomicInteger DECODE_CALLS = new AtomicInteger();
+    private static final AtomicInteger PNG_ENCODE_CALLS = new AtomicInteger();
+    private static final AtomicInteger RGBA_ENCODE_CALLS = new AtomicInteger();
+    /** Off in production; the fixture opts in so the hot path pays no atomic write. */
+    private static volatile boolean trackCalls;
 
     private ModelImageConverter() {}
 
+    static void resetDecodeCallsForTest() {
+        DECODE_CALLS.set(0);
+        PNG_ENCODE_CALLS.set(0);
+        RGBA_ENCODE_CALLS.set(0);
+        trackCalls = true;
+    }
+
+    static void stopTrackingCallsForTest() {
+        trackCalls = false;
+    }
+
+    private static void count(AtomicInteger counter) {
+        if (trackCalls) {
+            counter.incrementAndGet();
+        }
+    }
+
+    static int decodeCallsForTest() {
+        return DECODE_CALLS.get();
+    }
+
+    static int rgbaEncodeCallsForTest() {
+        return RGBA_ENCODE_CALLS.get();
+    }
+
+    static int pngEncodeCallsForTest() {
+        return PNG_ENCODE_CALLS.get();
+    }
+
     /** Native legacy image.cc:59-98; codecs are the host publishing boundary on 1.7.10. */
-    public static void validateHistoricalImage(byte[] data, int width, int height, int encoding, int frames) {
+    public static byte[] validateHistoricalImage(byte[] data, int width, int height, int encoding, int frames) {
+        return validateHistoricalImage(data, width, height, encoding, frames, true);
+    }
+
+    /**
+     * Validates one historical image and, when {@code convert} is true, returns its PNG form. PNG and raw RGBA
+     * pass through untouched (null), so a valid PNG is never decoded/re-encoded by this path. Author avatars are
+     * validated with {@code convert=false}: they are shipped as compressed bytes, so their pixels must not be
+     * retained.
+     */
+    public static byte[] validateHistoricalImage(byte[] data, int width, int height, int encoding, int frames,
+        boolean convert) {
         if (data == null || width <= 0 || height <= 0 || width > 4096 || height > 4096 || frames != 1)
             throw new IllegalArgumentException("Invalid historical image dimensions or frame count");
         if (encoding == -1 || encoding == 1) {
             if ((long) width * height * 4 != data.length)
                 throw new IllegalArgumentException("Inconsistent RGBA image length");
-            return;
+            return null;
         }
         if (YSMFolderDeserializer.detectFormat(data) != encoding)
             throw new IllegalArgumentException("Inconsistent image encoding");
@@ -68,20 +114,24 @@ public final class ModelImageConverter {
                 int actualHeight = (int) probe;
                 if (actualWidth != width || actualHeight != height)
                     throw new IllegalArgumentException("Inconsistent encoded image dimensions");
-                return;
+                return null;
             }
-            // A JNI/native-module failure is not a content verdict. Preserve the strict ImageIO fallback.
+            // A JNI/native-module failure is not a content verdict. Preserve the strict ImageIO fallback, but still
+            // return null: a PNG that passed the probe-less check is shipped byte-for-byte, not re-encoded.
+            try {
+                BufferedImage image = decode(data, FORMAT_PNG);
+                if (image == null || image.getWidth() != width || image.getHeight() != height)
+                    throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+                return null;
+            } catch (Exception failure) {
+                throw new IllegalArgumentException("Historical image cannot be decoded", failure);
+            }
         }
         try {
-            BufferedImage image = switch (encoding) {
-                case 2 -> ImageIO.read(new ByteArrayInputStream(data));
-                case 3 -> new JpegDecoder().read(data);
-                case 4 -> new WebpDecoder().read(data);
-                case 5 -> new AvifDecoder().read(data);
-                default -> null;
-            };
+            BufferedImage image = decode(data, encoding);
             if (image == null || image.getWidth() != width || image.getHeight() != height)
                 throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+            return convert ? encodePng(image) : null;
         } catch (Exception failure) {
             throw new IllegalArgumentException("Historical image cannot be decoded", failure);
         }
@@ -137,10 +187,13 @@ public final class ModelImageConverter {
     }
 
     private static BufferedImage decode(byte[] data, int format) {
+        count(DECODE_CALLS);
         try {
             switch (format) {
                 case 1:
                     return ImageIO.read(new ByteArrayInputStream(data)); // BMP
+                case 2:
+                    return ImageIO.read(new ByteArrayInputStream(data)); // PNG fallback for validation
                 case 3:
                     return new JpegDecoder().read(data); // JPEG
                 case 4:
@@ -165,6 +218,7 @@ public final class ModelImageConverter {
     }
 
     private static byte[] encodePng(BufferedImage image) {
+        count(PNG_ENCODE_CALLS);
         byte[] nativePng = encodePngNative(image);
         if (nativePng != null) {
             return nativePng;
@@ -186,6 +240,7 @@ public final class ModelImageConverter {
      * Declines invalid data with null; leaves I/O failures to each bridge's original fallback/diagnostic contract.
      */
     public static byte[] rgbaToPng(byte[] rgba, int width, int height) throws IOException {
+        count(RGBA_ENCODE_CALLS);
         long count = (long) width * height;
         if (rgba == null || width <= 0 || height <= 0 || count > rgba.length / 4L) {
             return null;
