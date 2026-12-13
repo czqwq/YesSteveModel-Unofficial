@@ -60,7 +60,7 @@ public final class CatalogSidecarCheck {
             geometry,
             textures,
             Collections.emptyMap(),
-            Collections.emptyMap(),
+            Map.of("gui.png", new byte[] { 7 }),
             WheelDeclarations.empty(),
             Collections.emptyMap(),
             Map.of("home", "https://example.invalid"),
@@ -68,9 +68,14 @@ public final class CatalogSidecarCheck {
             true,
             Map.of("zh_cn", Map.of("metadata.name", "侧车")));
         List<RawYsmModel.RawMetadata.Author> authors = new ArrayList<>();
+        RawYsmModel.RawMetadata.Author author = new RawYsmModel.RawMetadata.Author();
+        author.name = "sidecar_author";
+        author.role = "artist";
+        authors.add(author);
         Map<String, Integer> sounds = new LinkedHashMap<>();
         sounds.put("attack", 128);
         Map<String, RawYsmModel.RawDataFile> functions = new LinkedHashMap<>();
+        functions.put("functions/tick.molang", new RawYsmModel.RawDataFile("hash", new byte[] { 9 }));
 
         CatalogSidecar.write(11L, 22L, data, authors, sounds, functions);
         CatalogSidecar.StoredCatalog read = CatalogSidecar.read(11L, 22L);
@@ -84,6 +89,9 @@ public final class CatalogSidecarCheck {
         check("idle".equals(read.previewAnimation) && read.disablePreviewRotation,
             "16 sidecar keeps preview metadata");
         check(read.soundNames.get("attack") == 128, "16 sidecar keeps sound names");
+        check("sidecar_author".equals(read.authors.get(0).name), "16 sidecar keeps author metadata");
+        check(read.functionFiles.get("functions/tick.molang").data[0] == 9,
+            "16 sidecar keeps function bodies");
 
         ModelData catalog = read.toCatalogData();
         check("sidecar_model".equals(catalog.getModelId()), "16 catalog model id");
@@ -91,6 +99,15 @@ public final class CatalogSidecarCheck {
             .contains("skin.png"), "16 catalog texture list");
         check(!catalog.getPlayerTextureNames()
             .contains("projectile_arrow_arrow.png"), "16 catalog hides sub-entity textures from skins");
+        check("https://example.invalid".equals(catalog.getLinks().get("home")), "16 catalog keeps metadata links");
+        check(
+            "侧车".equals(
+                catalog.getLanguageFiles()
+                    .get("zh_cn")
+                    .get("metadata.name")),
+            "16 catalog keeps language files");
+        check(catalog.getGuiImages().get("gui.png")[0] == 7, "16 catalog keeps GUI images");
+        check(catalog.getWheelDeclarations() != null, "16 catalog keeps wheel declarations");
         check(catalog.getModel()
             .isEmpty() && catalog.getAnimation()
                 .isEmpty(), "16 catalog payload has no geometry/animation");

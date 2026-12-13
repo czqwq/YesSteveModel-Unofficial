@@ -27,8 +27,26 @@
 | 13 扫描/冷烘焙 | 基本完成 | `ModelScanWork.ScanTree`、`BuiltinModelIndex` stat 摘要缓存、`ModelIndexCache.save`、`ModelCacheWriter.pruneUnregisteredCaches`、`FolderFormat.isNotBlankFile` | 每个扫描根只 capture 一次目录树，Pack/OpenYSM/ZIP/legacy folder/legacy ysm 共享回放；保留各 visitor 的包根/嵌套/SKIP_SUBTREE 语义；侧车未变跳过重写、清理建集合、空白流式判定、进度按完成顺序、内置契约 stat 未变时复用 sha256。冷烘焙与缓存投影未做 |
 | 14 default 准备/安装分离 | 基本完成 | `ClientModelManager.loadDefaultModel/loadDefaultModelData/installPreparedDefaultModel` | 后台线程只读解析/桥接并缓存内置 default；客户端 tick 重新登记、urgent 构建并发布，失败走原 refuse/回滚路径；资源重载复用解析缓存。动画准备仍可能在 tick 内 inline 回退 |
 | 15 次级路径 | 基本完成 | `ClientModelManager.registerAll` 日志、`SyncModelFiles`、`OpenYsmModelSyncServer.PlayerSyncState`、`ClientModelManager.prepareModelSync`、`CACHE_VERIFICATIONS` | 逐模型注册明细降到 debug；legacy 求差改用 HashSet/LinkedHashSet；服务端 chunk 授权查找改为启动时构建的 hash 索引；客户端缓存目录枚举移入后台；已验签缓存按路径/长度/mtime 复用 MD5 结果；当前玩家模型音效在后台预暖。逐模型音效播放记账未改 |
-| 16 目录/模型内容分离 | 加密目录侧车 v2 | `CatalogSidecar`、`CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存关联、source-scoped `PROJECTIONS` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。侧车 v2 保存完整贴图键表（含 projectile/vehicle 子实体）、子实体 match id、预览/语言/链接、作者、函数与声音名称，用本机稳定 local key 加密；后续同步只读侧车并延迟内容解析。缺少文件关联的来源仍保留载荷 |
+| 16 目录/模型内容分离 | 加密目录侧车 v2（最终范围） | `CatalogSidecar`、`CATALOG_CONTENT`/`CATALOG_RELOADABLE`、legacy 缓存关联、source-scoped `PROJECTIONS` | 注册只建立目录投影，不 park 几何/动画；OpenYSM 与 legacy 加密缓存可重建的模型在同步后丢弃 `CATALOG_CONTENT`，第一次 `ensureGeometry` 才从客户端缓存后台重读并构建运行时几何。侧车 v2 保存完整贴图键表（含 projectile/vehicle 子实体）、子实体 match id、预览/语言/链接、作者、函数与声音名称，用本机稳定 local key 加密；后续同步只读侧车并延迟内容解析。缺少文件关联的来源仍保留载荷 |
 | 12 解密/解压临时分配 | 基本完成 | `YsmZstd.decompressOwned`、`YsmCrypt` 区间哈希/区间解密 | 私有压缩帧直接解压；校验用 `CityHash.hash64WithSeed(data,start,len,seed)`；解密直接在源数组区间进行，省掉密文副本；公共入口仍保证不修改调用方数组。逐操作工作区复用未做 |
+
+### 评审 16 范围裁决（2026-12-13）
+
+Owner 选择：**加密目录侧车作为评审 16 的最终范围**，packet 03 保持现有的
+`hash1/hash2/modelId/customSkin/format` 索引，不扩协议、不 bump `NETWORK_PROTOCOL`。
+
+理由：
+
+- 1.7.10 的 S3F custom payload 只有 32 KB；完整目录包含语言表、函数体和声音名称，25 个模型就可能超过上限，
+  扩 packet 03 必然要引入分块目录协议、旧客户端兼容和“目录完成/内容完成”重定义。
+- 侧车 v2 已覆盖目录消费者需要的全部字段：贴图键表（含子实体）、projectile/vehicle match id、预览、语言、
+  链接、GUI 图片、轮盘声明、作者、函数体和声音名称；`CATALOG_SIDECAR_RESULT pass=23 fail=0`。
+- 受限模型未获授权时不会出现在 packet 03 中，侧车不会绕过服务端授权；换来源仍清空投影。
+- 真实 dedicated server 同会话重连已验证：第二次同步 `downloaded=0`、`cacheHits=25`、
+  `catalogSidecars=25`。
+
+影响：不实现协议级“目录完成/内容完成”拆分；客户端目录以侧车/完整解析为准。若以后模型库规模或协议需求
+变化，再单独立项分块目录协议。
 
 ## 关键实现说明
 
@@ -331,7 +349,7 @@ OpenYSM client sync complete: loaded=25, downloaded=0, cacheHits=25,
 同步后同样丢弃 `CATALOG_CONTENT`。
 
 ```text
-CATALOG_SIDECAR_RESULT pass=17 fail=0
+CATALOG_SIDECAR_RESULT pass=23 fail=0
 PASS 16 sidecar keeps sub-entity texture names
 PASS 16 sidecar keeps projectile matches
 PASS 16 sidecar keeps vehicle matches
