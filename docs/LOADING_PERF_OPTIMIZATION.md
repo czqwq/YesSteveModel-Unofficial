@@ -343,10 +343,11 @@ PASS 16 legacy cache association is reloadable
 PASS 16 legacy catalog content is dropped once reloadable
 ```
 
-### 独立 runServer + 同会话断线重连（runClient25 第 5 轮）
+### 独立 dedicated server + 同会话断线重连（runClient25 第 5 轮）
 
 用 `YSMU_DEBUG_SERVER=127.0.0.1:25565 YSMU_DEBUG_RECONNECT=1` 启动真实 Forge 客户端，连接独立
-`runServer`；第一次同步完成后客户端主动断开并重新连回同一服务器，第二次同步完成后再执行正常截图/姿态检查。
+dedicated server（同一 `runServer` classpath；客户端并行构建时把 mod jar 复制到稳定路径，避免 Windows
+覆盖 `build/libs` 里服务端正在读的 jar）；第一次同步完成后客户端主动断开并重新连回同一服务器，第二次同步完成后再执行正常截图/姿态检查。
 
 ```text
 [10:03:16] [YSMU-PERF] client init complete elapsedMs=20247
@@ -379,7 +380,8 @@ PASS 16 legacy catalog content is dropped once reloadable
 
 `frames` 行仍早于所选模型首绘，因此 `gpuMb=0`；最终显存以紧随其后的 `first correct draw ... gpuKb=70218` 为准。
 
-复现命令（服务端与客户端分两个 Gradle 进程；服务端 `runServer` 需先接受 EULA 并放入模型）：
+复现命令（服务端与客户端分两个进程；服务端 `runServer` 需先接受 EULA 并放入模型。若客户端构建会覆盖
+`build/libs`，先把其中的 mod jar 复制到稳定目录，并替换服务端 `-cp` 里的这一项）：
 
 ```bash
 # 终端 1
