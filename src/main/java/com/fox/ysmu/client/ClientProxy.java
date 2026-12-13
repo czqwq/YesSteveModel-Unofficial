@@ -124,6 +124,7 @@ public class ClientProxy extends CommonProxy {
         // Developer-only auto-capture harness (flat world -> select models -> screenshots -> exit). Inert unless
         // YSMU_DEBUG_CAPTURE is set in the client process; see ModelDebugCapture's javadoc for the variables.
         ModelDebugCapture.startIfEnabled();
+        ClientPerfTimeline.markClientInit();
     }
 
     /**

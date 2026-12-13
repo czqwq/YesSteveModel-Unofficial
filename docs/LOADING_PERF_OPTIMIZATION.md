@@ -255,6 +255,44 @@ SCAN_BENCH coldMs=7436 hotMs=1148 models=90 modern=24
 一次完整源读（源指纹），另每个源一次短头读用于格式分流。这就是评审 04 目标
 “4 次整读 → 1 次整读 + 短头”的直接计数证据。
 
+
+
+## 真实 Forge 客户端验证（2026-12-13）
+
+使用项目内置的 `ModelDebugCapture` 自动化夹具启动 `runClient25`，真实 Forge 客户端创建超平坦世界、
+选择本地真实模型 `AK_Rosmontis_v1.0.ysm`、等待模型就绪、渲染第三人称/第一人称/行走/冲刺/头部姿态并截图，
+最后走原版 save-and-quit 退出。该夹具同时经过客户端本地注册、集成服务器同步和真实 GL 绘制。
+
+### 热客户端缓存（第二次启动）
+
+```text
+[YSMU-PERF] client init complete elapsedMs=19311
+[YSMU-LOCAL] Local model load complete: registered=25, skipped=0, failed=0
+             cacheHits=25, serverReads=0, elapsedMs=5086
+[YSMU-PERF] first correct draw model=ysmu:default/main
+             sinceInitMs=18214 elapsedMs=37526
+[YSMU-PERF] cache registration complete elapsedMs=42136 loaded=25
+             downloaded=0 cacheHits=25
+[YSMU-PERF] first correct draw model=ysmu:_name_414b5f526f736d6f6e7469735f76312e30/main
+             sinceInitMs=27634 elapsedMs=46947
+[YSMU-DEBUG][TIME] AK_Rosmontis model-ready 6712
+[YSMU-DEBUG][SUMMARY] cameraShots=7 headPass=4 headFail=0
+[YSMU-DEBUG][TIME] AK_Rosmontis run-total 41886
+```
+
+- 本地模型注册 25 个全部命中客户端缓存，`serverReads=0`，验证评审 06a。
+- 缓存登记完成后约 4.8 s 完成所选模型首次正确绘制（`46947 - 42136`）。
+- 实际 `<model-ready>` 耗时 6.7 s（包含截图夹具自身的 settle/screenshot 步骤）。
+- 7 张相机截图、4 项头部姿态检查通过，证明真实 GL 绘制和贴图上传完成。
+- 第一轮冷启动 `Local model load ... cacheHits=0 serverReads=25 elapsedMs=5032`，第二轮热启动
+  `cacheHits=25 serverReads=0`，两者对照验证缓存复用路径。
+
+截图与原始日志在本地 `tmp/live-capture/`、`tmp/live-capture2/`（临时资产，不入库）。
+
+已知非本次性能改动引入的残余：该真实模型的 projectile 子实体在 native 几何 blob 上报告
+`bad quad count 570`，Java 回退仍完成绘制；第一轮 projectile 检查为 `PASS`。这属于后续 native
+投影问题，不是加载性能回归。
+
 ## 实机验收清单（集中一次跑完）
 
 1. **启动热缓存**：安装至少一个现代 `.ysm` 和一个目录模型，第一次启动后重启客户端；

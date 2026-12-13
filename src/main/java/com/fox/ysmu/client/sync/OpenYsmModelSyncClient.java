@@ -38,6 +38,7 @@ import org.apache.commons.io.FileUtils;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
+import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.client.ClientPackInfo;
 import com.fox.ysmu.client.ClientPackRegistry;
 import com.fox.ysmu.client.animation.molang.MolangScriptRegistry;
@@ -1820,6 +1821,7 @@ public final class OpenYsmModelSyncClient {
                 downloaded,
                 cacheHits,
                 finishedSession);
+            ClientPerfTimeline.markSyncComplete(loaded, downloaded, cacheHits);
             // SHOW_MODEL_LOAD_CHAT: report the completed catalog only after every client-thread registration callback.
             long elapsed = startedMs == 0L ? 0L : System.currentTimeMillis() - startedMs;
             int failed = Math.max(0, total - loaded);

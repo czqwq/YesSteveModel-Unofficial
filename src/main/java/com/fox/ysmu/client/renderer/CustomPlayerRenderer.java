@@ -15,7 +15,10 @@ import net.minecraftforge.common.MinecraftForge;
 
 import org.jetbrains.annotations.Nullable;
 
+import net.minecraft.client.Minecraft;
+
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.client.model.CustomPlayerModel;
@@ -249,6 +252,9 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         // is what the next frame keeps drawing while a newer selection is still Pending or has Failed. Recording here
         // - the geometry resolved and the texture that goes with it known - is the same moment.
         AppliedModelRegistry.install(entityObj, location, this.animatable.resolvedTexture());
+        if (Minecraft.getMinecraft() != null && entityObj == Minecraft.getMinecraft().thePlayer) {
+            ClientPerfTimeline.markFirstDraw(location);
+        }
         // A preview may pose the model however its own animation wants; the world must not inherit that pose.
         ModelPoseSnapshot pose = previewRenderDepth > 0 ? ModelPoseSnapshot.capture(geoModel) : null;
         // Bone-transform tracking for the draw (reference branch CustomPlayerRenderer.java:170/192):
