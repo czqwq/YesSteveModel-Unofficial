@@ -146,9 +146,9 @@ fn probe_png(source: &[u8]) -> i64 {
                 if length != 0 || !seen_idat || chunk_end != source.len() {
                     return 0;
                 }
-                // Restrict the fast path to the simple static form IHDR + contiguous IDAT + IEND.
-                // APNG (acTL), palette/transparency metadata, ancillary chunks and unknown critical
-                // chunks all return to the historical ImageIO decoder, which remains their authority.
+                // The probe only validates the container envelope and dimensions; pixel/filter errors
+                // stay the job of the texture decoder. Allow CRC-checked ancillary metadata chunks,
+                // but keep animated PNGs and unknown critical chunks on the full Java decoder path.
                 let mut decoder = png::Decoder::new(Cursor::new(source));
                 decoder.set_limits(Limits { bytes: MAX_DECODE_ALLOCATION });
                 let Ok(reader) = decoder.read_info() else { return 0 };
@@ -159,15 +159,25 @@ fn probe_png(source: &[u8]) -> i64 {
                 return ((width as i64) << 32) | height as i64;
             }
             b"IHDR" | b"IDAT" => {}
-            // Any other chunk (including APNG control, unknown critical chunks, and trailing metadata)
-            // is deliberately inconclusive: the existing full decoder decides its historical behavior.
+            b"acTL" | b"fcTL" | b"fdAT" => return 0,
+            // PNG's ancillary bit is bit 5 of the first chunk-type byte. Ancillary chunks cannot change
+            // the image dimensions; their CRCs were verified above. Unknown critical chunks remain a
+            // fallback because they may change the required decoding semantics.
+            _ if is_ancillary(kind) => {}
             _ => return 0,
         }
-        if seen_idat && kind != b"IDAT" && kind != b"IEND" {
+        // Ancillary chunks are legal before and after IDAT. Keep the IDAT sequence contiguous for the
+        // probe; anything between IDAT chunks goes back to the full decoder.
+        if seen_idat && kind != b"IDAT" && kind != b"IEND" && !is_ancillary(kind) {
             return 0;
         }
         offset = chunk_end;
     }
+}
+
+/// PNG ancillary bit: lowercase first byte means the chunk is non-critical metadata.
+fn is_ancillary(kind: &[u8]) -> bool {
+    kind.first().is_some_and(|byte| byte.is_ascii_lowercase())
 }
 
 fn pack_opaque(red: u8, green: u8, blue: u8) -> i32 {
@@ -684,6 +694,8 @@ mod tests {
         assert_eq!(probe_png(&valid[..valid.len() - 12]), 0, "missing IEND");
         assert_eq!(probe_png(b"not a PNG"), 0, "wrong format");
 
+        let ancillary = insert_before_idat(&valid, *b"gAMA", &[0, 0, 0, 1]);
+        assert_eq!(probe_png(&ancillary), (3i64 << 32) | 2, "ancillary metadata is accepted");
         let apng = insert_before_idat(&valid, *b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
         assert_eq!(probe_png(&apng), 0, "APNG stays on the full decoder path");
         let unknown_critical = insert_before_idat(&valid, *b"ABCD", &[]);
