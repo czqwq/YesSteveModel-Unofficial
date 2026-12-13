@@ -119,6 +119,60 @@ nativeValidateMs=2877.4  nativeImageMs=2877.4  nativeAudioMs=0.002
 等）是否根本不走 PNG probe；若是，改为延迟完整像素校验到纹理构建，或按实际格式选择 native 快路径。
 不能把这次 Rust 变更误报为首绘收益。
 
+### 目标贴图格式与 WebP 归一化（Phase 1c）
+
+离线解密目标缓存并读取图片头后确认：AK_Rosmontis 的 4 张图片是 **3 张 WebP（VP8L lossless）+ 1 张 AVIF**，
+没有 PNG：
+
+| 资源 | 格式 | 尺寸 | 压缩字节 |
+| --- | --- | ---: | ---: |
+| `main:default` | WebP lossless | 4096×4096 | 186,980 |
+| `main:default#sub2` | WebP lossless | 4096×4096 | 34,678 |
+| `projectile:arrow:base_texture_0` | WebP lossless | 1024×1024 | 24,524 |
+| `avatar:平行Rosmontis` | AVIF | 128×128 | 1,348 |
+
+因此扩展 `probe_png` 对目标零收益；瓶颈是 `validateImages` 在 admission 阶段把每张 WebP 解码成
+`BufferedImage`、`getRGB` 成 `int[]`、再重新编码 PNG。原实现 `nativeImageMs` 2502–3912 ms。
+
+两项不改变像素/校验语义的优化：
+
+1. `TYPE_4BYTE_ABGR`（WebP lossless 解码器的输出类型）直接从 raster 读 A,B,G,R 转 ARGB，替代逐像素
+   `BufferedImage.getRGB`；其他类型仍走原路径。
+2. 瞬时归一化 PNG 使用 native encoder 的最快无损档（level 2），RGBA→PNG 桥接仍保持 level 6，因为后者
+   可能写入序列化载荷。
+
+真实客户端复测（同一 AK_Rosmontis、`YSMU_PERF_IMAGE_PROBE=1`）：
+
+```text
+nativeImageMs=1890.6  (main 1292.7, sub 400.6, arrow 89.8, avatar 106.9)
+nativeImageMs=1676.9  (main 1137.1, sub 443.6, arrow 82.0, avatar 13.6)
+nativeImageMs=1706.8  (main 1205.5, sub 404.7, arrow 84.8, avatar 11.2)
+load outcome=TARGET_DRAWN framesSeen=397 sinceSyncMs=3578
+selectionToRequestMs=1760.7
+```
+
+对比 Phase 1b 的 `nativeImageMs=2502–3912`、`sinceSync≈5293ms`、`framesSeen=494`：图片校验下降约
+**0.8–2.2s**，目标首绘提前约 **1.7s**。`converted=2138223/1397786/210704` 确认 level 2 生效；像素一致性由
+`ImageDecodeReuseCheck` 的 ABGR parity 断言覆盖。
+
+### 扫描基准归因修正
+
+`ScanBenchmark` 的冷跑 `openYsmIndex=3.0–3.6s` 实际是首次初始化 `ysmu` 类时 Log4j2 扫描 classpath，
+不是索引文件 I/O；真实专服在 mod 构造阶段已经完成。基准现在先显式初始化 `ysmu` 并单独输出
+`SCAN_PREINIT classInitMs`，避免把这段成本记到 `openYsmIndex`。同一 90 源语料、清空 `cache/server`
+后的实测：
+
+```text
+SCAN_PREINIT classInitMs=3126
+openYsmIndex coldMs=22 hotMs=0
+builtinExtract coldMs=3036 hotMs=3
+processing coldMs=3020 hotMs=224
+SCAN_BENCH coldMs=7625 hotMs=1024 models=90
+```
+
+`openYsmIndex` 从 3546 ms 降到 22 ms；原先的 3.1s 被归到 `classInitMs`。这组冷跑同时支付了
+`builtinExtract=3036 ms`（清空了整个 `cache/server`），所以不能和 Phase 0 的 8178 ms 直接比较。
+
 ### 热启动固定成本
 
 Phase 0 已确认热启动 `processing` 约 239 ms；固定成本主要在 discovery（约 560 ms）、builtinVerify（约 269 ms）
