@@ -70,6 +70,9 @@ public final class ClientPerfTimeline {
     static final ResourceLocation DEFAULT_MAIN_MODEL = ModelIdUtil
         .getMainId(new ResourceLocation(ysmu.MODID, "default"));
 
+    private static final ResourceLocation DEFAULT_BASE_MODEL = ModelIdUtil
+        .getParentModelId(DEFAULT_MAIN_MODEL);
+
     /** What a frame drew; mirrors {@code CustomPlayerRenderer.Drawn} without exposing the renderer's decision. */
     public enum DrawnKind {
         REQUESTED,
@@ -135,13 +138,34 @@ public final class ClientPerfTimeline {
         long publishNanosMax, long uploadCalls, long uploadsTotal, long uploadNanosTotal, long uploadNanosMax,
         int pendingModelsMax, long peakHeapBytes, long gcCountDelta, long gcTimeDeltaMillis) {}
 
+    /**
+     * Stage attribution for the startup/first-draw profile. Every timestamp is {@code 0} when the event never
+     * happened; the derived fields report {@code -1} in that case. This is a diagnostic view only.
+     */
+    record StartupProfile(long roundId, Outcome outcome, @Nullable ResourceLocation model, int geometryCount,
+        int textureCount, boolean syncCompleted, int downloaded, int cacheHits, boolean cacheHit,
+        long syncToSelectionNanos, long selectionToRequestNanos, long requestToBuildStartNanos, long buildNanos,
+        long publishQueueNanos, long requestToPublishNanos, long publishToUploadNanos, long uploadQueueNanos,
+        long uploadNanos, long uploadToDrawNanos, long syncToDrawNanos, long syncToCacheRegistrationNanos,
+        long nativeLoadNanos, long scanNanos, long localRegistrationNanos, long clientInitNanos, long preInitNanos,
+        long preSyncNanos) {}
+
     private static volatile long clientInitAt;
+    private static volatile long clientInitStartedAt;
+    private static volatile long localRegistrationStartedAt;
+    private static volatile long localRegistrationFinishedAt;
+    private static volatile long latestSelectionAt;
+    @Nullable
+    private static volatile ResourceLocation latestSelectionModel;
+    private static volatile long processStartNanos;
     private static volatile NanoClock clock = SYSTEM_CLOCK;
     private static volatile GcSource gcSource = SYSTEM_GC;
 
     /** The whole per-round state; replaced under {@link #LOCK} by {@link #markSyncStart()}. */
     private static Round round;
     private static Snapshot lastClosedSnapshot;
+    @Nullable
+    private static StartupProfile lastClosedProfile;
     private static long nextRoundId;
 
     // Frame state is render-thread only, but it is read by the connection boundary, so it lives under LOCK too.
@@ -153,9 +177,140 @@ public final class ClientPerfTimeline {
 
     private ClientPerfTimeline() {}
 
+    private static boolean isDefaultModel(@Nullable ResourceLocation modelId) {
+        return modelId != null && (DEFAULT_BASE_MODEL.equals(modelId)
+            || DEFAULT_BASE_MODEL.equals(ModelIdUtil.getParentModelId(modelId)));
+    }
+
+    public static void markClientInitStart() {
+        if (clientInitStartedAt == 0L) {
+            clientInitStartedAt = System.nanoTime();
+        }
+        ensureProcessStart();
+    }
+
+    public static void markLocalRegistrationStart() {
+        if (localRegistrationStartedAt == 0L) {
+            localRegistrationStartedAt = System.nanoTime();
+        }
+    }
+
+    public static void markLocalRegistrationFinished() {
+        localRegistrationFinishedAt = System.nanoTime();
+    }
+
     public static void markClientInit() {
         clientInitAt = System.nanoTime();
+        ensureProcessStart();
         ysmu.LOG.info("[YSMU-PERF] client init complete elapsedMs={}", millisSinceStart());
+        logStartupProfile(null, "startup");
+    }
+
+    /**
+     * The local player's selected model reached the client. Called from the sync client on the client tick; only the
+     * first non-null selection of a round is used for the stage attribution.
+     */
+    public static void markSelection(@Nullable ResourceLocation modelId) {
+        if (modelId == null || isDefaultModel(modelId)) {
+            return;
+        }
+        long now = clock.nanoTime();
+        latestSelectionModel = modelId;
+        latestSelectionAt = now;
+        synchronized (LOCK) {
+            Round current = round;
+            if (current == null || current.selectionAt != 0L) {
+                return;
+            }
+            current.selectionAt = now;
+            current.selectionModel = modelId;
+            if (current.firstRequestModel != null && current.firstRequestModel.equals(modelId)) {
+                current.targetRequestAt = current.firstRequestAt;
+                current.geometryCount = current.pendingGeometryCount;
+                current.textureCount = current.pendingTextureCount;
+            }
+        }
+    }
+
+    /** A build request passed admission and was handed to the loader (or is about to be submitted). */
+    public static void markBuildQueued(ResourceLocation modelId, int geometryCount, int textureCount) {
+        if (modelId == null || isDefaultModel(modelId)) {
+            return;
+        }
+        long now = clock.nanoTime();
+        synchronized (LOCK) {
+            Round current = round;
+            if (current == null) {
+                return;
+            }
+            if (current.selectionModel == null) {
+                if (current.firstRequestAt == 0L) {
+                    current.firstRequestAt = now;
+                    current.firstRequestModel = modelId;
+                    current.pendingGeometryCount = geometryCount;
+                    current.pendingTextureCount = textureCount;
+                }
+                return;
+            }
+            if (modelId.equals(current.selectionModel) && current.targetRequestAt == 0L) {
+                current.targetRequestAt = now;
+                current.geometryCount = geometryCount;
+                current.textureCount = textureCount;
+            }
+        }
+    }
+
+    public static void markBuildStarted(ResourceLocation modelId) {
+        markPipelineTimestamp(modelId, 1);
+    }
+
+    public static void markBuildFinished(ResourceLocation modelId) {
+        markPipelineTimestamp(modelId, 2);
+    }
+
+    public static void markGeometryPublished(ResourceLocation modelId) {
+        markPipelineTimestamp(modelId, 3);
+    }
+
+    public static void markUploadQueued(ResourceLocation modelId) {
+        markPipelineTimestamp(modelId, 4);
+    }
+
+    public static void markUploadComplete(ResourceLocation modelId) {
+        markPipelineTimestamp(modelId, 5);
+    }
+
+    private static void markPipelineTimestamp(ResourceLocation modelId, int stage) {
+        if (modelId == null) {
+            return;
+        }
+        long now = clock.nanoTime();
+        synchronized (LOCK) {
+            Round current = round;
+            if (current == null || current.selectionModel == null
+                || !modelId.equals(current.selectionModel)) {
+                return;
+            }
+            switch (stage) {
+                case 1:
+                    if (current.buildStartedAt == 0L) current.buildStartedAt = now;
+                    return;
+                case 2:
+                    current.buildFinishedAt = now;
+                    return;
+                case 3:
+                    if (current.publishAt == 0L) current.publishAt = now;
+                    return;
+                case 4:
+                    if (current.uploadQueuedAt == 0L) current.uploadQueuedAt = now;
+                    return;
+                case 5:
+                    current.uploadCompleteAt = now;
+                    return;
+                default:
+                    return;
+            }
+        }
     }
 
     /**
@@ -182,6 +337,10 @@ public final class ClientPerfTimeline {
                 closeRound(previous, now);
             }
             Round next = new Round(++nextRoundId, now, gcSource.snapshot());
+            if (latestSelectionModel != null) {
+                next.selectionAt = latestSelectionAt;
+                next.selectionModel = latestSelectionModel;
+            }
             round = next;
             ysmu.LOG.info("[YSMU-PERF] sync round started round={}", next.id);
         }
@@ -199,6 +358,9 @@ public final class ClientPerfTimeline {
             completions = SYNC_COMPLETIONS.incrementAndGet();
             if (round != null) {
                 round.syncCompleted = true;
+                round.syncCompletedAt = clock.nanoTime();
+                round.syncDownloaded = downloaded;
+                round.syncCacheHits = cacheHits;
             }
         }
         ysmu.LOG.info(
@@ -242,6 +404,8 @@ public final class ClientPerfTimeline {
             frameStartInterval = 0L;
             frameRound = null;
             frameWindow = FrameWindow.NONE;
+            latestSelectionAt = 0L;
+            latestSelectionModel = null;
         }
     }
 
@@ -296,6 +460,7 @@ public final class ClientPerfTimeline {
                 conclude(current, Outcome.TARGET_TEXTURE_MISMATCH, requested, now);
                 return;
             }
+            current.drawAt = now;
             conclude(current, Outcome.TARGET_DRAWN, requested, now);
         }
     }
@@ -434,13 +599,130 @@ public final class ClientPerfTimeline {
         gcSource = testSource == null ? SYSTEM_GC : testSource;
     }
 
+    /** Read-only startup/first-draw attribution for the current round (or startup-only when no round is active). */
+    static StartupProfile startupProfile() {
+        synchronized (LOCK) {
+            return round != null ? buildStartupProfile(round)
+                : lastClosedProfile != null ? lastClosedProfile : buildStartupProfile(null);
+        }
+    }
+
+    private static StartupProfile buildStartupProfile(@Nullable Round current) {
+        ResourceLocation model = current == null ? latestSelectionModel : current.selectionModel;
+        long syncAt = current == null ? 0L : current.syncStartedAt;
+        long selectionAt = current == null ? latestSelectionAt : current.selectionAt;
+        long requestAt = current == null ? 0L : current.targetRequestAt;
+        long buildStart = current == null ? 0L : current.buildStartedAt;
+        long buildFinish = current == null ? 0L : current.buildFinishedAt;
+        long publishAt = current == null ? 0L : current.publishAt;
+        long uploadQueuedAt = current == null ? 0L : current.uploadQueuedAt;
+        long uploadCompleteAt = current == null ? 0L : current.uploadCompleteAt;
+        long drawAt = current == null || current.selectionModel == null ? 0L : current.drawAt;
+        int downloaded = current == null ? 0 : current.syncDownloaded;
+        int cacheHits = current == null ? 0 : current.syncCacheHits;
+        boolean syncCompleted = current != null && current.syncCompleted;
+        boolean cacheHit = syncCompleted && downloaded == 0 && cacheHits > 0;
+        return new StartupProfile(
+            current == null ? -1L : current.id,
+            current == null ? null : current.outcome,
+            model,
+            current == null ? 0 : current.geometryCount,
+            current == null ? 0 : current.textureCount,
+            syncCompleted,
+            downloaded,
+            cacheHits,
+            cacheHit,
+            nanosBetween(syncAt, selectionAt, true),
+            nanosBetween(selectionAt, requestAt, true),
+            nanosBetween(requestAt, buildStart, true),
+            nanosBetween(buildStart, buildFinish, true),
+            nanosBetween(buildFinish, publishAt, true),
+            nanosBetween(requestAt, publishAt, true),
+            nanosBetween(publishAt, uploadCompleteAt, true),
+            nanosBetween(publishAt, uploadQueuedAt, true),
+            uploadCompleteAt == 0L ? -1L
+                : nanosBetween(uploadQueuedAt != 0L ? uploadQueuedAt : publishAt, uploadCompleteAt, true),
+            nanosBetween(uploadCompleteAt, drawAt, true),
+            nanosBetween(syncAt, drawAt, true),
+            nanosBetween(syncAt, current == null ? 0L : current.syncCompletedAt, true),
+            -1L,
+            -1L,
+            localRegistrationStartedAt > 0L && localRegistrationFinishedAt > 0L
+                ? Math.max(0L, localRegistrationFinishedAt - localRegistrationStartedAt)
+                : -1L,
+            clientInitAt > 0L && processStartNanos > 0L ? Math.max(0L, clientInitAt - processStartNanos) : -1L,
+            clientInitStartedAt > 0L && processStartNanos > 0L
+                ? Math.max(0L, clientInitStartedAt - processStartNanos)
+                : -1L,
+            current != null && clientInitAt > 0L && syncAt > 0L ? Math.max(0L, syncAt - clientInitAt) : -1L);
+    }
+
+    /** Positive interval when both endpoints exist; {@code -1} when either is missing. */
+    private static long nanosBetween(long from, long to, boolean allowZero) {
+        if (from == 0L || to == 0L) {
+            return -1L;
+        }
+        long delta = to - from;
+        if (delta < 0L) {
+            return allowZero ? 0L : -1L;
+        }
+        return delta;
+    }
+
+    private static void logStartupProfile(@Nullable Round current, String phase) {
+        StartupProfile profile = buildStartupProfile(current);
+        ysmu.LOG.info(
+            "[YSMU-PERF] startup profile phase={} round={} outcome={} model={} skin=unknown builds={} textures={} cacheHit={} downloaded={} cacheHits={} syncToSelectionMs={} selectionToRequestMs={} requestToBuildStartMs={} buildMs={} publishQueueMs={} requestToPublishMs={} publishToUploadMs={} uploadQueueMs={} uploadMs={} uploadToDrawMs={} syncToDrawMs={} syncToCacheRegistrationMs={} nativeLoadMs={} scanMs={} localRegistrationMs={} clientInitMs={} preInitMs={} preSyncMs={}",
+            phase,
+            profile.roundId(),
+            profile.outcome() == null ? "unresolved" : profile.outcome(),
+            profile.model() == null ? "none" : profile.model(),
+            profile.geometryCount(),
+            profile.textureCount(),
+            profile.syncCompleted() ? (profile.cacheHit() ? "yes" : "no") : "unknown",
+            profile.downloaded(),
+            profile.cacheHits(),
+            nanosToMillis(profile.syncToSelectionNanos()),
+            nanosToMillis(profile.selectionToRequestNanos()),
+            nanosToMillis(profile.requestToBuildStartNanos()),
+            nanosToMillis(profile.buildNanos()),
+            nanosToMillis(profile.publishQueueNanos()),
+            nanosToMillis(profile.requestToPublishNanos()),
+            nanosToMillis(profile.publishToUploadNanos()),
+            nanosToMillis(profile.uploadQueueNanos()),
+            nanosToMillis(profile.uploadNanos()),
+            nanosToMillis(profile.uploadToDrawNanos()),
+            nanosToMillis(profile.syncToDrawNanos()),
+            nanosToMillis(profile.syncToCacheRegistrationNanos()),
+            nanosToMillis(profile.nativeLoadNanos()),
+            nanosToMillis(profile.scanNanos()),
+            nanosToMillis(profile.localRegistrationNanos()),
+            nanosToMillis(profile.clientInitNanos()),
+            nanosToMillis(profile.preInitNanos()),
+            nanosToMillis(profile.preSyncNanos()));
+    }
+
+    private static void ensureProcessStart() {
+        if (processStartNanos == 0L) {
+            long elapsedMillis = System.currentTimeMillis() - STARTED_MILLIS;
+            processStartNanos = System.nanoTime() - elapsedMillis * 1_000_000L;
+        }
+    }
+
     /** Package-private seam: clear the measurement round and the test seams. The sync count keeps its semantics. */
     static void resetTestState() {
         synchronized (LOCK) {
             round = null;
             lastClosedSnapshot = null;
+            lastClosedProfile = null;
             nextRoundId = 0L;
             clientInitAt = 0L;
+            clientInitStartedAt = 0L;
+            localRegistrationStartedAt = 0L;
+            localRegistrationFinishedAt = 0L;
+            latestSelectionAt = 0L;
+            latestSelectionModel = null;
+            processStartNanos = 0L;
             frameStart = 0L;
             lastFrameStart = 0L;
             frameStartInterval = 0L;
@@ -567,6 +849,7 @@ public final class ClientPerfTimeline {
             current.postGcCount = 0L;
             current.postGcTime = 0L;
         }
+        logStartupProfile(current, "round");
     }
 
     /** Emits the post-target window once (at the 601st frame or when the round closes earlier). */
@@ -669,6 +952,7 @@ public final class ClientPerfTimeline {
 
     private static void closeRound(Round current, long now) {
         lastClosedSnapshot = buildSnapshot(current, now);
+        lastClosedProfile = buildStartupProfile(current);
         ysmu.LOG.info(
             "[YSMU-PERF] round stats round={} publishCalls={} published={} publishTotalMs={} publishMaxMs={} uploadCalls={} uploaded={} uploadTotalMs={} uploadMaxMs={} pendingMax={}",
             current.id,
@@ -872,6 +1156,27 @@ public final class ClientPerfTimeline {
         private long totalPeakHeap;
         private long totalGcCount;
         private long totalGcTime;
+
+        private long selectionAt;
+        @Nullable
+        private ResourceLocation selectionModel;
+        private long firstRequestAt;
+        @Nullable
+        private ResourceLocation firstRequestModel;
+        private int geometryCount;
+        private int textureCount;
+        private int pendingGeometryCount;
+        private int pendingTextureCount;
+        private long targetRequestAt;
+        private long buildStartedAt;
+        private long buildFinishedAt;
+        private long publishAt;
+        private long uploadQueuedAt;
+        private long uploadCompleteAt;
+        private long drawAt;
+        private int syncDownloaded;
+        private int syncCacheHits;
+        private long syncCompletedAt;
 
         private long publishCalls;
         private long publishedTotal;

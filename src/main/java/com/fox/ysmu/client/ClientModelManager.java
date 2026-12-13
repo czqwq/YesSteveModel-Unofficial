@@ -1701,6 +1701,7 @@ public class ClientModelManager {
             lease = new BuildBudgetLease(reserveCompressed, reservePixels);
         }
         try {
+            ClientPerfTimeline.markBuildQueued(modelId, geometryKeys(data).size(), data.getTexture().size());
             modelLoader().submit(() -> {
                 try {
                     buildModel(modelId, data, generation, lease);
@@ -1787,6 +1788,7 @@ public class ClientModelManager {
      * are still plain maps - the client thread remains their only writer.
      */
     private static void buildModel(ResourceLocation modelId, ModelData data, long generation, BuildBudgetLease lease) {
+        ClientPerfTimeline.markBuildStarted(modelId);
         boolean handedOff = false;
         try {
             List<BuiltGeo> built = new ArrayList<>();
@@ -1847,6 +1849,7 @@ public class ClientModelManager {
             COMPLETED_BUILDS
                 .add(new BuiltModel(modelId, built, data.getTexture(), images, components, data, generation, lease));
             handedOff = true;
+            ClientPerfTimeline.markBuildFinished(modelId);
         } catch (Throwable failure) {
             if (isTransientBuildFailure(failure)) {
                 // Environmental, not content: an OOM or a linkage error says nothing about the bytes, and the same
@@ -2100,6 +2103,7 @@ public class ClientModelManager {
             }
         }
         built.geometryPublished = true;
+        ClientPerfTimeline.markGeometryPublished(built.modelId);
         // A texture that could not be uploaded must stop the publish, because the ready marker is the promise that
         // every texture of this model can be bound: marking it ready anyway would let the renderer bind an id that
         // never reached the texture manager, which is the resource-pack fallback and the shared missing texture.
@@ -2126,6 +2130,7 @@ public class ClientModelManager {
             finishPublishedModel(built);
         } else {
             PENDING_TEXTURE_UPLOADS.addLast(new PendingTextureUpload(built));
+            ClientPerfTimeline.markUploadQueued(built.modelId);
             ysmu.LOG.info(
                 "[YSMU-PERF] texture upload queued model={} textures={} pendingModels={}",
                 built.modelId,
@@ -2254,6 +2259,9 @@ public class ClientModelManager {
                 }
                 markGeometryReady(built.modelId);
                 committed = true;
+            }
+            if (committed) {
+                ClientPerfTimeline.markUploadComplete(built.modelId);
             }
             if (committed && isDefaultModelId(built.modelId)) {
                 // 评审 14：默认模型的动画仍在安装半边补齐；有后台准备包时直接安装，否则走原来的 inline 回退。

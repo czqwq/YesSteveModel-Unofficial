@@ -1426,6 +1426,9 @@ public final class OpenYsmModelSyncClient {
     /** 客户端 tick 在本地玩家选择变化后调用；包线程不直接读 Minecraft/EEP。 */
     public static void updateLocalPlayerSelection(@Nullable ResourceLocation modelId) {
         localPlayerModelPath = modelId == null ? null : modelId.getResourcePath();
+        if (modelId != null) {
+            ClientPerfTimeline.markSelection(modelId);
+        }
     }
 
     private static String localPlayerModelPath() {

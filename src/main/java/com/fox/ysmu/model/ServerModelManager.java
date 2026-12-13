@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -27,6 +28,8 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -56,6 +59,7 @@ import com.fox.ysmu.model.catalog.CatalogAccess;
 import com.fox.ysmu.model.catalog.CatalogRootKind;
 import com.fox.ysmu.model.format.BuiltinModelIndex;
 import com.fox.ysmu.model.format.FolderFormat;
+import com.fox.ysmu.model.format.LoadingPerf;
 import com.fox.ysmu.model.format.ModelCacheWriter;
 import com.fox.ysmu.model.format.ModelIndexCache;
 import com.fox.ysmu.model.format.ModelScanWork;
@@ -239,10 +243,16 @@ public final class ServerModelManager {
         return () -> {
             if (BUILDING.get() != null) throw new IllegalStateException("Nested model catalog worker");
             if (candidate != null) BUILDING.set(candidate);
+            long started = System.nanoTime();
+            ScanPhases.TaskScope task = null;
             try {
+                task = SCAN_PHASES.beginTask();
                 action.run();
             } finally {
+                // Drop the candidate view first, exactly as before instrumentation; the measurement must not be able
+                // to keep a worker in a half-set BUILDING state if it fails.
                 BUILDING.remove();
+                SCAN_PHASES.endTask(task, System.nanoTime() - started);
             }
         };
     }
@@ -278,6 +288,401 @@ public final class ServerModelManager {
     }
 
     public static volatile byte[] OPEN_YSM_SERVER_KEY;
+
+    /**
+     * Diagnostics-only phase timing for the last completed catalog reload.
+     * <p>
+     * The reload path records a few {@link System#nanoTime()} pairs per phase; each source task adds one
+     * {@link ThreadLocal} scope, two {@link LongAdder} values and a slowest-task compare-and-set. Nothing here feeds
+     * the catalog, the published maps, the progress reporting or any cache decision, so the measurements change no
+     * ordering, concurrency or persistence behavior. {@link #scanPhaseReport(boolean)} exposes the last snapshot to
+     * {@code ScanBenchmark}; a real server gets the timing line in its reload log.
+     */
+    private static final class ScanPhases {
+
+        private static final String[] ROOT_LABELS = { "custom", "auth", "builtin" };
+        private static final String[] DISCOVERY_STEPS = { "packs", "openysm", "zip", "legacy" };
+        private static final String[] TIMED_KEYS = {
+            "createDirs", "password", "openYsmIndex", "prepareCatalog", "scan", "publish", "prune", "validate",
+            "clearCaches", "scanCreateDirs", "builtinExtract", "builtinVerify", "notice", "rebuild",
+            "indexBegin", "scanWork", "discovery", "processing", "indexCommit" };
+
+        private final Map<String, LongAdder> timers = new ConcurrentHashMap<>();
+        private final LongAdder taskCount = new LongAdder();
+        private final LongAdder taskNanos = new LongAdder();
+        private final LongAdder taskRegistrations = new LongAdder();
+        private final AtomicReference<TaskTail> slowestTask = new AtomicReference<>();
+        private final ThreadLocal<TaskScope> currentTask = new ThreadLocal<>();
+        private volatile boolean active;
+        private volatile long startedNanos;
+        private volatile long sourcesTotal = -1L;
+        private volatile long sourcesReused;
+        private volatile int pruneRemoved;
+        private volatile LoadingPerf.Snapshot loadingPerf;
+        private volatile ScanSnapshot last;
+
+        void begin() {
+            timers.clear();
+            taskCount.reset();
+            taskNanos.reset();
+            taskRegistrations.reset();
+            slowestTask.set(null);
+            currentTask.remove();
+            sourcesTotal = -1L;
+            sourcesReused = 0L;
+            pruneRemoved = 0;
+            loadingPerf = null;
+            // Per-run counters: the index saver resets them at the end of a successful reload already; resetting at
+            // the start keeps a run after a failed one from including the failed run's reads.
+            LoadingPerf.snapshotAndReset();
+            ModelScanWork.resetTreeStats();
+            startedNanos = System.nanoTime();
+            active = true;
+        }
+
+        void add(String key, long elapsedNanos) {
+            if (!active) {
+                return;
+            }
+            try {
+                timers.computeIfAbsent(key, ignored -> new LongAdder())
+                    .add(elapsedNanos);
+            } catch (Throwable ignored) {
+                // Profiling must never change the reload result.
+            }
+        }
+
+        /** One tracked source task; {@code null} when no reload is being profiled or the scope cannot be created. */
+        @Nullable
+        TaskScope beginTask() {
+            if (!active) {
+                return null;
+            }
+            try {
+                TaskScope scope = new TaskScope();
+                currentTask.set(scope);
+                return scope;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        void endTask(@Nullable TaskScope scope, long elapsedNanos) {
+            if (scope == null) {
+                return;
+            }
+            try {
+                currentTask.remove();
+                taskCount.increment();
+                taskNanos.add(elapsedNanos);
+                taskRegistrations.add(scope.registrations);
+                TaskTail candidate = new TaskTail(elapsedNanos, scope.modelId);
+                while (true) {
+                    TaskTail previous = slowestTask.get();
+                    if (previous != null && previous.nanos >= elapsedNanos) {
+                        return;
+                    }
+                    if (slowestTask.compareAndSet(previous, candidate)) {
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Profiling must never change the reload result.
+            }
+        }
+
+        /** Attributes the last model id seen in the current task; used only to name the slowest source task. */
+        void noteModel(@Nullable String modelId) {
+            if (!active) {
+                return;
+            }
+            try {
+                TaskScope scope = currentTask.get();
+                if (scope != null) {
+                    scope.registrations++;
+                    scope.modelId = modelId;
+                }
+            } catch (Throwable ignored) {
+                // Profiling must never change model registration.
+            }
+        }
+
+        void sources(long total, long reused) {
+            sourcesTotal = total;
+            sourcesReused = reused;
+        }
+
+        void pruneRemoved(int removed) {
+            pruneRemoved = removed;
+        }
+
+        void loadingPerf(LoadingPerf.Snapshot snapshot) {
+            loadingPerf = snapshot;
+        }
+
+        ScanSnapshot finish() {
+            if (!active) {
+                // A rejected/failed admission can reach this without a matching begin; never overwrite the last
+                // completed run with a zero snapshot.
+                return last;
+            }
+            Map<String, Long> phases = new LinkedHashMap<>();
+            for (String key : TIMED_KEYS) {
+                phases.put(key, millisOf(key));
+            }
+            for (String label : ROOT_LABELS) {
+                phases.put("root." + label, millisOf("root." + label));
+                long steps = 0L;
+                for (String step : DISCOVERY_STEPS) {
+                    steps += millisOf("discover." + label + "." + step);
+                }
+                // Derived, not a separate timer: the one tree capture plus per-root overhead left after the four
+                // scanner discovery steps.
+                phases.put("capture." + label, Math.max(0L, millisOf("root." + label) - steps));
+                for (String step : DISCOVERY_STEPS) {
+                    phases.put("discover." + label + "." + step, millisOf("discover." + label + "." + step));
+                }
+            }
+            TaskTail slowest = slowestTask.get();
+            LoadingPerf.Snapshot perf = loadingPerf == null ? LoadingPerf.snapshot() : loadingPerf;
+            ScanSnapshot snapshot = new ScanSnapshot(
+                (System.nanoTime() - startedNanos) / 1_000_000L,
+                phases,
+                taskCount.sum(),
+                taskNanos.sum() / 1_000_000L,
+                taskRegistrations.sum(),
+                slowest == null ? 0L : slowest.nanos / 1_000_000L,
+                slowest == null || slowest.modelId == null ? "-" : slowest.modelId,
+                sourcesTotal,
+                sourcesReused,
+                CACHE_NAME_INFO.size(),
+                OPEN_YSM_SYNC_INFO.size(),
+                PACKS.size(),
+                ModelCacheWriter.legacyWrites(),
+                ModelCacheWriter.legacyReuses(),
+                ModelCacheWriter.openYsmWrites(),
+                ModelCacheWriter.openYsmReuses(),
+                perf.indexHits,
+                perf.indexMisses,
+                perf.sourceFullReads,
+                perf.sourceFullReadBytes,
+                perf.sourceHeaderReads,
+                perf.indexSourceReadBytes,
+                ModelScanWork.treeCaptureCount(),
+                ModelScanWork.fallbackWalkCount(),
+                pruneRemoved);
+            last = snapshot;
+            active = false;
+            currentTask.remove();
+            ysmu.LOG.info("[YSMU-PERF] scan phases {}", snapshot.timingLine());
+            return snapshot;
+        }
+
+        private long millisOf(String key) {
+            LongAdder timer = timers.get(key);
+            return timer == null ? 0L : timer.sum() / 1_000_000L;
+        }
+
+        String report(boolean detailed) {
+            ScanSnapshot snapshot = last;
+            if (snapshot == null) {
+                return "";
+            }
+            StringBuilder report = new StringBuilder(768);
+            report.append(snapshot.timingLine())
+                .append('\n')
+                .append(snapshot.countsLine());
+            if (detailed) {
+                for (Map.Entry<String, Long> phase : snapshot.phases.entrySet()) {
+                    report.append('\n')
+                        .append("phase ")
+                        .append(phase.getKey())
+                        .append(' ')
+                        .append(phase.getValue());
+                }
+            }
+            return report.toString();
+        }
+
+        private static final class TaskScope {
+
+            int registrations;
+            @Nullable
+            String modelId;
+        }
+
+        private static final class TaskTail {
+
+            final long nanos;
+            @Nullable
+            final String modelId;
+
+            TaskTail(long nanos, @Nullable String modelId) {
+                this.nanos = nanos;
+                this.modelId = modelId;
+            }
+        }
+    }
+
+    private static final class ScanSnapshot {
+
+        final long totalMs;
+        final Map<String, Long> phases;
+        final long taskCount;
+        final long taskTotalMs;
+        final long taskRegistrations;
+        final long taskMaxMs;
+        final String taskMaxModel;
+        final long sources;
+        final long sourcesReused;
+        final int models;
+        final int modern;
+        final int packs;
+        final long legacyWrites;
+        final long legacyReuses;
+        final long openYsmWrites;
+        final long openYsmReuses;
+        final long indexHits;
+        final long indexMisses;
+        final long fullReads;
+        final long fullReadBytes;
+        final long headerReads;
+        final long indexReadBytes;
+        final long treeCaptures;
+        final long fallbackWalks;
+        final int pruneRemoved;
+
+        ScanSnapshot(long totalMs, Map<String, Long> phases, long taskCount, long taskTotalMs,
+            long taskRegistrations, long taskMaxMs, String taskMaxModel, long sources, long sourcesReused, int models,
+            int modern, int packs, long legacyWrites, long legacyReuses, long openYsmWrites, long openYsmReuses,
+            long indexHits, long indexMisses, long fullReads, long fullReadBytes, long headerReads,
+            long indexReadBytes, long treeCaptures, long fallbackWalks, int pruneRemoved) {
+            this.totalMs = totalMs;
+            this.phases = phases;
+            this.taskCount = taskCount;
+            this.taskTotalMs = taskTotalMs;
+            this.taskRegistrations = taskRegistrations;
+            this.taskMaxMs = taskMaxMs;
+            this.taskMaxModel = taskMaxModel;
+            this.sources = sources;
+            this.sourcesReused = sourcesReused;
+            this.models = models;
+            this.modern = modern;
+            this.packs = packs;
+            this.legacyWrites = legacyWrites;
+            this.legacyReuses = legacyReuses;
+            this.openYsmWrites = openYsmWrites;
+            this.openYsmReuses = openYsmReuses;
+            this.indexHits = indexHits;
+            this.indexMisses = indexMisses;
+            this.fullReads = fullReads;
+            this.fullReadBytes = fullReadBytes;
+            this.headerReads = headerReads;
+            this.indexReadBytes = indexReadBytes;
+            this.treeCaptures = treeCaptures;
+            this.fallbackWalks = fallbackWalks;
+            this.pruneRemoved = pruneRemoved;
+        }
+
+        long ms(String key) {
+            Long value = phases.get(key);
+            return value == null ? 0L : value;
+        }
+
+        String timingLine() {
+            long outerInitMs = ms("createDirs") + ms("password") + ms("openYsmIndex");
+            long captureMs = 0L;
+            for (String label : ScanPhases.ROOT_LABELS) {
+                captureMs += ms("capture." + label);
+            }
+            return "totalMs=" + totalMs
+                + " outerInitMs=" + outerInitMs
+                + " prepareCatalogMs=" + ms("prepareCatalog")
+                + " scanMs=" + ms("scan")
+                + " publishMs=" + ms("publish")
+                + " pruneMs=" + ms("prune")
+                + " validateMs=" + ms("validate")
+                + " clearCachesMs=" + ms("clearCaches")
+                + " scanCreateDirsMs=" + ms("scanCreateDirs")
+                + " builtinExtractMs=" + ms("builtinExtract")
+                + " builtinVerifyMs=" + ms("builtinVerify")
+                + " noticeMs=" + ms("notice")
+                + " rebuildMs=" + ms("rebuild")
+                + " indexBeginMs=" + ms("indexBegin")
+                + " scanWorkMs=" + ms("scanWork")
+                + " discoveryMs=" + ms("discovery")
+                + " captureMs=" + captureMs
+                + " processingMs=" + ms("processing")
+                + " indexCommitMs=" + ms("indexCommit");
+        }
+
+        String countsLine() {
+            return "sources=" + sources
+                + " tasks=" + taskCount
+                + " reused=" + sourcesReused
+                + " models=" + models
+                + " modern=" + modern
+                + " packs=" + packs
+                + " taskTotalMs=" + taskTotalMs
+                + " taskMaxMs=" + taskMaxMs
+                + " taskMaxModel=" + taskMaxModel
+                + " taskRegistrations=" + taskRegistrations
+                + " pruneRemoved=" + pruneRemoved
+                + " legacyWrites=" + legacyWrites
+                + " legacyReuses=" + legacyReuses
+                + " openYsmWrites=" + openYsmWrites
+                + " openYsmReuses=" + openYsmReuses
+                + " indexHits=" + indexHits
+                + " indexMisses=" + indexMisses
+                + " fullReads=" + fullReads
+                + " fullReadBytes=" + fullReadBytes
+                + " headerReads=" + headerReads
+                + " indexReadBytes=" + indexReadBytes
+                + " treeCaptures=" + treeCaptures
+                + " fallbackWalks=" + fallbackWalks;
+        }
+    }
+
+    private static final ScanPhases SCAN_PHASES = new ScanPhases();
+
+    private static long phaseStart() {
+        return System.nanoTime();
+    }
+
+    private static void phaseEnd(String key, long startNanos) {
+        SCAN_PHASES.add(key, System.nanoTime() - startNanos);
+    }
+
+    /** Opens a profile run; a diagnostics failure must not prevent the reload from starting. */
+    private static void beginScanPhases() {
+        try {
+            SCAN_PHASES.begin();
+        } catch (Throwable ignored) {
+            // Profiling must never change the reload result.
+        }
+    }
+
+    /** Settles the profile without letting a diagnostics failure mask the reload result or its exception. */
+    private static void finishScanPhases() {
+        try {
+            SCAN_PHASES.finish();
+        } catch (Throwable ignored) {
+            // Profiling must never change the reload result.
+        }
+    }
+
+    /**
+     * Fixed-format diagnostics for the last completed catalog reload.
+     * <p>
+     * The first line is {@code timing ...}, the second {@code counts ...}; with {@code detailed} every phase (including
+     * the per-root discovery steps) follows as {@code phase <key> <ms>}. Returns an empty string before the first
+     * reload. {@code ScanBenchmark} is the only production caller; this exists so the cold/hot runs can be attributed
+     * without reading server logs.
+     */
+    public static String scanPhaseReport(boolean detailed) {
+        return SCAN_PHASES.report(detailed);
+    }
+
     /**
      * 上一次 {@link #reloadPacks()} 的耗时（毫秒），0 表示还没跑过。
      *
@@ -454,12 +859,23 @@ public final class ServerModelManager {
 
     public static void reloadPacks() {
         // Startup has no connected consumers. Session keys stay stable during later background reloads.
-        createConfigDirectories();
-        initPassword();
-        initOpenYsmServerIndex();
-        Catalog candidate = prepareCatalog(ServerModelManager::scanPacks);
-        publishCatalog(candidate);
-        pruneCaches();
+        beginScanPhases();
+        try {
+            long start = phaseStart();
+            createConfigDirectories();
+            phaseEnd("createDirs", start);
+            start = phaseStart();
+            initPassword();
+            phaseEnd("password", start);
+            start = phaseStart();
+            initOpenYsmServerIndex();
+            phaseEnd("openYsmIndex", start);
+            Catalog candidate = prepareCatalog(ServerModelManager::scanPacks);
+            publishCatalog(candidate);
+            pruneCaches();
+        } finally {
+            finishScanPhases();
+        }
     }
 
     private static final AtomicBoolean STARTUP_RELOADING = new AtomicBoolean();
@@ -1279,16 +1695,29 @@ public final class ServerModelManager {
     private static boolean reloadPacksAsync(Mode mode, Runnable validate, Consumer<Long> completed,
         Consumer<Throwable> failed, boolean allowIndexRestore) {
         ReloadSession session = new ReloadSession(mode, allowIndexRestore);
-        return RELOAD.start(() -> reloadSession = session, () -> prepareCatalog(() -> {
-            validate.run();
-            scanPacks();
-        }, session), candidate -> {
-            publishCatalog(candidate);
-            // Async reloads can overlap in-flight transfers; stale cache files are kept until the next idle startup.
-            session.finish(Phase.COMPLETE, candidate.models.size());
+        return RELOAD.start(() -> reloadSession = session, () -> {
+            beginScanPhases();
+            return prepareCatalog(() -> {
+                long start = phaseStart();
+                validate.run();
+                phaseEnd("validate", start);
+                scanPacks();
+            }, session);
+        }, candidate -> {
+            try {
+                publishCatalog(candidate);
+                // Async reloads can overlap in-flight transfers; stale cache files are kept until the next idle startup.
+                session.finish(Phase.COMPLETE, candidate.models.size());
+            } finally {
+                finishScanPhases();
+            }
             completed.accept(candidate.loadTimeMillis);
         }, failure -> {
-            session.finish(Phase.FAILED, session.progress.loaded());
+            try {
+                session.finish(Phase.FAILED, session.progress.loaded());
+            } finally {
+                finishScanPhases();
+            }
             failed.accept(failure);
         });
     }
@@ -1340,32 +1769,44 @@ public final class ServerModelManager {
         if (BUILDING.get() != null) {
             throw new IllegalStateException("Nested model catalog scan");
         }
+        long prepareStart = phaseStart();
         Catalog candidate = new Catalog();
         candidate.session = session;
         ModelCacheWriter.resetBakeStats();
         long started = System.nanoTime();
         BUILDING.set(candidate);
         try {
-            scan.run();
+            long scanStart = phaseStart();
+            try {
+                scan.run();
+            } finally {
+                phaseEnd("scan", scanStart);
+            }
             candidate.loadTimeMillis = (System.nanoTime() - started) / 1_000_000L;
             awaitBarrier(startupBeforePublishBarrier);
             return candidate;
         } finally {
             BUILDING.remove();
+            phaseEnd("prepareCatalog", prepareStart);
         }
     }
 
     static void publishCatalog(Catalog candidate) {
-        publishedCatalog = candidate;
-        LAST_LOAD_TIME_MS = candidate.loadTimeMillis;
-        ysmu.LOG.info(
-            "[YSMU-PERF] cold bake legacyWrites={} legacyReuses={} openYsmWrites={} openYsmReuses={} models={} elapsedMs={}",
-            ModelCacheWriter.legacyWrites(),
-            ModelCacheWriter.legacyReuses(),
-            ModelCacheWriter.openYsmWrites(),
-            ModelCacheWriter.openYsmReuses(),
-            candidate.models.size(),
-            candidate.loadTimeMillis);
+        long start = phaseStart();
+        try {
+            publishedCatalog = candidate;
+            LAST_LOAD_TIME_MS = candidate.loadTimeMillis;
+            ysmu.LOG.info(
+                "[YSMU-PERF] cold bake legacyWrites={} legacyReuses={} openYsmWrites={} openYsmReuses={} models={} elapsedMs={}",
+                ModelCacheWriter.legacyWrites(),
+                ModelCacheWriter.legacyReuses(),
+                ModelCacheWriter.openYsmWrites(),
+                ModelCacheWriter.openYsmReuses(),
+                candidate.models.size(),
+                candidate.loadTimeMillis);
+        } finally {
+            phaseEnd("publish", start);
+        }
     }
 
     private static void scanPacks() {
@@ -1374,26 +1815,38 @@ public final class ServerModelManager {
             ysmu.LOG.info("[YSMU-MODEL] CUSTOM dir: {} (exists={})", CUSTOM, Files.isDirectory(CUSTOM));
             ysmu.LOG.info("[YSMU-MODEL] BUILT dir: {} (exists={})", BUILT, Files.isDirectory(BUILT));
         }
-        long phaseStart = System.nanoTime();
+        long scanPacksStart = System.nanoTime();
+        long start = phaseStart();
         clearModelCaches();
+        phaseEnd("clearCaches", start);
+        start = phaseStart();
         createConfigDirectories();
+        phaseEnd("scanCreateDirs", start);
         // M1：内置模型只有 assets/ysmu/builtin/ 一个来源根；契约指纹未变且契约路径齐全时跳过"清空 + 整树解压"
         // （决策 D7/D8，见 extractBuiltinModels 的 javadoc）。
+        start = phaseStart();
         extractBuiltinModels();
+        phaseEnd("builtinExtract", start);
         long extracted = System.nanoTime();
         // 契约校验刻意放在解压**之后**、且不塞进 extractBuiltinModels 内部：将来"内容未变则跳过整树解压"的优化
         // 落进那个方法时，被跳过的那一轮照样有人报多余/缺失文件（见 verifyBuiltinModelIndex 的 javadoc）。
+        start = phaseStart();
         verifyBuiltinModelIndex();
+        phaseEnd("builtinVerify", start);
         long verified = System.nanoTime();
+        start = phaseStart();
         initBuiltNoticeFile(BUILT);
+        phaseEnd("notice", start);
+        start = phaseStart();
         rebuildModelCaches();
+        phaseEnd("rebuild", start);
         long rebuilt = System.nanoTime();
         ysmu.LOG.info(
             "[YSMU-PERF] reload phases builtinExtractMs={} verifyMs={} scanMs={} totalMs={}",
-            (extracted - phaseStart) / 1_000_000L,
+            (extracted - scanPacksStart) / 1_000_000L,
             (verified - extracted) / 1_000_000L,
             (rebuilt - verified) / 1_000_000L,
-            (rebuilt - phaseStart) / 1_000_000L);
+            (rebuilt - scanPacksStart) / 1_000_000L);
         // Live reloads retain old content-addressed files: existing transfers may still hold the old catalog.
         // Startup prunes them before any player can start a transfer. Never do disk pruning on the owner tick.
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
@@ -1408,10 +1861,14 @@ public final class ServerModelManager {
     }
 
     private static void pruneCaches() {
+        long start = phaseStart();
         try {
-            ModelCacheWriter.pruneUnregisteredCaches(CACHE_NAME_INFO, OPEN_YSM_SYNC_INFO);
+            int removed = ModelCacheWriter.pruneUnregisteredCaches(CACHE_NAME_INFO, OPEN_YSM_SYNC_INFO);
+            SCAN_PHASES.pruneRemoved(removed);
         } catch (Exception | LinkageError e) {
             ysmu.LOG.warn("Failed to prune stale model caches; keeping every existing cache file", e);
+        } finally {
+            phaseEnd("prune", start);
         }
     }
 
@@ -1538,6 +1995,7 @@ public final class ServerModelManager {
      */
     public static synchronized void registerModel(String modelId, ServerModelInfo info, OpenYsmSyncInfo syncInfo,
         Path source, Path scanRoot, @Nullable ConfigDeclarations declarations) {
+        SCAN_PHASES.noteModel(modelId);
         if (modelId == null || info == null || source == null) {
             return;
         }
@@ -1850,13 +2308,23 @@ public final class ServerModelManager {
         // 自动拥有自己的一格，不需要提升 INDEX_VERSION。
         ReloadSession session = catalog().session;
         if (session != null) session.update(Phase.DISCOVERING, 0, -1, 0, 0);
+        long start = phaseStart();
         ModelIndexCache.beginReload(session == null || session.allowIndexRestore);
+        phaseEnd("indexBegin", start);
+        long scanWorkStart = System.nanoTime();
+        // The first observer call is the post-discovery barrier (ModelScanWork.execute:148), so it marks the
+        // discovery/processing split without adding a hook to the worker pool.
+        long[] discoveryEnd = { 0L };
         try {
             ModelScanWork.execute(() -> {
                 cacheRoot("custom", CUSTOM);
                 cacheRoot("auth", AUTH);
                 cacheRoot("builtin", BUILT);
             }, counts -> {
+                if (discoveryEnd[0] == 0L) {
+                    discoveryEnd[0] = System.nanoTime();
+                }
+                SCAN_PHASES.sources(counts.total(), counts.reused());
                 if (session != null) session.update(
                     Phase.PROCESSING,
                     counts.processed(),
@@ -1866,8 +2334,18 @@ public final class ServerModelManager {
             });
             if (session != null) session.finish(Phase.FINALIZING, catalog().models.size());
         } finally {
+            long scanWorkEnd = System.nanoTime();
+            SCAN_PHASES.add("scanWork", scanWorkEnd - scanWorkStart);
+            if (discoveryEnd[0] != 0L) {
+                SCAN_PHASES.add("discovery", discoveryEnd[0] - scanWorkStart);
+                SCAN_PHASES.add("processing", scanWorkEnd - discoveryEnd[0]);
+            }
+            // Capture LoadingPerf before commitReload: ModelIndexCache.save resets the same counters for its own log.
+            SCAN_PHASES.loadingPerf(LoadingPerf.snapshot());
             // 与 beginReload 成对：合并本轮记录并原子落盘，失败只 warn。
+            long commitStart = phaseStart();
             ModelIndexCache.commitReload();
+            phaseEnd("indexCommit", commitStart);
         }
     }
 
@@ -1879,27 +2357,36 @@ public final class ServerModelManager {
      */
     private static void cacheRoot(String label, Path root) {
         // 评审 13：一个根只 capture 一次目录树，五个发现器共享；每个发现器仍按原 visitor 语义回放。
-        ModelScanWork.withScanTree(root, () -> {
-            runCacheStep("packs (" + label + ")", () -> PackFormat.cacheAllPacks(root));
-            runCacheStep("OpenYSM (" + label + ")", () -> {
-                OpenYsmFormat.cacheAllModels(root);
-                ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.OPEN_YSM, root));
+        long start = phaseStart();
+        try {
+            ModelScanWork.withScanTree(root, () -> {
+                runCacheStep(label, "packs", "packs (" + label + ")", () -> PackFormat.cacheAllPacks(root));
+                runCacheStep(label, "openysm", "OpenYSM (" + label + ")", () -> {
+                    OpenYsmFormat.cacheAllModels(root);
+                    ModelScanWork
+                        .submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.OPEN_YSM, root));
+                });
+                runCacheStep(label, "zip", "zip (" + label + ")", () -> {
+                    ZipModelFormat.cacheAllModels(root);
+                    ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.ZIP, root));
+                });
+                runCacheStep(label, "legacy", "legacy (" + label + ")", () -> cacheAllModels(root));
             });
-            runCacheStep("zip (" + label + ")", () -> {
-                ZipModelFormat.cacheAllModels(root);
-                ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.ZIP, root));
-            });
-            runCacheStep("legacy (" + label + ")", () -> cacheAllModels(root));
-        });
+        } finally {
+            phaseEnd("root." + label, start);
+        }
     }
 
-    private static void runCacheStep(String name, Runnable step) {
+    private static void runCacheStep(String label, String step, String displayName, Runnable action) {
+        long start = phaseStart();
         try {
-            step.run();
+            action.run();
         } catch (Exception | LinkageError e) {
             // LinkageError 覆盖类加载/引擎版本不匹配（例如旧 jar 缺方法），此时跳过本步而不是让
             // 整个 preInit 失败。
-            ysmu.LOG.warn("Model cache step '{}' failed; continuing with the remaining steps", name, e);
+            ysmu.LOG.warn("Model cache step '{}' failed; continuing with the remaining steps", displayName, e);
+        } finally {
+            phaseEnd("discover." + label + "." + step, start);
         }
     }
 

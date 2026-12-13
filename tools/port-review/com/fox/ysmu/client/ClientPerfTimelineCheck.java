@@ -65,6 +65,11 @@ public final class ClientPerfTimelineCheck {
         tailSlowFramesAndPostTruncation();
         injectedHeapAndGc();
         publishAndUploadStatistics();
+        startupProfileStages();
+        startupProfileMissingAndTimeout();
+        startupProfileConnectionReset();
+        defaultDoesNotOwnTargetProfile();
+        defaultUploadBeforeTargetDoesNotShiftDraw();
         missingEndDoesNotAccumulate();
         syncStartMidFrameDoesNotLeak();
         syncCompletionCountSemantics();
@@ -164,6 +169,8 @@ public final class ClientPerfTimelineCheck {
         ClientPerfTimeline.Snapshot second = require("second target");
         check(second.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN, "same id draws again in the second round");
         check(second.roundId() > firstClosed.roundId(), "the second round has its own round id");
+        check(ClientPerfTimeline.startupProfile().roundId() == second.roundId(),
+            "the second round profile uses its own round id");
 
         ClientPerfTimeline.markSyncStart();
         ClientPerfTimeline.markSyncStart();
@@ -510,6 +517,195 @@ public final class ClientPerfTimelineCheck {
         check(snapshot.uploadNanosTotal() == 30L * MS, "upload time is summed");
         check(snapshot.uploadNanosMax() == 20L * MS, "upload time maximum is kept");
         check(snapshot.pendingModelsMax() == 7, "pending upload models maximum is kept");
+    }
+
+    /** Stage attribution from sync through selection/request/build/publish/upload/draw, with exact clock deltas. */
+    private static void startupProfileStages() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(2);
+        ClientPerfTimeline.markSelection(location("target"));
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 2);
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(50);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        CLOCK.advanceMillis(6);
+        ClientPerfTimeline.markGeometryPublished(location("target"));
+        CLOCK.advanceMillis(7);
+        ClientPerfTimeline.markUploadQueued(location("target"));
+        CLOCK.advanceMillis(8);
+        ClientPerfTimeline.markUploadComplete(location("target"));
+        CLOCK.advanceMillis(9);
+        ClientPerfTimeline.markDrawnModel(
+            report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+
+        ClientPerfTimeline.StartupProfile profile = ClientPerfTimeline.startupProfile();
+        check(profile.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN, "profile keeps the target outcome");
+        check(profile.syncToSelectionNanos() == 2L * MS, "profile sync-to-selection delta");
+        check(profile.selectionToRequestNanos() == 3L * MS, "profile selection-to-request delta");
+        check(profile.requestToBuildStartNanos() == 4L * MS, "profile request-to-build-start delta");
+        check(profile.buildNanos() == 50L * MS, "profile build delta");
+        check(profile.publishQueueNanos() == 6L * MS, "profile build-finish-to-publish delta");
+        check(profile.requestToPublishNanos() == 60L * MS, "profile request-to-publish delta");
+        check(profile.publishToUploadNanos() == 15L * MS, "profile publish-to-upload-complete delta");
+        check(profile.uploadQueueNanos() == 7L * MS, "profile publish-to-upload-queue delta");
+        check(profile.uploadNanos() == 8L * MS, "profile upload delta");
+        check(profile.uploadToDrawNanos() == 9L * MS, "profile upload-to-draw delta");
+        check(profile.syncToDrawNanos() == 89L * MS, "profile sync-to-draw delta");
+        check(profile.geometryCount() == 1 && profile.textureCount() == 2, "profile records build and texture counts");
+        check("target".equals(profile.model().getResourcePath()), "profile records the selected model");
+    }
+
+    /** Missing stages stay -1 and a timeout still reports the stages that did happen. */
+    private static void startupProfileMissingAndTimeout() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSyncComplete(1, 0, 2);
+        ClientPerfTimeline.StartupProfile missing = ClientPerfTimeline.startupProfile();
+        check(missing.syncToSelectionNanos() == -1L, "missing selection is -1");
+        check(missing.selectionToRequestNanos() == -1L, "missing request is -1");
+        check(missing.requestToPublishNanos() == -1L, "missing publish is -1");
+        check(missing.publishToUploadNanos() == -1L, "missing upload is -1");
+        check(missing.uploadToDrawNanos() == -1L, "missing draw is -1");
+        check(missing.syncToDrawNanos() == -1L, "missing sync-to-draw is -1");
+        check(missing.cacheHit() && missing.cacheHits() == 2 && missing.downloaded() == 0,
+            "profile reports a cache-hit round");
+
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 1);
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        for (int i = 0; i < 600; i++) {
+            frameWithDraw(1, targetFallback());
+        }
+        ClientPerfTimeline.StartupProfile timeout = ClientPerfTimeline.startupProfile();
+        check(timeout.outcome() == ClientPerfTimeline.Outcome.TIMEOUT, "profile reports a timeout outcome");
+        check(timeout.buildNanos() == 10L * MS, "timeout keeps the completed build stage");
+        check(timeout.publishToUploadNanos() == -1L && timeout.uploadToDrawNanos() == -1L,
+            "timeout leaves unreached upload/draw stages as -1");
+    }
+
+    /** A connection boundary reports the last closed profile with the stages it actually reached. */
+    private static void startupProfileConnectionReset() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 1);
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markGeometryPublished(location("target"));
+        ClientPerfTimeline.resetForConnection();
+
+        ClientPerfTimeline.StartupProfile closed = ClientPerfTimeline.startupProfile();
+        check(closed.outcome() == ClientPerfTimeline.Outcome.CONNECTION_RESET,
+            "connection reset keeps its profile outcome");
+        check(closed.requestToPublishNanos() == 20L * MS, "connection reset keeps the reached publish stage");
+        check(closed.publishToUploadNanos() == -1L && closed.uploadToDrawNanos() == -1L,
+            "connection reset leaves unreached upload/draw stages as -1");
+    }
+
+    /** Default selection/build/upload before the real target must not populate the target profile. */
+    private static void defaultDoesNotOwnTargetProfile() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("default"));
+        ClientPerfTimeline.markBuildQueued(location("default"), 9, 9);
+        ClientPerfTimeline.markBuildStarted(location("default"));
+        CLOCK.advanceMillis(20);
+        ClientPerfTimeline.markBuildFinished(location("default"));
+        ClientPerfTimeline.markGeometryPublished(location("default"));
+        ClientPerfTimeline.markUploadComplete(location("default"));
+        ClientPerfTimeline.StartupProfile waiting = ClientPerfTimeline.startupProfile();
+        check(waiting.model() == null, "default selection is not the target model");
+        check(waiting.syncToSelectionNanos() == -1L, "default selection does not set target selection");
+        check(waiting.requestToBuildStartNanos() == -1L && waiting.buildNanos() == -1L,
+            "default build does not fill target build stages");
+        check(waiting.publishToUploadNanos() == -1L && waiting.uploadToDrawNanos() == -1L,
+            "default upload/draw does not fill target upload/draw stages");
+        check(waiting.geometryCount() == 0 && waiting.textureCount() == 0,
+            "default request does not fill target geometry/texture counts");
+
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markSelection(location("target"));
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.markBuildQueued(location("target"), 2, 3);
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(30);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        CLOCK.advanceMillis(6);
+        ClientPerfTimeline.markGeometryPublished(location("target"));
+        CLOCK.advanceMillis(7);
+        ClientPerfTimeline.markUploadComplete(location("target"));
+        CLOCK.advanceMillis(8);
+        ClientPerfTimeline.markDrawnModel(
+            report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+
+        ClientPerfTimeline.StartupProfile target = ClientPerfTimeline.startupProfile();
+        check("target".equals(target.model().getResourcePath()), "profile switches to the real target after default");
+        check(target.selectionToRequestNanos() == 4L * MS, "target selection-to-request is measured from target");
+        check(target.buildNanos() == 30L * MS, "target build delta is used");
+        check(target.uploadToDrawNanos() == 8L * MS, "target upload-to-draw starts at target upload completion");
+        check(target.geometryCount() == 2 && target.textureCount() == 3,
+            "target geometry/texture counts are used");
+    }
+
+    /** The target's own uploadComplete is the uploadToDraw origin, not the earlier default upload. */
+    private static void defaultUploadBeforeTargetDoesNotShiftDraw() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("default"));
+        ClientPerfTimeline.markBuildQueued(location("default"), 1, 1);
+        ClientPerfTimeline.markGeometryPublished(location("default"));
+        ClientPerfTimeline.markUploadComplete(location("default"));
+        CLOCK.advanceMillis(100);
+
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 1);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        ClientPerfTimeline.markGeometryPublished(location("target"));
+        CLOCK.advanceMillis(2);
+        ClientPerfTimeline.markUploadComplete(location("target"));
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markDrawnModel(
+            report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+
+        ClientPerfTimeline.StartupProfile profile = ClientPerfTimeline.startupProfile();
+        check(profile.publishToUploadNanos() == 2L * MS, "publish-to-upload uses the target upload completion");
+        check(profile.uploadToDrawNanos() == 3L * MS, "upload-to-draw does not use the default upload time");
+    }
+
+    /** Without a non-default selection, default events leave the whole target profile at -1. */
+    private static void noTargetProfileStaysMissing() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("default"));
+        ClientPerfTimeline.markBuildQueued(location("default"), 9, 9);
+        ClientPerfTimeline.markBuildStarted(location("default"));
+        ClientPerfTimeline.markBuildFinished(location("default"));
+        ClientPerfTimeline.markGeometryPublished(location("default"));
+        ClientPerfTimeline.markUploadQueued(location("default"));
+        ClientPerfTimeline.markUploadComplete(location("default"));
+        ClientPerfTimeline.StartupProfile profile = ClientPerfTimeline.startupProfile();
+        check(profile.model() == null, "no target model without a non-default selection");
+        check(profile.syncToSelectionNanos() == -1L && profile.selectionToRequestNanos() == -1L,
+            "no target selection/request remains -1");
+        check(profile.requestToBuildStartNanos() == -1L && profile.buildNanos() == -1L,
+            "no target build remains -1");
+        check(profile.publishToUploadNanos() == -1L && profile.uploadToDrawNanos() == -1L,
+            "no target upload/draw remains -1");
+        check(profile.syncToDrawNanos() == -1L, "no target draw remains -1");
     }
 
     /** START always replaces the previous start; a missing END must not become a 1005 ms frame. */

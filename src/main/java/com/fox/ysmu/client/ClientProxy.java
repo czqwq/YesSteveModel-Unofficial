@@ -40,6 +40,7 @@ public class ClientProxy extends CommonProxy {
     // Don't forget to call the super methods as well.
     @Override
     public void init(FMLInitializationEvent event) {
+        ClientPerfTimeline.markClientInitStart();
         super.init(event);
         // The earliest client-only entry point: record the client thread here so the model manager's off-thread
         // install guard is meaningful from mod init, not only from the first resource reload or tick.
@@ -145,7 +146,14 @@ public class ClientProxy extends CommonProxy {
         if (!LOCAL_MODELS_STARTED.compareAndSet(false, true)) {
             return;
         }
-        ThreadTools.THREAD_POOL.submit(() -> { LocalModelLoader.registerLocalModels(); });
+        ThreadTools.THREAD_POOL.submit(() -> {
+            ClientPerfTimeline.markLocalRegistrationStart();
+            try {
+                LocalModelLoader.registerLocalModels();
+            } finally {
+                ClientPerfTimeline.markLocalRegistrationFinished();
+            }
+        });
     }
 
     public static CustomPlayerRenderer getInstance() {
