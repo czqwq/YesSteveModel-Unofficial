@@ -191,13 +191,12 @@ FAST reused=28/28（删除/新增/损坏候选用例按预期减少或恢复）
 
 ### 已知未验证 / 环境限制
 
-- `nativeModelCheck` 在当前工作区跑到 64 个 fixture 全过后，因缺少
-  `run/client/config/ysmu/builtin/{default,wine_fox/...}` 夹具而失败；这是本地客户端运行目录
-  尚未生成，不是本轮改动的编译/行为失败。上述 fixture 已覆盖历史二进制解码与 native 投影。
+- `nativeModelCheck` 现覆盖 65 个模型、5345238 项检查（含 main/arm/projectile/vehicle 几何对照），全部通过；
+  运行目录里的真实 `AK_Rosmontis_v1.0.ysm` 也在语料内。
 - 已用 `runClient25 + ModelDebugCapture` 在真实 Forge 客户端/集成服务器跑通模型选择、首次绘制、截图、帧时间与首绘纹理字节；另一轮用独立 `runServer` 做了同进程断线重连（见下）。`frames` 行的 `gpuMb=0` 是采样点在默认模型首绘，目标模型首绘的 `gpuKb` 已单独记录。
 - 05 只验证了并发 worker 下 reload 通过，没有做磁盘锁等待/1/2/4/8 线程对照量化。
 - 12 只做了 owned 解压路径，未实现范围哈希/复用工作区；没有 63/64/65 字节边界的独立计时。
-- 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃、侧车 v2 的完整目录字段与子实体索引，以及独立 runServer 同会话重连验证；packet 03 仍未携带目录元数据，服务端索引级协议分离仍未实施。
+- 13 已做到每个根一次目录 capture；未做冷烘焙。14 已拆后台解析与 tick 安装；动画准备在缓存未命中时仍 inline。16 已完成内容投影复用、目录/内容注册分离、OpenYSM 与 legacy 加密缓存的目录载荷丢弃、侧车 v2 的完整目录字段与子实体索引，以及独立 dedicated server 同会话重连验证。按 2026-12-13 owner 裁决，侧车是评审 16 的最终范围；packet 03 保持哈希索引，不扩协议。
 - 10 的预算是按 PNG IHDR/载荷字节估算，非 PNG 仍用保守倍数；没有实机测峰值堆、GC 和超大单模型。
 - 06a/06b 的本地命中与转码清楚载荷有独立加解密夹具；`LocalModelLoader` 的完整“启动即进服”时序仍需实机验证。
 - 07 首次打开作者页/模型选择页会支付解码上传，需单独测首次翻页耗时。
@@ -309,9 +308,11 @@ SCAN_BENCH coldMs=7436 hotMs=1148 models=90 modern=24
 
 截图与原始日志在本地 `tmp/live-capture/`、`tmp/live-capture2/`（临时资产，不入库）。
 
-已知非本次性能改动引入的残余：该真实模型的 projectile 子实体在 native 几何 blob 上报告
-`bad quad count 570`，Java 回退仍完成绘制；第一轮 projectile 检查为 `PASS`。这属于后续 native
-投影问题，不是加载性能回归。
+真实模型 projectile 子实体的 native 几何问题已修复：skeleton blob 的头部仍带完整 quad 总数、但不含
+quad 记录，旧读取器用“剩余字节数”上界拒绝了 570 这个合法计数。现在 layout 2 用独立上界读取该计数，
+其余结构仍按剩余字节校验；`nativeModelCheck` 增加 projectile/vehicle 几何对照后
+`NATIVE_MODEL_RESULT checks=5345238 models=65 geometries=3 fail=0`。真实客户端不再出现
+`bad quad count 570`，projectile 探针为 `tracked=true ... verdict=PASS`。
 
 
 
@@ -397,6 +398,26 @@ dedicated server（同一 `runServer` classpath；客户端并行构建时把 mo
 堆约 **721 MiB**；所选模型首绘纹理显存 `gpuKb=70218`（约 **68.6 MiB**）。7 张截图、4 项头部检查通过。
 
 `frames` 行仍早于所选模型首绘，因此 `gpuMb=0`；最终显存以紧随其后的 `first correct draw ... gpuKb=70218` 为准。
+
+### native projectile skeleton 修复（runClient25 第 6 轮）
+
+旧读取器把 skeleton blob 头部的全局 quad 总数也按“剩余字节数”校验；layout 2 的 skeleton 只保留
+每个 cube 的 quad 计数、不保留 quad 记录，因此 570 个 quad 的 projectile 被误判为损坏并回退 Java 烘焙。
+现在 layout 2 用独立上界（16M）读取该计数，逐 cube 的计数和总和仍做一致性校验；`nativeModelCheck`
+同时把 projectile/vehicle 纳入 native 与 Java 的几何对照。
+
+```text
+NATIVE_MODEL_RESULT checks=5345238 models=65 geometries=3 fail=0
+
+[YSMU-DEBUG][NATIVE] geometry=10 nativeCubes=88 javaQuadSlots=0
+[YSMU-DEBUG][PROJECTILE] model=ysmu:_name_414b5f... tracked=true
+             bound=ysmu:_name_414b5f... serverDead=false
+             textures=[.../projectile_arrow_base_texture_0.png] verdict=PASS
+[YSMU-DEBUG][SUMMARY] cameraShots=7 headPass=4 headFail=0
+```
+
+该轮首绘 `gpuKb=69989`，600 帧 p95 **7.416 ms**、p99 **13.8278 ms**，堆约 **1535 MiB**（集成客户端
+运行参数 1.5 GiB）。`bad quad count 570` 不再出现。
 
 复现命令（服务端与客户端分两个进程；服务端 `runServer` 需先接受 EULA 并放入模型。若客户端构建会覆盖
 `build/libs`，先把其中的 mod jar 复制到稳定目录，并替换服务端 `-cp` 里的这一项）：

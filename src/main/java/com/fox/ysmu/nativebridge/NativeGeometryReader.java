@@ -80,6 +80,12 @@ public final class NativeGeometryReader {
     public static final int BLOB_VERSION = 1;
 
     private static final byte[] MAGIC = { 'Y', 'S', 'M', 'G' };
+    /**
+     * Skeleton blobs keep the full quad count in the header but omit the quad records, so that count cannot be
+     * bounded by the remaining bytes. Sixteen million quads is far above any real model and still rejects a
+     * corrupted/garbage count before it is summed.
+     */
+    private static final int MAX_SKELETON_QUADS = 1 << 24;
     private static final int NULL_STRING = -1;
 
     private NativeGeometryReader() {}
@@ -116,7 +122,10 @@ public final class NativeGeometryReader {
         }
         int boneCount = cursor.length("bone count");
         int cubeCount = cursor.length("cube count");
-        int quadCount = cursor.length("quad count");
+        // Layout 2 (skeleton) carries the header count but not the quad records; the per-cube counts below still
+        // validate the sum, so only the full layout can be bounded by the remaining bytes.
+        int quadCount = version == 2 && handle != 0L ? cursor.count("quad count", MAX_SKELETON_QUADS)
+            : cursor.length("quad count");
         boolean hasProperties = cursor.u8() == 1;
         ModelProperties properties = hasProperties ? readProperties(cursor) : null;
         if (properties == null) {
@@ -398,6 +407,15 @@ public final class NativeGeometryReader {
         private int length(String what) {
             int value = u32();
             if (value < 0 || value > length) {
+                throw new IllegalStateException("native geometry blob: bad " + what + " " + value);
+            }
+            return value;
+        }
+
+        /** A count whose records may be omitted from this layout; bounded by {@code maximum} instead of the bytes. */
+        private int count(String what, int maximum) {
+            int value = u32();
+            if (value < 0 || value > maximum) {
                 throw new IllegalStateException("native geometry blob: bad " + what + " " + value);
             }
             return value;
