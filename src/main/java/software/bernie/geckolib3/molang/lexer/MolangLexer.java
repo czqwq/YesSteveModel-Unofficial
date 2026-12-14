@@ -46,9 +46,9 @@ import org.jetbrains.annotations.NotNull;
  * <p>
  * See the following example on correctly lexing a string:
  * </p>
- * 
+ *
  * <pre>
- * 
+ *
  * {
  *     &#64;code
  *     MolangLexer lexer = MolangLexer.lexer(new StringReader("1 + 1"));
@@ -64,9 +64,9 @@ import org.jetbrains.annotations.NotNull;
  * <p>
  * Or using the shorter, convenience method:
  * </p>
- * 
+ *
  * <pre>
- * 
+ *
  * {
  *     &#64;code
  *     List<Token> tokens = MolangLexer.tokenizeAll("1 + 1");

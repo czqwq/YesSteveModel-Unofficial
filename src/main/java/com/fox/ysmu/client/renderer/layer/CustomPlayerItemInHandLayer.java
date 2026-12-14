@@ -237,7 +237,7 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
 
     /**
      * 手部渲染方法
-     * 
+     *
      * @param bones      对应的骨骼列表 (左手或右手)
      * @param isMainHand 是否为主手 (用于镜像处理)
      */

@@ -42,6 +42,15 @@ tasks.register('reloadConnectionCheck', JavaExec) {
     workingDir = projectDir
 }
 
+tasks.register('selectionAuthorityCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks out-of-order same-producer texture sync against pending and committed selections.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.data.selection.SelectionAuthorityCheck')
+    workingDir = projectDir
+}
+
 tasks.register('loadingPerfCheck', JavaExec) {
     group = 'verification'
     description = 'Checks 03/04/06a/07 cache identity, source-read routing and lazy images.'

@@ -102,7 +102,7 @@ final class SwordPoseDebugProbe {
         if ("sword".equals(phase) && !found) throw new AssertionError("Expected actual hold_sword_idle child");
         Field folded = AnimationController.class.getDeclaredField("concurrentFolded");
         folded.setAccessible(true);
-        Map<String, double[][]> values = (Map<String, double[][]>) folded.get(controller);
+        Map<String, ?> values = (Map<String, ?>) folded.get(controller);
         GeoModel geo = GeckoLibCache.getInstance()
             .getGeoModels()
             .get(ModelIdUtil.getMainId(model));
@@ -113,7 +113,17 @@ final class SwordPoseDebugProbe {
             var initial = bone.getInitialSnapshot();
             double[] actual = { bone.getRotationX(), bone.getRotationY(), bone.getRotationZ() };
             double[] base = { initial.rotationValueX, initial.rotationValueY, initial.rotationValueZ };
-            double[][] contribution = values.get(name);
+            Object foldedBone = values.get(name);
+            double[][] contribution = null;
+            if (foldedBone != null) {
+                Field active = foldedBone.getClass().getDeclaredField("active");
+                active.setAccessible(true);
+                if (active.getBoolean(foldedBone)) {
+                    Field foldedValues = foldedBone.getClass().getDeclaredField("values");
+                    foldedValues.setAccessible(true);
+                    contribution = (double[][]) foldedValues.get(foldedBone);
+                }
+            }
             if ("sword".equals(phase) && (contribution == null || contribution[0][3] == 0))
                 throw new AssertionError("Expected authored rotation for " + name);
             for (int axis = 0; axis < 3; axis++) {

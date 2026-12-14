@@ -97,7 +97,7 @@ public class YsmZstd {
 
     /**
      * 将标准 ZSTD 数据“弄脏”为 YSM 魔改格式
-     * 
+     *
      * @param data 标准 ZSTD 压缩数据
      * @return 混淆后的数据（原地修改）
      */

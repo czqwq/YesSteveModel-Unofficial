@@ -541,4 +541,3 @@ canonical DLL 上也全部转绿。`AGENTS.md` 增加“可选、仅新增、独
 - 剩余慢尾是 2–3 个 `wine_fox` 大模型（约 3 s），不是目标 WebP；本 PR 不再扩大优化范围。
 - Windows DLL 由同源 native 依赖 PR 重建替换（`#36` merge `1f815a2`，随后 `#37` merge `906df43`；
   Linux/macOS 未变）；以最终 DLL 重跑完整 21 项、`nativeParity png,webp`（6 PASS）和 `assemble`，全部通过。
-

@@ -23,7 +23,7 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
  * 参数布局对齐参考树 {@code OpenYSM/} 的 {@code SoundFunction}（2.6.5 树，
  * {@code play} 2~5 参 / {@code stop} 1~2 参 / {@code stop_all} 0~1 参）：
  * </p>
- * 
+ *
  * <pre>
  *   ysm.play_sound('id', 'sound_name', flags?, volume?, pitch?)   // 2~5 参数
  *   ysm.stop_sound('id', global?)                                 // 1~2 参数

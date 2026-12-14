@@ -36,7 +36,7 @@ import org.lwjgl.opengl.GL11;
  * the premultiplied function it needs for the blit is wrong for everything drawn after it in the same frame.
  *
  * <h3>Usage</h3>
- * 
+ *
  * <pre>
  * {@code
  * FboCache cache = new FboCache();

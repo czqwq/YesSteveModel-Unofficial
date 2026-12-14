@@ -93,13 +93,13 @@ public class MathUtil {
      * Copied from {@code tmp/YesSteveModel-dev-1.20 .../geckolib3/core/util/MathUtil.java:71-77}, which is the
      * curve {@code CatmullRomKeyFrame#getLerpPoint} uses
      * ({@code .../core/keyframe/bone/CatmullRomKeyFrame.java:22-34}):
-     * 
+     *
      * <pre>
      *   v0 = (end - left) * 0.5          // tangent at begin
      *   v1 = (right - begin) * 0.5       // tangent at end
      *   f(t) = (2*begin - 2*end + v0 + v1)*t^3 + (-3*begin + 3*end - 2*v0 - v1)*t^2 + v0*t + begin
      * </pre>
-     * 
+     *
      * Endpoint check: {@code t = 0} collapses to {@code begin}; {@code t = 1} gives
      * {@code 2b - 2e + v0 + v1 - 3b + 3e - 2v0 - v1 + v0 + b = e}. Both endpoints are therefore still exact, and
      * two adjacent segments share the same tangent at the keyframe between them (that continuity is the whole

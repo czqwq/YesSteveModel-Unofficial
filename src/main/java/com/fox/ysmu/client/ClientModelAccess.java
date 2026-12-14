@@ -24,7 +24,7 @@ import com.fox.ysmu.util.ModelIdUtil;
  * question this class does:
  *
  * <pre>
- * 
+ *
  * // client/gui/PlayerModelScreen.java:255-257
  * var needAuth = entry.authorizationRequired() &amp;&amp; sessionGrants.map(grants -&gt; !grants.contains(entry.modelHash()))
  *     .orElseGet(() -&gt; auth == null || !auth.containModel(entry.modelHash()));

@@ -677,6 +677,18 @@ public final class ModelDebugCapture {
                 renderStateChecked = true;
                 new RenderStateDebugProbe().run(mc);
             }
+            if (features && !earlyDone) {
+                // Upstream does not impose a long probe before the first drawable pose; sample before the optional
+                // attack and performance loops so this remains the model's actual first-frame check.
+                ysmu.LOG.info("[YSMU-DEBUG] model {} is ready and drawn; running the early pose checks", modelId);
+                endItem();
+                beginItem("early-idle");
+                earlyPhase = 0;
+                earlyPose = null;
+                state = 4;
+                ticks = 0;
+                return;
+            }
             if (PerformanceDebugProbe.enabled()) {
                 if (performanceProbe == null) {
                     endItem(); // Model-ready timing ends here, before the deliberate performance warmup/window.
@@ -714,19 +726,6 @@ public final class ModelDebugCapture {
                     advanceModel();
                     return;
                 }
-            }
-            if (features && !earlyDone) {
-                // The interesting window: the model is drawn but its animation store may still be installing. That is
-                // exactly where the concurrent children used to be created with an unresolvable clip and never
-                // retried, which left the standing/walking pose at the bind pose. Measure before doing anything else.
-                ysmu.LOG.info("[YSMU-DEBUG] model {} is ready and drawn; running the early pose checks", modelId);
-                endItem();
-                beginItem("early-idle");
-                earlyPhase = 0;
-                earlyPose = null;
-                state = 4;
-                ticks = 0;
-                return;
             }
             if (earlyDone || ticks > 100) {
                 ysmu.LOG.info("[YSMU-DEBUG] model {} is ready and drawn, capturing", modelId);
@@ -1045,35 +1044,41 @@ public final class ModelDebugCapture {
         }
         if (!projectileDone && ClientModelManager.PROJECTILE_MODEL_IDS.containsKey(modelId)) {
             projectileDone = true;
-            mc.gameSettings.hideGUI = true;
-            mc.thePlayer.rotationPitch = mc.thePlayer.prevRotationPitch = 8;
-            beginItem("projectile");
-            projectileEntity = null;
-            String playerName = mc.thePlayer.getCommandSenderName();
-            double probeX = mc.thePlayer.posX + 1.5;
-            double probeY = mc.thePlayer.boundingBox.minY + 1.0;
-            double probeZ = mc.thePlayer.posZ;
-            DeferredWork.server(() -> {
-                EntityPlayerMP owner = mc.getIntegratedServer()
-                    .getConfigurationManager()
-                    .func_152612_a(playerName);
-                if (owner == null) return;
-                EntityArrow arrow = new EntityArrow(owner.worldObj, owner, 0);
-                // This is a stationary render fixture: spawn outside the owner before tracking starts,
-                // and prevent vanilla pickup from deleting it during the observation window.
-                arrow.setPosition(probeX, probeY, probeZ);
-                arrow.motionX = arrow.motionY = arrow.motionZ = 0;
-                arrow.canBePickedUp = 0;
-                projectileEntity = arrow;
+            if (mc.getIntegratedServer() == null) {
                 ysmu.LOG.info(
-                    "[YSMU-DEBUG][PROJECTILE] spawned={} id={} owner={}",
-                    owner.worldObj.spawnEntityInWorld(arrow),
-                    arrow.getEntityId(),
-                    owner.getEntityId());
-            });
-            state = 7;
-            ticks = 0;
-            return;
+                    "[YSMU-DEBUG][PROJECTILE] model={} verdict=SKIP reason=projectile-fixture-requires-integrated-server",
+                    modelId);
+            } else {
+                mc.gameSettings.hideGUI = true;
+                mc.thePlayer.rotationPitch = mc.thePlayer.prevRotationPitch = 8;
+                beginItem("projectile");
+                projectileEntity = null;
+                String playerName = mc.thePlayer.getCommandSenderName();
+                double probeX = mc.thePlayer.posX + 1.5;
+                double probeY = mc.thePlayer.boundingBox.minY + 1.0;
+                double probeZ = mc.thePlayer.posZ;
+                DeferredWork.server(() -> {
+                    EntityPlayerMP owner = mc.getIntegratedServer()
+                        .getConfigurationManager()
+                        .func_152612_a(playerName);
+                    if (owner == null) return;
+                    EntityArrow arrow = new EntityArrow(owner.worldObj, owner, 0);
+                    // This is a stationary render fixture: spawn outside the owner before tracking starts,
+                    // and prevent vanilla pickup from deleting it during the observation window.
+                    arrow.setPosition(probeX, probeY, probeZ);
+                    arrow.motionX = arrow.motionY = arrow.motionZ = 0;
+                    arrow.canBePickedUp = 0;
+                    projectileEntity = arrow;
+                    ysmu.LOG.info(
+                        "[YSMU-DEBUG][PROJECTILE] spawned={} id={} owner={}",
+                        owner.worldObj.spawnEntityInWorld(arrow),
+                        arrow.getEntityId(),
+                        owner.getEntityId());
+                });
+                state = 7;
+                ticks = 0;
+                return;
+            }
         }
         if (!headDone) {
             // Head sweep runs after the shots and before the feature sweep: world visible, no GUI, same as the shots.

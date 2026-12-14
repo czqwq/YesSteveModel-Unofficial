@@ -15,7 +15,7 @@ import com.fox.ysmu.ysmu;
  *
  * 供 {@code particle()}/{@code abs_particle()} Molang 函数使用，参数语义对齐
  * OpenYSM 的 {@code ParticleEffectUtil}：
- * 
+ *
  * <pre>
  * particle(id, ox, oy, oz, dx, dy, dz, speed, count, lifetime)
  * </pre>

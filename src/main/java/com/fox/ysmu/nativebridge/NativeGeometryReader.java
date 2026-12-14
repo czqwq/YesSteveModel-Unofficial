@@ -86,6 +86,7 @@ public final class NativeGeometryReader {
      * corrupted/garbage count before it is summed.
      */
     private static final int MAX_SKELETON_QUADS = 1 << 24;
+    private static final int MAX_SKELETON_QUAD_SLOTS = 1 << 24;
     private static final int NULL_STRING = -1;
 
     private NativeGeometryReader() {}
@@ -120,8 +121,8 @@ public final class NativeGeometryReader {
         if (version != BLOB_VERSION && !(version == 2 && handle != 0L)) {
             throw new IllegalStateException("native geometry blob: unsupported version " + version);
         }
-        int boneCount = cursor.length("bone count");
-        int cubeCount = cursor.length("cube count");
+        int boneCount = cursor.count("bone count", cursor.remaining() / 44);
+        int cubeCount = cursor.count("cube count", cursor.remaining() / 51);
         // Layout 2 (skeleton) carries the header count but not the quad records; the per-cube counts below still
         // validate the sum, so only the full layout can be bounded by the remaining bytes.
         int quadCount = version == 2 && handle != 0L ? cursor.count("quad count", MAX_SKELETON_QUADS)
@@ -142,8 +143,8 @@ public final class NativeGeometryReader {
         GeoBone[] bones = new GeoBone[boneCount];
         int[] parents = new int[boneCount];
         int[][] children = new int[boneCount][];
-        int cubesRead = 0;
-        int quadsRead = 0;
+        long cubesRead = 0;
+        long quadsRead = 0;
         for (int index = 0; index < boneCount; index++) {
             GeoBone bone = new GeoBone();
             bone.setModelRendererName(cursor.string());
@@ -165,7 +166,7 @@ public final class NativeGeometryReader {
                 GeoCube cube = readCube(cursor, properties, version == 2);
                 if (version == 2) {
                     cube.nativeGeometry = handle;
-                    cube.nativeCubeIndex = cubesRead + cubeIndex;
+                    cube.nativeCubeIndex = Math.toIntExact(cubesRead + cubeIndex);
                     quadsRead += cube.nativeQuadCount;
                 } else {
                     for (GeoQuad quad : cube.quads) {
@@ -238,12 +239,23 @@ public final class NativeGeometryReader {
         cube.mirror = cursor.tristate();
         cube.mesh = cursor.u8() == 1;
         cube.hasNegSize = cursor.u8() == 1;
-        int quadSlots = cursor.length("cube quad slots");
+        int quadSlots;
         if (skeleton) {
+            // Rust blob.rs:200-214 writes slot and populated-quad counts, but omits their records in layout 2.
+            // Bound both values independently and require populated faces to fit in the declared slot array.
+            quadSlots = cursor.count("cube quad slots", MAX_SKELETON_QUAD_SLOTS);
             cube.nativeQuadSlots = quadSlots;
-            cube.nativeQuadCount = cursor.length("cube quad count");
+            cube.nativeQuadCount = cursor.count("cube quad count", MAX_SKELETON_QUADS);
+            if (cube.nativeQuadCount > quadSlots) {
+                throw new IllegalStateException(
+                    "native geometry blob: cube quad count " + cube.nativeQuadCount + " exceeds slots " + quadSlots);
+            }
             cube.quads = new GeoQuad[0];
             return cube;
+        }
+        quadSlots = cursor.length("cube quad slots");
+        if (quadSlots > cursor.remaining()) {
+            throw new IllegalStateException("native geometry blob: cube quad slots exceed remaining records");
         }
         GeoQuad[] quads = new GeoQuad[quadSlots];
         for (int slot = 0; slot < quadSlots; slot++) {
@@ -454,6 +466,9 @@ public final class NativeGeometryReader {
                 return null;
             }
             int count = length("double array length");
+            if (count > buffer.remaining() / 8) {
+                throw new IllegalStateException("native geometry blob: double array exceeds remaining records");
+            }
             double[] values = new double[count];
             for (int index = 0; index < count; index++) {
                 values[index] = f64();
@@ -466,6 +481,9 @@ public final class NativeGeometryReader {
                 return null;
             }
             int count = length("string array length");
+            if (count > buffer.remaining() / 4) {
+                throw new IllegalStateException("native geometry blob: string array exceeds remaining records");
+            }
             String[] values = new String[count];
             for (int index = 0; index < count; index++) {
                 values[index] = string();
@@ -475,6 +493,9 @@ public final class NativeGeometryReader {
 
         private int[] indices(int bound) {
             int count = length("index list length");
+            if (count > buffer.remaining() / 4) {
+                throw new IllegalStateException("native geometry blob: index list exceeds remaining records");
+            }
             int[] values = new int[count];
             for (int index = 0; index < count; index++) {
                 int value = i32();

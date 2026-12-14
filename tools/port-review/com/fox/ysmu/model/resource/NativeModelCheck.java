@@ -186,7 +186,12 @@ public final class NativeModelCheck {
         try {
             require(handle!=0,label+" baked handle");
             require(NativeGeometry.blob(handle)==null,label+" no full materialization blob");
-            GeoModel actual=NativeGeometryReader.readSkeleton(handle);
+            GeoModel actual;
+            try {
+                actual=NativeGeometryReader.readSkeleton(handle);
+            } catch (IllegalStateException failure) {
+                throw new IllegalStateException(label+" native skeleton decode failed",failure);
+            }
             List<GeoBone> a=new ArrayList<>(),b=new ArrayList<>();flatten(expected.topLevelBones,a);flatten(actual.topLevelBones,b);
             require(a.size()==b.size(),label+" skeleton size");
             BufferedImage image=new BufferedImage(4,4,BufferedImage.TYPE_INT_ARGB);

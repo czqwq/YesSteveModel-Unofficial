@@ -15,7 +15,7 @@ import org.apache.commons.lang3.tuple.Pair;
  * 解析高版本 YSM 模型的 .molang 函数文件，提取 ctrl.<state> → 动画名 的映射。
  * <p>
  * .molang 函数文件作为主动画控制器使用，结构如下：
- * 
+ *
  * <pre>
  * ctrl.idle ? {
  *     ctrl.set_animation('正常_待命');
@@ -26,7 +26,7 @@ import org.apache.commons.lang3.tuple.Pair;
  *     v.show_car  ? { ctrl.set_animation('开车_行走'); };
  * };
  * </pre>
- * 
+ *
  * 解析器从这些块中提取出 "idle" → "正常_待命" 等映射，
  * 并识别有条件分支的替代动画（如 v.show_car 时的开车动画）。
  * <p>

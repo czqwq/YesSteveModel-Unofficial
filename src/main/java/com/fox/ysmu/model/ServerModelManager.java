@@ -176,7 +176,6 @@ public final class ServerModelManager {
     private static volatile Catalog publishedCatalog = new Catalog();
     private static final ThreadLocal<Catalog> BUILDING = new ThreadLocal<>();
     private static volatile ReloadSession reloadSession;
-    private static int progressTicks;
     private static ReloadProgress sentProgress;
 
     private static final class ReloadSession {
@@ -1770,10 +1769,8 @@ public final class ServerModelManager {
             progress.active() ? (System.nanoTime() - session.started) / 1_000_000L : progress.elapsedMillis());
     }
 
-    /** Tick-owned bounded publication: no per-model callbacks are queued onto the game thread. */
+    /** Tick-owned publication. Upstream ReloadableModelCatalog.java:437-449 publishes each completed input. */
     public static void tickReloadProgress() {
-        if (++progressTicks < 5) return;
-        progressTicks = 0;
         ReloadProgress progress = reloadProgress();
         if (progress.phase() == Phase.IDLE) return;
         if (progress.active() || !progress.equals(sentProgress)) {
@@ -1791,7 +1788,6 @@ public final class ServerModelManager {
         if (session != null) session.finish(Phase.CANCELLED, publishedCatalog.models.size());
         reloadSession = null;
         sentProgress = null;
-        progressTicks = 0;
     }
 
     static Catalog prepareCatalog(Runnable scan) {

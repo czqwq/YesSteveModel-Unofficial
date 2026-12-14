@@ -228,6 +228,10 @@ public final class ClientSelectionOwner {
                     .restoreRoaming(account, identity, ModelIdentities.allowedFields(selected));
             }
         }
+        // Texture-only selections retain their producer id, but the current target still advances independently.
+        // Upstream ClientSelectionOwner.java:313-317, 535-560 keeps that same current target while a texture delta is
+        // prepared; the client must not let an older NBT snapshot roll its texture back.
+        currentTexture = info.getSelectTexture();
         if (initialRead == null && roaming.scope() == null
             && selected != null
             && identity != null
@@ -469,7 +473,7 @@ public final class ClientSelectionOwner {
     }
 
     /** Upstream ClientSelectionOwner accepts an assignment after checking its relation to the latest intent. */
-    public boolean acceptAuthority(long observedIntent) {
+    public boolean acceptAuthority(long observedIntent, ResourceLocation observedModel, ResourceLocation observedTexture) {
         if (isLocal()) {
             return false;
         }
@@ -478,6 +482,16 @@ public final class ClientSelectionOwner {
         }
         long committed = intentId();
         long pendingUserIntent = pending != null && !pending.restore ? pending.id : 0L;
+        ExtendedModelInfo currentInfo = player == null ? null : ExtendedModelInfo.get(player);
+        if (currentInfo != null && isStaleTextureAuthority(
+            observedIntent,
+            observedModel,
+            observedTexture,
+            currentInfo.getSelectionIntent(),
+            currentInfo.getModelId(),
+            currentInfo.getSelectTexture())) {
+            return false;
+        }
         if (observedIntent == 0L) {
             // An explicit zero-token server assignment is the port's authority-reset signal
             // (operator/default selection). Unlike an ordinary stale positive token, it must
@@ -504,11 +518,34 @@ public final class ClientSelectionOwner {
         nextIntent = Math.max(nextIntent, observedIntent);
         selectionRead = null;
         userSelected = true;
-        if (pending != null && pending.id <= observedIntent) {
+        if (pending != null && pendingIsSuperseded(
+            observedIntent,
+            observedModel,
+            observedTexture,
+            pending.id,
+            pending.model,
+            pending.texture)) {
             pending = null;
             restoringLocal = false;
         }
         return true;
+    }
+
+    static boolean pendingIsSuperseded(long observedIntent, ResourceLocation observedModel,
+        ResourceLocation observedTexture, long pendingIntent, ResourceLocation pendingModel,
+        ResourceLocation pendingTexture) {
+        boolean newerTextureForSameProducer = pendingIntent == observedIntent
+            && Objects.equals(pendingModel, observedModel)
+            && !Objects.equals(pendingTexture, observedTexture);
+        return pendingIntent <= observedIntent && !newerTextureForSameProducer;
+    }
+
+    static boolean isStaleTextureAuthority(long observedIntent, ResourceLocation observedModel,
+        ResourceLocation observedTexture, long currentIntent, ResourceLocation currentModel,
+        ResourceLocation currentTexture) {
+        return observedIntent > 0L && observedIntent == currentIntent
+            && Objects.equals(observedModel, currentModel)
+            && !Objects.equals(observedTexture, currentTexture);
     }
 
     public void clearRoaming(UUID playerId, int modelKey) {

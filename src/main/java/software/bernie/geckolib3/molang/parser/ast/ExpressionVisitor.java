@@ -30,7 +30,7 @@ import org.jetbrains.annotations.NotNull;
  * <p>
  * See the following example on visiting an expression:
  * </p>
- * 
+ *
  * <pre>
  * {@code
  *      Expression expr = ...;

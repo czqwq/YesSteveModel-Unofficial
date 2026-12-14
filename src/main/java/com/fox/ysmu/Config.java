@@ -500,7 +500,7 @@ public class Config {
 
     /**
      * 在 Mod preInit 阶段调用，用于初始化配置文件并进行首次加载。
-     * 
+     *
      * @param configFile a suggested configuration file from the FMLPreInitializationEvent.
      */
     public static void init(File configFile) {
@@ -519,7 +519,7 @@ public class Config {
 
     /**
      * 根据参数决定加载或保存。
-     * 
+     *
      * @param load 如果为 true，则从配置文件加载到静态变量；如果为 false，则从静态变量保存到配置文件。
      */
     private static void sync(boolean load) {

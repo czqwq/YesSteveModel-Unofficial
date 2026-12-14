@@ -401,18 +401,26 @@ public class SyncModelInfo implements IMessage {
                     return;
                 }
                 if (entity instanceof EntityPlayer player) {
-                    if (player == Minecraft.getMinecraft().thePlayer && ClientSelectionOwner.isLocal()) {
-                        if (trace != null) {
-                            trace.outcome = "local-owner";
+                    if (player == Minecraft.getMinecraft().thePlayer) {
+                        if (ClientSelectionOwner.isLocal()) {
+                            if (trace != null) {
+                                trace.outcome = "local-owner";
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    if (player == Minecraft.getMinecraft().thePlayer && !ClientSelectionOwner.get()
-                        .acceptAuthority(message.intentId)) {
-                        if (trace != null) {
-                            trace.outcome = "intent-rejected";
+                        NBTTagCompound incomingInfo = message.modelInfoNBT
+                            .getCompoundTag(ExtendedModelInfo.EXT_PROP_NAME);
+                        ResourceLocation incomingModel = readLocation(incomingInfo, "model_id");
+                        ResourceLocation incomingTexture = readLocation(incomingInfo, "select_texture");
+                        if (!ClientSelectionOwner.get().acceptAuthority(
+                            message.intentId,
+                            incomingModel,
+                            incomingTexture)) {
+                            if (trace != null) {
+                                trace.outcome = "intent-rejected";
+                            }
+                            return;
                         }
-                        return;
                     }
                     ExtendedModelInfo eep = ExtendedModelInfo.get(player);
                     if (eep != null) {
@@ -448,6 +456,18 @@ public class SyncModelInfo implements IMessage {
                     trace.outcome = "apply-failed";
                 }
                 ysmu.LOG.warn("Failed to apply synced YSM model info for entity " + message.entityId, e);
+            }
+        }
+
+        @Nullable
+        private static ResourceLocation readLocation(NBTTagCompound tag, String key) {
+            if (!tag.hasKey(key)) return null;
+            String value = tag.getString(key);
+            if (value.isEmpty()) return null;
+            try {
+                return new ResourceLocation(value);
+            } catch (RuntimeException invalid) {
+                return null;
             }
         }
     }

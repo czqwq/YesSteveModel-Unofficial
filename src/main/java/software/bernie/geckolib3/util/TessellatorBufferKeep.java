@@ -11,7 +11,7 @@ import net.minecraft.client.renderer.Tessellator;
  * <b>现象</b>（480p 预览页 + preview FBO 的实机 JFR，6271 个分配样本）：{@code int[]} 占
  * 81.3%；其中
  * </p>
- * 
+ *
  * <pre>
  *   Arrays.copyOf &lt;- Tessellator.func_78377_a:342 &lt;- func_78374_a:327
  *                &lt;- IGeoRenderer.renderCube:260 &lt;- renderBoneCubes &lt;- renderRecursively
@@ -27,7 +27,7 @@ import net.minecraft.client.renderer.Tessellator;
  * 这一份 —— {@code Tessellator.func_78381_a} 从不作为分配点出现，而
  * {@code TessellatorStreamingDrawer.draw:102} 就是那 31.9%）末尾都有同一段：
  * </p>
- * 
+ *
  * <pre>
  * if (rawBufferSize &gt; 0x20000 &amp;&amp; rawBufferIndex &lt; (rawBufferSize &lt;&lt; 3)) {
  *     rawBufferSize = 0x10000;
