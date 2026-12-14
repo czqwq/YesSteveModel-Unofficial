@@ -496,3 +496,8 @@ send trace after reset: sameRecordAfterReset=false
 六平台 canonical #35 均通过完整 21 项、`nativeParity png,webp`（6 PASS）和 `assemble`；`ReviewProbe` 在
 canonical DLL 上也全部转绿。`AGENTS.md` 增加“可选、仅新增、独立回退的 JNI 入口可保持 ABI”的例外，并要求
 旧 DLL 兼容性测试；既有签名/布局变化仍必须 bump。
+
+二次收尾后同机复跑三次（同轮、同实体、同模型）：`sinceSync=2152/2811/1812ms`，最好 **1812ms**，不高于首轮
+修复后的 1840–1880ms。差异集中在 `upload`（66–844ms）与 `selectionToRequest`（251–588ms）；同一份代码连续
+两跑的 upload 即可相差 4.6 倍，本轮又未改渲染/上传路径，故按环境抖动处理，不据此判定回退。三次均
+`sidecarWrites=0`、`sidecarReuses=25`，P2-06 的结构校验没有打断热启动复用。
