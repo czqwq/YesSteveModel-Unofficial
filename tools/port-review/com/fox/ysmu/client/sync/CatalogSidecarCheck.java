@@ -3,7 +3,9 @@ package com.fox.ysmu.client.sync;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -136,6 +138,7 @@ public final class CatalogSidecarCheck {
             CatalogSidecar.delete(11L, 22L);
         }
         checkOldVersionFallsBack();
+        checkUnchangedSidecarReuses(data, authors, sounds, functions);
     }
 
     /** v1 sidecars written by the previous build must be rejected once, then rewritten by the full parse. */
@@ -161,6 +164,98 @@ public final class CatalogSidecarCheck {
         } finally {
             Files.deleteIfExists(file);
         }
+    }
+
+    /**
+     * A sidecar whose content hash is unchanged must not be rewritten: a second write of the same content is an
+     * integrity-checked reuse (same bytes, same mtime). A version bump, damage, absence or a changed content hash
+     * all keep the original write path and reproduce the same deterministic bytes.
+     */
+    private static void checkUnchangedSidecarReuses(ModelData data, List<RawYsmModel.RawMetadata.Author> authors,
+        Map<String, Integer> sounds, Map<String, RawYsmModel.RawDataFile> functions) throws Exception {
+        long hash1 = 33L;
+        long hash2 = 44L;
+        Path directory = ServerModelManager.CACHE_CLIENT.resolve("catalog");
+        Path file = directory.resolve(String.format("%016x%016x.ysmc", hash1, hash2));
+        Path changedFile = directory.resolve(String.format("%016x%016x.ysmc", 55L, 66L));
+        Files.deleteIfExists(file);
+        Files.deleteIfExists(changedFile);
+        try {
+            long writes = CatalogSidecar.writeCount();
+            long reuses = CatalogSidecar.reuseCount();
+
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(Files.isRegularFile(file), "16 sidecar first write creates the file");
+            check(CatalogSidecar.writeCount() == writes + 1L, "16 sidecar first write is counted");
+            check(CatalogSidecar.reuseCount() == reuses, "16 sidecar first write is not a reuse");
+            byte[] first = Files.readAllBytes(file);
+            FileTime firstModified = Files.getLastModifiedTime(file);
+            CatalogSidecar.StoredCatalog firstRead = CatalogSidecar.read(hash1, hash2);
+            check(firstRead != null, "16 first sidecar reads back at the current version");
+
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 1L, "16 unchanged sidecar is not rewritten");
+            check(CatalogSidecar.reuseCount() == reuses + 1L, "16 unchanged sidecar is counted as a reuse");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 unchanged sidecar keeps byte-identical ciphertext");
+            check(firstModified.equals(Files.getLastModifiedTime(file)), "16 unchanged sidecar keeps its mtime");
+            check(CatalogSidecar.read(hash1, hash2) != null, "16 reused sidecar still decrypts and parses");
+
+            byte[] key = OpenYsmModelSyncClient.localClientKey();
+            check(key != null, "16 local client key is available for the rewrite fixture");
+            writeEncryptedSidecar(
+                file,
+                key,
+                "{\"version\":1,\"modelId\":\"old_reuse\",\"pad\":\""
+                    + "x".repeat(600)
+                    + "\"}");
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 2L, "16 old-version sidecar is rewritten");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 rewrite reproduces the same encrypted bytes");
+            check(CatalogSidecar.read(hash1, hash2) != null, "16 rewritten sidecar reads back");
+
+            byte[] damaged = first.clone();
+            damaged[damaged.length / 2] ^= 0x5A;
+            Files.write(file, damaged);
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 3L, "16 damaged sidecar is rewritten");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 damage repair reproduces the same encrypted bytes");
+            check(CatalogSidecar.read(hash1, hash2) != null, "16 repaired sidecar reads back");
+
+            Files.delete(file);
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 4L, "16 missing sidecar is written");
+            check(Files.isRegularFile(file), "16 missing sidecar is recreated");
+
+            // A pack updated under the same model id has a new content hash: its sidecar is a new file, and the
+            // previous content's sidecar is not touched.
+            CatalogSidecar.write(55L, 66L, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 5L, "16 changed content identity writes its own sidecar");
+            check(Files.isRegularFile(changedFile), "16 changed content identity has its own file");
+            check(CatalogSidecar.read(55L, 66L) != null, "16 changed content identity reads back");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 a new content identity leaves the old sidecar alone");
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(changedFile);
+        }
+    }
+
+    private static void writeEncryptedSidecar(Path file, byte[] key, String json) throws Exception {
+        Files.createDirectories(file.getParent());
+        Files.write(
+            file,
+            YsmCrypt.encrypt(
+                json.getBytes(StandardCharsets.UTF_8),
+                key,
+                false)
+                .data());
     }
 
     private static void check(boolean condition, String label) {

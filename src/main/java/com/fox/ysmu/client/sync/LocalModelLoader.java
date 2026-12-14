@@ -61,6 +61,9 @@ public final class LocalModelLoader {
         long started = System.nanoTime();
         boolean tracing = ClientPerfTimeline.perfTraceEnabled();
         LocalRegistrationSummary summary = tracing ? new LocalRegistrationSummary() : null;
+        // Process-wide counters sampled around this pass; a concurrent server sync would be included too.
+        long sidecarWritesBefore = tracing ? CatalogSidecar.writeCount() : 0L;
+        long sidecarReusesBefore = tracing ? CatalogSidecar.reuseCount() : 0L;
         Map<String, OpenYsmSyncInfo> index = ServerModelManager.OPEN_YSM_SYNC_INFO;
         if (index == null || index.isEmpty()) {
             ysmu.LOG.info("[YSMU-LOCAL] No locally scanned models to register");
@@ -146,7 +149,15 @@ public final class LocalModelLoader {
             serverReads,
             (System.nanoTime() - started) / 1_000_000L);
         if (summary != null) {
-            summary.log(System.nanoTime() - started, registered, skipped, failed, cacheHits, serverReads);
+            summary.log(
+                System.nanoTime() - started,
+                registered,
+                skipped,
+                failed,
+                cacheHits,
+                serverReads,
+                CatalogSidecar.writeCount() - sidecarWritesBefore,
+                CatalogSidecar.reuseCount() - sidecarReusesBefore);
         }
         return new int[] { registered, skipped, failed };
     }
@@ -201,10 +212,11 @@ public final class LocalModelLoader {
             return value < 0L ? current : current < 0L ? value : current + value;
         }
 
-        private void log(long totalNanos, int registered, int skipped, int failed, int cacheHits, int serverReads) {
+        private void log(long totalNanos, int registered, int skipped, int failed, int cacheHits, int serverReads,
+            long sidecarWrites, long sidecarReuses) {
             double modelAverage = traced == 0 ? -1.0D : modelSumNanos / (double) traced / 1_000_000.0D;
             ysmu.LOG.info(
-                "[YSMU-PERF] local registration stages models={} traced={} registered={} skipped={} failed={} cacheHits={} serverReads={} totalMs={} modelSumMs={} modelAvgMs={} modelMaxMs={} cacheVerifyMs={} decryptMs={} readMs={} transcodeMs={} writeMs={} deserializeMs={} bridgeMs={} sidecarMs={}",
+                "[YSMU-PERF] local registration stages models={} traced={} registered={} skipped={} failed={} cacheHits={} serverReads={} totalMs={} modelSumMs={} modelAvgMs={} modelMaxMs={} cacheVerifyMs={} decryptMs={} readMs={} transcodeMs={} writeMs={} deserializeMs={} bridgeMs={} sidecarMs={} sidecarWrites={} sidecarReuses={}",
                 models,
                 traced,
                 registered,
@@ -223,7 +235,9 @@ public final class LocalModelLoader {
                 millis(cacheWriteNanos),
                 millis(deserializeNanos),
                 millis(bridgeNanos),
-                millis(sidecarNanos));
+                millis(sidecarNanos),
+                sidecarWrites,
+                sidecarReuses);
         }
 
         private static double millis(long nanos) {
