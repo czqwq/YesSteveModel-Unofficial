@@ -467,6 +467,7 @@ old DLL: webpDeclined=true pngRoundTrip=true
   `CATALOG_LIFECYCLE` 158→**168**。
 
 修复后真实客户端：`sinceSync=1880ms`、`nativeImageMs≈250ms`、`build=130.5ms`、`upload=158.8ms`、
-`framesSeen=70`、`EXIT=0`；本地注册 `1653ms`、`sidecarMs=244ms`、`sidecarReuses=25`。完整 21 项和
-`assemble` 在新 DLL 上通过。`AGENTS.md` 增加“可选、仅新增、独立回退的 JNI 入口可保持 ABI”的例外，并要求
+`framesSeen=70`、`EXIT=0`；本地注册 `1653ms`、`sidecarMs=244ms`、`sidecarReuses=25`。本机重编 DLL 与合并后的
+六平台 canonical #35 均通过完整 21 项、`nativeParity png,webp`（6 PASS）和 `assemble`；`ReviewProbe` 在
+canonical DLL 上也全部转绿。`AGENTS.md` 增加“可选、仅新增、独立回退的 JNI 入口可保持 ABI”的例外，并要求
 旧 DLL 兼容性测试；既有签名/布局变化仍必须 bump。
