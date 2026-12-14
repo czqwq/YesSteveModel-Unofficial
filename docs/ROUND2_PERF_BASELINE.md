@@ -190,3 +190,66 @@ SCAN_BENCH coldMs=7625 hotMs=1024 models=90
 
 Phase 0 已确认热启动 `processing` 约 239 ms；固定成本主要在 discovery（约 560 ms）、builtinVerify（约 269 ms）
 和初始化。文本缓存的负结果说明下一步应优先拆 discovery/verify，而不是继续做文本 I/O 缓存。
+
+## Phase 2：WebP 解码、原生归一化、扫描快照
+
+### Java WebP lossless 直接 raster 写入
+
+VP8L 解码器最终画进 `TYPE_4BYTE_ABGR` 的 `DataBufferByte`。`WDecoder` 原来对每个 literal、color-cache 和
+backward reference 调一次 `raster.setDataElements`/`getDataElements`；新增 `PixelRasterAccess` 在布局完全匹配时
+直接读写 A,B,G,R 字节，其他布局（palette/predictor 子图、匿名 DataBuffer、translated raster）继续走原路径。
+
+离线合成 4096×4096：
+
+```text
+sparse transparent: 1206.3 -> 827.4 ms (-31%)
+sparse transparent:  980.6 -> 624.9 ms (-36%)
+flat:                143.2-160.8 -> 75.4-80.7 ms (-48%~-53%)
+```
+
+真实客户端 Java-only 复测 `nativeImageMs=1428.8/1826.9/1883.7`、`sinceSync=3843 ms`、429 帧。它与 Phase 1c 的
+1502–2111 ms 有重叠，单次客户端轮次不足以证明端到端收益；这条保留为原生不可用时的回退优化，不作为首绘主要
+收益。
+
+### 原生 WebP→PNG
+
+`rust/ysmu_native` 新增 `image-webp 0.2.5`（纯 Rust，MIT/Apache，只增加 3 个 lock 包）和
+`encodeWebpAsPng`：VP8L lossless 解码后直接交给现有 `png` 编码器，不经过 `BufferedImage`/`getRGB`。
+lossy、动画、超尺寸、截断/乱码全部返回 `null`，继续走 Java。
+
+真实 AK_Rosmontis：
+
+```text
+nativeImageMs=270.5  (main 127.0, sub 53.1, arrow 11.2; first AVIF avatar 107.8)
+sinceSyncMs=2826  framesSeen=120
+post p99=4.2932  max=9.3275  peakHeapMb=1038  gcCount=0
+```
+
+对比 Java 快路径的 1883.7 ms / `sinceSync=3843`，loader 图片校验下降约 **1.6s**，首绘提前约 **1.0s**。
+`ParityWebp` 用 2 个 VP8L 夹具在 level 0/2/6/9 逐像素对比 Java/原生，并确认 3 个内置 lossy WebP 全部被拒绝；
+本地真实目标缓存的 2 张 4096² WebP 也逐像素一致。`ImageDecodeReuseCheck` 在原生 DLL 存在时断言
+`decodeCalls=0`/`pngEncodeCalls=0`，旧 DLL 缺符号时静默回退。
+
+### 扫描快照与几何单解析
+
+`ScanTree` 增加规范化路径索引，四个格式扫描器优先用捕获属性；`BuiltinModelIndex` 的发现、每模型文件列表和
+stat 签名共用一次 BUILT 快照；符号链接节点回退 `Files.isRegularFile`，ZIP 暂存目录仍走 `FileUtils.listFiles`。
+`FolderFormat` 先看 `.png` 文件名，再打开 main/arm。
+
+同一 90 源语料、清空 `cache/server`：
+
+```text
+baseline c9a81a7: cold 7625  (builtinExtract 3036, processing 3020, discovery 860, builtinVerify 513)
+                  hot  1024  (processing 224, discovery 528, builtinVerify 232)
+phase 2:          cold 6212  (builtinExtract 2837, processing 2427, discovery 358, builtinVerify 446)
+                  hot   655  (processing 211, discovery 240, builtinVerify 165)
+```
+
+热跑总耗时约 **-36%**，discovery **-55%**、builtinVerify **-29%**。冷跑扣除 `builtinExtract` 后约
+4589→3375 ms；`processing` 从 3020 降到 2427 ms。只保留快照优化再测，hot=680、cold scan-only≈3394，
+说明几何单解析的独立端到端贡献约 20–25 ms（phase 内 processing 约 -246 ms），其余收益来自扫描快照。
+
+`YSMFolderDeserializer.parseGeometry` 删除了丢弃结果的 Jackson 全量绑定，改为一次 Gson 树 + 严格结构校验。
+132 个真实几何 JSON 的旧/新接受集对比为 `oldFail=0 newFail=0 mismatches=0`。已知窄差异：Gson 树对重复键保留
+最后一个，旧 Jackson 流式绑定会先校验第一个值；重复键且第一个值类型错误时新路径会接受。上传路径
+`ModelFileValidator` 仍跑完整 Jackson 校验；`GeometryParseCheck pass=192`、完整 21 项检查通过。
