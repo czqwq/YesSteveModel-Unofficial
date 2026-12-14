@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.LongAdder;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.filefilter.FileFileFilter;
@@ -30,7 +31,17 @@ import com.google.common.collect.Maps;
 
 public final class FolderFormat {
 
+    /**
+     * 夹具用计数：{@link #isModelDirectory} 真正打开 main.json/arm.json 的次数。一次 {@code LongAdder} 自增相对一次
+     * 文件打开可以忽略，而它让"先看 png 就不再打开模型文件"成为可断言的（见 {@code LoadingPerfCheck}）。
+     */
+    private static final LongAdder MODEL_FILE_OPENS = new LongAdder();
+
     private FolderFormat() {}
+
+    static long modelFileOpenCount() {
+        return MODEL_FILE_OPENS.sum();
+    }
 
     /**
      * M-12:改用 {@code walkFileTree} + {@link OpenYsmFormat#toModelName}(与 OpenYsmFormat/YsmFormat
@@ -62,7 +73,9 @@ public final class FolderFormat {
                         // 会变成一个和包同名的模型，并把包封面 ysm-pack.png 当贴图收进去。
                         return FileVisitResult.CONTINUE;
                     }
-                    if (Files.isRegularFile(dir.resolve("ysm.json")) && hasOpenYsmRegistration(rootPath, dir)) {
+                    // 评审 17：目录探测由共享快照回答（符号链接节点仍回退到 Files.isRegularFile）。
+                    if (ModelScanWork.isRegularFile(dir.resolve("ysm.json"))
+                        && hasOpenYsmRegistration(rootPath, dir)) {
                         return FileVisitResult.SKIP_SUBTREE;
                     }
                     if (!isModelDirectory(dir)) {
@@ -105,25 +118,41 @@ public final class FolderFormat {
      * <p>
      * 包内可见是为了让 {@link ZipModelFormat} 用同一份规则判断 {@code .zip} 解出来的暂存目录是不是 legacy 平铺模型
      * ——"怎么算一个平铺文件夹模型"只有这一处定义。
+     * <p>
+     * 评审 17：先看文件名里有没有 {@code .png}，没有就直接判否。旧顺序对每个普通目录都会先打开 main.json/arm.json
+     * 各读 4 KiB 再发现没有贴图——目录树里这类目录占绝大多数，而 {@code hasTextureFile} 是三个条件里唯一只能看
+     * 文件名的一个。判定结果不变：缺 png 时旧实现同样返回 false。
      */
     static boolean isModelDirectory(Path dir) {
+        Collection<File> files = filesUnder(dir);
+        if (!hasTextureFile(files)) {
+            return false;
+        }
         boolean hasMainModelFile = false;
         boolean hasArmModelFile = false;
-        boolean hasTextureFile = false;
-        Collection<File> files = filesUnder(dir);
         for (File file : files) {
             String fileName = file.getName();
-            if (MAIN_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
+            if (!hasMainModelFile && MAIN_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
                 hasMainModelFile = true;
             }
-            if (ARM_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
+            if (!hasArmModelFile && ARM_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
                 hasArmModelFile = true;
             }
-            if (fileName.endsWith(".png")) {
-                hasTextureFile = true;
+            if (hasMainModelFile && hasArmModelFile) {
+                return true;
             }
         }
-        return hasMainModelFile && hasArmModelFile && hasTextureFile;
+        return false;
+    }
+
+    private static boolean hasTextureFile(Collection<File> files) {
+        for (File file : files) {
+            if (file.getName()
+                .endsWith(".png")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -295,6 +324,7 @@ public final class FolderFormat {
     }
 
     private static boolean isNotBlankFile(File file) {
+        MODEL_FILE_OPENS.increment();
         try (Reader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
             char[] buffer = new char[4096];
             int read;

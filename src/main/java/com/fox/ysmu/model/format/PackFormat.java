@@ -138,7 +138,7 @@ public final class PackFormat {
         int iconHeight = 0;
         int iconFormat = 0;
         Path cover = dir.resolve(ServerModelManager.PACK_ICON_FILE_NAME);
-        if (Files.isRegularFile(cover)) {
+        if (ModelScanWork.isRegularFile(cover)) {
             icon = Files.readAllBytes(cover);
             iconFormat = YSMFolderDeserializer.detectFormat(icon);
             int[] size = readImageSize(icon);

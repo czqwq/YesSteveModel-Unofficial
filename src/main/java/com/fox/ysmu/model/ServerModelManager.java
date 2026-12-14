@@ -470,6 +470,8 @@ public final class ServerModelManager {
                 perf.indexSourceReadBytes,
                 ModelScanWork.treeCaptureCount(),
                 ModelScanWork.fallbackWalkCount(),
+                ModelScanWork.snapshotAnswerCount(),
+                ModelScanWork.filesystemProbeCount(),
                 pruneRemoved);
             last = snapshot;
             active = false;
@@ -550,13 +552,16 @@ public final class ServerModelManager {
         final long indexReadBytes;
         final long treeCaptures;
         final long fallbackWalks;
+        final long snapshotAnswers;
+        final long filesystemProbes;
         final int pruneRemoved;
 
         ScanSnapshot(long totalMs, Map<String, Long> phases, long taskCount, long taskTotalMs,
             long taskRegistrations, long taskMaxMs, String taskMaxModel, long sources, long sourcesReused, int models,
             int modern, int packs, long legacyWrites, long legacyReuses, long openYsmWrites, long openYsmReuses,
             long indexHits, long indexMisses, long fullReads, long fullReadBytes, long headerReads,
-            long indexReadBytes, long treeCaptures, long fallbackWalks, int pruneRemoved) {
+            long indexReadBytes, long treeCaptures, long fallbackWalks, long snapshotAnswers, long filesystemProbes,
+            int pruneRemoved) {
             this.totalMs = totalMs;
             this.phases = phases;
             this.taskCount = taskCount;
@@ -581,6 +586,8 @@ public final class ServerModelManager {
             this.indexReadBytes = indexReadBytes;
             this.treeCaptures = treeCaptures;
             this.fallbackWalks = fallbackWalks;
+            this.snapshotAnswers = snapshotAnswers;
+            this.filesystemProbes = filesystemProbes;
             this.pruneRemoved = pruneRemoved;
         }
 
@@ -639,7 +646,9 @@ public final class ServerModelManager {
                 + " headerReads=" + headerReads
                 + " indexReadBytes=" + indexReadBytes
                 + " treeCaptures=" + treeCaptures
-                + " fallbackWalks=" + fallbackWalks;
+                + " fallbackWalks=" + fallbackWalks
+                + " snapshotAnswers=" + snapshotAnswers
+                + " filesystemProbes=" + filesystemProbes;
         }
     }
 
@@ -809,7 +818,8 @@ public final class ServerModelManager {
 
     /** 该目录是否是 OpenYSM 包根（含 {@code ysm-pack.json}），即"装模型的文件夹"而不是模型本身。 */
     public static boolean isPackRoot(Path dir) {
-        return dir != null && Files.isRegularFile(dir.resolve(PACK_INFO_FILE_NAME));
+        // 评审 17：判定点只有一份，扫描期间由捕获快照回答（文件夹扫描器每个目录都问它）。
+        return ModelScanWork.isPackRoot(dir);
     }
 
     public static void sendRequestSyncModelMessage(List<EntityPlayer> playerList) {

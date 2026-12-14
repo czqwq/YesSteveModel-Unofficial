@@ -43,6 +43,10 @@ public final class ModelScanWork {
     private static final ThreadLocal<ModelScanWork> CURRENT = new ThreadLocal<>();
     private static final LongAdder TREE_CAPTURES = new LongAdder();
     private static final LongAdder FALLBACK_WALKS = new LongAdder();
+    /** 快照回答了多少次"是不是普通文件"（零系统调用）；见 {@link #isRegularFile(Path)}。 */
+    private static final LongAdder SNAPSHOT_ANSWERS = new LongAdder();
+    /** 快照回答不了、退回 {@link Files#isRegularFile} 的次数（符号链接节点或不在快照里的路径）。 */
+    private static final LongAdder FILESYSTEM_PROBES = new LongAdder();
     private final List<Task> tasks = new ArrayList<>();
     private final Map<Path, Integer> remaining = new HashMap<>();
     private final Set<Path> reused;
@@ -105,6 +109,51 @@ public final class ModelScanWork {
             .equals(normalized) ? tree : null;
     }
 
+    /**
+     * 扫描器用的"这是不是普通文件"：当前扫描根的快照能回答就直接用（零系统调用）；快照没有这个节点、或该节点是
+     * 符号链接时回退到 {@link Files#isRegularFile}。
+     * <p>
+     * 符号链接这一支是<b>语义</b>，不是保守做法：快照按 {@code NOFOLLOW_LINKS} 捕获，而旧扫描器的每一次判定都走
+     * {@code Files.isRegularFile} / {@code File.isFile()}——它们跟随链接。所以链接节点必须交回文件系统，否则
+     * 一个链接成 {@code ysm.json} 的目录会从模型列表里消失。
+     * </p>
+     */
+    public static boolean isRegularFile(Path path) {
+        ScanTree tree = currentScanTree();
+        if (tree != null) {
+            Boolean answer = tree.isRegularFile(path);
+            if (answer != null) {
+                SNAPSHOT_ANSWERS.increment();
+                return answer;
+            }
+        }
+        FILESYSTEM_PROBES.increment();
+        return Files.isRegularFile(path);
+    }
+
+    /**
+     * 回放 {@link SimpleFileVisitor} 时的同一判定：{@code attributes} 是本次遍历已经读到的属性（同样是 NOFOLLOW）。
+     * 链接节点仍然回退到跟随链接的旧判定。
+     */
+    public static boolean isRegularFile(Path path, BasicFileAttributes attributes) {
+        if (attributes == null) {
+            return Files.isRegularFile(path);
+        }
+        if (attributes.isSymbolicLink()) {
+            return Files.isRegularFile(path);
+        }
+        return attributes.isRegularFile();
+    }
+
+    /**
+     * 包根的判定点（文件名仍由 {@link ServerModelManager#PACK_INFO_FILE_NAME} 定义）。放在这里是为了让三个扫描器
+     * 共用<b>一份</b>实现，并且有快照时由快照回答；{@link ServerModelManager#isPackRoot(Path)} 委托到它，
+     * 所以扫描路径与非扫描路径不会分叉。
+     */
+    public static boolean isPackRoot(Path dir) {
+        return dir != null && isRegularFile(dir.resolve(ServerModelManager.PACK_INFO_FILE_NAME));
+    }
+
     public static long treeCaptureCount() {
         return TREE_CAPTURES.sum();
     }
@@ -113,9 +162,21 @@ public final class ModelScanWork {
         return FALLBACK_WALKS.sum();
     }
 
+    /** 快照直接回答的目录探测次数（评审 17 的可观测指标）。 */
+    public static long snapshotAnswerCount() {
+        return SNAPSHOT_ANSWERS.sum();
+    }
+
+    /** 快照回答不了、退回文件系统的探测次数；正常扫描只应包含符号链接节点。 */
+    public static long filesystemProbeCount() {
+        return FILESYSTEM_PROBES.sum();
+    }
+
     public static void resetTreeStats() {
         TREE_CAPTURES.reset();
         FALLBACK_WALKS.reset();
+        SNAPSHOT_ANSWERS.reset();
+        FILESYSTEM_PROBES.reset();
     }
 
     public static void submit(Path source, Runnable action) {
@@ -231,15 +292,24 @@ public final class ModelScanWork {
      * 一次目录遍历的不可变快照。节点按文件系统目录项排序，回放时仍走
      * {@link SimpleFileVisitor#preVisitDirectory} / {@link SimpleFileVisitor#visitFile} / {@code postVisitDirectory}，
      * 因此每个扫描器原来的 SKIP_SUBTREE 与包根/嵌套目录裁决逻辑保持不变。
+     *
+     * <p>
+     * 捕获时同时建一张按<b>规范化绝对路径</b>索引的节点表：扫描器问"这个目录里有没有 {@code ysm.json}"这类问题时
+     * 不再每次 {@code stat}，也不用从根递归 {@code find}。属性仍然是捕获那一刻的
+     * {@link BasicFileAttributes}（{@code NOFOLLOW_LINKS}）——{@link #isRegularFile(Path)} 对符号链接节点返回
+     * {@code null}，调用方据此回退到跟随链接的文件系统判定，见 {@link ModelScanWork#isRegularFile(Path)}。
+     * </p>
      */
     public static final class ScanTree {
 
         private final Path root;
         private final Node rootNode;
+        private final Map<Path, Node> index;
 
-        private ScanTree(Path root, Node rootNode) {
+        private ScanTree(Path root, Node rootNode, Map<Path, Node> index) {
             this.root = root;
             this.rootNode = rootNode;
+            this.index = index;
         }
 
         public static ScanTree capture(Path root) {
@@ -253,6 +323,8 @@ public final class ModelScanWork {
             if (node == null) {
                 return null;
             }
+            Map<Path, Node> index = new HashMap<>();
+            indexNodes(node, index);
             TREE_CAPTURES.increment();
             ysmu.LOG.info(
                 "[YSMU-SCAN] tree root={} dirs={} files={} elapsedMs={}",
@@ -260,7 +332,7 @@ public final class ModelScanWork {
                 node.directoryCount(),
                 node.fileCount(),
                 (System.nanoTime() - started) / 1_000_000L);
-            return new ScanTree(normalized, node);
+            return new ScanTree(normalized, node, index);
         }
 
         public Path root() {
@@ -272,31 +344,121 @@ public final class ModelScanWork {
             walkNode(rootNode, visitor);
         }
 
+        /** 该路径在快照里的属性；不在快照里返回 {@code null}。链接节点返回的是链接<b>自身</b>的属性。 */
+        public BasicFileAttributes attributesOf(Path path) {
+            Node node = nodeOf(path);
+            return node == null ? null : node.attributes;
+        }
+
+        /**
+         * 该目录在快照里是否有名为 {@code name} 的直接子项：{@code TRUE/FALSE} 来自快照，{@code null} 表示快照
+         * 回答不了（目录不在快照里，或目录本身是符号链接）。子项按文件名排序，所以这里是一次二分查找。
+         */
+        public Boolean hasChild(Path directory, String name) {
+            Node node = nodeOf(directory);
+            if (node == null || name == null) {
+                return null;
+            }
+            if (node.attributes.isSymbolicLink()) {
+                return null;
+            }
+            if (!node.attributes.isDirectory()) {
+                return Boolean.FALSE;
+            }
+            return node.child(name) != null;
+        }
+
+        /**
+         * 快照回答"这个路径是不是普通文件"：{@code TRUE/FALSE} 来自捕获的属性，{@code null} 表示必须回退——
+         * 路径不在快照里（ZIP 暂存目录等），或节点是符号链接（旧调用方跟随链接）。
+         * <p>
+         * 父目录在快照里而子项不在时，答案是确定的 {@link Boolean#FALSE}：捕获只在条目不可读时才丢节点，而那种条目
+         * 的 {@code Files.isRegularFile} 也只会返回 {@code false}。
+         * </p>
+         */
+        public Boolean isRegularFile(Path path) {
+            if (path == null) {
+                return null;
+            }
+            Path normalized = normalize(path);
+            Node node = index.get(normalized);
+            if (node != null) {
+                if (node.attributes.isSymbolicLink()) {
+                    return null;
+                }
+                return node.attributes.isRegularFile();
+            }
+            Node parent = index.get(normalized.getParent());
+            if (parent != null && parent.attributes.isDirectory()) {
+                return Boolean.FALSE;
+            }
+            return null;
+        }
+
         /**
          * 当前树里某个目录下的直接普通文件；目录不在树里时返回 {@code null}。
          * 与 {@code FileUtils.listFiles(dir, ..., null)} 的非递归语义一致，不能在这里递归，
-         * 否则包根/父目录会被误判成模型。
+         * 否则包根/父目录会被误判成模型。链接到普通文件的节点也算（{@code File.isFile()} 跟随链接）。
          */
         public List<Path> regularFilesUnder(Path directory) {
-            if (directory == null) {
-                return null;
-            }
-            Path normalized = directory.toAbsolutePath()
-                .normalize();
-            Node node = find(rootNode, normalized);
-            if (node == null) {
-                node = find(rootNode, directory);
-            }
+            Node node = nodeOf(directory);
             if (node == null || !node.attributes.isDirectory()) {
                 return null;
             }
             List<Path> files = new ArrayList<>();
             for (Node child : node.children) {
-                if (child.attributes.isRegularFile()) {
+                if (isRegularFileNode(child)) {
                     files.add(child.path);
                 }
             }
             return files;
+        }
+
+        /**
+         * 该目录子树里的所有普通文件（递归，不跟随链接目录）；目录不在树里时返回 {@code null}。
+         * 单次遍历，取代"每个模型目录再 {@code Files.walk} 一次"。
+         */
+        public List<Path> regularFilesRecursively(Path directory) {
+            Node node = nodeOf(directory);
+            if (node == null || !node.attributes.isDirectory()) {
+                return null;
+            }
+            List<Path> files = new ArrayList<>();
+            collectRegularFiles(node, files);
+            return files;
+        }
+
+        private Node nodeOf(Path path) {
+            return path == null ? null : index.get(normalize(path));
+        }
+
+        private static Path normalize(Path path) {
+            return path.toAbsolutePath()
+                .normalize();
+        }
+
+        private static void indexNodes(Node node, Map<Path, Node> index) {
+            index.put(normalize(node.path), node);
+            for (Node child : node.children) {
+                indexNodes(child, index);
+            }
+        }
+
+        private static boolean isRegularFileNode(Node node) {
+            if (node.attributes.isRegularFile()) {
+                return true;
+            }
+            return node.attributes.isSymbolicLink() && Files.isRegularFile(node.path);
+        }
+
+        private static void collectRegularFiles(Node node, List<Path> files) {
+            for (Node child : node.children) {
+                if (isRegularFileNode(child)) {
+                    files.add(child.path);
+                } else if (child.attributes.isDirectory()) {
+                    collectRegularFiles(child, files);
+                }
+            }
         }
 
         private static FileVisitResult walkNode(Node node, SimpleFileVisitor<Path> visitor) throws IOException {
@@ -341,17 +503,6 @@ public final class ModelScanWork {
             }
         }
 
-        private static Node find(Node node, Path target) {
-            if (node.path.equals(target)) {
-                return node;
-            }
-            for (Node child : node.children) {
-                Node found = find(child, target);
-                if (found != null) return found;
-            }
-            return null;
-        }
-
         private static final class Node {
 
             private final Path path;
@@ -362,6 +513,26 @@ public final class ModelScanWork {
                 this.path = path;
                 this.attributes = attributes;
                 this.children = children;
+            }
+
+            /** 直接子项按文件名排序（见 {@code captureNode}），所以按名字查是一次二分。 */
+            private Node child(String name) {
+                int low = 0;
+                int high = children.size() - 1;
+                while (low <= high) {
+                    int middle = (low + high) >>> 1;
+                    int comparison = children.get(middle).path.getFileName()
+                        .toString()
+                        .compareTo(name);
+                    if (comparison < 0) {
+                        low = middle + 1;
+                    } else if (comparison > 0) {
+                        high = middle - 1;
+                    } else {
+                        return children.get(middle);
+                    }
+                }
+                return null;
             }
 
             private long directoryCount() {
