@@ -337,3 +337,50 @@ writerQueued=24, writerMaxQueue=2, writerJoinMs=34ms, writerFailures=0
 
 writer 没有成为冷 processing 的关键路径，拆分反而引入额外登记/同步开销；按“无收益必须回退”，
 W1a 的 server/cache 改动已全部回退，只保留 PBR 门控、E1/E2 和之前的 Phase 2 优化。
+
+## Phase 4：5a、动画时间戳、AVIF 与本地注册拆账
+
+### 5a 每文件摘要缓存（未合入）
+
+实现了进程内 `path+size+mtime → SHA-256` 缓存，并把源树指纹改成“配方标签 + 相对路径 + 文件摘要”。
+hot 预期能省掉约 59.7MB 源整读，但代价是同 size + 同 mtime 的改写不再被内容摘要发现——`ReloadModesCheck`
+原本专门覆盖的“等长改写 + 恢复 mtime 仍能检测”语义被改成“文档化不检测”。这违反前一轮“缓存失效靠内容
+摘要”的保证，而 hot 收益只有约 30–80ms 量级，因此**未合入**；`INDEX_VERSION` 也未改动。
+
+### 动画时间戳预解析（无 wall 收益，已回退）
+
+把 `parseChannelToKeyframes` 的时间键改为入口解析一次、排序只比较 float。夹具证明解析次数从 400 键的
+**6288 次降到 400 次**，`ANIMATION_KEYFRAME_RESULT pass=2592`，但 90 源冷扫描没有 wall 收益：
+
+```text
+animation: cold processing 2654 / 2561 / 2613 ms, hot 261 / 247 / 250 ms
+baseline:  cold processing 2661 / 2568 / 2636 ms, hot 254 / 249 / 254 ms
+```
+
+processing 是 3 worker 墙钟，减少的 CPU 被并行/分配/GC 吞掉。按“无实测收益必须回退”，动画改动已全部回退。
+
+### AVIF（暂缓）
+
+冷 JFR 的 AVIF 8.8% 全部是**作者头像**（内置 17 张，约 460ms CPU、wall 约 0.1s），不是模型贴图，也不在
+目标首绘链路；原生 AVIF 需要 dav1d/六平台 C 依赖，收益只有 0.1s 量级，暂不做。扫描内按 MD5 复用重复头像
+PNG 也只能省约 0.03–0.05s wall，优先级低于 Gson。
+
+### 本地注册与选择拆账
+
+默认关闭的 `YSMU_PERF_REGISTRATION=1` / `-Dysmu.perf.registration=true` 现在输出每模型阶段、汇总、
+SyncModelInfo apply、prepareModelSync 和选择采样。真实客户端一轮：
+
+```text
+local registration: models=25 totalMs=2600
+  sidecarMs=1115  decryptMs=181  verifyMs=63  bridgeMs=30  deserializeMs=0.026  modelMaxMs=360
+
+selection: syncToSelectionMs=1122
+  nettyToTaskMs=0.009  entityWaitMs=0  applyMs=0.1  retries=0
+  tick sample avg=0.012ms max=0.75ms
+
+current target: sinceSync=1957ms build=213.6ms upload=80.8ms uploadToDraw=83.3ms frames=69
+```
+
+结论：本地注册的 2.6s 中，已计时的最大项是 **sidecar 写 1115ms**；selection 的 1.1s **不**在包到达/
+实体查找/apply/tick 采样里（这些合计 <1ms），需要继续在服务端发送/客户端 tick 边界加时间戳。两者都不在
+目标首绘窗口；首绘当前仍约 1.96s。
