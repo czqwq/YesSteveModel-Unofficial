@@ -20,7 +20,8 @@
 
 package software.bernie.geckolib3.molang.runtime.binding;
 
-import software.bernie.geckolib3.molang.parser.ast.*;
+import software.bernie.geckolib3.molang.parser.ast.AssignableVariableExpression;
+import software.bernie.geckolib3.molang.parser.ast.ExecutionScopeExpression;
 import software.bernie.geckolib3.molang.runtime.ExpressionEvaluatorImpl;
 import software.bernie.geckolib3.molang.runtime.Function;
 

@@ -1,7 +1,33 @@
 package software.bernie.geckolib3.molang.builtin;
 
 import software.bernie.geckolib3.molang.binding.ContextBinding;
-import software.bernie.geckolib3.molang.builtin.math.*;
+import software.bernie.geckolib3.molang.builtin.math.Abs;
+import software.bernie.geckolib3.molang.builtin.math.ACos;
+import software.bernie.geckolib3.molang.builtin.math.ASin;
+import software.bernie.geckolib3.molang.builtin.math.Atan;
+import software.bernie.geckolib3.molang.builtin.math.ATan2;
+import software.bernie.geckolib3.molang.builtin.math.Ceil;
+import software.bernie.geckolib3.molang.builtin.math.Clamp;
+import software.bernie.geckolib3.molang.builtin.math.Cos;
+import software.bernie.geckolib3.molang.builtin.math.DieRoll;
+import software.bernie.geckolib3.molang.builtin.math.DieRollInteger;
+import software.bernie.geckolib3.molang.builtin.math.Exp;
+import software.bernie.geckolib3.molang.builtin.math.Floor;
+import software.bernie.geckolib3.molang.builtin.math.HermitBlend;
+import software.bernie.geckolib3.molang.builtin.math.Lerp;
+import software.bernie.geckolib3.molang.builtin.math.LerpRotate;
+import software.bernie.geckolib3.molang.builtin.math.Ln;
+import software.bernie.geckolib3.molang.builtin.math.Max;
+import software.bernie.geckolib3.molang.builtin.math.Min;
+import software.bernie.geckolib3.molang.builtin.math.MinAngle;
+import software.bernie.geckolib3.molang.builtin.math.Mod;
+import software.bernie.geckolib3.molang.builtin.math.Pow;
+import software.bernie.geckolib3.molang.builtin.math.Random;
+import software.bernie.geckolib3.molang.builtin.math.RandomInteger;
+import software.bernie.geckolib3.molang.builtin.math.Round;
+import software.bernie.geckolib3.molang.builtin.math.Sin;
+import software.bernie.geckolib3.molang.builtin.math.Sqrt;
+import software.bernie.geckolib3.molang.builtin.math.Trunc;
 
 public class MathBinding extends ContextBinding {
 

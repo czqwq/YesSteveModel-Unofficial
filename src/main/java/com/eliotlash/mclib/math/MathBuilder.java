@@ -7,7 +7,18 @@ import java.util.List;
 import java.util.Map;
 
 import com.eliotlash.mclib.math.functions.Function;
-import com.eliotlash.mclib.math.functions.classic.*;
+import com.eliotlash.mclib.math.functions.classic.Abs;
+import com.eliotlash.mclib.math.functions.classic.ACos;
+import com.eliotlash.mclib.math.functions.classic.ASin;
+import com.eliotlash.mclib.math.functions.classic.ATan;
+import com.eliotlash.mclib.math.functions.classic.ATan2;
+import com.eliotlash.mclib.math.functions.classic.Cos;
+import com.eliotlash.mclib.math.functions.classic.Exp;
+import com.eliotlash.mclib.math.functions.classic.Ln;
+import com.eliotlash.mclib.math.functions.classic.Mod;
+import com.eliotlash.mclib.math.functions.classic.Pow;
+import com.eliotlash.mclib.math.functions.classic.Sin;
+import com.eliotlash.mclib.math.functions.classic.Sqrt;
 import com.eliotlash.mclib.math.functions.limit.Clamp;
 import com.eliotlash.mclib.math.functions.limit.Max;
 import com.eliotlash.mclib.math.functions.limit.Min;
@@ -15,7 +26,13 @@ import com.eliotlash.mclib.math.functions.rounding.Ceil;
 import com.eliotlash.mclib.math.functions.rounding.Floor;
 import com.eliotlash.mclib.math.functions.rounding.Round;
 import com.eliotlash.mclib.math.functions.rounding.Trunc;
-import com.eliotlash.mclib.math.functions.utility.*;
+import com.eliotlash.mclib.math.functions.utility.DieRoll;
+import com.eliotlash.mclib.math.functions.utility.DieRollInteger;
+import com.eliotlash.mclib.math.functions.utility.HermiteBlend;
+import com.eliotlash.mclib.math.functions.utility.Lerp;
+import com.eliotlash.mclib.math.functions.utility.LerpRotate;
+import com.eliotlash.mclib.math.functions.utility.Random;
+import com.eliotlash.mclib.math.functions.utility.RandomInteger;
 
 import software.bernie.geckolib3.core.molang.MolangException;
 

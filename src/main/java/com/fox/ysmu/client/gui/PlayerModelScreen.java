@@ -1,6 +1,8 @@
 package com.fox.ysmu.client.gui;
 
-import java.util.*;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 import net.minecraft.client.Minecraft;
@@ -13,7 +15,9 @@ import net.minecraft.client.gui.inventory.GuiInventory;
 import net.minecraft.client.resources.I18n;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.util.*;
+import net.minecraft.util.EnumChatFormatting;
+import net.minecraft.util.IChatComponent;
+import net.minecraft.util.ResourceLocation;
 
 import org.apache.commons.lang3.tuple.Pair;
 import org.lwjgl.input.Mouse;
@@ -26,7 +30,14 @@ import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
 import com.fox.ysmu.client.ClientPackInfo;
 import com.fox.ysmu.client.ClientPackRegistry;
-import com.fox.ysmu.client.gui.button.*;
+import com.fox.ysmu.client.gui.button.ConfigCheckBox;
+import com.fox.ysmu.client.gui.button.FlatColorButton;
+import com.fox.ysmu.client.gui.button.FlatIconButton;
+import com.fox.ysmu.client.gui.button.FolderButton;
+import com.fox.ysmu.client.gui.button.ModelButton;
+import com.fox.ysmu.client.gui.button.StarButton;
+import com.fox.ysmu.client.gui.button.TextureButton;
+import com.fox.ysmu.client.gui.button.TextureCountButton;
 import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.network.NetworkHandler;

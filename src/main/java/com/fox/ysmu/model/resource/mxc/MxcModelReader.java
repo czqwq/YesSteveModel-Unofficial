@@ -25,7 +25,31 @@ import javax.imageio.stream.ImageInputStream;
 import com.fox.ysmu.model.resource.SupportedAudioProbe;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
-import com.fox.ysmu.model.resource.pojo.RawYsmModel.*;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawMetadata.Author;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.ConfigForm;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.ExtraAnimationButton;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.ExtraAnimationClassify;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimation;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationController;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationControllerFile;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationFile;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawBone;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawBoneAnimation;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawControllerState;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawCube;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawDataFile;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawEntry;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawFace;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawGeometry;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawImage;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawKeyframe;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawLanguageFile;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawMetadata;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawSoundEffect;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawSubEntity;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawTexture;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawTimelineEvent;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawTexture.SubTexture;
 
 /** Reads upstream src/main/proto/{manifest,asset,common} into the port's existing model representation. */
 public final class MxcModelReader {

@@ -25,7 +25,14 @@ import org.jetbrains.annotations.Nullable;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
-import com.fox.ysmu.client.animation.condition.*;
+import com.fox.ysmu.client.animation.condition.ConditionalHold;
+import com.fox.ysmu.client.animation.condition.ConditionalPassenger;
+import com.fox.ysmu.client.animation.condition.ConditionalSwing;
+import com.fox.ysmu.client.animation.condition.ConditionalUse;
+import com.fox.ysmu.client.animation.condition.ConditionalVehicle;
+import com.fox.ysmu.client.animation.condition.ConditionArmor;
+import com.fox.ysmu.client.animation.condition.ConditionManager;
+import com.fox.ysmu.client.animation.condition.InnerClassify;
 import com.fox.ysmu.client.animation.controller.OpenYsmPlayerControllerRuntime;
 import com.fox.ysmu.client.animation.molang.CtrlScriptBinding;
 import com.fox.ysmu.client.animation.molang.MolangFrameContext;

@@ -25,7 +25,21 @@ import java.util.List;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import software.bernie.geckolib3.molang.parser.ast.*;
+import software.bernie.geckolib3.molang.parser.ast.ArrayAccessExpression;
+import software.bernie.geckolib3.molang.parser.ast.AssignableVariableExpression;
+import software.bernie.geckolib3.molang.parser.ast.BinaryExpression;
+import software.bernie.geckolib3.molang.parser.ast.CallExpression;
+import software.bernie.geckolib3.molang.parser.ast.ExecutionScopeExpression;
+import software.bernie.geckolib3.molang.parser.ast.Expression;
+import software.bernie.geckolib3.molang.parser.ast.ExpressionVisitor;
+import software.bernie.geckolib3.molang.parser.ast.FloatExpression;
+import software.bernie.geckolib3.molang.parser.ast.IdentifierExpression;
+import software.bernie.geckolib3.molang.parser.ast.StatementExpression;
+import software.bernie.geckolib3.molang.parser.ast.StringExpression;
+import software.bernie.geckolib3.molang.parser.ast.StructAccessExpression;
+import software.bernie.geckolib3.molang.parser.ast.TernaryConditionalExpression;
+import software.bernie.geckolib3.molang.parser.ast.UnaryExpression;
+import software.bernie.geckolib3.molang.parser.ast.VariableExpression;
 import software.bernie.geckolib3.molang.runtime.binding.ValueConversions;
 
 @SuppressWarnings("rawtypes,unchecked")

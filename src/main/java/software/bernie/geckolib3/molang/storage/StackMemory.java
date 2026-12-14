@@ -1,6 +1,10 @@
 package software.bernie.geckolib3.molang.storage;
 
-import java.util.*;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Iterator;
+import java.util.List;
+import java.util.ListIterator;
 
 import org.jetbrains.annotations.NotNull;
 
