@@ -75,6 +75,7 @@ import com.fox.ysmu.network.message.RequestSyncModel;
 import com.fox.ysmu.network.message.S2CReloadProgress;
 import com.fox.ysmu.network.message.S2CVersionCheck17;
 import com.fox.ysmu.network.message.SetModelAndTexture;
+import com.fox.ysmu.network.message.SyncModelInfo;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.util.GetJarResources;
 import com.fox.ysmu.util.ModelIdUtil;
@@ -861,10 +862,19 @@ public final class ServerModelManager {
             NetworkHandler.sendToClientPlayer(new S2CVersionCheck17(NetworkHandler.PROTOCOL_VERSION), player);
         }
         sendLegacySyncModel(player);
+        if (SyncModelInfo.perfTraceEnabled()) {
+            PERF_SYNC_REQUESTED_AT.put(player.getEntityId(), System.nanoTime());
+        }
     }
 
     private static void sendLegacySyncModel(EntityPlayer player) {
         NetworkHandler.sendToClientPlayer(new RequestSyncModel(), player);
+    }
+
+    /** Diagnostics only: the nanoTime of the last enqueued sync request for this entity, or {@code -1}. */
+    public static long perfSyncRequestedAt(int entityId) {
+        Long at = PERF_SYNC_REQUESTED_AT.get(entityId);
+        return at == null ? -1L : at;
     }
 
     public static void reloadPacks() {
@@ -887,6 +897,15 @@ public final class ServerModelManager {
             finishScanPhases();
         }
     }
+
+    /**
+     * Diagnostics only: the {@code nanoTime} at which a model-sync request was actually enqueued for a player,
+     * keyed by entity id. {@link SyncModelInfo} reads it while the opt-in selection boundary trace is on, so its
+     * enqueue line can report the server-side half ("how long after we asked did the selection packet go out").
+     * A negative difference means the selection was enqueued before the request, which is the normal login order.
+     * Empty while tracing is off.
+     */
+    private static final Map<Integer, Long> PERF_SYNC_REQUESTED_AT = new ConcurrentHashMap<>();
 
     private static final AtomicBoolean STARTUP_RELOADING = new AtomicBoolean();
     /**
@@ -1100,6 +1119,10 @@ public final class ServerModelManager {
         Object connection = connectionOf(player);
         if (connection != null) {
             STARTUP_PENDING.remove(connection);
+        }
+        if (player != null) {
+            // The entity id is only meaningful for this connection; a respawned player gets a fresh anchor.
+            PERF_SYNC_REQUESTED_AT.remove(player.getEntityId());
         }
     }
 

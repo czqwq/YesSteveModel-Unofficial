@@ -1,6 +1,9 @@
 package com.fox.ysmu.network.message;
 
+import java.lang.management.ManagementFactory;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.entity.Entity;
@@ -10,10 +13,12 @@ import net.minecraft.util.ResourceLocation;
 
 import javax.annotation.Nullable;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.client.roaming.ClientRoamingSync;
 import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
@@ -28,10 +33,29 @@ public class SyncModelInfo implements IMessage {
     /** N-03: a remote player can show up a little later, so retry for at most 60 ticks (~3 s). */
     private static final int MAX_APPLY_ATTEMPTS = 60;
 
+    /**
+     * Opt-in selection-boundary diagnostics. Off by default. The same three switches as
+     * {@link ClientPerfTimeline#perfTraceEnabled()} are duplicated here because the enqueue half runs on a dedicated
+     * server, which must not load the client-side timeline class. Nothing in the packet layout changes.
+     */
+    private static final String PERF_TRACE_PROPERTY = "ysmu.perf.registration";
+    private static final boolean PERF_TRACE_ENV_ENABLED = "1".equals(System.getenv("YSMU_PERF_REGISTRATION"));
+    private static final boolean PERF_TRACE_PROPERTY_ENABLED = Boolean
+        .parseBoolean(System.getProperty(PERF_TRACE_PROPERTY, "false"));
+    private static final long STARTED_MILLIS = ManagementFactory.getRuntimeMXBean()
+        .getStartTime();
+    /** Bound for the integrated-server send table; a few dozen tracked players is the realistic size. */
+    private static final int SEND_TRACE_LIMIT = 128;
+    /** Enqueue records keyed by the entity the packet names; written on the server, read by a same-JVM client. */
+    private static final Map<Integer, SendTrace> SEND_TRACES = new ConcurrentHashMap<>();
+
     private int entityId;
     private NBTTagCompound modelInfoNBT;
     private long intentId;
     private boolean parsed;
+    /** Diagnostics only: the model id carried by this packet, extracted only while the boundary trace is on. */
+    @Nullable
+    private String traceModelId;
 
     public SyncModelInfo() {}
 
@@ -42,6 +66,38 @@ public class SyncModelInfo implements IMessage {
         if (modelInfo != null) {
             modelInfo.saveNBTData(this.modelInfoNBT);
             intentId = modelInfo.getSelectionIntent();
+            if (perfTraceEnabled()) {
+                ResourceLocation modelId = modelInfo.getModelId();
+                traceModelId = modelId == null ? null : modelId.toString();
+            }
+        }
+    }
+
+    /** Whether the opt-in selection boundary trace is on; mirrors {@link ClientPerfTimeline#perfTraceEnabled()}. */
+    public static boolean perfTraceEnabled() {
+        return Config.DEBUG_MODEL_LOAD || PERF_TRACE_ENV_ENABLED || PERF_TRACE_PROPERTY_ENABLED;
+    }
+
+    /**
+     * The enqueue record of the last packet sent for this entity in the current JVM, or {@code null} when the sender
+     * is a different JVM (a dedicated server). Only the intent-exact record is accepted so a stale send cannot be
+     * paired with a newer receive.
+     */
+    @Nullable
+    static SendTrace takeSendTrace(int entityId, long intentId) {
+        SendTrace trace = SEND_TRACES.get(entityId);
+        return trace == null || trace.intentId != intentId ? null : trace;
+    }
+
+    /** Diagnostics only: one server-side enqueue observation. */
+    static final class SendTrace {
+
+        private final long intentId;
+        private final long enqueuedAtNanos;
+
+        private SendTrace(long intentId, long enqueuedAtNanos) {
+            this.intentId = intentId;
+            this.enqueuedAtNanos = enqueuedAtNanos;
         }
     }
 
@@ -57,6 +113,9 @@ public class SyncModelInfo implements IMessage {
                 modelInfoNBT = tag;
                 intentId = intent;
                 parsed = true;
+                if (perfTraceEnabled()) {
+                    traceModelId = modelInfoNBT.getString("model_id");
+                }
             }
         } catch (RuntimeException invalid) {
             ysmu.LOG.warn("Ignoring malformed YSM model-info packet", invalid);
@@ -65,9 +124,42 @@ public class SyncModelInfo implements IMessage {
 
     @Override
     public void toBytes(ByteBuf buf) {
+        if (perfTraceEnabled()) {
+            noteSelectionEnqueued();
+        }
         buf.writeInt(this.entityId);
         ByteBufUtils.writeTag(buf, this.modelInfoNBT);
         buf.writeLong(intentId);
+    }
+
+    /**
+     * Diagnostics only: the last in-scope point before the channel writes the selection packet. FML encodes the
+     * message on the connection's event loop, so this timestamp is the enqueue/encode boundary rather than the
+     * earlier {@code new SyncModelInfo(...)} call site (which lives outside this class). The record is what an
+     * integrated server's client reads to compute send-to-receive; a dedicated client's table is empty.
+     */
+    private void noteSelectionEnqueued() {
+        try {
+            long now = System.nanoTime();
+            long wall = System.currentTimeMillis();
+            long sinceSyncRequest = ServerModelManager.perfSyncRequestedAt(entityId);
+            if (SEND_TRACES.size() >= SEND_TRACE_LIMIT) {
+                SEND_TRACES.clear();
+            }
+            SEND_TRACES.put(entityId, new SendTrace(intentId, now));
+            String sinceRequest = sinceSyncRequest < 0L ? "-1"
+                : String.format(Locale.ROOT, "%.3f", (now - sinceSyncRequest) / 1_000_000.0D);
+            ysmu.LOG.info(
+                "[YSMU-PERF] selection packet enqueue entity={} intent={} model={} epochMs={} uptimeMs={} sinceSyncRequestMs={}",
+                entityId,
+                intentId,
+                traceModelId == null || traceModelId.isEmpty() ? "none" : traceModelId,
+                wall,
+                wall - STARTED_MILLIS,
+                sinceRequest);
+        } catch (Throwable ignored) {
+            // Diagnostics must never change whether the packet is sent.
+        }
     }
 
     public static class Handler implements IMessageHandler<SyncModelInfo, IMessage> {
@@ -77,7 +169,11 @@ public class SyncModelInfo implements IMessage {
             if (ctx.side == Side.CLIENT && message.parsed) {
                 // Opt-in diagnostics: the receive timestamp is taken here on the network thread, and the client task
                 // reports the queue and apply halves. 0 means tracing is off and no trace object is allocated.
-                long receivedAt = perfTracing() ? System.nanoTime() : 0L;
+                long receivedAt = 0L;
+                if (perfTracing()) {
+                    receivedAt = System.nanoTime();
+                    noteSelectionReceived(message, receivedAt);
+                }
                 try {
                     handleEEP(message, receivedAt);
                 } catch (Exception e) {
@@ -89,6 +185,27 @@ public class SyncModelInfo implements IMessage {
 
         private static boolean perfTracing() {
             return ClientPerfTimeline.perfTraceEnabled();
+        }
+
+        /**
+         * Diagnostics only: hands the netty-side receipt to the client timeline, together with the server enqueue
+         * record when the sender ran in this JVM. On a dedicated server that record is absent and the timeline logs
+         * only this side's own timestamps.
+         */
+        private static void noteSelectionReceived(SyncModelInfo message, long receivedAt) {
+            try {
+                long receivedWallMillis = System.currentTimeMillis();
+                SendTrace send = takeSendTrace(message.entityId, message.intentId);
+                ClientPerfTimeline.noteSelectionPacketReceived(
+                    message.entityId,
+                    message.intentId,
+                    message.traceModelId,
+                    receivedAt,
+                    receivedWallMillis,
+                    send == null ? -1L : send.enqueuedAtNanos);
+            } catch (Throwable ignored) {
+                // Diagnostics must never change whether the packet is applied.
+            }
         }
 
         /**
@@ -190,6 +307,7 @@ public class SyncModelInfo implements IMessage {
                     trace.retries,
                     millis(trace.applyNanos),
                     millis(now - trace.receivedAt));
+                ClientPerfTimeline.noteSelectionApplyOutcome(message.entityId, message.intentId, trace.outcome);
             } catch (Throwable ignored) {
                 // Diagnostics must never change whether the packet is applied.
             }

@@ -4,6 +4,7 @@ import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -87,6 +88,19 @@ public final class ClientPerfTimeline {
     private static long selectionSampleNanosMax;
     @Nullable
     private static ResourceLocation lastSelectionSampleModel;
+
+    /**
+     * Receipts of clientbound selection ({@link com.fox.ysmu.network.message.SyncModelInfo}) packets, keyed by the
+     * entity id the packet names, while the opt-in boundary trace is on. The map is bounded by the number of tracked
+     * players (a newer packet for the same entity replaces the older receipt) and is empty while tracing is off.
+     */
+    private static final Map<Integer, SelectionReceipt> SELECTION_RECEIPTS = new ConcurrentHashMap<>();
+
+    /** The local player's selection as last read at tick END, so the tick that first observes a change can be named. */
+    @Nullable
+    private static ResourceLocation lastTickSelectionModel;
+    @Nullable
+    private static SelectionBoundary lastSelectionBoundary;
 
     /**
      * The built-in fallback main model. This mirrors {@code CustomPlayerModel.DEFAULT_MAIN_MODEL}; it is duplicated
@@ -432,6 +446,243 @@ public final class ClientPerfTimeline {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------------------------
+    // Selection packet boundary tracing: server enqueue -> netty receive -> the client tick that first reads the
+    // selection. The 1.1 s "sync -> selection" gap was outside the packet apply itself, so these timestamps split it
+    // into "when did the server enqueue", "when did netty see it" and "when did the client tick observe it". Every
+    // entry point returns before allocating while tracing is off; nothing here is read by a scheduling decision.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /**
+     * One receipt for a clientbound selection packet, recorded on the network thread. The server-side timestamps
+     * stay {@code -1} unless the sender runs in this JVM (integrated server): a dedicated server's {@code nanoTime}
+     * has a different origin, so the two clocks must not be subtracted from each other.
+     */
+    private static final class SelectionReceipt {
+
+        private final int entityId;
+        private final long intentId;
+        @Nullable
+        private final String modelId;
+        private final long receivedAtNanos;
+        private final long sentAtNanos;
+        private final long sendToReceiveNanos;
+        /** Terminal EEP apply result reported by the client task, or {@code null} while it is still pending. */
+        @Nullable
+        private volatile String applyOutcome;
+        /** Whether this receipt already produced its one "arrived but the tick has not seen it" line. */
+        private volatile boolean tickNoted;
+
+        private SelectionReceipt(int entityId, long intentId, @Nullable String modelId, long receivedAtNanos,
+            long sentAtNanos) {
+            this.entityId = entityId;
+            this.intentId = intentId;
+            this.modelId = modelId;
+            this.receivedAtNanos = receivedAtNanos;
+            this.sentAtNanos = sentAtNanos;
+            this.sendToReceiveNanos = sentAtNanos < 0L ? -1L : receivedAtNanos - sentAtNanos;
+        }
+    }
+
+    /**
+     * One measured selection boundary, recorded for the offline check and the summary line. Every timing field is
+     * {@code -1} when that half could not be observed (no packet, no round, or a dedicated server whose send side
+     * cannot be compared). {@code syncCompleteToSendNanos} is signed: a negative value means the packet was enqueued
+     * before the client's cache registration completed.
+     */
+    record SelectionBoundary(String outcome, int entityId, long intentId, @Nullable String modelId, long roundId,
+        @Nullable String applyOutcome, long syncCompleteToSendNanos, long sendToReceiveNanos, long receiveToTickNanos,
+        long tickSampleNanos, long syncToSelectionNanos, long syncToReceiveNanos, long syncCompleteToReceiveNanos) {}
+
+    /**
+     * The network thread received a clientbound selection packet. Called from
+     * {@code SyncModelInfo.Handler#onMessage} only while tracing is on. {@code sentAtNanos} is {@code -1} on a
+     * dedicated server; the same-JVM case adds the send-to-receive delta.
+     */
+    public static void noteSelectionPacketReceived(int entityId, long intentId, @Nullable String modelId,
+        long receivedAtNanos, long receivedWallMillis, long sentAtNanos) {
+        if (!perfTraceEnabled()) {
+            return;
+        }
+        long sinceSyncPacket03 = -1L;
+        long sinceSyncComplete = -1L;
+        long roundId = -1L;
+        synchronized (LOCK) {
+            Round current = round;
+            if (current != null) {
+                roundId = current.id;
+                sinceSyncPacket03 = signedNanosSince(receivedAtNanos, current.syncStartedAt);
+                sinceSyncComplete = signedNanosSince(receivedAtNanos, current.syncCompletedAt);
+            }
+        }
+        SELECTION_RECEIPTS
+            .put(entityId, new SelectionReceipt(entityId, intentId, modelId, receivedAtNanos, sentAtNanos));
+        try {
+            ysmu.LOG.info(
+                "[YSMU-PERF] selection packet received entity={} intent={} model={} round={} epochMs={} uptimeMs={} sinceSyncPacket03Ms={} sinceSyncCompleteMs={} sendToReceiveMs={} sendToReceiveSource={}",
+                entityId,
+                intentId,
+                modelId == null || modelId.isEmpty() ? "none" : modelId,
+                roundId,
+                receivedWallMillis,
+                receivedWallMillis - STARTED_MILLIS,
+                optionalMillis(sinceSyncPacket03),
+                optionalMillis(sinceSyncComplete),
+                optionalMillis(sentAtNanos < 0L ? -1L : receivedAtNanos - sentAtNanos),
+                sentAtNanos < 0L ? "unavailable" : "same-jvm");
+        } catch (Throwable ignored) {
+            // Diagnostics only.
+        }
+    }
+
+    /** The client task applied (or deliberately did not apply) the packet; {@code outcome} is the apply trace result. */
+    public static void noteSelectionApplyOutcome(int entityId, long intentId, @Nullable String outcome) {
+        if (!perfTraceEnabled() || outcome == null) {
+            return;
+        }
+        SelectionReceipt receipt = SELECTION_RECEIPTS.get(entityId);
+        if (receipt != null && receipt.intentId == intentId) {
+            receipt.applyOutcome = outcome;
+        }
+    }
+
+    /**
+     * Tick END, after the local selection was read. Distinguishes the four possible boundaries for the local player:
+     * the packet and the tick agree ({@code packet-then-tick}); the packet was applied but the next tick still shows
+     * the old model ({@code packet-arrived-tick-not-yet}); the model changed without any traced packet
+     * ({@code tick-without-packet}); or the tick changed to a different model than the traced packet
+     * ({@code tick-other-model}). A receipt may first report the not-yet state and later the resolving
+     * packet-then-tick line; each state is logged once.
+     */
+    public static void noteSelectionTickBoundary(int localEntityId, @Nullable ResourceLocation selectedModelId,
+        long tickSampleNanos) {
+        if (!perfTraceEnabled()) {
+            return;
+        }
+        long now = clock.nanoTime();
+        SelectionBoundary boundary = null;
+        synchronized (LOCK) {
+            boolean changed = selectedModelId == null ? lastTickSelectionModel != null
+                : !selectedModelId.equals(lastTickSelectionModel);
+            lastTickSelectionModel = selectedModelId;
+            Round current = round;
+            SelectionReceipt receipt = localEntityId < 0 ? null : SELECTION_RECEIPTS.get(localEntityId);
+            if (receipt != null) {
+                String outcome = receipt.applyOutcome;
+                // Only a changed EEP is something the next tick must observe; "applied" means the packet named the
+                // model the client already had, so there is no tick boundary to wait for.
+                boolean applied = "applied-model-changed".equals(outcome);
+                boolean reportable = selectedModelId != null && !isDefaultModel(selectedModelId);
+                boolean matches = selectedModelId != null && receipt.modelId != null
+                    && receipt.modelId.equals(selectedModelId.toString());
+                if (changed && matches) {
+                    receipt.tickNoted = true;
+                    if (reportable) {
+                        boundary = buildSelectionBoundary("packet-then-tick", receipt, current, now, tickSampleNanos);
+                    }
+                    SELECTION_RECEIPTS.remove(localEntityId, receipt);
+                } else if (changed) {
+                    receipt.tickNoted = true;
+                    if (reportable) {
+                        boundary = buildSelectionBoundary("tick-other-model", receipt, current, now, tickSampleNanos);
+                    }
+                    SELECTION_RECEIPTS.remove(localEntityId, receipt);
+                } else if (!receipt.tickNoted && applied && reportable) {
+                    // The EEP write already happened but this tick still reads the old model. Keep the receipt so a
+                    // later tick that finally shows it can still report the full packet-to-tick delta.
+                    receipt.tickNoted = true;
+                    boundary = buildSelectionBoundary(
+                        "packet-arrived-tick-not-yet",
+                        receipt,
+                        current,
+                        now,
+                        tickSampleNanos);
+                } else if (!receipt.tickNoted && outcome != null && !"pending".equals(outcome)) {
+                    // The packet was applied for someone else, was rejected, or lost its world; it will never change
+                    // the local EEP, so it cannot produce a boundary.
+                    receipt.tickNoted = true;
+                    SELECTION_RECEIPTS.remove(localEntityId, receipt);
+                }
+            } else if (changed && selectedModelId != null && !isDefaultModel(selectedModelId)) {
+                boundary = buildSelectionBoundary("tick-without-packet", null, current, now, tickSampleNanos);
+            }
+        }
+        if (boundary == null) {
+            return;
+        }
+        lastSelectionBoundary = boundary;
+        try {
+            ysmu.LOG.info(
+                "[YSMU-PERF] selection boundary outcome={} entity={} intent={} model={} round={} apply={} syncCompleteToSendMs={} sendToReceiveMs={} receiveToTickMs={} tickSampleMs={} syncToSelectionMs={} syncToReceiveMs={} syncCompleteToReceiveMs={}",
+                boundary.outcome(),
+                boundary.entityId(),
+                boundary.intentId(),
+                boundary.modelId() == null ? "none" : boundary.modelId(),
+                boundary.roundId(),
+                boundary.applyOutcome() != null ? boundary.applyOutcome()
+                    : boundary.entityId() < 0 ? "none" : "pending",
+                optionalMillis(boundary.syncCompleteToSendNanos()),
+                optionalMillis(boundary.sendToReceiveNanos()),
+                optionalMillis(boundary.receiveToTickNanos()),
+                optionalMillis(boundary.tickSampleNanos()),
+                optionalMillis(boundary.syncToSelectionNanos()),
+                optionalMillis(boundary.syncToReceiveNanos()),
+                optionalMillis(boundary.syncCompleteToReceiveNanos()));
+        } catch (Throwable ignored) {
+            // Diagnostics only.
+        }
+    }
+
+    private static SelectionBoundary buildSelectionBoundary(String outcome, @Nullable SelectionReceipt receipt,
+        @Nullable Round current, long tickAt, long tickSampleNanos) {
+        long receiveToTick = receipt == null ? -1L : Math.max(0L, tickAt - receipt.receivedAtNanos);
+        // Same convention as the startup profile and selection sampling: a selection observed before the round
+        // started (it was already on the client) reports 0, not a negative duration.
+        long syncToSelection = current == null ? -1L
+            : nanosBetween(current.syncStartedAt, current.selectionAt, true);
+        long syncToReceive = receipt == null || current == null ? -1L
+            : signedNanosSince(receipt.receivedAtNanos, current.syncStartedAt);
+        long syncCompleteToReceive = receipt == null || current == null ? -1L
+            : signedNanosSince(receipt.receivedAtNanos, current.syncCompletedAt);
+        long syncCompleteToSend = receipt == null || current == null || receipt.sentAtNanos < 0L ? -1L
+            : signedNanosSince(receipt.sentAtNanos, current.syncCompletedAt);
+        return new SelectionBoundary(
+            outcome,
+            receipt == null ? -1 : receipt.entityId,
+            receipt == null ? -1L : receipt.intentId,
+            receipt == null ? null : receipt.modelId,
+            current == null ? -1L : current.id,
+            receipt == null ? null : receipt.applyOutcome,
+            syncCompleteToSend,
+            receipt == null ? -1L : receipt.sendToReceiveNanos,
+            receiveToTick,
+            tickSampleNanos,
+            syncToSelection,
+            syncToReceive,
+            syncCompleteToReceive);
+    }
+
+    /** Signed interval, or {@code -1} when {@code from} was never recorded. Negative means {@code to} lies before it. */
+    private static long signedNanosSince(long to, long from) {
+        return from == 0L ? -1L : to - from;
+    }
+
+    /** Formats a boundary delta without clamping negatives away; {@code -1} is the explicit "not observed" value. */
+    private static String optionalMillis(long nanos) {
+        return nanos == -1L ? "-1" : String.format(Locale.ROOT, "%.3f", nanos / 1_000_000.0D);
+    }
+
+    /** Package-private seam for the offline check: the most recent boundary record, or {@code null}. */
+    @Nullable
+    static SelectionBoundary lastSelectionBoundaryForTest() {
+        return lastSelectionBoundary;
+    }
+
+    /** Package-private seam for the offline check: how many packets the receipt table currently holds. */
+    static int selectionReceiptCountForTest() {
+        return SELECTION_RECEIPTS.size();
+    }
+
     /** A build request passed admission and was handed to the loader (or is about to be submitted). */
     public static void markBuildQueued(ResourceLocation modelId, int geometryCount, int textureCount) {
         if (modelId == null || isDefaultModel(modelId)) {
@@ -607,6 +858,8 @@ public final class ClientPerfTimeline {
             latestSelectionAt = 0L;
             latestSelectionModel = null;
             lastSelectionSampleModel = null;
+            SELECTION_RECEIPTS.clear();
+            lastTickSelectionModel = null;
         }
     }
 
@@ -958,6 +1211,9 @@ public final class ClientPerfTimeline {
             selectionSampleNanosTotal = 0L;
             selectionSampleNanosMax = 0L;
             lastSelectionSampleModel = null;
+            SELECTION_RECEIPTS.clear();
+            lastTickSelectionModel = null;
+            lastSelectionBoundary = null;
         }
     }
 

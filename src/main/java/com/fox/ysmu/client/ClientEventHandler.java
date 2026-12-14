@@ -204,15 +204,22 @@ public class ClientEventHandler {
         // Minecraft/EEP，避免工作线程读客户端实体状态。
         boolean selectionTracing = ClientPerfTimeline.perfTraceEnabled();
         long selectionSampleStart = selectionTracing ? System.nanoTime() : 0L;
-        ExtendedModelInfo localSelection = Minecraft.getMinecraft().thePlayer == null ? null
-            : ExtendedModelInfo.get(Minecraft.getMinecraft().thePlayer);
+        EntityPlayer localPlayer = Minecraft.getMinecraft().thePlayer;
+        ExtendedModelInfo localSelection = localPlayer == null ? null : ExtendedModelInfo.get(localPlayer);
         ResourceLocation selectedModelId = localSelection == null ? null : localSelection.getModelId();
         OpenYsmModelSyncClient.updateLocalPlayerSelection(selectedModelId);
         if (localSelection != null && selectedModelId != null) {
             YSMSoundManager.prefetchModelSounds(ModelIdUtil.getMainId(selectedModelId));
         }
         if (selectionTracing) {
-            ClientPerfTimeline.noteSelectionSample(System.nanoTime() - selectionSampleStart, selectedModelId);
+            long selectionSampleNanos = System.nanoTime() - selectionSampleStart;
+            ClientPerfTimeline.noteSelectionSample(selectionSampleNanos, selectedModelId);
+            // The selection packet's netty receipt was recorded on the network thread; this is the first client
+            // tick that can observe the EEP it wrote. -1 means there is no local player (menu/connection boundary).
+            ClientPerfTimeline.noteSelectionTickBoundary(
+                localPlayer == null ? -1 : localPlayer.getEntityId(),
+                selectedModelId,
+                selectionSampleNanos);
         }
         // Install at most a few models that finished building on the loader thread. This is the publish half of
         // on-demand model loading: the parse happens off this thread and only the cache write and the texture upload

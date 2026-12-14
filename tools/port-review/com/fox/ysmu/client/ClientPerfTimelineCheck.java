@@ -75,6 +75,7 @@ public final class ClientPerfTimelineCheck {
         syncCompletionCountSemantics();
         perfTraceGatingAndStageFields();
         selectionSamplingTrace();
+        selectionBoundaryTrace();
     }
 
     /** default -> old applied -> requested target: only the third frame terminates the round. */
@@ -820,6 +821,124 @@ public final class ClientPerfTimelineCheck {
         check(snapshot.outcome() == null, "selection sampling does not conclude the round");
         check(snapshot.waitingWindow().framesSeen() == 0, "selection sampling adds no frame samples");
         check(snapshot.loadWindow().framesSeen() == 0, "selection sampling starts no target window");
+        ClientPerfTimeline.installPerfTraceForTest(null);
+    }
+
+    /**
+     * The opt-in selection boundary trace: while off it allocates no receipt and emits no boundary; while on it
+     * reports the integrated-server send-to-receive half, the receive-to-tick half, the tick-read cost and the
+     * round-relative sync deltas. It also keeps a "packet applied but the tick still reads the old model" line
+     * without losing the receipt, so the later tick that finally shows the new model still reports its full delta.
+     */
+    private static void selectionBoundaryTrace() {
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(false);
+        ClientPerfTimeline.noteSelectionPacketReceived(7, 1L, "ysmu:target", 6_000_000_000L, 1_000L, -1L);
+        check(
+            ClientPerfTimeline.selectionReceiptCountForTest() == 0,
+            "selection boundary keeps no receipt while the trace is off");
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        check(
+            ClientPerfTimeline.lastSelectionBoundaryForTest() == null,
+            "selection boundary emits nothing while the trace is off");
+
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markSyncComplete(1, 0, 1);
+        CLOCK.advanceMillis(2);
+        long sentAt = CLOCK.nanoTime();
+        CLOCK.advanceMillis(28);
+        long receivedAt = CLOCK.nanoTime();
+        ClientPerfTimeline.noteSelectionPacketReceived(7, 1L, "ysmu:target", receivedAt, 1_000L, sentAt);
+        check(ClientPerfTimeline.selectionReceiptCountForTest() == 1, "one traced packet leaves one receipt");
+        ClientPerfTimeline.noteSelectionApplyOutcome(7, 1L, "applied-model-changed");
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), 2L * MS);
+        ClientPerfTimeline.SelectionBoundary boundary = ClientPerfTimeline.lastSelectionBoundaryForTest();
+        check(boundary != null, "an observed packet and tick produce a boundary");
+        check("packet-then-tick".equals(boundary.outcome()), "matching packet and tick name the boundary");
+        check(boundary.sendToReceiveNanos() == 28L * MS, "same-JVM send-to-receive delta");
+        check(boundary.receiveToTickNanos() == 5L * MS, "receive-to-tick delta");
+        check(boundary.tickSampleNanos() == 2L * MS, "tick-read cost is carried into the boundary");
+        check(boundary.syncCompleteToSendNanos() == 2L * MS, "sync-complete-to-enqueue delta");
+        check(boundary.syncToSelectionNanos() == 45L * MS, "sync-to-selection delta");
+        check(boundary.syncToReceiveNanos() == 40L * MS, "sync-to-receive delta");
+        check(boundary.syncCompleteToReceiveNanos() == 30L * MS, "sync-complete-to-receive delta");
+        check(
+            "applied-model-changed".equals(boundary.applyOutcome()),
+            "the receipt carries the client-task apply outcome");
+        check(ClientPerfTimeline.selectionReceiptCountForTest() == 0, "a reported boundary drops its receipt");
+
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        ClientPerfTimeline.SelectionBoundary unprompted = ClientPerfTimeline.lastSelectionBoundaryForTest();
+        check(unprompted != null, "a selection without a traced packet still reports a boundary");
+        check(
+            "tick-without-packet".equals(unprompted.outcome()),
+            "a local selection without a traced packet has its own outcome");
+        check(
+            unprompted.sendToReceiveNanos() == -1L && unprompted.receiveToTickNanos() == -1L,
+            "a packetless boundary leaves the packet halves at -1");
+        check(
+            unprompted.syncCompleteToSendNanos() == -1L && unprompted.syncCompleteToReceiveNanos() == -1L,
+            "a packetless boundary leaves the sync-complete deltas at -1");
+        check(unprompted.syncToSelectionNanos() == 5L * MS, "a packetless boundary still reports sync-to-selection");
+
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markSyncComplete(1, 0, 1);
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        check(
+            "tick-without-packet".equals(ClientPerfTimeline.lastSelectionBoundaryForTest().outcome()),
+            "the first tick establishes the locally read model");
+
+        CLOCK.advanceMillis(3);
+        long otherReceivedAt = CLOCK.nanoTime();
+        long otherSentAt = otherReceivedAt - 5L * MS;
+        ClientPerfTimeline.noteSelectionPacketReceived(7, 2L, "ysmu:other", otherReceivedAt, 2_000L, otherSentAt);
+        ClientPerfTimeline.noteSelectionApplyOutcome(7, 2L, "applied-model-changed");
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        ClientPerfTimeline.SelectionBoundary notYet = ClientPerfTimeline.lastSelectionBoundaryForTest();
+        check(notYet != null, "an applied packet the tick has not observed still reports a boundary");
+        check(
+            "packet-arrived-tick-not-yet".equals(notYet.outcome()),
+            "an applied packet the tick has not observed has its own outcome");
+        check(notYet.receiveToTickNanos() == 4L * MS, "the not-yet line reports how long the tick has waited");
+        check(notYet.syncCompleteToSendNanos() == -2L * MS, "a pre-sync-complete enqueue keeps its negative sign");
+        check(
+            ClientPerfTimeline.selectionReceiptCountForTest() == 1,
+            "the not-yet line keeps the receipt for the later tick");
+
+        CLOCK.advanceMillis(2);
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        check(
+            ClientPerfTimeline.lastSelectionBoundaryForTest() == notYet,
+            "a repeated not-yet tick emits no second line");
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("other"), MS);
+        ClientPerfTimeline.SelectionBoundary later = ClientPerfTimeline.lastSelectionBoundaryForTest();
+        check(later != notYet, "the tick that finally sees the packet reports its own boundary");
+        check("packet-then-tick".equals(later.outcome()), "the retained receipt still resolves packet-then-tick");
+        check(later.receiveToTickNanos() == 10L * MS, "the retained receipt reports the full receive-to-tick wait");
+        check(ClientPerfTimeline.selectionReceiptCountForTest() == 0, "the resolved receipt is dropped");
+
+        ClientPerfTimeline.noteSelectionPacketReceived(7, 3L, "ysmu:fourth", CLOCK.nanoTime(), 3_000L, -1L);
+        ClientPerfTimeline.noteSelectionApplyOutcome(7, 3L, "applied");
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("fifth"), MS);
+        check(
+            "tick-other-model".equals(ClientPerfTimeline.lastSelectionBoundaryForTest().outcome()),
+            "a tick that changed to another model reports tick-other-model");
         ClientPerfTimeline.installPerfTraceForTest(null);
     }
 
