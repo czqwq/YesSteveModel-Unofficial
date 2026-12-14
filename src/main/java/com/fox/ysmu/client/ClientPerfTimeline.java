@@ -4,12 +4,15 @@ import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.annotation.Nullable;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.client.texture.ModelTextureRegistry;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
@@ -61,6 +64,29 @@ public final class ClientPerfTimeline {
     private static final GcSource SYSTEM_GC = ClientPerfTimeline::systemGcSnapshot;
     private static final NanoClock SYSTEM_CLOCK = System::nanoTime;
     private static final AtomicInteger SYNC_COMPLETIONS = new AtomicInteger();
+
+    /**
+     * Opt-in registration/sync stage tracing. Off by default, so a normal client allocates no trace objects and emits
+     * no lines. Enable with {@code YSMU_PERF_REGISTRATION=1}, {@code -Dysmu.perf.registration=true} or
+     * {@code Config.DEBUG_MODEL_LOAD}. The env var and the property are read once because neither can change at
+     * runtime; {@link #installPerfTraceForTest} is the deterministic seam for the offline checks.
+     */
+    private static final String PERF_TRACE_PROPERTY = "ysmu.perf.registration";
+    private static final boolean PERF_TRACE_ENV_ENABLED = "1".equals(System.getenv("YSMU_PERF_REGISTRATION"));
+    private static final boolean PERF_TRACE_PROPERTY_ENABLED = Boolean
+        .parseBoolean(System.getProperty(PERF_TRACE_PROPERTY, "false"));
+    private static volatile Boolean perfTraceOverride;
+
+    /** Local registrations whose stages were traced, keyed by model id; only written while tracing is enabled. */
+    private static final Map<String, RegistrationTrace> REGISTRATION_TRACES = new ConcurrentHashMap<>();
+
+    /** Sampling cost of the tick-END local-selection read; aggregated so the per-tick path stays line-free. */
+    private static final int SELECTION_SAMPLE_REPORT_INTERVAL = 200;
+    private static long selectionSampleCount;
+    private static long selectionSampleNanosTotal;
+    private static long selectionSampleNanosMax;
+    @Nullable
+    private static ResourceLocation lastSelectionSampleModel;
 
     /**
      * The built-in fallback main model. This mirrors {@code CustomPlayerModel.DEFAULT_MAIN_MODEL}; it is duplicated
@@ -150,6 +176,52 @@ public final class ClientPerfTimeline {
         long nativeLoadNanos, long scanNanos, long localRegistrationNanos, long clientInitNanos, long preInitNanos,
         long preSyncNanos) {}
 
+    /**
+     * One local model registration's measured stages. Diagnostics only: created by
+     * {@link #beginRegistrationTrace(String)} when tracing is enabled (otherwise {@code null}, so the off path
+     * allocates nothing), mutated by the registering thread and, for the publish half, by the client thread that runs
+     * the queued registration. Every field is {@code -1} when that stage did not run. No value here is read by a
+     * loading, rendering or scheduling decision.
+     */
+    public static final class RegistrationTrace {
+
+        public final String modelId;
+        public final long startedNanos;
+        /** Which read path this attempt used: {@code cache}, {@code server}, {@code skip} or {@code none}. */
+        public String path = "none";
+        /** Terminal local outcome, e.g. {@code queued-cache}, {@code skipped-available}, {@code registered}. */
+        public String outcome = "pending";
+        /** Generation captured before the read; {@link #publishGeneration} is the one seen by the client task. */
+        public long generation = -1L;
+        public long publishGeneration = -1L;
+        public long cacheVerifyNanos = -1L;
+        public long decryptNanos = -1L;
+        public long serverReadNanos = -1L;
+        public long transcodeNanos = -1L;
+        public long cacheWriteNanos = -1L;
+        public long parseOpenNanos = -1L;
+        public long deserializeNanos = -1L;
+        public long footerNanos = -1L;
+        public long bridgeNanos = -1L;
+        public long sidecarNanos = -1L;
+        /** Queue time from submitting the client task to its first instruction (a client-tick boundary). */
+        public long queueWaitNanos = -1L;
+        /** Time inside the client-thread publish section (registerAll plus the auxiliary registries). */
+        public long publishNanos = -1L;
+        /** The {@code ClientModelManager.registerAll} call alone, which is where the payload becomes visible. */
+        public long registerAllNanos = -1L;
+        public long totalNanos = -1L;
+        /** The generation fence discarded this publication. */
+        public boolean generationStale;
+        /** A server payload had already claimed this shared id, so the local publish was dropped. */
+        public boolean connectionOverridden;
+
+        private RegistrationTrace(String modelId) {
+            this.modelId = modelId;
+            this.startedNanos = System.nanoTime();
+        }
+    }
+
     private static volatile long clientInitAt;
     private static volatile long clientInitStartedAt;
     private static volatile long localRegistrationStartedAt;
@@ -229,6 +301,134 @@ public final class ClientPerfTimeline {
                 current.geometryCount = current.pendingGeometryCount;
                 current.textureCount = current.pendingTextureCount;
             }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Opt-in stage tracing (registration / model-info / selection sampling). Everything below is diagnostics only.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /** Whether the opt-in registration/sync stage tracing is on (the env var/property, or the model-load debug switch). */
+    public static boolean perfTraceEnabled() {
+        Boolean override = perfTraceOverride;
+        if (override != null) {
+            return override;
+        }
+        return Config.DEBUG_MODEL_LOAD || PERF_TRACE_ENV_ENABLED || PERF_TRACE_PROPERTY_ENABLED;
+    }
+
+    /**
+     * Starts one local registration trace, or returns {@code null} when tracing is off so the normal path allocates
+     * nothing and behaves exactly as before.
+     */
+    @Nullable
+    public static RegistrationTrace beginRegistrationTrace(String modelId) {
+        if (!perfTraceEnabled()) {
+            return null;
+        }
+        return new RegistrationTrace(modelId == null ? "unknown" : modelId);
+    }
+
+    /** Emits one per-model registration stage line and records the trace for the offline check. */
+    public static void logRegistrationTrace(RegistrationTrace trace) {
+        if (trace == null) {
+            return;
+        }
+        trace.totalNanos = System.nanoTime() - trace.startedNanos;
+        REGISTRATION_TRACES.put(trace.modelId, trace);
+        try {
+            ysmu.LOG.info(
+                "[YSMU-PERF] local registration model={} path={} outcome={} totalMs={} verifyMs={} decryptMs={} readMs={} transcodeMs={} writeMs={} parseOpenMs={} deserializeMs={} footerMs={} bridgeMs={} sidecarMs={} generation={}",
+                trace.modelId,
+                trace.path,
+                trace.outcome,
+                nanosToMillis(trace.totalNanos),
+                nanosToMillis(trace.cacheVerifyNanos),
+                nanosToMillis(trace.decryptNanos),
+                nanosToMillis(trace.serverReadNanos),
+                nanosToMillis(trace.transcodeNanos),
+                nanosToMillis(trace.cacheWriteNanos),
+                nanosToMillis(trace.parseOpenNanos),
+                nanosToMillis(trace.deserializeNanos),
+                nanosToMillis(trace.footerNanos),
+                nanosToMillis(trace.bridgeNanos),
+                nanosToMillis(trace.sidecarNanos),
+                trace.generation);
+        } catch (Throwable ignored) {
+            // Diagnostics must never change the registration result.
+        }
+    }
+
+    /** Emits the client-thread half of a traced local registration (queue wait and publish cost). */
+    public static void logRegistrationPublish(RegistrationTrace trace) {
+        if (trace == null) {
+            return;
+        }
+        REGISTRATION_TRACES.put(trace.modelId, trace);
+        try {
+            ysmu.LOG.info(
+                "[YSMU-PERF] local registration publish model={} outcome={} queueWaitMs={} publishMs={} registerAllMs={} generation={} publishGeneration={} stale={} overridden={}",
+                trace.modelId,
+                trace.outcome,
+                nanosToMillis(trace.queueWaitNanos),
+                nanosToMillis(trace.publishNanos),
+                nanosToMillis(trace.registerAllNanos),
+                trace.generation,
+                trace.publishGeneration,
+                trace.generationStale,
+                trace.connectionOverridden);
+        } catch (Throwable ignored) {
+            // Diagnostics must never change the registration result.
+        }
+    }
+
+    /**
+     * Tick-END cost of reading the local player's selection, plus the selection-phase deltas of the current round.
+     * One line per selection change and one every {@link #SELECTION_SAMPLE_REPORT_INTERVAL} samples, so enabling the
+     * trace does not turn the per-tick path into a log flood.
+     */
+    public static void noteSelectionSample(long nanos, @Nullable ResourceLocation modelId) {
+        if (!perfTraceEnabled() || nanos < 0L) {
+            return;
+        }
+        long samples;
+        long maximum;
+        double average;
+        long syncToSelection;
+        long selectionToRequest;
+        boolean changed;
+        synchronized (LOCK) {
+            selectionSampleCount++;
+            selectionSampleNanosTotal += nanos;
+            selectionSampleNanosMax = Math.max(selectionSampleNanosMax, nanos);
+            changed = modelId == null ? lastSelectionSampleModel != null
+                : !modelId.equals(lastSelectionSampleModel);
+            lastSelectionSampleModel = modelId;
+            if (!changed && selectionSampleCount % SELECTION_SAMPLE_REPORT_INTERVAL != 0L) {
+                return;
+            }
+            samples = selectionSampleCount;
+            maximum = selectionSampleNanosMax;
+            average = selectionSampleNanosTotal / (double) selectionSampleCount / 1_000_000.0D;
+            Round current = round;
+            syncToSelection = current == null ? -1L
+                : nanosBetween(current.syncStartedAt, current.selectionAt, true);
+            selectionToRequest = current == null ? -1L
+                : nanosBetween(current.selectionAt, current.targetRequestAt, true);
+        }
+        try {
+            ysmu.LOG.info(
+                "[YSMU-PERF] selection sampling ticks={} changed={} model={} sampleMs={} avgSampleMs={} maxSampleMs={} syncToSelectionMs={} selectionToRequestMs={}",
+                samples,
+                changed,
+                modelId == null ? "none" : modelId,
+                nanosToMillis(nanos),
+                average,
+                nanosToMillis(maximum),
+                nanosToMillis(syncToSelection),
+                nanosToMillis(selectionToRequest));
+        } catch (Throwable ignored) {
+            // Diagnostics only.
         }
     }
 
@@ -406,6 +606,7 @@ public final class ClientPerfTimeline {
             frameWindow = FrameWindow.NONE;
             latestSelectionAt = 0L;
             latestSelectionModel = null;
+            lastSelectionSampleModel = null;
         }
     }
 
@@ -599,6 +800,27 @@ public final class ClientPerfTimeline {
         gcSource = testSource == null ? SYSTEM_GC : testSource;
     }
 
+    /** Package-private seam for the offline checks: force the opt-in stage trace; {@code null} restores the switch. */
+    static void installPerfTraceForTest(@Nullable Boolean enabled) {
+        perfTraceOverride = enabled;
+    }
+
+    /** The trace recorded for one model id while tracing was on, or {@code null}. */
+    @Nullable
+    static RegistrationTrace registrationTraceForTest(String modelId) {
+        return REGISTRATION_TRACES.get(modelId);
+    }
+
+    static void clearRegistrationTracesForTest() {
+        REGISTRATION_TRACES.clear();
+    }
+
+    static long selectionSampleCountForTest() {
+        synchronized (LOCK) {
+            return selectionSampleCount;
+        }
+    }
+
     /** Read-only startup/first-draw attribution for the current round (or startup-only when no round is active). */
     static StartupProfile startupProfile() {
         synchronized (LOCK) {
@@ -730,6 +952,12 @@ public final class ClientPerfTimeline {
             frameWindow = FrameWindow.NONE;
             clock = SYSTEM_CLOCK;
             gcSource = SYSTEM_GC;
+            perfTraceOverride = null;
+            REGISTRATION_TRACES.clear();
+            selectionSampleCount = 0L;
+            selectionSampleNanosTotal = 0L;
+            selectionSampleNanosMax = 0L;
+            lastSelectionSampleModel = null;
         }
     }
 

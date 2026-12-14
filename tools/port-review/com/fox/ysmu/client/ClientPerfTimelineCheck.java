@@ -73,6 +73,8 @@ public final class ClientPerfTimelineCheck {
         missingEndDoesNotAccumulate();
         syncStartMidFrameDoesNotLeak();
         syncCompletionCountSemantics();
+        perfTraceGatingAndStageFields();
+        selectionSamplingTrace();
     }
 
     /** default -> old applied -> requested target: only the third frame terminates the round. */
@@ -756,6 +758,69 @@ public final class ClientPerfTimelineCheck {
         ClientPerfTimeline.resetForConnection();
         check(ClientPerfTimeline.syncCompletionCount() == baseline + 2, "connection reset keeps the sync count");
         check(ClientPerfTimeline.snapshot() == null, "completion without a draw keeps no active round after reset");
+    }
+
+    /**
+     * The opt-in stage trace allocates and records nothing while it is off - every emission point takes a nullable
+     * trace and returns before formatting, so "off" is exactly the old behaviour - and every stage that ran is
+     * recorded as a non-negative duration while it is on.
+     */
+    private static void perfTraceGatingAndStageFields() {
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(false);
+        check(!ClientPerfTimeline.perfTraceEnabled(), "stage trace is off when the switch is off");
+        check(ClientPerfTimeline.beginRegistrationTrace("gated") == null, "no trace object is allocated while off");
+        ClientPerfTimeline.clearRegistrationTracesForTest();
+        ClientPerfTimeline.noteSelectionSample(1L * MS, location("target"));
+        check(ClientPerfTimeline.selectionSampleCountForTest() == 0L, "selection sampling records nothing while off");
+
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        check(ClientPerfTimeline.perfTraceEnabled(), "stage trace can be forced on for the check");
+        ClientPerfTimeline.RegistrationTrace trace = ClientPerfTimeline.beginRegistrationTrace("traced");
+        check(trace != null, "tracing on creates one trace");
+        check(trace.totalNanos == -1L, "a fresh trace has no total yet");
+        trace.path = "cache";
+        trace.outcome = "queued-cache";
+        trace.generation = 7L;
+        trace.publishGeneration = 7L;
+        trace.cacheVerifyNanos = 2L * MS;
+        trace.decryptNanos = 3L * MS;
+        // Synthetic value must stay below the wall clock elapsed since beginRegistrationTrace; the production
+        // trace's total covers its real parse. Using 5 ms here made the assertion compare against a fabricated value
+        // larger than the test's own elapsed time.
+        trace.deserializeNanos = 1L;
+        trace.footerNanos = 1L * MS;
+        trace.bridgeNanos = 1L * MS;
+        trace.sidecarNanos = 2L * MS;
+        trace.queueWaitNanos = 4L * MS;
+        trace.publishNanos = 6L * MS;
+        trace.registerAllNanos = 5L * MS;
+        ClientPerfTimeline.logRegistrationTrace(trace);
+        ClientPerfTimeline.logRegistrationPublish(trace);
+        check(trace.totalNanos >= 0L, "registration total is recorded");
+        check(trace.totalNanos >= trace.deserializeNanos, "registration total covers the parse");
+        check(trace.registerAllNanos >= 0L && trace.registerAllNanos <= trace.publishNanos,
+            "the registerAll stage is inside the publish stage");
+        check(ClientPerfTimeline.registrationTraceForTest("traced") == trace, "the trace is recorded by model id");
+        check(!trace.generationStale && !trace.connectionOverridden,
+            "a matched publish is neither stale nor overridden");
+        ClientPerfTimeline.installPerfTraceForTest(null);
+    }
+
+    /** Tick-END selection sampling is counted without touching the round's outcome or frame windows. */
+    private static void selectionSamplingTrace() {
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.noteSelectionSample(2L * MS, location("target"));
+        check(ClientPerfTimeline.selectionSampleCountForTest() == 1L, "one tick sample is counted");
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 1);
+        ClientPerfTimeline.Snapshot snapshot = require("selection sampling");
+        check(snapshot.outcome() == null, "selection sampling does not conclude the round");
+        check(snapshot.waitingWindow().framesSeen() == 0, "selection sampling adds no frame samples");
+        check(snapshot.loadWindow().framesSeen() == 0, "selection sampling starts no target window");
+        ClientPerfTimeline.installPerfTraceForTest(null);
     }
 
     private static void reset() {

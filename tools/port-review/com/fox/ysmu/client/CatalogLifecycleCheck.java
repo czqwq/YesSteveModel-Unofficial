@@ -144,6 +144,7 @@ public final class CatalogLifecycleCheck {
         localModelRebuildsAfterReconnect();
         remoteSameNameIsNotInherited();
         localRegistrationBoundToItsGeneration();
+        localRegistrationTraceStages();
         rawCacheReadBindsGeneration();
         checkRealTargetWebpParity();
 
@@ -667,6 +668,62 @@ public final class CatalogLifecycleCheck {
             "B2 fence: the remote payload keeps ownership of the shared id");
 
         installLocalFence.invoke(null, new Object[] { null });
+    }
+
+    /**
+     * The opt-in registration trace measures the local cache-hit path (verify/decrypt/parse/bridge/sidecar/publish)
+     * and records whether the generation fence or a connection-owned payload dropped the publish. With the switch off
+     * the same registration must still succeed and must produce no trace object.
+     */
+    private static void localRegistrationTraceStages() throws Exception {
+        reset("local_trace");
+        String name = "local_trace";
+        registerLocalCatalogueModel(name, hash(141), hash(142), localPayload());
+
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.clearRegistrationTracesForTest();
+        try {
+            int registered = registerLocal();
+            check(registered >= 1, "B2 trace: the local loader reports registrations");
+            check(ClientModelManager.hasModelContent(id(name)), "B2 trace: the traced model has client content");
+            ClientPerfTimeline.RegistrationTrace trace = ClientPerfTimeline.registrationTraceForTest(name);
+            check(trace != null, "B2 trace: the cache-hit registration is traced");
+            check("cache".equals(trace.path), "B2 trace: the verified client cache path is used");
+            check(trace.cacheVerifyNanos >= 0L, "B2 trace: cache verification is measured");
+            check(trace.decryptNanos >= 0L, "B2 trace: cache decryption is measured");
+            check(trace.parseOpenNanos >= 0L, "B2 trace: the parser open is measured");
+            check(trace.deserializeNanos >= 0L, "B2 trace: binary deserialization is measured");
+            check(trace.footerNanos >= 0L, "B2 trace: footer parsing is measured");
+            check(trace.bridgeNanos >= 0L, "B2 trace: the bridge to ModelData is measured");
+            check(trace.sidecarNanos >= 0L, "B2 trace: the catalog sidecar write is measured");
+            check(trace.queueWaitNanos >= 0L, "B2 trace: the client-task queue wait is measured");
+            check(trace.publishNanos >= 0L, "B2 trace: the client-thread publish is measured");
+            check(trace.registerAllNanos >= 0L, "B2 trace: registerAll is measured on the client thread");
+            check(trace.generation >= 0L && trace.generation == trace.publishGeneration,
+                "B2 trace: the captured and published generations match");
+            check(!trace.generationStale, "B2 trace: the publish was not fenced by a newer generation");
+            check(!trace.connectionOverridden, "B2 trace: no server payload claimed the shared id");
+            check("registered".equals(trace.outcome), "B2 trace: the queued publish registered the model");
+            check(trace.totalNanos >= trace.deserializeNanos, "B2 trace: the total covers the parse");
+        } finally {
+            ClientPerfTimeline.installPerfTraceForTest(null);
+        }
+
+        ClientPerfTimeline.RegistrationTrace traced = ClientPerfTimeline.registrationTraceForTest(name);
+        check(traced != null, "B2 trace: the traced record survives the switch being turned off");
+        ClientPerfTimeline.clearRegistrationTracesForTest();
+        ClientPerfTimeline.installPerfTraceForTest(false);
+        try {
+            reset("local_trace_off");
+            registerLocalCatalogueModel("local_trace_off", hash(143), hash(144), localPayload());
+            check(registerLocal() >= 1, "B2 trace: the local loader still registers with tracing off");
+            check(ClientModelManager.hasModelContent(id("local_trace_off")),
+                "B2 trace: the untraced model has client content");
+            check(ClientPerfTimeline.registrationTraceForTest("local_trace_off") == null,
+                "B2 trace: no trace object is recorded while tracing is off");
+        } finally {
+            ClientPerfTimeline.installPerfTraceForTest(null);
+        }
     }
 
     /** A same-round replacement retires the old task before its success/null/throw can publish or invalidate. */

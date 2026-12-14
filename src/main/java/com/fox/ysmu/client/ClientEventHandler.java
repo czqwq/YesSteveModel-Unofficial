@@ -202,12 +202,17 @@ public class ClientEventHandler {
         ClientModelManager.markClientThread();
         // 评审 09：把本地玩家的当前选择缓存成包线程可读的路径；同步 packet 03 的优先级排序不直接触碰
         // Minecraft/EEP，避免工作线程读客户端实体状态。
+        boolean selectionTracing = ClientPerfTimeline.perfTraceEnabled();
+        long selectionSampleStart = selectionTracing ? System.nanoTime() : 0L;
         ExtendedModelInfo localSelection = Minecraft.getMinecraft().thePlayer == null ? null
             : ExtendedModelInfo.get(Minecraft.getMinecraft().thePlayer);
-        OpenYsmModelSyncClient
-            .updateLocalPlayerSelection(localSelection == null ? null : localSelection.getModelId());
-        if (localSelection != null && localSelection.getModelId() != null) {
-            YSMSoundManager.prefetchModelSounds(ModelIdUtil.getMainId(localSelection.getModelId()));
+        ResourceLocation selectedModelId = localSelection == null ? null : localSelection.getModelId();
+        OpenYsmModelSyncClient.updateLocalPlayerSelection(selectedModelId);
+        if (localSelection != null && selectedModelId != null) {
+            YSMSoundManager.prefetchModelSounds(ModelIdUtil.getMainId(selectedModelId));
+        }
+        if (selectionTracing) {
+            ClientPerfTimeline.noteSelectionSample(System.nanoTime() - selectionSampleStart, selectedModelId);
         }
         // Install at most a few models that finished building on the loader thread. This is the publish half of
         // on-demand model loading: the parse happens off this thread and only the cache write and the texture upload

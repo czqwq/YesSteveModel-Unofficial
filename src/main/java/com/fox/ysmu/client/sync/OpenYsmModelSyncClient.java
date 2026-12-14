@@ -1629,7 +1629,22 @@ public final class OpenYsmModelSyncClient {
     private static boolean parseAndRegisterModel(byte[] clearBytes, ServerModelContext context,
         CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress,
         String sourceKey) {
-        ParsedProjection projection = parseModel(clearBytes, context);
+        return parseAndRegisterModel(
+            clearBytes,
+            context,
+            cacheContext,
+            generation,
+            onRegistered,
+            publicationProgress,
+            sourceKey,
+            null);
+    }
+
+    /** Traced variant used by the local registration path; {@code trace == null} keeps the production path unchanged. */
+    private static boolean parseAndRegisterModel(byte[] clearBytes, ServerModelContext context,
+        CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress,
+        String sourceKey, @Nullable ClientPerfTimeline.RegistrationTrace trace) {
+        ParsedProjection projection = parseModel(clearBytes, context, trace);
         if (projection == null) {
             return false;
         }
@@ -1641,7 +1656,8 @@ public final class OpenYsmModelSyncClient {
             generation,
             onRegistered,
             publicationProgress,
-            LOCAL_SOURCE_KEY.equals(sourceKey));
+            LOCAL_SOURCE_KEY.equals(sourceKey),
+            trace);
     }
 
     /**
@@ -1650,11 +1666,35 @@ public final class OpenYsmModelSyncClient {
      */
     @Nullable
     private static ParsedProjection parseModel(byte[] clearBytes, ServerModelContext context) {
+        return parseModel(clearBytes, context, null);
+    }
+
+    /** Traced variant: splits constructor/deserialize/footer/bridge/sidecar when {@code trace} is non-null. */
+    @Nullable
+    private static ParsedProjection parseModel(byte[] clearBytes, ServerModelContext context,
+        @Nullable ClientPerfTimeline.RegistrationTrace trace) {
+        long openStart = trace == null ? 0L : System.nanoTime();
         try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(clearBytes, 32)) {
+            if (trace != null) {
+                trace.parseOpenNanos = System.nanoTime() - openStart;
+            }
+            long deserializeStart = trace == null ? 0L : System.nanoTime();
             RawYsmModel raw = deserializer.deserializeKeepOpen();
+            if (trace != null) {
+                trace.deserializeNanos = System.nanoTime() - deserializeStart;
+            }
+            long footerStart = trace == null ? 0L : System.nanoTime();
             deserializer.parseYSMFooter(raw);
+            if (trace != null) {
+                trace.footerNanos = System.nanoTime() - footerStart;
+            }
             raw.modelId = context.modelId;
+            long bridgeStart = trace == null ? 0L : System.nanoTime();
             if (!RawYsmModelAdapter.isBridgeable(raw)) {
+                if (trace != null) {
+                    trace.bridgeNanos = System.nanoTime() - bridgeStart;
+                    trace.outcome = "not-bridgeable";
+                }
                 ysmu.LOG.warn("OpenYSM synced model {} is not bridgeable to legacy ModelData", context.modelId);
                 return null;
             }
@@ -1675,7 +1715,14 @@ public final class OpenYsmModelSyncClient {
                 }
             }
             Map<String, RawYsmModel.RawDataFile> functionFiles = new LinkedHashMap<>(raw.functionFiles);
+            if (trace != null) {
+                trace.bridgeNanos = System.nanoTime() - bridgeStart;
+            }
+            long sidecarStart = trace == null ? 0L : System.nanoTime();
             CatalogSidecar.write(context.hash1, context.hash2, data, authors, soundNamesAndSizes, functionFiles);
+            if (trace != null) {
+                trace.sidecarNanos = System.nanoTime() - sidecarStart;
+            }
             return new ParsedProjection(data, authors, soundNamesAndSizes, functionFiles);
         } catch (Exception | LinkageError failure) {
             ysmu.LOG.warn("Failed to parse OpenYSM synced model " + context.modelId, failure);
@@ -1696,19 +1743,36 @@ public final class OpenYsmModelSyncClient {
             generation,
             onRegistered,
             publicationProgress,
-            false);
+            false,
+            null);
     }
 
     private static boolean registerParsedProjection(ParsedProjection projection, ServerModelContext context,
         CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress,
         boolean clientLocal) {
+        return registerParsedProjection(
+            projection,
+            context,
+            cacheContext,
+            generation,
+            onRegistered,
+            publicationProgress,
+            clientLocal,
+            null);
+    }
+
+    private static boolean registerParsedProjection(ParsedProjection projection, ServerModelContext context,
+        CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress,
+        boolean clientLocal, @Nullable ClientPerfTimeline.RegistrationTrace trace) {
         ModelData data = projection.dataFor(context.modelId);
         List<RawYsmModel.RawMetadata.Author> authors = projection.authors;
         Map<String, Integer> soundNamesAndSizes = projection.soundNamesAndSizes;
         Map<String, RawYsmModel.RawDataFile> functionFiles = projection.functionFiles;
         ResourceLocation modelId = new ResourceLocation(ysmu.MODID, context.modelId);
         ResourceLocation mainModelId = ModelIdUtil.getMainId(modelId);
+        final long queuedAt = trace == null ? 0L : System.nanoTime();
         scheduleOnClientThread(() -> {
+                    final long taskStart = trace == null ? 0L : System.nanoTime();
                     boolean registered = false;
                     try {
                         // This payload was parsed off the client thread, which takes long enough to outlive a
@@ -1719,17 +1783,27 @@ public final class OpenYsmModelSyncClient {
                         // every guard, so the generation it was parsed on is checked first.
                         if (generation != ClientModelManager.currentGeneration() || (publicationProgress != null
                             && !isCurrentSync(publicationProgress.sessionId, publicationProgress.sessionToken))) {
+                            if (trace != null) {
+                                trace.generationStale = true;
+                                trace.publishGeneration = ClientModelManager.currentGeneration();
+                                trace.outcome = "stale-generation";
+                            }
                             return;
                         }
                         if (clientLocal && ClientModelManager.isModelRegisteredByConnection(modelId)) {
                             // The server registered a payload for this shared id after the local task bound its
                             // generation. The remote catalog is authoritative while connected; overwriting it here
                             // would make the next draw show the local copy of a server model.
+                            if (trace != null) {
+                                trace.connectionOverridden = true;
+                                trace.outcome = "connection-owned";
+                            }
                             return;
                         }
                         if (registerFailureForTest != null && registerFailureForTest.equals(context.modelId)) {
                             throw new RuntimeException("fixture injected payload registration failure");
                         }
+                        long publishStart = trace == null ? 0L : System.nanoTime();
                         // The server-derived hash pair is this payload's content identity: a hash of the model itself
                         // plus the bake version. It replaces the whole-payload MD5 this funnel used to compute on the
                         // client thread, and it keys the client's baked-geometry cache.
@@ -1738,6 +1812,9 @@ public final class OpenYsmModelSyncClient {
                             "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2),
                             false,
                             !clientLocal);
+                        if (trace != null) {
+                            trace.registerAllNanos = System.nanoTime() - publishStart;
+                        }
                         YSMSoundManager.registerModelSoundNames(mainModelId, soundNamesAndSizes);
                         ClientModelMetadataRegistry.acceptStructuredAuthors(modelId, authors);
                         // Record the encrypted client cache file this payload was parsed from (relative to
@@ -1807,6 +1884,9 @@ public final class OpenYsmModelSyncClient {
                             }
                         }
                         MolangScriptRegistry.register(mainModelId, scriptFunctions, scriptEvents, scriptControls);
+                        if (trace != null) {
+                            trace.publishNanos = System.nanoTime() - publishStart;
+                        }
                         // The model's preview_animation and its disable_preview_rotation are registered by the
                         // registration funnel itself (ClientModelManager.registerAll above), because they now ride in
                         // the
@@ -1815,9 +1895,20 @@ public final class OpenYsmModelSyncClient {
                         // roaming namespace already used. So the GUI gets all of them whichever channel delivered the
                         // model, and none of them is registered a second time here.
                         registered = true;
+                        if (trace != null) {
+                            trace.outcome = "registered";
+                        }
                     } catch (Exception e) {
+                        if (trace != null) {
+                            trace.outcome = "publish-failed";
+                        }
                         ysmu.LOG.warn("Failed to register OpenYSM synced model " + context.modelId, e);
                     } finally {
+                        if (trace != null) {
+                            trace.publishGeneration = ClientModelManager.currentGeneration();
+                            trace.queueWaitNanos = queuedAt == 0L ? -1L : taskStart - queuedAt;
+                            ClientPerfTimeline.logRegistrationPublish(trace);
+                        }
                         onRegistered.accept(registered);
                     }
                 });
@@ -1965,6 +2056,16 @@ public final class OpenYsmModelSyncClient {
      * @return 客户端缓存有效且模型注册路径已受理；{@code false} 表示需要回退到服务端缓存重建
      */
     public static boolean tryRegisterLocalModelFromClientCache(OpenYsmSyncInfo info) {
+        return tryRegisterLocalModelFromClientCache(info, null);
+    }
+
+    /**
+     * Instrumented overload used by {@link LocalModelLoader}: records verify/decrypt/parse/publish stages into
+     * {@code trace} when the opt-in registration trace is on. {@code trace == null} is the production path and keeps
+     * every decision and log line identical to the untraced method.
+     */
+    static boolean tryRegisterLocalModelFromClientCache(OpenYsmSyncInfo info,
+        @Nullable ClientPerfTimeline.RegistrationTrace trace) {
         if (info == null) {
             return false;
         }
@@ -1972,15 +2073,27 @@ public final class OpenYsmModelSyncClient {
         // being read and parsed; sampling the generation afterwards would stamp the stale local payload as if it
         // belonged to the new round and let it overwrite a model the server just delivered.
         long generation = ClientModelManager.currentGeneration();
+        if (trace != null) {
+            trace.generation = generation;
+        }
         passLocalRegistrationFenceForTest();
         byte[] localKey = localClientKey();
         if (localKey == null) {
+            if (trace != null) {
+                trace.outcome = "no-local-key";
+            }
             return false;
         }
         CacheContext ctx = new CacheContext("0", localKey);
-        byte[] clearBytes = readVerifiedLocalClientCache(info, localKey, ctx.cacheDir());
+        byte[] clearBytes = readVerifiedLocalClientCache(info, localKey, ctx.cacheDir(), trace);
         if (clearBytes == null) {
+            if (trace != null && trace.outcome.equals("pending")) {
+                trace.outcome = "cache-unusable";
+            }
             return false;
+        }
+        if (trace != null) {
+            trace.path = "cache";
         }
         try {
             ServerModelContext context = new ServerModelContext(
@@ -1996,7 +2109,8 @@ public final class OpenYsmModelSyncClient {
                 generation,
                 registeredModel -> {},
                 null,
-                LOCAL_SOURCE_KEY);
+                LOCAL_SOURCE_KEY,
+                trace);
             if (registered) {
                 ysmu.LOG.info(
                     "[YSMU-LOCAL] Reused verified client cache for {} ({})",
@@ -2018,6 +2132,12 @@ public final class OpenYsmModelSyncClient {
      * 不读服务端缓存、不写盘、不碰 Minecraft；失败统一返回 {@code null} 让调用方回退。
      */
     public static byte[] readVerifiedLocalClientCache(OpenYsmSyncInfo info, byte[] localKey, File cacheDir) {
+        return readVerifiedLocalClientCache(info, localKey, cacheDir, null);
+    }
+
+    /** Instrumented overload: records the verify and decrypt halves when {@code trace} is non-null. */
+    public static byte[] readVerifiedLocalClientCache(OpenYsmSyncInfo info, byte[] localKey, File cacheDir,
+        @Nullable ClientPerfTimeline.RegistrationTrace trace) {
         if (info == null || localKey == null || localKey.length != 56 || cacheDir == null) {
             return null;
         }
@@ -2025,17 +2145,26 @@ public final class OpenYsmModelSyncClient {
         if (cacheFileName == null) {
             return null;
         }
+        long verifyStart = trace == null ? 0L : System.nanoTime();
         byte[] cachedBytes = YSMClientCache
             .readVerifiedFileContent(new File(cacheDir, cacheFileName), info.getHash1(), info.getHash2());
+        if (trace != null) {
+            trace.cacheVerifyNanos = System.nanoTime() - verifyStart;
+        }
         if (cachedBytes == null) {
             return null;
         }
+        long decryptStart = trace == null ? 0L : System.nanoTime();
         try {
             return YsmCrypt.read(cachedBytes, localKey);
         } catch (Exception unreadable) {
             ysmu.LOG.warn("[YSMU-LOCAL] Verified client cache {} could not be decrypted: {}", cacheFileName,
                 unreadable.getMessage());
             return null;
+        } finally {
+            if (trace != null) {
+                trace.decryptNanos = System.nanoTime() - decryptStart;
+            }
         }
     }
 
@@ -2062,31 +2191,58 @@ public final class OpenYsmModelSyncClient {
      * @return 模型主体注册成功（不可桥接的模型也会注册投射物/轮盘，返回 false）
      */
     public static boolean registerLocalModel(OpenYsmSyncInfo info, byte[] serverCacheBytes) {
+        return registerLocalModel(info, serverCacheBytes, null);
+    }
+
+    /**
+     * Instrumented overload used by {@link LocalModelLoader}: records transcode/write/parse/publish stages into
+     * {@code trace} when the opt-in trace is on. {@code trace == null} keeps the production path unchanged.
+     */
+    static boolean registerLocalModel(OpenYsmSyncInfo info, byte[] serverCacheBytes,
+        @Nullable ClientPerfTimeline.RegistrationTrace trace) {
         if (info == null || serverCacheBytes == null || serverCacheBytes.length == 0) {
             return false;
         }
         // Same rule as tryRegisterLocalModelFromClientCache: the generation belongs to the attempt, not to the
         // moment the transcode happens to finish. A remote round that starts during the transcode must win.
         long generation = ClientModelManager.currentGeneration();
+        if (trace != null) {
+            trace.generation = generation;
+            trace.path = "server";
+        }
         passLocalRegistrationFenceForTest();
         byte[] localKey = localClientKey();
         if (localKey == null) {
+            if (trace != null) {
+                trace.outcome = "no-local-key";
+            }
             return false;
         }
         byte[] localServerKey = ServerModelManager.OPEN_YSM_SERVER_KEY;
         if (localServerKey == null || localServerKey.length != 56) {
+            if (trace != null) {
+                trace.outcome = "no-server-key";
+            }
             return false;
         }
         final CacheContext ctx = new CacheContext("0", localKey);
         try {
+            long transcodeStart = trace == null ? 0L : System.nanoTime();
             YsmCrypt.TranscodeResult transcoded = YsmCrypt.transcodeServerDataToClientCacheWithClear(
                 serverCacheBytes,
                 localServerKey,
                 ctx.contextClientKey,
                 info.getHash1(),
                 info.getHash2());
+            if (trace != null) {
+                trace.transcodeNanos = System.nanoTime() - transcodeStart;
+            }
             File outFile = new File(ctx.cacheDir(), ctx.cacheFileName(info.getHash1(), info.getHash2()));
+            long writeStart = trace == null ? 0L : System.nanoTime();
             writeCacheAtomically(outFile, transcoded.clientCache());
+            if (trace != null) {
+                trace.cacheWriteNanos = System.nanoTime() - writeStart;
+            }
             byte[] clearBytes = transcoded.clearPayload();
             ServerModelContext context = new ServerModelContext(
                 info.getHash1(),
@@ -2101,7 +2257,8 @@ public final class OpenYsmModelSyncClient {
                 generation,
                 registeredModel -> {},
                 null,
-                LOCAL_SOURCE_KEY);
+                LOCAL_SOURCE_KEY,
+                trace);
         } catch (Exception e) {
             ysmu.LOG.warn("Failed to register local model {}: {}", info.getModelId(), e.getMessage());
             return false;

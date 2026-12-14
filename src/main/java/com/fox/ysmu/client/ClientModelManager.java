@@ -5214,6 +5214,8 @@ public class ClientModelManager {
 
     /** Client thread: resets the sync state, clears the runtime caches, then reads the cache directory. */
     private static void prepareModelSync() {
+        boolean tracing = ClientPerfTimeline.perfTraceEnabled();
+        long prepareStart = tracing ? System.nanoTime() : 0L;
         final long generation;
         synchronized (com.fox.ysmu.network.message.RequestLoadModel.class) {
             generation = SYNC_GENERATION + 1L;
@@ -5222,45 +5224,124 @@ public class ClientModelManager {
             PASSWORD_UUID = null;
             com.fox.ysmu.network.message.RequestLoadModel.clearPendingLoads();
         }
+        long generationDone = tracing ? System.nanoTime() : 0L;
         pendingModelSync = null;
         ysmu.LOG.info(
             "YSM client starting model sync: currentModels={}, rememberedCachedModels={}",
             MODELS.size(),
             CACHE_MD5.size());
         clearCachedModelMd5(false);
+        long md5Cleared = tracing ? System.nanoTime() : 0L;
         // CUI-01: the cache reset and the cache-directory listing run in this one client task, in this order, so
         // the reply describes the state the client is actually in when it is built.
         clearRuntimeModelCaches();
+        long cachesCleared = tracing ? System.nanoTime() : 0L;
         long deadline = System.currentTimeMillis() + SYNC_WORLD_WAIT_MILLIS;
         // M-10: a name is only a claim until the bytes behind it are checked, and that is file IO. 评审 15 moves the
         // directory listing into the same pool task, so the client thread no longer walks the cache root.
+        final boolean traceEnabled = tracing;
+        final long generationNanos = tracing ? generationDone - prepareStart : -1L;
+        final long md5Nanos = tracing ? md5Cleared - generationDone : -1L;
+        final long clearNanos = tracing ? cachesCleared - md5Cleared : -1L;
         Runnable verification = () -> {
+            long listingStart = traceEnabled ? System.nanoTime() : 0L;
             String[] candidates = getMd5Info();
-            verifyCachedModelFiles(candidates, generation, deadline);
+            long listingNanos = traceEnabled ? System.nanoTime() - listingStart : -1L;
+            LegacyVerificationTrace verifyTrace = traceEnabled ? new LegacyVerificationTrace() : null;
+            verifyCachedModelFiles(candidates, generation, deadline, verifyTrace);
+            if (traceEnabled) {
+                ysmu.LOG.info(
+                    "[YSMU-PERF] model sync prepare generationMs={} md5ClearMs={} runtimeClearMs={} listingMs={} verifyMs={} candidates={} checked={} verified={} hashed={} hashMs={} aborted={}",
+                    millisOf(generationNanos),
+                    millisOf(md5Nanos),
+                    millisOf(clearNanos),
+                    millisOf(listingNanos),
+                    millisOf(verifyTrace.verifyNanos),
+                    verifyTrace.total,
+                    verifyTrace.checked,
+                    verifyTrace.verified,
+                    verifyTrace.hashed,
+                    millisOf(verifyTrace.hashNanos),
+                    verifyTrace.aborted);
+            }
         };
         ThreadTools.THREAD_POOL.submit(verification);
     }
 
+    /**
+     * Diagnostics for one legacy cache verification pass; only allocated when the opt-in stage trace is on, so the
+     * production pass records nothing.
+     */
+    private static final class LegacyVerificationTrace {
+
+        private int total;
+        private int checked;
+        private int verified;
+        private int hashed;
+        private long hashNanos;
+        private long verifyNanos = -1L;
+        private boolean aborted;
+    }
+
+    private static double millisOf(long nanos) {
+        return nanos < 0L ? -1.0D : nanos / 1_000_000.0D;
+    }
+
     /** Pool thread: keeps the names whose file content really hashes to them, then reschedules the reply. */
-    private static void verifyCachedModelFiles(String[] candidates, long generation, long deadline) {
+    private static void verifyCachedModelFiles(String[] candidates, long generation, long deadline,
+        @Nullable LegacyVerificationTrace trace) {
         List<String> verified = new ArrayList<>(candidates.length);
-        for (String name : candidates) {
-            if (generation != SYNC_GENERATION || Thread.currentThread()
-                .isInterrupted()) {
-                return;
+        if (trace != null) {
+            trace.total = candidates.length;
+        }
+        long verifyStart = trace == null ? 0L : System.nanoTime();
+        try {
+            for (String name : candidates) {
+                if (generation != SYNC_GENERATION || Thread.currentThread()
+                    .isInterrupted()) {
+                    if (trace != null) {
+                        trace.aborted = true;
+                    }
+                    return;
+                }
+                if (trace != null) {
+                    trace.checked++;
+                }
+                File file = ServerModelManager.CACHE_CLIENT.resolve(name)
+                    .toFile();
+                if (cacheFileStillVerified(file, name)) {
+                    verified.add(name);
+                    if (trace != null) {
+                        trace.verified++;
+                    }
+                } else {
+                    long hashStart = trace == null ? 0L : System.nanoTime();
+                    boolean matches = contentMatchesFileName(file, name);
+                    if (trace != null) {
+                        trace.hashed++;
+                        trace.hashNanos += System.nanoTime() - hashStart;
+                    }
+                    if (matches) {
+                        rememberCacheVerified(file);
+                        verified.add(name);
+                        if (trace != null) {
+                            trace.verified++;
+                        }
+                    } else {
+                        // A crash or a disconnect can leave a half-written file under a full MD5 name; reporting it
+                        // would make the server grant a load request that can never succeed, and it would never
+                        // resend the file.
+                        CACHE_VERIFICATIONS.remove(cacheVerificationKey(file));
+                        ysmu.LOG.warn(
+                            "YSM client discarding stale model cache file {}: its content is not {}",
+                            file,
+                            name);
+                    }
+                }
             }
-            File file = ServerModelManager.CACHE_CLIENT.resolve(name)
-                .toFile();
-            if (cacheFileStillVerified(file, name)) {
-                verified.add(name);
-            } else if (contentMatchesFileName(file, name)) {
-                rememberCacheVerified(file);
-                verified.add(name);
-            } else {
-                // A crash or a disconnect can leave a half-written file under a full MD5 name; reporting it would
-                // make the server grant a load request that can never succeed, and it would never resend the file.
-                CACHE_VERIFICATIONS.remove(cacheVerificationKey(file));
-                ysmu.LOG.warn("YSM client discarding stale model cache file {}: its content is not {}", file, name);
+        } finally {
+            if (trace != null) {
+                trace.verifyNanos = System.nanoTime() - verifyStart;
             }
         }
         String[] md5Info = verified.toArray(new String[0]);
@@ -5723,6 +5804,9 @@ public class ClientModelManager {
     }
 
     private static void clearRuntimeModelCaches() {
+        boolean tracing = ClientPerfTimeline.perfTraceEnabled();
+        long clearStart = tracing ? System.nanoTime() : 0L;
+        int modelsBefore = tracing ? MODELS.size() : 0;
         ysmu.LOG.info(
             "YSM client clearing runtime model caches: models={}, scales={}, extraInfo={}, extraAnimations={}",
             MODELS.size(),
@@ -5843,6 +5927,12 @@ public class ClientModelManager {
         // The engine's two caches are the last piece: they outlive every table above and are not cleared by anything
         // else in this method. See releaseEngineCaches.
         releaseEngineCaches();
+        if (tracing) {
+            ysmu.LOG.info(
+                "[YSMU-PERF] runtime cache clear models={} ms={}",
+                modelsBefore,
+                millisOf(System.nanoTime() - clearStart));
+        }
     }
 
     /**
