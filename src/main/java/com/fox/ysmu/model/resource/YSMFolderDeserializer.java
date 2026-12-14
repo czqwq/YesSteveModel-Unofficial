@@ -627,7 +627,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     (float) -Math.toRadians(rotation[1]), (float) Math.toRadians(rotation[2]) };
 
                 float boneInflate = (float) getDouble(boneObj, "inflate", 0d);
-                boolean boneMirror = getBool(boneObj, "mirror", false);
+                boolean boneMirror = getJacksonBool(boneObj, "mirror", false);
                 if (hasArray(boneObj, "cubes")) {
                     for (JsonElement cubeElem : boneObj.getAsJsonArray("cubes")) {
                         if (!cubeElem.isJsonObject()) {
@@ -672,7 +672,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
             .getAsFloat() : boneInflate;
         // Upstream's Bone.mirror and Cube.mirror both default to false and are OR-ed for the layout switch, while the
         // uv/normal half reads only the cube's own flag (see this method's javadoc).
-        boolean cubeMirror = getBool(cubeObj, "mirror", false);
+        boolean cubeMirror = getJacksonBool(cubeObj, "mirror", false);
         boolean mirroredLayout = boneMirror || cubeMirror;
 
         float[] origin = getFloatArray(cubeObj, "origin", 3);
@@ -2077,15 +2077,23 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return true;
         }
         if (primitive.isNumber()) {
-            // Only an integer token was accepted for a Boolean field; 1.5 was a mismatch.
+            // BooleanDeserializer only reads an integer token, and its integer branch compares the token text with
+            // "0". A fractional token such as 1.5 fell through to handleUnexpectedToken.
             return isIntegerText(primitive.getAsString());
         }
-        if (!primitive.isString()) {
-            return false;
-        }
-        String text = primitive.getAsString();
-        // Jackson accepts the exact strings "true"/"false" and treats "" as false; "TRUE" and "1" are rejected.
-        return text.isEmpty() || "true".equals(text) || "false".equals(text);
+        // Jackson's BooleanDeserializer trims String values and recognizes exactly "true"/"True"/"false"/"False";
+        // "" and "null" are its textual-null forms. It does not fold case, so "TRUE" is rejected.
+        return primitive.isString() && isJacksonBooleanText(primitive.getAsString());
+    }
+
+    /** The String spellings Jackson 2.9's BooleanDeserializer accepts after {@link String#trim()}. */
+    private static boolean isJacksonBooleanText(String text) {
+        String trimmed = text.trim();
+        return trimmed.isEmpty() || "null".equals(trimmed)
+            || "true".equals(trimmed)
+            || "True".equals(trimmed)
+            || "false".equals(trimmed)
+            || "False".equals(trimmed);
     }
 
     private static boolean isJsonInteger(JsonElement element, long minimum, long maximum) {
@@ -2241,10 +2249,48 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return element.isJsonPrimitive() ? element.getAsString() : null;
     }
 
+    /** Gson's boolean read for model JSON that was never bound by Jackson (ysm.json properties, controller states). */
     private static boolean getBool(JsonObject obj, String key, boolean def) {
         return obj.has(key) && !obj.get(key)
             .isJsonNull() ? obj.get(key)
                 .getAsBoolean() : def;
+    }
+
+    /**
+     * Reads a Boolean geometry field the way the removed Jackson bind did (2.9
+     * {@code NumberDeserializers.BooleanDeserializer}). Gson's own {@code getAsBoolean} differs on two accepted
+     * spellings: it does not trim ({@code " true "}), and it reads the integer token {@code 1} as false.
+     * {@link #validateOptionalBoolean} has already rejected every other Primitive, so an unreadable value can only be
+     * one of the null forms and falls back to {@code def}.
+     */
+    private static boolean getJacksonBool(JsonObject obj, String key, boolean def) {
+        if (!obj.has(key)) {
+            return def;
+        }
+        JsonElement element = obj.get(key);
+        if (element.isJsonNull() || !element.isJsonPrimitive()) {
+            return def;
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        if (primitive.isBoolean()) {
+            return primitive.getAsBoolean();
+        }
+        if (primitive.isNumber()) {
+            // StdDeserializer._parseBooleanFromInt: only an integer token reaches this branch, and it is false only
+            // when its text is exactly "0".
+            String token = primitive.getAsString();
+            return isIntegerText(token) ? !"0".equals(token) : def;
+        }
+        String text = primitive.getAsString()
+            .trim();
+        if ("true".equals(text) || "True".equals(text)) {
+            return true;
+        }
+        if ("false".equals(text) || "False".equals(text)) {
+            return false;
+        }
+        // "" and "null" are Jackson's textual-null coercions; the wrapper field stays null.
+        return def;
     }
 
     private static double getDouble(JsonObject obj, String key, double def) {

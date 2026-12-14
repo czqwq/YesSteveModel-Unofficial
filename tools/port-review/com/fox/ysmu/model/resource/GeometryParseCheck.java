@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import javax.imageio.ImageIO;
@@ -24,6 +25,9 @@ import software.bernie.geckolib3.geo.raw.pojo.Converter;
  * <li>旧 Jackson 绑定拒绝的结构，新的 Gson 树校验也必须拒绝；</li>
  * <li>旧绑定接受的合法几何，解析出的 identifier / 骨骼 / 枢轴保持不变；</li>
  * <li>重复键、缺省 bones、空对象等旧行为保持（含“最后出现的键生效”）；</li>
+ * <li>旧 Jackson 的 Boolean 强制转换保持：字符串 trim 后只认 {@code true/True/false/False}，{@code ""} 与
+ * {@code "null"} 视为空值，整数 token 按“非 0”读，{@code "TRUE"} 与 {@code "1"} 仍被拒绝；接受后的镜像值与原版布尔
+ * token 逐字段一致；</li>
  * <li>结构错误的异常来自新的结构校验，而不是 Jackson（HEAD 上这一条是红灯；它证明新门在跑，不单独证明
  * 被丢弃的 Jackson 调用已删——后者由生产代码 diff 与基准证明）。</li>
  * </ul>
@@ -57,6 +61,7 @@ public final class GeometryParseCheck {
                 String.class);
             parseGeometry.setAccessible(true);
             checkDifferentialCorpus(reader, parseGeometry);
+            checkBooleanCoercion(reader, parseGeometry);
             checkTreeReadFailures(reader, parseGeometry);
             checkStrictDiagnostics(reader, parseGeometry);
             System.out.println("GEOMETRY_PARSE_RESULT pass=" + passed + " fail=0");
@@ -475,6 +480,93 @@ public final class GeometryParseCheck {
             check(!jacksonAccepts(geometryCase.json), "old Jackson rejected: " + geometryCase.name);
             checkCase(reader, parseGeometry, geometryCase);
         }
+    }
+
+    // ---------------------------------------------------------------- boolean coercion
+
+    /**
+     * The old bind accepted Jackson's Boolean coercions but discarded the bound POJO; the tree reader then used Gson's
+     * {@code getAsBoolean}. Both halves are pinned here: the accepted/rejected spellings, and the value the baked cube
+     * gets. The value assertions compare against the native {@code true}/{@code false} token, because {@code mirror} is
+     * the only Boolean the geometry path consumes (bone = layout switch, cube = uv order and normal x).
+     */
+    private static void checkBooleanCoercion(YSMFolderDeserializer reader, Method parseGeometry) {
+        checkBooleanCoercion(reader, parseGeometry, false);
+        checkBooleanCoercion(reader, parseGeometry, true);
+    }
+
+    private static void checkBooleanCoercion(YSMFolderDeserializer reader, Method parseGeometry, boolean onCube) {
+        String where = onCube ? "cube" : "bone";
+        Outcome nativeTrue = parse(reader, parseGeometry, mirrorGeometry(onCube, "true"));
+        Outcome nativeFalse = parse(reader, parseGeometry, mirrorGeometry(onCube, "false"));
+        check(nativeTrue.ok() && nativeFalse.ok(), "boolean fixture parses with native tokens: " + where);
+        String trueSignature = signature(nativeTrue.geometry);
+        String falseSignature = signature(nativeFalse.geometry);
+        check(
+            !trueSignature.equals(falseSignature),
+            "mirror changes the baked " + where + ", so the value comparison can fail");
+
+        String[] trueSpellings = { "\"true\"", "\"True\"", "\" true \"", "\"\\tTrue\\n\"", "1", "-1" };
+        for (String token : trueSpellings) {
+            expectBooleanValue(reader, parseGeometry, onCube, token, trueSignature);
+        }
+        String[] falseSpellings = { "\"false\"", "\"False\"", "\" false \"", "\"\\tFalse\\n\"", "0", "null",
+            "\"null\"", "\"  \"" };
+        for (String token : falseSpellings) {
+            expectBooleanValue(reader, parseGeometry, onCube, token, falseSignature);
+        }
+
+        String[] rejected = { "\"TRUE\"", "\"FALSE\"", "\"yes\"", "\"1\"", "\"0\"", "1.5", "[]", "{}" };
+        for (String token : rejected) {
+            String json = mirrorGeometry(onCube, token);
+            check(!jacksonAccepts(json), "old Jackson rejected " + where + " mirror token " + token);
+            check(!parse(reader, parseGeometry, json).ok(), "new gate rejected " + where + " mirror token " + token);
+        }
+    }
+
+    private static void expectBooleanValue(YSMFolderDeserializer reader, Method parseGeometry, boolean onCube,
+        String token, String expectedSignature) {
+        String where = onCube ? "cube" : "bone";
+        String json = mirrorGeometry(onCube, token);
+        check(jacksonAccepts(json), "old Jackson accepted " + where + " mirror token " + token);
+        Outcome outcome = parse(reader, parseGeometry, json);
+        check(outcome.ok(), "new gate accepted " + where + " mirror token " + token);
+        check(
+            signature(outcome.geometry).equals(expectedSignature),
+            where + " mirror token " + token + " keeps the value Jackson's bind produced");
+    }
+
+    private static String mirrorGeometry(boolean onCube, String token) {
+        String cubeMirror = onCube ? ",\"mirror\":" + token : "";
+        String boneMirror = onCube ? "" : ",\"mirror\":" + token;
+        return doc(
+            "{\"bones\":[{\"name\":\"b\"" + boneMirror + ",\"cubes\":[{\"origin\":[0,0,0],\"size\":[2,3,4],"
+                + "\"uv\":[0,0]"
+                + cubeMirror
+                + "}]}]}");
+    }
+
+    /** Everything the geometry tree carries that a mirror flag can change, in a stable textual form. */
+    private static String signature(RawYsmModel.RawGeometry geometry) {
+        StringBuilder out = new StringBuilder();
+        for (RawYsmModel.RawBone bone : geometry.bones) {
+            out.append(bone.name)
+                .append('|');
+            for (RawYsmModel.RawCube cube : bone.cubes) {
+                for (RawYsmModel.RawFace face : cube.faces) {
+                    out.append(Arrays.toString(face.normal))
+                        .append(Arrays.toString(face.u))
+                        .append(Arrays.toString(face.v));
+                    for (float[] position : face.positions) {
+                        out.append(Arrays.toString(position));
+                    }
+                    out.append(';');
+                }
+                out.append('#');
+            }
+            out.append('\n');
+        }
+        return out.toString();
     }
 
     private static void checkCase(YSMFolderDeserializer reader, Method parseGeometry, GeometryCase geometryCase) {
