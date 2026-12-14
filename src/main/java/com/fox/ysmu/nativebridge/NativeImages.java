@@ -31,14 +31,16 @@ import com.fox.ysmu.ysmu;
  * colour type/bit depth (see {@code rust/ysmu_native/src/image/mod.rs}).
  *
  * <p>
- * Only PNG is ported in this milestone. BMP/JPEG/WebP/AVIF keep the vendored Java decoders
- * ({@code rip/ysm/imagestream/**} and {@code ImageIO}): they are rare in shipped packs and the vendored
- * decoders are the upstream-shaped answer for those formats.
+ * Only PNG is fully ported in this milestone, plus WebP when the shipped texture is VP8L lossless: those are
+ * normalised to PNG here without going through a {@code BufferedImage}. Lossy and animated WebP keep the vendored
+ * Java decoder ({@code rip/ysm/imagestream/**}), as do BMP/JPEG/AVIF: they are rare in shipped packs and the
+ * vendored decoders are the upstream-shaped answer for those formats.
  */
 public final class NativeImages {
 
     private static final String MODULE = "image";
     private static volatile boolean pngProbeUnavailable;
+    private static volatile boolean webpUnavailable;
 
     private NativeImages() {}
 
@@ -112,6 +114,37 @@ public final class NativeImages {
     /** Diagnostics only: whether the additive PNG probe entry is missing from the loaded DLL (stale extraction). */
     public static boolean probeUnavailable() {
         return pngProbeUnavailable;
+    }
+
+    /**
+     * Normalises a lossless (VP8L) WebP texture to PNG without materialising a {@code BufferedImage}: the native
+     * decoder hands its pixels straight to the PNG encoder.
+     *
+     * <p>
+     * Only non-animated lossless input is handled; lossy (VP8 or VP8X carrying VP8/ALPH) and animated files return
+     * {@code null} so the caller keeps the Java {@code WebpDecoder}. The output is RGBA8 when the bitstream has an
+     * alpha channel and RGB8 otherwise, with unmultiplied alpha, so decoding it gives back the decoder's pixels
+     * exactly.
+     *
+     * @param level deflate effort, 0..=9, bucketed on the native side exactly like {@link #encodePng(int, int, int[], int)}
+     * @return the PNG bytes, or {@code null} when the native module cannot handle this input or a DLL predating this
+     *         additive entry is loaded
+     */
+    public static byte[] encodeWebpAsPng(byte[] source, int level) {
+        if (source == null || source.length == 0 || webpUnavailable || !NativeLoader.moduleUsable(MODULE)) {
+            return null;
+        }
+        try {
+            return encodeWebpAsPngNative(source, Math.max(0, Math.min(9, level)));
+        } catch (UnsatisfiedLinkError missingOptionalEntry) {
+            // An older ABI-compatible DLL may lack this additive symbol. Keep its PNG entries (and the module) usable
+            // and let every WebP texture keep the Java decoder, exactly like the additive probe entry above.
+            webpUnavailable = true;
+            return null;
+        } catch (Throwable failure) {
+            NativeLoader.onModuleFailure(MODULE, failure);
+            return null;
+        }
     }
 
     /**
@@ -742,4 +775,7 @@ public final class NativeImages {
 
     /** Native PNG encoder: RGBA8 PNG bytes for {@code width*height} ARGB pixels, {@code null} on failure. */
     private static native byte[] encodePngNative(int width, int height, int[] argb, int level);
+
+    /** Native WebP (VP8L lossless) to PNG normalisation; {@code null} for lossy/animated/invalid input. */
+    private static native byte[] encodeWebpAsPngNative(byte[] source, int level);
 }

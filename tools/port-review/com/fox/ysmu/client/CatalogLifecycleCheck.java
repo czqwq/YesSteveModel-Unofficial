@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -32,6 +33,8 @@ import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.sync.LocalModelLoader;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
@@ -46,6 +49,7 @@ import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
+import rip.ysm.imagestream.webp.WebpDecoder;
 import rip.ysm.security.YSMByteBuf;
 import rip.ysm.security.YSMClientCache;
 import rip.ysm.security.YsmCrypt;
@@ -141,6 +145,7 @@ public final class CatalogLifecycleCheck {
         remoteSameNameIsNotInherited();
         localRegistrationBoundToItsGeneration();
         rawCacheReadBindsGeneration();
+        checkRealTargetWebpParity();
 
         ClientModelManager.installCatalogReloadHooksForTest(null, null);
         ClientModelManager.installModelLoaderForTest(null);
@@ -148,6 +153,103 @@ public final class CatalogLifecycleCheck {
         ClientModelManager.installCacheFileDeleterForTest(null);
         installLocalFence.invoke(null, new Object[] { null });
         RELOADS.shutdownNow();
+    }
+
+    /**
+     * Local-only validation: decrypt the real AK_Rosmontis client cache and compare the native VP8L→PNG pixels with
+     * the Java decoder. Skips when the developer's run/client cache is absent, so CI remains self-contained.
+     */
+    private static void checkRealTargetWebpParity() throws Exception {
+        Path repo = Path.of(System.getenv().getOrDefault("YSMU_REPO",
+            Path.of("..", "..")
+                .toAbsolutePath()
+                .normalize()
+                .toString()));
+        Path keyFile = repo.resolve("run/client/config/ysmu/cache/server_index");
+        Path cacheDir = repo.resolve("run/client/config/ysmu/cache/client/0");
+        if (!Files.isRegularFile(keyFile) || !Files.isDirectory(cacheDir)) {
+            System.out.println("SKIP real target WebP parity: local client cache is unavailable");
+            return;
+        }
+        JsonObject root = new JsonParser().parse(Files.readString(keyFile, StandardCharsets.UTF_8))
+            .getAsJsonObject();
+        byte[] key = Base64.getDecoder()
+            .decode(root.get("server_key")
+                .getAsString());
+        byte[] previous = ServerModelManager.OPEN_YSM_SERVER_KEY;
+        ServerModelManager.OPEN_YSM_SERVER_KEY = key;
+        try {
+            int textures = 0;
+            int compared = 0;
+            try (var files = Files.list(cacheDir)) {
+                for (Path file : files.toList()) {
+                    if (!Files.isRegularFile(file)) continue;
+                    byte[] clear = OpenYsmModelSyncClient.readClientCacheToClearBytes(Files.readAllBytes(file));
+                    if (clear == null) continue;
+                    RawYsmModel raw;
+                    try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(clear, 32)) {
+                        raw = deserializer.deserializeKeepOpen();
+                        deserializer.parseYSMFooter(raw);
+                    } catch (Exception ignored) {
+                        continue;
+                    }
+                    if (raw == null || raw.mainEntity == null) continue;
+                    String name = raw.properties == null ? null : raw.properties.stableModelId;
+                    if (name == null || !name.contains("Rosmontis")) {
+                        if (raw.metadata == null || raw.metadata.name == null
+                            || !raw.metadata.name.contains("Rosmontis")) {
+                            continue;
+                        }
+                    }
+                    List<RawYsmModel.RawTexture> all = new ArrayList<>(raw.mainEntity.textures.values());
+                    if (raw.projectiles != null) {
+                        for (RawYsmModel.RawSubEntity sub : raw.projectiles.values()) {
+                            all.addAll(sub.textures.values());
+                        }
+                    }
+                    if (raw.vehicles != null) {
+                        for (RawYsmModel.RawSubEntity sub : raw.vehicles.values()) {
+                            all.addAll(sub.textures.values());
+                        }
+                    }
+                    for (RawYsmModel.RawTexture texture : all) {
+                        if (texture.imageFormat != 4 || texture.data == null) continue;
+                        textures++;
+                        byte[] png = NativeImages.encodeWebpAsPng(texture.data, 2);
+                        if (png == null) continue;
+                        BufferedImage javaImage = new WebpDecoder().read(texture.data);
+                        int width = javaImage.getWidth();
+                        int height = javaImage.getHeight();
+                        int[] javaPixels = javaImage.getRGB(0, 0, width, height, null, 0, width);
+                        int[] nativePixels = NativeImages.decodePng(png);
+                        check(
+                            nativePixels != null && nativePixels.length == javaPixels.length + 2,
+                            "real target WebP PNG decodes natively");
+                        check(
+                            nativePixels[0] == width && nativePixels[1] == height,
+                            "real target WebP dimensions match");
+                        for (int pixel = 0; pixel < javaPixels.length; pixel++) {
+                            if (nativePixels[pixel + 2] != javaPixels[pixel]) {
+                                throw new AssertionError(
+                                    "real target WebP pixel mismatch at " + (pixel % width) + "," + (pixel / width)
+                                        + ": java=" + Integer.toHexString(javaPixels[pixel]) + " native="
+                                        + Integer.toHexString(nativePixels[pixel + 2]));
+                            }
+                        }
+                        compared++;
+                    }
+                    break;
+                }
+            }
+            System.out.println("TARGET_WEBP_PARITY textures=" + textures + " compared=" + compared);
+            if (textures == 0) {
+                System.out.println("SKIP real target WebP parity: AK_Rosmontis is not in this cache");
+                return;
+            }
+            check(compared == textures, "every real target lossless WebP texture was compared");
+        } finally {
+            ServerModelManager.OPEN_YSM_SERVER_KEY = previous;
+        }
     }
 
     /** A's success after B took ownership must neither publish nor remove B's in-flight marker. */

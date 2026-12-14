@@ -19,7 +19,7 @@ import java.util.List;
  *
  * <p>
  * Arguments: {@code --direct} skips the {@code NativeLoader} path and loads the newest DLL directly;
- * {@code --modules=zstd,png,geometry,render} runs a subset.
+ * {@code --modules=zstd,png,webp,geometry,render} runs a subset.
  */
 public final class Main {
 
@@ -91,6 +91,9 @@ public final class Main {
                     case "png":
                         ParityPng.run(repo, report);
                         break;
+                    case "webp":
+                        ParityWebp.run(repo, report);
+                        break;
                     case "geometry":
                         ParityGeometry.run(repo, report);
                         break;
@@ -131,7 +134,7 @@ public final class Main {
     private static String buildCommand(Path repo, List<String> modules, boolean direct) {
         StringBuilder command = new StringBuilder("cd \"").append(repo)
             .append("\"\n.\\rust\\parity\\run.ps1");
-        if (!modules.equals(Arrays.asList("zstd", "png", "geometry", "render"))) {
+        if (!modules.equals(Arrays.asList("zstd", "png", "webp", "geometry", "render"))) {
             command.append(" -Modules ")
                 .append(String.join(",", modules));
         }
@@ -144,7 +147,7 @@ public final class Main {
     private static List<String> selectedModules(String argument) {
         List<String> requested;
         if (argument == null || argument.isEmpty()) {
-            requested = Arrays.asList("zstd", "png", "geometry", "render");
+            requested = Arrays.asList("zstd", "png", "webp", "geometry", "render");
         } else {
             requested = new ArrayList<>();
             for (String part : argument.split(",")) {

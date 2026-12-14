@@ -41,6 +41,7 @@ public final class ModelImageConverter {
 
     /** Format id used by the model formats: 1=BMP, 2=PNG, 3=JPEG, 4=WEBP, 5=AVIF. */
     public static final int FORMAT_PNG = 2;
+    private static final int FORMAT_WEBP = 4;
 
     /**
      * Deflate effort for the RGBA-to-PNG bridge. Its output can be written into a serialized model, so a
@@ -149,6 +150,21 @@ public final class ModelImageConverter {
             } catch (Exception failure) {
                 throw new IllegalArgumentException("Historical image cannot be decoded", failure);
             }
+        }
+        if (convert && encoding == FORMAT_WEBP) {
+            // VP8L lossless is the format the shipped target textures use. The native path decodes the bitstream and
+            // writes PNG in one call, avoiding the BufferedImage/getRGB/encode round trip; lossy, animated and
+            // unsupported inputs return null so the proven Java decoder below still owns them.
+            byte[] nativePng = NativeImages.encodeWebpAsPng(data, NORMALIZED_PNG_DEFLATE_LEVEL);
+            NativeImages.ImageDiagnostics.noteConverted(nativePng);
+            if (nativePng != null) {
+                int[] size = pngSize(nativePng);
+                if (size[0] != width || size[1] != height)
+                    throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+                return nativePng;
+            }
+            // Lossy/animated WebP is an expected Java fallback, not a native failure; do not mark the whole model
+            // interesting for it. The Java decoder below still validates or converts it as before.
         }
         try {
             BufferedImage image = decode(data, encoding);

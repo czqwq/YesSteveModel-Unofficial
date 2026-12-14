@@ -1,4 +1,4 @@
-//! M2 — PNG decode/encode for model textures.
+//! M2 — PNG decode/encode and WebP→PNG normalisation for model textures.
 //!
 //! Reference: upstream `natives/image/Image.java` plus
 //! `tmp/YesSteveModel-Native-dev/modules/codec/src/codec/image/png.cc`. Upstream's native decoder
@@ -56,6 +56,8 @@ use jni::JNIEnv;
 use png::{BitDepth, ColorType, Encoder, Limits, Transformations};
 
 use crate::jni_util;
+
+mod webp;
 
 /// Mirrors `com.fox.ysmu.client.texture.OuterFileTexture#MAX_DIMENSION`; keep the two in sync.
 ///
