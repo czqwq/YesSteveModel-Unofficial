@@ -42,6 +42,8 @@ public class SyncModelInfo implements IMessage {
     private static final boolean PERF_TRACE_ENV_ENABLED = "1".equals(System.getenv("YSMU_PERF_REGISTRATION"));
     private static final boolean PERF_TRACE_PROPERTY_ENABLED = Boolean
         .parseBoolean(System.getProperty(PERF_TRACE_PROPERTY, "false"));
+    /** Deterministic seam for the offline check; {@code null} restores the env/property/config switch. */
+    private static volatile Boolean perfTraceOverride;
     private static final long STARTED_MILLIS = ManagementFactory.getRuntimeMXBean()
         .getStartTime();
     /** Bound for the integrated-server send table; a few dozen tracked players is the realistic size. */
@@ -75,7 +77,33 @@ public class SyncModelInfo implements IMessage {
 
     /** Whether the opt-in selection boundary trace is on; mirrors {@link ClientPerfTimeline#perfTraceEnabled()}. */
     public static boolean perfTraceEnabled() {
+        Boolean override = perfTraceOverride;
+        if (override != null) {
+            return override;
+        }
         return Config.DEBUG_MODEL_LOAD || PERF_TRACE_ENV_ENABLED || PERF_TRACE_PROPERTY_ENABLED;
+    }
+
+    /** Diagnostic seam for the offline check: force the trace switch; {@code null} restores it. */
+    public static void installPerfTraceForTest(@Nullable Boolean enabled) {
+        perfTraceOverride = enabled;
+    }
+
+    /** Diagnostics only: the model id this packet carried, or {@code null} while tracing is off. */
+    @Nullable
+    public String traceModelIdForTest() {
+        return traceModelId;
+    }
+
+    /**
+     * The model id lives in the EEP sub-tag, exactly where {@link ExtendedModelInfo#saveNBTData(NBTTagCompound)} put
+     * it and where {@link ExtendedModelInfo#loadNBTData(NBTTagCompound)} reads it back. Reading the root tag (the old
+     * shape) always found an empty string and made the selection boundary report {@code tick-other-model}.
+     */
+    @Nullable
+    private static String readTraceModelId(NBTTagCompound tag) {
+        return tag.getCompoundTag(ExtendedModelInfo.EXT_PROP_NAME)
+            .getString("model_id");
     }
 
     /**
@@ -114,7 +142,7 @@ public class SyncModelInfo implements IMessage {
                 intentId = intent;
                 parsed = true;
                 if (perfTraceEnabled()) {
-                    traceModelId = modelInfoNBT.getString("model_id");
+                    traceModelId = readTraceModelId(modelInfoNBT);
                 }
             }
         } catch (RuntimeException invalid) {

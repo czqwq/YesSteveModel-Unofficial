@@ -857,6 +857,7 @@ public class ClientEventHandler {
     private static void clearClientRuntimeState() {
         ClientModelManager.clearConnectionState();
         ClientPerfTimeline.resetForConnection();
+        OpenYsmModelSyncClient.resetLocalPlayerSelection();
         RequestLoadModel.clearPendingLoads();
         com.fox.ysmu.util.TickScheduler.client()
             .clear();

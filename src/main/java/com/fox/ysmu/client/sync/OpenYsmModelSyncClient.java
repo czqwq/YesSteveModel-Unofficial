@@ -1423,16 +1423,34 @@ public final class OpenYsmModelSyncClient {
     /** 当前玩家模型 id 的 {@code ResourceLocation} path（内部 id），由客户端 tick 写入，包线程只读。 */
     private static volatile String localPlayerModelPath;
 
-    /** 客户端 tick 在本地玩家选择变化后调用；包线程不直接读 Minecraft/EEP。 */
+    /**
+     * 客户端 tick 在本地玩家选择变化后调用；包线程不直接读 Minecraft/EEP。
+     * <p>
+     * Change-driven: the tick already reads the EEP every tick for the packet-priority cache, so the per-tick work
+     * here is one path comparison. {@link ClientPerfTimeline#markSelection} only runs when the selection really
+     * changed, so a steady selection costs no clock read, volatile write, lock or parent-id allocation. The recording
+     * itself is not trace-gated: it feeds the always-on startup profile.
+     */
     public static void updateLocalPlayerSelection(@Nullable ResourceLocation modelId) {
-        localPlayerModelPath = modelId == null ? null : modelId.getResourcePath();
-        if (modelId != null) {
-            ClientPerfTimeline.markSelection(modelId);
+        String path = modelId == null ? null : modelId.getResourcePath();
+        String previous = localPlayerModelPath;
+        if (path == null ? previous == null : path.equals(previous)) {
+            return;
         }
+        localPlayerModelPath = path;
+        ClientPerfTimeline.markSelection(modelId);
     }
 
     private static String localPlayerModelPath() {
         return localPlayerModelPath;
+    }
+
+    /**
+     * Connection boundary: forget the cached selection. Without this, a reconnect that keeps the same model would see
+     * "no change" and never re-record it after {@link ClientPerfTimeline#resetForConnection()} cleared the snapshot.
+     */
+    public static void resetLocalPlayerSelection() {
+        localPlayerModelPath = null;
     }
 
     /**

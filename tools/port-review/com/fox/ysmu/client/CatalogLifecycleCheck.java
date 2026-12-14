@@ -129,6 +129,7 @@ public final class CatalogLifecycleCheck {
         waitingFramesReadFileIdentityOnce();
         rejectedSubmissionIsTerminal();
         lazyReloadFailureInvalidatesCache();
+        binaryProfileGating();
         String previousImageProbe = System.getProperty("ysmu.perf.imageProbe");
         System.setProperty("ysmu.perf.imageProbe", "true");
         try {
@@ -440,8 +441,18 @@ public final class CatalogLifecycleCheck {
         check(SENT_PAYLOADS.get() == sent, "B2 invalidate: no request is sent from the finished round");
     }
 
-    /** A real OpenYSM cache re-read must report every phase and have total equal to the sum of those phases. */
+    /** The per-model binary profile is opt-in; enable it for the fixture that asserts its phases. */
     private static void catalogReloadProfilePhases() throws Exception {
+        YSMBinaryDeserializer.installProfileTraceForTest(true);
+        try {
+            catalogReloadProfilePhasesTraced();
+        } finally {
+            YSMBinaryDeserializer.installProfileTraceForTest(null);
+        }
+    }
+
+    /** A real OpenYSM cache re-read must report every phase and have total equal to the sum of those phases. */
+    private static void catalogReloadProfilePhasesTraced() throws Exception {
         reset("reload_profile_success");
         String name = "reload_profile_success";
         ResourceLocation id = id(name);
@@ -535,6 +546,52 @@ public final class CatalogLifecycleCheck {
             }
         }
         return total;
+    }
+
+    /**
+     * P2-05: the per-model binary profile and its INFO line are opt-in. With the detail switch off a real decode only
+     * updates the lightweight counters and leaves the detail snapshot alone; with it on the same payload records every
+     * phase and a snapshot whose phases add up to the total.
+     */
+    private static void binaryProfileGating() throws Exception {
+        byte[] payload = localPayload();
+        YSMBinaryDeserializer.DeserializeProfileSnapshot before = YSMBinaryDeserializer.lastProfileForTest();
+        YSMBinaryDeserializer.installProfileTraceForTest(false);
+        try {
+            YSMBinaryDeserializer.DeserializeSummary summaryBefore = YSMBinaryDeserializer.summary();
+            RawYsmModel model;
+            try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(payload, FORMAT)) {
+                model = deserializer.deserialize();
+            }
+            check(model != null, "B2 binary profile: the payload still deserializes with the detail switch off");
+            check(YSMBinaryDeserializer.lastProfileForTest() == before,
+                "B2 binary profile: the detail switch off records no snapshot");
+            YSMBinaryDeserializer.DeserializeSummary summaryAfter = YSMBinaryDeserializer.summary();
+            check(summaryAfter.decodes() == summaryBefore.decodes() + 1L,
+                "B2 binary profile: the light summary still counts the decode");
+            check(summaryAfter.bytes() == summaryBefore.bytes() + payload.length,
+                "B2 binary profile: the light summary counts the input bytes");
+            check(summaryAfter.totalNanos() >= summaryBefore.totalNanos(),
+                "B2 binary profile: the light summary accumulates the total time");
+        } finally {
+            YSMBinaryDeserializer.installProfileTraceForTest(null);
+        }
+
+        YSMBinaryDeserializer.installProfileTraceForTest(true);
+        try {
+            try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(payload, FORMAT)) {
+                check(deserializer.deserialize() != null,
+                    "B2 binary profile: the detail switch on still deserializes the payload");
+            }
+        } finally {
+            YSMBinaryDeserializer.installProfileTraceForTest(null);
+        }
+        YSMBinaryDeserializer.DeserializeProfileSnapshot detail = YSMBinaryDeserializer.lastProfileForTest();
+        check(detail != null && detail != before, "B2 binary profile: the detail switch on records a new snapshot");
+        check(detail.bytes == payload.length, "B2 binary profile: the detail snapshot records the input bytes");
+        check(detail.format == FORMAT, "B2 binary profile: the detail snapshot records the sync format");
+        check(detail.totalNanos >= 0L && detail.stageSumNanos() == detail.totalNanos,
+            "B2 binary profile: the detail snapshot total equals the sum of its phases");
     }
 
     /** A stale build's cleanup must not remove the replacement round's geometry request marker. */

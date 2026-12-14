@@ -293,11 +293,24 @@ public final class ClientPerfTimeline {
     }
 
     /**
-     * The local player's selected model reached the client. Called from the sync client on the client tick; only the
-     * first non-null selection of a round is used for the stage attribution.
+     * The local player's selected model reached the client. Called from the client tick; only the first non-null
+     * selection of a round is used for the stage attribution.
+     * <p>
+     * Change-driven on purpose: the caller reads the EEP every tick, so this method must not repeat the clock read,
+     * the volatile writes and the lock for a selection it already recorded. A null or default selection clears the
+     * snapshot, because carrying the previous A into a later round would prefill that round's selection timestamp and
+     * hide the real B (A → empty → new round → B).
      */
     public static void markSelection(@Nullable ResourceLocation modelId) {
-        if (modelId == null || isDefaultModel(modelId)) {
+        if (modelId == null) {
+            clearSelectionSnapshot();
+            return;
+        }
+        if (modelId.equals(latestSelectionModel)) {
+            return;
+        }
+        if (isDefaultModel(modelId)) {
+            clearSelectionSnapshot();
             return;
         }
         long now = clock.nanoTime();
@@ -315,6 +328,17 @@ public final class ClientPerfTimeline {
                 current.geometryCount = current.pendingGeometryCount;
                 current.textureCount = current.pendingTextureCount;
             }
+        }
+    }
+
+    /** Drops the cached selection so an empty/default selection does not prefill the next round. */
+    private static void clearSelectionSnapshot() {
+        if (latestSelectionModel == null && latestSelectionAt == 0L) {
+            return;
+        }
+        synchronized (LOCK) {
+            latestSelectionModel = null;
+            latestSelectionAt = 0L;
         }
     }
 

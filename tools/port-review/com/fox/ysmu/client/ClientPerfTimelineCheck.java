@@ -4,6 +4,12 @@ import javax.annotation.Nullable;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.network.message.SyncModelInfo;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+
 /**
  * Offline regression fixture for the B3 client loading measurements.
  *
@@ -76,6 +82,8 @@ public final class ClientPerfTimelineCheck {
         perfTraceGatingAndStageFields();
         selectionSamplingTrace();
         selectionBoundaryTrace();
+        selectionChangeDriven();
+        modelInfoRoundTrip();
     }
 
     /** default -> old applied -> requested target: only the third frame terminates the round. */
@@ -942,6 +950,90 @@ public final class ClientPerfTimelineCheck {
         ClientPerfTimeline.installPerfTraceForTest(null);
     }
 
+    /**
+     * The selection snapshot is change-driven and clears on an empty/default selection: A → null → new round → B must
+     * prefill nothing from A, a default selection must not survive into the next round, and repeating A must not read
+     * the clock again (the per-tick caller only reaches this method on a real change).
+     */
+    private static void selectionChangeDriven() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markSelection(location("a"));
+        ClientPerfTimeline.markSelection(null);
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.StartupProfile empty = ClientPerfTimeline.startupProfile();
+        check(empty.model() == null, "an empty selection does not prefill the next round");
+        check(empty.syncToSelectionNanos() == -1L, "an empty selection leaves the next round's selection time unset");
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markSelection(location("b"));
+        ClientPerfTimeline.StartupProfile next = ClientPerfTimeline.startupProfile();
+        check(next.model() != null && "b".equals(next.model().getResourcePath()),
+            "the next round records its own selection");
+        check(next.syncToSelectionNanos() == 3L * MS, "the next round times B from its own arrival, not a stale A");
+
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(2);
+        ClientPerfTimeline.markSelection(location("a"));
+        CLOCK.advanceMillis(1);
+        ClientPerfTimeline.markSelection(location("default"));
+        CLOCK.advanceMillis(1);
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.StartupProfile afterDefault = ClientPerfTimeline.startupProfile();
+        check(afterDefault.model() == null && afterDefault.syncToSelectionNanos() == -1L,
+            "a default selection clears the cached model");
+
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.markSelection(location("a"));
+        int reads = CLOCK.reads();
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markSelection(location("a"));
+        check(CLOCK.reads() == reads, "a repeated selection reads no clock");
+        check(ClientPerfTimeline.startupProfile().syncToSelectionNanos() == 4L * MS,
+            "a repeated selection keeps the first observation's timestamp");
+        ClientPerfTimeline.markSelection(null);
+        check(CLOCK.reads() == reads, "clearing the selection reads no clock");
+    }
+
+    /**
+     * P2-03: the diagnostic model id must come from the EEP sub-tag. A real {@link ExtendedModelInfo} written through
+     * {@link SyncModelInfo#toBytes} and read back through {@link SyncModelInfo#fromBytes} has to keep {@code ysmu:probe};
+     * reading the root tag (the old shape) always yielded an empty string. The wire layout itself is unchanged: the
+     * round trip consumes exactly int + NBT + long and parses.
+     */
+    private static void modelInfoRoundTrip() {
+        ExtendedModelInfo info = new ExtendedModelInfo(null);
+        info.setModelAndTexture(location("probe"), location("probe_skin"));
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            // Force the switch off for the send half so an ambient developer switch cannot call the server-side
+            // enqueue diagnostics from this offline fixture; only the receive half needs the trace.
+            SyncModelInfo.installPerfTraceForTest(false);
+            try {
+                new SyncModelInfo(42, info).toBytes(buffer);
+            } finally {
+                SyncModelInfo.installPerfTraceForTest(null);
+            }
+            SyncModelInfo inbound = new SyncModelInfo();
+            SyncModelInfo.installPerfTraceForTest(true);
+            try {
+                inbound.fromBytes(buffer);
+            } finally {
+                SyncModelInfo.installPerfTraceForTest(null);
+            }
+            check("ysmu:probe".equals(inbound.traceModelIdForTest()),
+                "model info round trip keeps the diagnostic model id from the EEP sub-tag");
+            check(!buffer.isReadable(), "model info round trip consumes the whole packet");
+        } finally {
+            buffer.release();
+            SyncModelInfo.installPerfTraceForTest(null);
+        }
+    }
+
     private static void reset() {
         CLOCK.reset();
         GC.reset();
@@ -1021,9 +1113,11 @@ public final class ClientPerfTimelineCheck {
     private static final class TestClock implements ClientPerfTimeline.NanoClock {
 
         private long now = 5_000_000_000L;
+        private int reads;
 
         @Override
         public long nanoTime() {
+            reads++;
             return now;
         }
 
@@ -1031,8 +1125,13 @@ public final class ClientPerfTimelineCheck {
             now += millis * MS;
         }
 
+        private int reads() {
+            return reads;
+        }
+
         private void reset() {
             now = 5_000_000_000L;
+            reads = 0;
         }
     }
 

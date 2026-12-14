@@ -5,8 +5,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+
+import javax.annotation.Nullable;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
@@ -19,6 +22,40 @@ import rip.ysm.security.YSMByteBuf;
 public class YSMBinaryDeserializer implements AutoCloseable {
 
     private static final AtomicReference<DeserializeProfileSnapshot> LAST_PROFILE = new AtomicReference<>();
+
+    /**
+     * Opt-in per-model phase timing. The per-model profile allocates a snapshot, builds its model name and emits an
+     * INFO line, so on a normal client it must cost nothing. Enable with {@code YSMU_PERF_REGISTRATION=1},
+     * {@code -Dysmu.perf.registration=true}, the dedicated {@code -Dysmu.perf.binaryPhases=true} or
+     * {@code Config.DEBUG_MODEL_LOAD}. {@link #installProfileTraceForTest} is the deterministic seam for the offline
+     * checks; the lightweight {@link #summary()} counters stay on either way.
+     */
+    private static final String PERF_TRACE_PROPERTY = "ysmu.perf.registration";
+    private static final String BINARY_PHASES_PROPERTY = "ysmu.perf.binaryPhases";
+    private static final boolean PERF_TRACE_ENV_ENABLED = "1".equals(System.getenv("YSMU_PERF_REGISTRATION"));
+    private static final boolean PERF_TRACE_PROPERTY_ENABLED = Boolean
+        .parseBoolean(System.getProperty(PERF_TRACE_PROPERTY, "false"))
+        || Boolean.parseBoolean(System.getProperty(BINARY_PHASES_PROPERTY, "false"));
+    private static volatile Boolean perfTraceOverride;
+
+    private static final AtomicLong SUMMARY_DECODES = new AtomicLong();
+    private static final AtomicLong SUMMARY_BYTES = new AtomicLong();
+    private static final AtomicLong SUMMARY_NANOS = new AtomicLong();
+    private static final AtomicLong SUMMARY_FAILURES = new AtomicLong();
+
+    /** Whether the detailed (per-phase, per-model) deserialize profile is recorded. Off by default. */
+    public static boolean detailedProfileEnabled() {
+        Boolean override = perfTraceOverride;
+        if (override != null) {
+            return override;
+        }
+        return Config.DEBUG_MODEL_LOAD || PERF_TRACE_ENV_ENABLED || PERF_TRACE_PROPERTY_ENABLED;
+    }
+
+    /** Diagnostic seam for the offline check: force the detail switch; {@code null} restores it. */
+    public static void installProfileTraceForTest(@Nullable Boolean enabled) {
+        perfTraceOverride = enabled;
+    }
 
     private final YSMByteBuf reader;
     private final int format;
@@ -36,22 +73,30 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     private final boolean bakedPayload;
     private final HistoricalYsmDecoder historical;
     private final boolean nativeBacked;
-    /** Diagnostics only: one timing snapshot per constructor and deserialize call. */
+    /** Lightweight totals for every decode; the per-phase profile below is opt-in. */
+    private final long startedNanos;
+    private final int bytes;
+    /** Detailed per-phase timing, or {@code null} while {@link #detailedProfileEnabled()} is off. */
+    @Nullable
     private final DeserializeProfile profile;
+    @Nullable
+    private String failureStage;
+    private boolean finished;
 
     public YSMBinaryDeserializer(byte[] decompressedData) {
-        this.profile = new DeserializeProfile(decompressedData == null ? 0 : decompressedData.length);
-        long nativeStart = System.nanoTime();
+        this.bytes = decompressedData == null ? 0 : decompressedData.length;
+        this.startedNanos = System.nanoTime();
+        this.profile = newProfile();
+        long nativeStart = profile == null ? 0L : System.nanoTime();
         RawYsmModel nativeModel;
         try {
             nativeModel = NativeModel.decode(decompressedData, 0);
         } catch (RuntimeException | Error failure) {
-            profile.nativeDecode(nativeStart, NativeModel.takeDecodeProfile(), true);
-            profile.fail("native");
-            profile.log(null, 0, false);
+            nativeDecode(nativeStart, NativeModel.takeDecodeProfile(), true);
+            finish(null, 0, false);
             throw failure;
         }
-        profile.nativeDecode(nativeStart, NativeModel.takeDecodeProfile(), false);
+        nativeDecode(nativeStart, NativeModel.takeDecodeProfile(), false);
         this.nativeBacked = nativeModel != null;
         if (nativeBacked) {
             this.historical = null;
@@ -61,18 +106,22 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             this.bakedPayload = false;
             return;
         }
-        long historicalStart = System.nanoTime();
+        long historicalStart = profile == null ? 0L : System.nanoTime();
         HistoricalYsmDecoder decoder;
         try {
             decoder = new HistoricalYsmDecoder(decompressedData);
         } catch (RuntimeException | Error failure) {
-            profile.historical(historicalStart);
-            profile.fail("historical");
-            profile.log(null, 0, false);
+            if (profile != null) {
+                profile.historical(historicalStart);
+            }
+            markFailure("historical");
+            finish(null, 0, false);
             throw failure;
         }
         this.historical = decoder;
-        profile.historical(historicalStart);
+        if (profile != null) {
+            profile.historical(historicalStart);
+        }
         this.reader = historical.reader();
         this.format = historical.format();
         this.model = historical.model();
@@ -80,24 +129,25 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     }
 
     public YSMBinaryDeserializer(byte[] decompressedData, int format) {
-        this.profile = new DeserializeProfile(decompressedData == null ? 0 : decompressedData.length);
+        this.bytes = decompressedData == null ? 0 : decompressedData.length;
+        this.startedNanos = System.nanoTime();
+        this.profile = newProfile();
         if (format < 27 || format > 32) {
-            profile.fail("format");
-            profile.log(null, format, false);
+            markFailure("format");
+            finish(null, format, false);
             throw new UnsupportedOperationException("Unsupported YSMU sync format: " + format);
         }
         this.historical = null;
-        long nativeStart = System.nanoTime();
+        long nativeStart = profile == null ? 0L : System.nanoTime();
         RawYsmModel nativeModel;
         try {
             nativeModel = NativeModel.decode(decompressedData, format);
         } catch (RuntimeException | Error failure) {
-            profile.nativeDecode(nativeStart, NativeModel.takeDecodeProfile(), true);
-            profile.fail("native");
-            profile.log(null, format, false);
+            nativeDecode(nativeStart, NativeModel.takeDecodeProfile(), true);
+            finish(null, format, false);
             throw failure;
         }
-        profile.nativeDecode(nativeStart, NativeModel.takeDecodeProfile(), false);
+        nativeDecode(nativeStart, NativeModel.takeDecodeProfile(), false);
         this.nativeBacked = nativeModel != null;
         if (nativeBacked) {
             this.reader = new YSMByteBuf(Unpooled.buffer(0));
@@ -114,6 +164,48 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         this.bakedPayload = true;
     }
 
+    @Nullable
+    private static DeserializeProfile newProfile() {
+        return detailedProfileEnabled() ? new DeserializeProfile() : null;
+    }
+
+    /** Attributes one native decode; the detail fields are skipped when the profile is off. */
+    private void nativeDecode(long startedAt, @Nullable NativeModel.DecodeProfile decodeProfile, boolean threw) {
+        DeserializeProfile current = profile;
+        if (current != null) {
+            current.nativeNanos = System.nanoTime() - startedAt;
+            current.takeNative(decodeProfile);
+        }
+        if (threw) {
+            markFailure(
+                decodeProfile != null && decodeProfile.failure != null ? "native:" + decodeProfile.failure : "native");
+        }
+    }
+
+    private void markFailure(String stage) {
+        if (failureStage == null) {
+            failureStage = stage;
+        }
+    }
+
+    /** Ends this decode once: the lightweight summary always, the per-model snapshot only with the detail switch on. */
+    private void finish(@Nullable RawYsmModel model, int format, boolean nativeBacked) {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        long total = System.nanoTime() - startedNanos;
+        SUMMARY_DECODES.incrementAndGet();
+        SUMMARY_BYTES.addAndGet(bytes);
+        SUMMARY_NANOS.addAndGet(total);
+        if (failureStage != null) {
+            SUMMARY_FAILURES.incrementAndGet();
+        }
+        if (profile != null) {
+            profile.log(model, format, nativeBacked, total, bytes, failureStage);
+        }
+    }
+
     private RawYsmModel deserializeInternal(boolean closeOnExit) {
         if (nativeBacked) {
             if (closeOnExit) reader.close();
@@ -121,14 +213,16 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         }
         if (historical != null) {
             try {
-                long decodeStart = System.nanoTime();
+                long decodeStart = profile == null ? 0L : System.nanoTime();
                 try {
                     historical.decode();
                 } catch (RuntimeException | Error failure) {
-                    profile.fail("historical");
+                    markFailure("historical");
                     throw failure;
                 } finally {
-                    profile.historical(decodeStart);
+                    if (profile != null) {
+                        profile.historical(decodeStart);
+                    }
                 }
                 if (closeOnExit) {
                     timed(Section.FOOTER, () -> historical.finish(model));
@@ -142,7 +236,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             deserializeModern();
             return model;
         } catch (RuntimeException | Error failure) {
-            profile.fail("modern");
+            markFailure("modern");
             throw failure;
         } finally {
             if (closeOnExit) this.reader.close();
@@ -153,10 +247,10 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         try {
             return deserializeInternal(true);
         } catch (RuntimeException | Error failure) {
-            profile.fail("deserialize");
+            markFailure("deserialize");
             throw failure;
         } finally {
-            profile.log(model, format, nativeBacked);
+            finish(model, format, nativeBacked);
         }
     }
 
@@ -164,19 +258,19 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         try {
             return deserializeInternal(false);
         } catch (RuntimeException | Error failure) {
-            profile.fail("deserialize");
+            markFailure("deserialize");
             throw failure;
         }
     }
 
     public void parseYSMFooter(RawYsmModel footer) {
         if (nativeBacked) {
-            profile.log(model, format, true);
+            finish(model, format, true);
             return;
         }
         if (historical != null) {
             timed(Section.FOOTER, () -> historical.finish(footer));
-            profile.log(model, format, false);
+            finish(model, format, false);
             return;
         }
         timed(Section.FOOTER, () -> {
@@ -207,7 +301,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
                 throw new RuntimeException("Failed to parse YSM footer", t);
             }
         });
-        profile.log(model, format, false);
+        finish(model, format, false);
     }
 
     /**
@@ -994,26 +1088,35 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     }
 
     private void timed(Section section, Runnable action) {
+        DeserializeProfile current = profile;
+        if (current == null) {
+            action.run();
+            return;
+        }
         long started = System.nanoTime();
         try {
             action.run();
         } catch (RuntimeException | Error failure) {
-            profile.fail(section.key);
+            markFailure(section.key);
             throw failure;
         } finally {
-            profile.section(section, System.nanoTime() - started);
+            current.section(section, System.nanoTime() - started);
         }
     }
 
     private <T> T timed(Section section, Supplier<T> action) {
+        DeserializeProfile current = profile;
+        if (current == null) {
+            return action.get();
+        }
         long started = System.nanoTime();
         try {
             return action.get();
         } catch (RuntimeException | Error failure) {
-            profile.fail(section.key);
+            markFailure(section.key);
             throw failure;
         } finally {
-            profile.section(section, System.nanoTime() - started);
+            current.section(section, System.nanoTime() - started);
         }
     }
 
@@ -1100,11 +1203,9 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         }
     }
 
-    /** One constructor+deserialize timing record; logs once and stores a single-slot snapshot for fixtures. */
+    /** One constructor+deserialize timing record; the enclosing decode end stores its single snapshot. */
     private static final class DeserializeProfile {
 
-        final long startedNanos;
-        final int bytes;
         long nativeNanos = -1L;
         long historicalNanos = -1L;
         long soundNanos = -1L;
@@ -1119,25 +1220,17 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         long nativeValidateNanos = -1L;
         long nativeImageNanos = -1L;
         long nativeAudioNanos = -1L;
-        String failure;
-        boolean logged;
 
-        DeserializeProfile(int bytes) {
-            this.bytes = bytes;
-            this.startedNanos = System.nanoTime();
-        }
+        DeserializeProfile() {}
 
-        void nativeDecode(long startedAt, NativeModel.DecodeProfile decodeProfile, boolean threw) {
-            nativeNanos = System.nanoTime() - startedAt;
+        /** Copies the phases of the native decoder's own profile, when it produced one. */
+        void takeNative(@Nullable NativeModel.DecodeProfile decodeProfile) {
             if (decodeProfile != null) {
                 nativeDecodeNanos = decodeProfile.decodeNanos;
                 nativeProjectNanos = decodeProfile.projectNanos;
                 nativeValidateNanos = decodeProfile.validateNanos;
                 nativeImageNanos = decodeProfile.imageValidateNanos;
                 nativeAudioNanos = decodeProfile.audioValidateNanos;
-                if (threw && decodeProfile.failure != null) {
-                    failure = "native:" + decodeProfile.failure;
-                }
             }
         }
 
@@ -1173,19 +1266,9 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             }
         }
 
-        void fail(String stage) {
-            if (failure == null) {
-                failure = stage;
-            }
-        }
-
-        void log(RawYsmModel model, int format, boolean nativeBacked) {
-            if (logged) {
-                return;
-            }
-            logged = true;
+        void log(RawYsmModel model, int format, boolean nativeBacked, long total, int bytes,
+            @Nullable String failure) {
             try {
-                long total = System.nanoTime() - startedNanos;
                 long measured = sum(nativeNanos, historicalNanos, soundNanos, functionNanos, languageNanos,
                     geometryNanos, animationNanos, textureNanos, footerNanos);
                 long other = total - measured;
@@ -1259,6 +1342,20 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         }
     }
 
+    /**
+     * Lightweight, always-on decode totals; {@code decodes} counts constructor+deserialize attempts (including the
+     * failed ones), so no per-model string, snapshot or log line is built while the detail switch is off.
+     */
+    public record DeserializeSummary(long decodes, long bytes, long totalNanos, long failures) {}
+
+    public static DeserializeSummary summary() {
+        return new DeserializeSummary(
+            SUMMARY_DECODES.get(),
+            SUMMARY_BYTES.get(),
+            SUMMARY_NANOS.get(),
+            SUMMARY_FAILURES.get());
+    }
+
     private static long sum(long... values) {
         long total = 0L;
         for (long value : values) {
@@ -1275,7 +1372,7 @@ public class YSMBinaryDeserializer implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
-        profile.log(model, format, nativeBacked);
+        finish(model, format, nativeBacked);
         if (reader != null) {
             reader.close();
         }
