@@ -1,5 +1,6 @@
 package com.fox.ysmu.client.sync;
 
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,6 +21,9 @@ import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 
 import rip.ysm.security.YsmCrypt;
 
@@ -139,6 +143,7 @@ public final class CatalogSidecarCheck {
         }
         checkOldVersionFallsBack();
         checkUnchangedSidecarReuses(data, authors, sounds, functions);
+        checkMissingTexturesRewrites(data, authors, sounds, functions);
     }
 
     /** v1 sidecars written by the previous build must be rejected once, then rewritten by the full parse. */
@@ -269,6 +274,84 @@ public final class CatalogSidecarCheck {
         } finally {
             CatalogSidecar.delete(hash1, hash2);
             CatalogSidecar.delete(55L, 66L);
+        }
+    }
+
+    /**
+     * A v2 sidecar may decrypt, parse as JSON and carry a valid trailer while still being unusable: `"textures": null`
+     * is the shape the review probe produced. The reuse prefix check cannot see the body, so the read itself must
+     * reject it, the next write must repair the file, and the repaired file must return to the ordinary reuse path.
+     */
+    private static void checkMissingTexturesRewrites(ModelData data, List<RawYsmModel.RawMetadata.Author> authors,
+        Map<String, Integer> sounds, Map<String, RawYsmModel.RawDataFile> functions) throws Exception {
+        long hash1 = 77L;
+        long hash2 = 88L;
+        Path directory = ServerModelManager.CACHE_CLIENT.resolve("catalog");
+        Path file = directory.resolve(String.format("%016x%016x.ysmc", hash1, hash2));
+        CatalogSidecar.delete(hash1, hash2);
+        try {
+            long writes = CatalogSidecar.writeCount();
+            long reuses = CatalogSidecar.reuseCount();
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 1L, "16 null-textures fixture writes initially");
+
+            byte[] key = OpenYsmModelSyncClient.localClientKey();
+            check(key != null, "16 local client key is available for the null-textures fixture");
+            String original = new String(YsmCrypt.decrypt(Files.readAllBytes(file), key), StandardCharsets.UTF_8);
+            JsonObject body = new JsonParser().parse(original)
+                .getAsJsonObject();
+            body.add("textures", JsonNull.INSTANCE);
+            String edited = body.toString();
+            check(!original.equals(edited), "16 null-textures fixture actually changes the body");
+            check(
+                new JsonParser().parse(edited)
+                    .getAsJsonObject()
+                    .get("textures")
+                    .isJsonNull(),
+                "16 null-textures fixture is still valid JSON with an explicit null");
+            writeEncryptedSidecar(file, key, edited);
+
+            // Version prefix and encrypted trailer are intact, so hasCurrentSidecar would still call this current.
+            // Assert that directly: the miss below must come from the structural read, not from a damaged packet.
+            try {
+                Method prefixCheck = CatalogSidecar.class
+                    .getDeclaredMethod("hasCurrentSidecar", Path.class, byte[].class);
+                prefixCheck.setAccessible(true);
+                check(
+                    (boolean) prefixCheck.invoke(null, file, key),
+                    "16 null-textures fixture still passes the encrypted-prefix reuse check");
+            } catch (ReflectiveOperationException failure) {
+                throw new AssertionError("16 cannot inspect the sidecar prefix check", failure);
+            }
+            check(
+                CatalogSidecar.read(hash1, hash2) == null,
+                "16 JSON-valid sidecar with null textures is rejected");
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(
+                CatalogSidecar.writeCount() == writes + 2L,
+                "16 rejected sidecar body is rewritten past prefix reuse");
+            check(
+                CatalogSidecar.reuseCount() == reuses,
+                "16 the null-textures repair is not counted as a reuse");
+
+            CatalogSidecar.StoredCatalog repaired = CatalogSidecar.read(hash1, hash2);
+            check(repaired != null && repaired.textures.contains("skin.png"),
+                "16 repaired sidecar reads back with its textures");
+            check(
+                repaired != null && repaired.toCatalogData()
+                    .getPlayerTextureNames()
+                    .contains("skin.png"),
+                "16 repaired sidecar builds catalog data");
+
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(
+                CatalogSidecar.writeCount() == writes + 2L,
+                "16 repaired sidecar is not rewritten again");
+            check(
+                CatalogSidecar.reuseCount() == reuses + 1L,
+                "16 repaired sidecar returns to prefix reuse");
+        } finally {
+            CatalogSidecar.delete(hash1, hash2);
         }
     }
 

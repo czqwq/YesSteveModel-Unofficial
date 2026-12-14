@@ -16,6 +16,8 @@ import javax.imageio.ImageIO;
 
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 
+import rip.ysm.security.YSMByteBuf;
+
 import software.bernie.geckolib3.geo.raw.pojo.Converter;
 
 /**
@@ -25,9 +27,10 @@ import software.bernie.geckolib3.geo.raw.pojo.Converter;
  * <li>旧 Jackson 绑定拒绝的结构，新的 Gson 树校验也必须拒绝；</li>
  * <li>旧绑定接受的合法几何，解析出的 identifier / 骨骼 / 枢轴保持不变；</li>
  * <li>重复键、缺省 bones、空对象等旧行为保持（含“最后出现的键生效”）；</li>
- * <li>旧 Jackson 的 Boolean 强制转换保持：字符串 trim 后只认 {@code true/True/false/False}，{@code ""} 与
- * {@code "null"} 视为空值，整数 token 按“非 0”读，{@code "TRUE"} 与 {@code "1"} 仍被拒绝；接受后的镜像值与原版布尔
- * token 逐字段一致；</li>
+ * <li>旧 Jackson 的 Boolean 接受范围保持：字符串 trim 后只认 {@code true/True/false/False}，{@code ""} 与
+ * {@code "null"} 视为空值，整数 token 按“非 0”读，{@code "TRUE"} 与 {@code "1"} 仍被拒绝；<b>烘焙值仍按基线
+ * Gson</b>：同一输入的面签名和同步载荷与 {@code 86c8923} 写出的缓存一致（{@code " true "}、{@code 1}、
+ * {@code -1} 为 false），否则 bake 版本 16 的旧缓存会在哈希不变时被复用成另一种几何；</li>
  * <li>结构错误的异常来自新的结构校验，而不是 Jackson（HEAD 上这一条是红灯；它证明新门在跑，不单独证明
  * 被丢弃的 Jackson 调用已删——后者由生产代码 diff 与基准证明）。</li>
  * </ul>
@@ -485,17 +488,22 @@ public final class GeometryParseCheck {
     // ---------------------------------------------------------------- boolean coercion
 
     /**
-     * The old bind accepted Jackson's Boolean coercions but discarded the bound POJO; the tree reader then used Gson's
-     * {@code getAsBoolean}. Both halves are pinned here: the accepted/rejected spellings, and the value the baked cube
-     * gets. The value assertions compare against the native {@code true}/{@code false} token, because {@code mirror} is
-     * the only Boolean the geometry path consumes (bone = layout switch, cube = uv order and normal x).
+     * The old bind accepted Jackson's Boolean coercions but discarded the bound POJO; the bake then read the tree with
+     * Gson's {@code getAsBoolean} (baseline {@code 86c8923}). The acceptance range stays Jackson's, the baked value
+     * stays Gson's: {@code " true "}, {@code 1} and {@code -1} are accepted but bake as false, exactly as they did
+     * before the discarded bind was removed. Both the face signature and the serialized sync payload are pinned
+     * against the native {@code true}/{@code false} result, because a cache written under
+     * {@code OPEN_YSM_BAKE_VERSION} 16 is only safe to reuse if the same source still bakes the same bytes.
+     * {@code mirror} is the only Boolean the geometry path consumes (bone = layout switch, cube = uv order and normal
+     * x).
      */
-    private static void checkBooleanCoercion(YSMFolderDeserializer reader, Method parseGeometry) {
+    private static void checkBooleanCoercion(YSMFolderDeserializer reader, Method parseGeometry) throws Exception {
         checkBooleanCoercion(reader, parseGeometry, false);
         checkBooleanCoercion(reader, parseGeometry, true);
     }
 
-    private static void checkBooleanCoercion(YSMFolderDeserializer reader, Method parseGeometry, boolean onCube) {
+    private static void checkBooleanCoercion(YSMFolderDeserializer reader, Method parseGeometry, boolean onCube)
+        throws Exception {
         String where = onCube ? "cube" : "bone";
         Outcome nativeTrue = parse(reader, parseGeometry, mirrorGeometry(onCube, "true"));
         Outcome nativeFalse = parse(reader, parseGeometry, mirrorGeometry(onCube, "false"));
@@ -505,15 +513,21 @@ public final class GeometryParseCheck {
         check(
             !trueSignature.equals(falseSignature),
             "mirror changes the baked " + where + ", so the value comparison can fail");
+        byte[] truePayload = syncPayload(nativeTrue.geometry);
+        byte[] falsePayload = syncPayload(nativeFalse.geometry);
+        check(!Arrays.equals(truePayload, falsePayload), "mirror changes the serialized " + where + " payload");
 
-        String[] trueSpellings = { "\"true\"", "\"True\"", "\" true \"", "\"\\tTrue\\n\"", "1", "-1" };
+        // Within the Jackson-accepted spellings, Gson reads "true"/"True" as true (Boolean.parseBoolean folds
+        // case, but the gate has already rejected "TRUE"). " true " keeps its spaces and the integer tokens go
+        // through parseBoolean("1") -> false, so those all bake as false. That is what the baseline cache holds.
+        String[] trueSpellings = { "true", "\"true\"", "\"True\"" };
         for (String token : trueSpellings) {
-            expectBooleanValue(reader, parseGeometry, onCube, token, trueSignature);
+            expectBooleanValue(reader, parseGeometry, onCube, token, trueSignature, truePayload);
         }
-        String[] falseSpellings = { "\"false\"", "\"False\"", "\" false \"", "\"\\tFalse\\n\"", "0", "null",
-            "\"null\"", "\"  \"" };
+        String[] falseSpellings = { "false", "\"false\"", "\"False\"", "\" true \"", "\" false \"",
+            "\"\\tTrue\\n\"", "\"\\tFalse\\n\"", "1", "-1", "0", "null", "\"null\"", "\"  \"" };
         for (String token : falseSpellings) {
-            expectBooleanValue(reader, parseGeometry, onCube, token, falseSignature);
+            expectBooleanValue(reader, parseGeometry, onCube, token, falseSignature, falsePayload);
         }
 
         String[] rejected = { "\"TRUE\"", "\"FALSE\"", "\"yes\"", "\"1\"", "\"0\"", "1.5", "[]", "{}" };
@@ -525,7 +539,7 @@ public final class GeometryParseCheck {
     }
 
     private static void expectBooleanValue(YSMFolderDeserializer reader, Method parseGeometry, boolean onCube,
-        String token, String expectedSignature) {
+        String token, String expectedSignature, byte[] expectedPayload) throws Exception {
         String where = onCube ? "cube" : "bone";
         String json = mirrorGeometry(onCube, token);
         check(jacksonAccepts(json), "old Jackson accepted " + where + " mirror token " + token);
@@ -533,7 +547,28 @@ public final class GeometryParseCheck {
         check(outcome.ok(), "new gate accepted " + where + " mirror token " + token);
         check(
             signature(outcome.geometry).equals(expectedSignature),
-            where + " mirror token " + token + " keeps the value Jackson's bind produced");
+            where + " mirror token " + token + " keeps the Gson value the baseline baked");
+        check(
+            Arrays.equals(syncPayload(outcome.geometry), expectedPayload),
+            where + " mirror token " + token + " keeps the baseline cache payload bytes");
+    }
+
+    /**
+     * The serialized sync payload for a fixture, with the source digest normalized to one constant. The token
+     * fixtures are different JSON texts, so their own sha256 - and therefore their cache file name - differs by
+     * design; what must not change between the baseline build and this one is the baked content the serializer emits
+     * after that digest. A baseline cache for the same real source bytes is exactly this payload with its original
+     * digest, so equality here is what lets {@code ModelCacheWriter} keep reusing version-16 files.
+     */
+    private static byte[] syncPayload(RawYsmModel.RawGeometry geometry) {
+        RawYsmModel model = new RawYsmModel();
+        model.modelId = "mirror_fixture";
+        model.properties.sha256 = "mirror-fixture";
+        geometry.sha256 = "mirror-fixture";
+        model.mainEntity.mainModel = geometry;
+        try (YSMByteBuf buffer = YSMBinarySerializer.serialize(model, 32, true)) {
+            return buffer.toArray();
+        }
     }
 
     private static String mirrorGeometry(boolean onCube, String token) {

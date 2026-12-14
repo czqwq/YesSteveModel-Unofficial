@@ -580,7 +580,9 @@ public class YSMFolderDeserializer implements AutoCloseable {
      * processing, and this call's result is thrown away, so the gate is now a structure check over the tree this
      * method already needs
      * ({@link #validateGeometryDocument}); it mirrors the POJO fields the old bind checked, so malformed documents
-     * keep being refused without paying for a second object graph.
+     * keep being refused without paying for a second object graph. The gate keeps Jackson's acceptance range for
+     * Boolean fields, but the values baked here stay Gson's (see {@link #getBool}), because cache version 16 was
+     * written with that reading and must not change meaning under the same cache name.
      * {@code ModelFileValidator} still runs the full Jackson bind on upload, and the client still runs it when it
      * builds the geometry, so neither of those gates loses its answer.
      */
@@ -627,7 +629,9 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     (float) -Math.toRadians(rotation[1]), (float) Math.toRadians(rotation[2]) };
 
                 float boneInflate = (float) getDouble(boneObj, "inflate", 0d);
-                boolean boneMirror = getJacksonBool(boneObj, "mirror", false);
+                // Bake with Gson's reading, not Jackson's: bake version 16's caches were written that way, and
+                // getJacksonBool only decides whether the validation gate accepts the token (see its javadoc).
+                boolean boneMirror = getBool(boneObj, "mirror", false);
                 if (hasArray(boneObj, "cubes")) {
                     for (JsonElement cubeElem : boneObj.getAsJsonArray("cubes")) {
                         if (!cubeElem.isJsonObject()) {
@@ -671,8 +675,9 @@ public class YSMFolderDeserializer implements AutoCloseable {
         float inflate = cubeObj.has("inflate") ? cubeObj.get("inflate")
             .getAsFloat() : boneInflate;
         // Upstream's Bone.mirror and Cube.mirror both default to false and are OR-ed for the layout switch, while the
-        // uv/normal half reads only the cube's own flag (see this method's javadoc).
-        boolean cubeMirror = getJacksonBool(cubeObj, "mirror", false);
+        // uv/normal half reads only the cube's own flag (see this method's javadoc). Gson's reading keeps the baked
+        // result byte-compatible with cache version 16; the validation gate still accepts Jackson's wider token set.
+        boolean cubeMirror = getBool(cubeObj, "mirror", false);
         boolean mirroredLayout = boneMirror || cubeMirror;
 
         float[] origin = getFloatArray(cubeObj, "origin", 3);
@@ -1960,7 +1965,11 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (element == null || element.isJsonNull()) {
             return;
         }
-        if (!isJsonBoolean(element)) {
+        try {
+            // Validation-only use of Jackson's BooleanDeserializer: it decides the accepted token range. The value
+            // it returns is deliberately not used by the bake (see parseGeometry and getBool).
+            getJacksonBool(parent, key, false);
+        } catch (IllegalArgumentException rejected) {
             throw invalidGeometry(sourceName, path + "." + key, "must be a boolean");
         }
     }
@@ -2066,34 +2075,6 @@ public class YSMFolderDeserializer implements AutoCloseable {
         } catch (NumberFormatException invalid) {
             return false;
         }
-    }
-
-    private static boolean isJsonBoolean(JsonElement element) {
-        if (!element.isJsonPrimitive()) {
-            return false;
-        }
-        JsonPrimitive primitive = element.getAsJsonPrimitive();
-        if (primitive.isBoolean()) {
-            return true;
-        }
-        if (primitive.isNumber()) {
-            // BooleanDeserializer only reads an integer token, and its integer branch compares the token text with
-            // "0". A fractional token such as 1.5 fell through to handleUnexpectedToken.
-            return isIntegerText(primitive.getAsString());
-        }
-        // Jackson's BooleanDeserializer trims String values and recognizes exactly "true"/"True"/"false"/"False";
-        // "" and "null" are its textual-null forms. It does not fold case, so "TRUE" is rejected.
-        return primitive.isString() && isJacksonBooleanText(primitive.getAsString());
-    }
-
-    /** The String spellings Jackson 2.9's BooleanDeserializer accepts after {@link String#trim()}. */
-    private static boolean isJacksonBooleanText(String text) {
-        String trimmed = text.trim();
-        return trimmed.isEmpty() || "null".equals(trimmed)
-            || "true".equals(trimmed)
-            || "True".equals(trimmed)
-            || "false".equals(trimmed)
-            || "False".equals(trimmed);
     }
 
     private static boolean isJsonInteger(JsonElement element, long minimum, long maximum) {
@@ -2249,7 +2230,15 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return element.isJsonPrimitive() ? element.getAsString() : null;
     }
 
-    /** Gson's boolean read for model JSON that was never bound by Jackson (ysm.json properties, controller states). */
+    /**
+     * Gson's boolean read for model JSON that was never bound by Jackson (ysm.json properties, controller states) and
+     * for the folder bake's {@code mirror} flags.
+     * <p>
+     * The geometry bake deliberately keeps this Gson reading instead of {@link #getJacksonBool}'s value: cache version
+     * 16 was written while the mirror flags went through here, and Jackson and Gson disagree on accepted spellings
+     * such as {@code " true "}, {@code 1} and {@code -1}. Switching the bake would change face order, normals and UVs
+     * while the cache hash still matches and old files keep being served.
+     */
     private static boolean getBool(JsonObject obj, String key, boolean def) {
         return obj.has(key) && !obj.get(key)
             .isJsonNull() ? obj.get(key)
@@ -2257,19 +2246,22 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     /**
-     * Reads a Boolean geometry field the way the removed Jackson bind did (2.9
-     * {@code NumberDeserializers.BooleanDeserializer}). Gson's own {@code getAsBoolean} differs on two accepted
-     * spellings: it does not trim ({@code " true "}), and it reads the integer token {@code 1} as false.
-     * {@link #validateOptionalBoolean} has already rejected every other Primitive, so an unreadable value can only be
-     * one of the null forms and falls back to {@code def}.
+     * Validation-only replay of the removed Jackson bind's Boolean field (2.9
+     * {@code NumberDeserializers.BooleanDeserializer}). It returns the value the bind would have stored and throws
+     * {@link IllegalArgumentException} for a token the bind rejected; {@link #validateOptionalBoolean} turns that into
+     * the geometry diagnostic. The bake never calls this method: it uses {@link #getBool} to stay byte-compatible with
+     * the caches written under version 16.
      */
     private static boolean getJacksonBool(JsonObject obj, String key, boolean def) {
         if (!obj.has(key)) {
             return def;
         }
         JsonElement element = obj.get(key);
-        if (element.isJsonNull() || !element.isJsonPrimitive()) {
+        if (element.isJsonNull()) {
             return def;
+        }
+        if (!element.isJsonPrimitive()) {
+            throw new IllegalArgumentException(key + " is not a primitive");
         }
         JsonPrimitive primitive = element.getAsJsonPrimitive();
         if (primitive.isBoolean()) {
@@ -2277,9 +2269,12 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
         if (primitive.isNumber()) {
             // StdDeserializer._parseBooleanFromInt: only an integer token reaches this branch, and it is false only
-            // when its text is exactly "0".
+            // when its text is exactly "0". A fractional token was a Jackson mismatch.
             String token = primitive.getAsString();
-            return isIntegerText(token) ? !"0".equals(token) : def;
+            if (!isIntegerText(token)) {
+                throw new IllegalArgumentException(key + " is not an integer token");
+            }
+            return !"0".equals(token);
         }
         String text = primitive.getAsString()
             .trim();
@@ -2289,8 +2284,12 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if ("false".equals(text) || "False".equals(text)) {
             return false;
         }
-        // "" and "null" are Jackson's textual-null coercions; the wrapper field stays null.
-        return def;
+        if (text.isEmpty() || "null".equals(text)) {
+            // Jackson's textual-null coercions; the wrapper field stays null.
+            return def;
+        }
+        // The bind trims but does not fold case, so "TRUE" and "1" were rejected.
+        throw new IllegalArgumentException(key + " is not a boolean");
     }
 
     private static double getDouble(JsonObject obj, String key, double def) {

@@ -47,7 +47,8 @@ import rip.ysm.security.YsmCrypt;
  *
  * <p>
  * 侧车以内容 hash 对命名；同一路径上已有完整且版本匹配的侧车时直接复用，不重复序列化/加密/原子写。完整读取失败过
- * 的路径会被记下，下一次成功解析后的写入绕过前缀复用修复一次，随后恢复正常复用。
+ * 的路径会被记下，下一次成功解析后的写入绕过前缀复用修复一次，随后恢复正常复用。读取还要求结构完整：Gson 能把
+ * {@code "textures":null} 解析成一个合法对象，但目录无法用它登记模型，所以这种文件按未命中处理并触发同一修复路径。
  * </p>
  */
 final class CatalogSidecar {
@@ -220,9 +221,10 @@ final class CatalogSidecar {
                 return null;
             }
             StoredCatalog stored = ysmu.GSON.fromJson(new String(clear, StandardCharsets.UTF_8), StoredCatalog.class);
-            if (stored == null || stored.version != VERSION) {
+            if (stored == null || stored.version != VERSION || !isComplete(stored)) {
                 // Includes a duplicate version key whose first value satisfied hasCurrentSidecar's prefix read but
-                // whose last value (the one Gson applies) does not match.
+                // whose last value (the one Gson applies) does not match, and a well-formed JSON body that lost a
+                // field the catalog needs (e.g. "textures": null), which would otherwise be reused forever.
                 REFRESH_REQUIRED.add(target);
                 return null;
             }
@@ -232,6 +234,31 @@ final class CatalogSidecar {
             REFRESH_REQUIRED.add(target);
             return null;
         }
+    }
+
+    /**
+     * Structural check for a decrypted sidecar. {@link #write} always emits every reference field below, and the
+     * catalog side cannot substitute null for any of them: {@code textures} is iterated by
+     * {@link StoredCatalog#toCatalogData} and {@code modelId} identifies the registered model, while the remaining
+     * maps/lists are the tables the catalog registration and auxiliary indexes are built from. An explicit JSON null
+     * or a missing key leaves the Gson field null without a parse error, which is exactly the shape that used to be
+     * accepted and then thrown out of {@code toCatalogData}. Null is not the empty value: empty maps, lists and strings
+     * are legal and are emitted as such; only a malformed or foreign file lacks the field, so treating it as invalid
+     * makes the next write repair it once.
+     */
+    private static boolean isComplete(StoredCatalog stored) {
+        return stored.modelId != null
+            && stored.textures != null
+            && stored.projectileMatchIds != null
+            && stored.vehicleMatchIds != null
+            && stored.previewAnimation != null
+            && stored.links != null
+            && stored.languageFiles != null
+            && stored.guiImages != null
+            && stored.wheelDeclarations != null
+            && stored.authors != null
+            && stored.soundNames != null
+            && stored.functionFiles != null;
     }
 
     /** 子实体 match id 在几何键与预解析几何键里二选一，与 ClientModelManager.geometryKeys 的口径一致。 */
