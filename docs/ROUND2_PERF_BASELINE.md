@@ -439,7 +439,7 @@ apply/tick processing: <1ms
 
 ## Phase 6：PR #29 评审修复
 
-评审发现的三项 P1 和五项 P2 均已修复并加入正式断言；评审包的 `ReviewProbe` 全部转绿，旧 DLL
+首轮评审发现的三项 P1 和五项 P2 均已修复并加入正式断言；评审包的 `ReviewProbe` 全部转绿，旧 DLL
 `LegacyProbe` 也通过：
 
 ```text
@@ -451,6 +451,16 @@ packet: before/after ysmu:probe
 sidecar valid-trailer incomplete JSON: recovered=true
 selection: trace off timestamp unchanged; A→null→new round→B => B
 old DLL: webpDeclined=true pngRoundTrip=true
+```
+
+二次评审的 `FollowupProbe` 22/22 通过，首轮探针保持全绿：
+
+```text
+mirror " true "/1/-1 bone+cube: baseline=false head=false facesChanged=false syncBytesChanged=false reusedOldCache=true
+sidecar textures=null: hit=false writeReused=false healed=true
+footer detail=false/true: failuresDelta=1
+A→resetConnectionState→null→new round→B: selection=ysmu:pack/b
+send trace after reset: sameRecordAfterReset=false
 ```
 
 - **P1-01 VP8L alpha**：native 不再用 `decoder.has_alpha()` 决定输出色型；hint=0 时在私有副本上强制
