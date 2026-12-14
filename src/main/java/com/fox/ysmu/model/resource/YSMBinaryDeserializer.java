@@ -1205,8 +1205,17 @@ public class YSMBinaryDeserializer implements AutoCloseable {
 
         /** Sum of the reported phases; the profile sets {@code other} so this equals {@link #totalNanos}. */
         public long stageSumNanos() {
-            return sum(nativeNanos, historicalNanos, soundNanos, functionNanos, languageNanos, geometryNanos,
-                animationNanos, textureNanos, footerNanos, otherNanos);
+            return sum(
+                nativeNanos,
+                historicalNanos,
+                soundNanos,
+                functionNanos,
+                languageNanos,
+                geometryNanos,
+                animationNanos,
+                textureNanos,
+                footerNanos,
+                otherNanos);
         }
     }
 
@@ -1273,11 +1282,18 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             }
         }
 
-        void log(RawYsmModel model, int format, boolean nativeBacked, long total, int bytes,
-            @Nullable String failure) {
+        void log(RawYsmModel model, int format, boolean nativeBacked, long total, int bytes, @Nullable String failure) {
             try {
-                long measured = sum(nativeNanos, historicalNanos, soundNanos, functionNanos, languageNanos,
-                    geometryNanos, animationNanos, textureNanos, footerNanos);
+                long measured = sum(
+                    nativeNanos,
+                    historicalNanos,
+                    soundNanos,
+                    functionNanos,
+                    languageNanos,
+                    geometryNanos,
+                    animationNanos,
+                    textureNanos,
+                    footerNanos);
                 long other = total - measured;
                 String modelName = model == null ? null : model.modelId;
                 if ((modelName == null || modelName.isEmpty()) && model != null && model.properties != null) {

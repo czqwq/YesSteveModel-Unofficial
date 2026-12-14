@@ -6,13 +6,13 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
+import javax.annotation.Nullable;
+
 import net.minecraft.client.Minecraft;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.ResourceLocation;
-
-import javax.annotation.Nullable;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientPerfTimeline;
@@ -279,8 +279,7 @@ public class SyncModelInfo implements IMessage {
             long generation = com.fox.ysmu.client.ClientModelManager.currentGeneration();
             Minecraft.getMinecraft()
                 .func_152344_a(() -> {
-                    ApplyTrace trace = receivedAt == 0L ? null
-                        : new ApplyTrace(receivedAt, System.nanoTime());
+                    ApplyTrace trace = receivedAt == 0L ? null : new ApplyTrace(receivedAt, System.nanoTime());
                     Minecraft mc = Minecraft.getMinecraft();
                     if (generation != com.fox.ysmu.client.ClientModelManager.currentGeneration()
                         || mc.theWorld == null) {
@@ -412,10 +411,8 @@ public class SyncModelInfo implements IMessage {
                             .getCompoundTag(ExtendedModelInfo.EXT_PROP_NAME);
                         ResourceLocation incomingModel = readLocation(incomingInfo, "model_id");
                         ResourceLocation incomingTexture = readLocation(incomingInfo, "select_texture");
-                        if (!ClientSelectionOwner.get().acceptAuthority(
-                            message.intentId,
-                            incomingModel,
-                            incomingTexture)) {
+                        if (!ClientSelectionOwner.get()
+                            .acceptAuthority(message.intentId, incomingModel, incomingTexture)) {
                             if (trace != null) {
                                 trace.outcome = "intent-rejected";
                             }

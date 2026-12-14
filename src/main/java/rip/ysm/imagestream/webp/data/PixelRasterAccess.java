@@ -69,8 +69,8 @@ final class PixelRasterAccess {
             return null;
         }
         ComponentSampleModel sampleModel = (ComponentSampleModel) raster.getSampleModel();
-        if (sampleModel.getDataType() != DataBuffer.TYPE_BYTE
-            || sampleModel.getTransferType() != DataBuffer.TYPE_BYTE || sampleModel.getNumBands() != 4
+        if (sampleModel.getDataType() != DataBuffer.TYPE_BYTE || sampleModel.getTransferType() != DataBuffer.TYPE_BYTE
+            || sampleModel.getNumBands() != 4
             || sampleModel.getPixelStride() != 4) {
             return null;
         }
@@ -113,8 +113,7 @@ final class PixelRasterAccess {
         }
         byte[] data = buffer.getData();
         int base = buffer.getOffset() + bandOffsets[3];
-        long last = (long) base + (long) (firstY + height - 1) * scanlineStride + (long) (firstX + width - 1) * 4
-            + 3L;
+        long last = (long) base + (long) (firstY + height - 1) * scanlineStride + (long) (firstX + width - 1) * 4 + 3L;
         if (last >= data.length) {
             return null;
         }

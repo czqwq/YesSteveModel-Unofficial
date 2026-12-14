@@ -65,7 +65,8 @@ final class CatalogSidecar {
     private static final AtomicLong REUSES = new AtomicLong();
     /**
      * Sidecars whose full read failed in this process. The reuse check only inspects the encrypted prefix and the
-     * trailer, so a body that no longer parses (truncated JSON, a duplicate field whose last value is invalid, a damaged
+     * trailer, so a body that no longer parses (truncated JSON, a duplicate field whose last value is invalid, a
+     * damaged
      * GUI image) would otherwise be reused forever. Keyed by the sidecar path, which is the content hash pair, so one
      * model never inherits another's mark; a {@link #VERSION} bump ships in a new process with an empty set. Concurrent
      * because sync workers read and parse different models in parallel.
@@ -93,8 +94,9 @@ final class CatalogSidecar {
             stored.version = VERSION;
             stored.modelId = data.getModelId();
             // 整张贴图键表，而不是玩家皮肤子集：目录阶段也要回答“这个模型有没有 arrow/boat 子实体贴图”。
-            stored.textures = new ArrayList<>(data.getTexture()
-                .keySet());
+            stored.textures = new ArrayList<>(
+                data.getTexture()
+                    .keySet());
             stored.projectileMatchIds = subEntityMatchIds(data, ModelData.PROJECTILE_KEY_PREFIX);
             stored.vehicleMatchIds = subEntityMatchIds(data, ModelData.VEHICLE_KEY_PREFIX);
             stored.previewAnimation = data.getPreviewAnimation();
@@ -160,16 +162,14 @@ final class CatalogSidecar {
             long trailer = ByteBuffer.wrap(packet, payloadLength, 8)
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .getLong();
-            if (trailer != new CityHash().hash64WithSeed(packet, 0, payloadLength,
-                YsmCrypt.SEED_PACKET_VERIFICATION)) {
+            if (trailer != new CityHash().hash64WithSeed(packet, 0, payloadLength, YsmCrypt.SEED_PACKET_VERIFICATION)) {
                 return false;
             }
             // YsmCrypt.decrypt only looks at the bytes it is given, so a short prefix plus a trailer computed over
             // that prefix decrypts to the first HEADER_BYTES plaintext bytes. XChaCha20 and the MT19937 XOR are
             // stream ciphers: their keystream for offset 0 does not depend on how many bytes follow.
             byte[] prefix = Arrays.copyOf(packet, HEADER_BYTES + 8);
-            long prefixHash = new CityHash().hash64WithSeed(prefix, 0, HEADER_BYTES,
-                YsmCrypt.SEED_PACKET_VERIFICATION);
+            long prefixHash = new CityHash().hash64WithSeed(prefix, 0, HEADER_BYTES, YsmCrypt.SEED_PACKET_VERIFICATION);
             ByteBuffer.wrap(prefix, HEADER_BYTES, 8)
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .putLong(prefixHash);
@@ -247,8 +247,7 @@ final class CatalogSidecar {
      * makes the next write repair it once.
      */
     private static boolean isComplete(StoredCatalog stored) {
-        return stored.modelId != null
-            && stored.textures != null
+        return stored.modelId != null && stored.textures != null
             && stored.projectileMatchIds != null
             && stored.vehicleMatchIds != null
             && stored.previewAnimation != null
@@ -264,10 +263,16 @@ final class CatalogSidecar {
     /** 子实体 match id 在几何键与预解析几何键里二选一，与 ClientModelManager.geometryKeys 的口径一致。 */
     private static List<String> subEntityMatchIds(ModelData data, String prefix) {
         List<String> matchIds = new ArrayList<>();
-        collectSubEntityMatchIds(matchIds, data.getModel()
-            .keySet(), prefix);
-        collectSubEntityMatchIds(matchIds, data.getPreParsedGeometry()
-            .keySet(), prefix);
+        collectSubEntityMatchIds(
+            matchIds,
+            data.getModel()
+                .keySet(),
+            prefix);
+        collectSubEntityMatchIds(
+            matchIds,
+            data.getPreParsedGeometry()
+                .keySet(),
+            prefix);
         return matchIds;
     }
 
@@ -301,8 +306,11 @@ final class CatalogSidecar {
     private static void writeAtomically(Path target, byte[] bytes) throws Exception {
         Path directory = target.getParent();
         Files.createDirectories(directory);
-        Path temp = Files.createTempFile(directory, target.getFileName()
-            .toString(), ".tmp");
+        Path temp = Files.createTempFile(
+            directory,
+            target.getFileName()
+                .toString(),
+            ".tmp");
         try {
             Files.write(temp, bytes);
             try {
@@ -427,7 +435,8 @@ final class CatalogSidecar {
         }
 
         private void applySubEntityIndex(ResourceLocation modelId, List<String> matchIds, String prefix,
-            Map<ResourceLocation, List<String>> modelIndex, Map<ResourceLocation, List<ResourceLocation>> textureIndex) {
+            Map<ResourceLocation, List<String>> modelIndex,
+            Map<ResourceLocation, List<ResourceLocation>> textureIndex) {
             if (matchIds == null || matchIds.isEmpty()) {
                 modelIndex.remove(modelId);
                 textureIndex.remove(modelId);

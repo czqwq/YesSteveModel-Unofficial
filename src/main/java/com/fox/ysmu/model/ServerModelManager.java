@@ -302,10 +302,9 @@ public final class ServerModelManager {
 
         private static final String[] ROOT_LABELS = { "custom", "auth", "builtin" };
         private static final String[] DISCOVERY_STEPS = { "packs", "openysm", "zip", "legacy" };
-        private static final String[] TIMED_KEYS = {
-            "createDirs", "password", "openYsmIndex", "prepareCatalog", "scan", "publish", "prune", "validate",
-            "clearCaches", "scanCreateDirs", "builtinExtract", "builtinVerify", "notice", "rebuild",
-            "indexBegin", "scanWork", "discovery", "processing", "indexCommit" };
+        private static final String[] TIMED_KEYS = { "createDirs", "password", "openYsmIndex", "prepareCatalog", "scan",
+            "publish", "prune", "validate", "clearCaches", "scanCreateDirs", "builtinExtract", "builtinVerify",
+            "notice", "rebuild", "indexBegin", "scanWork", "discovery", "processing", "indexCommit" };
 
         private final Map<String, LongAdder> timers = new ConcurrentHashMap<>();
         private final LongAdder taskCount = new LongAdder();
@@ -556,12 +555,11 @@ public final class ServerModelManager {
         final long filesystemProbes;
         final int pruneRemoved;
 
-        ScanSnapshot(long totalMs, Map<String, Long> phases, long taskCount, long taskTotalMs,
-            long taskRegistrations, long taskMaxMs, String taskMaxModel, long sources, long sourcesReused, int models,
-            int modern, int packs, long legacyWrites, long legacyReuses, long openYsmWrites, long openYsmReuses,
-            long indexHits, long indexMisses, long fullReads, long fullReadBytes, long headerReads,
-            long indexReadBytes, long treeCaptures, long fallbackWalks, long snapshotAnswers, long filesystemProbes,
-            int pruneRemoved) {
+        ScanSnapshot(long totalMs, Map<String, Long> phases, long taskCount, long taskTotalMs, long taskRegistrations,
+            long taskMaxMs, String taskMaxModel, long sources, long sourcesReused, int models, int modern, int packs,
+            long legacyWrites, long legacyReuses, long openYsmWrites, long openYsmReuses, long indexHits,
+            long indexMisses, long fullReads, long fullReadBytes, long headerReads, long indexReadBytes,
+            long treeCaptures, long fallbackWalks, long snapshotAnswers, long filesystemProbes, int pruneRemoved) {
             this.totalMs = totalMs;
             this.phases = phases;
             this.taskCount = taskCount;
@@ -603,52 +601,94 @@ public final class ServerModelManager {
                 captureMs += ms("capture." + label);
             }
             return "totalMs=" + totalMs
-                + " outerInitMs=" + outerInitMs
-                + " prepareCatalogMs=" + ms("prepareCatalog")
-                + " scanMs=" + ms("scan")
-                + " publishMs=" + ms("publish")
-                + " pruneMs=" + ms("prune")
-                + " validateMs=" + ms("validate")
-                + " clearCachesMs=" + ms("clearCaches")
-                + " scanCreateDirsMs=" + ms("scanCreateDirs")
-                + " builtinExtractMs=" + ms("builtinExtract")
-                + " builtinVerifyMs=" + ms("builtinVerify")
-                + " noticeMs=" + ms("notice")
-                + " rebuildMs=" + ms("rebuild")
-                + " indexBeginMs=" + ms("indexBegin")
-                + " scanWorkMs=" + ms("scanWork")
-                + " discoveryMs=" + ms("discovery")
-                + " captureMs=" + captureMs
-                + " processingMs=" + ms("processing")
-                + " indexCommitMs=" + ms("indexCommit");
+                + " outerInitMs="
+                + outerInitMs
+                + " prepareCatalogMs="
+                + ms("prepareCatalog")
+                + " scanMs="
+                + ms("scan")
+                + " publishMs="
+                + ms("publish")
+                + " pruneMs="
+                + ms("prune")
+                + " validateMs="
+                + ms("validate")
+                + " clearCachesMs="
+                + ms("clearCaches")
+                + " scanCreateDirsMs="
+                + ms("scanCreateDirs")
+                + " builtinExtractMs="
+                + ms("builtinExtract")
+                + " builtinVerifyMs="
+                + ms("builtinVerify")
+                + " noticeMs="
+                + ms("notice")
+                + " rebuildMs="
+                + ms("rebuild")
+                + " indexBeginMs="
+                + ms("indexBegin")
+                + " scanWorkMs="
+                + ms("scanWork")
+                + " discoveryMs="
+                + ms("discovery")
+                + " captureMs="
+                + captureMs
+                + " processingMs="
+                + ms("processing")
+                + " indexCommitMs="
+                + ms("indexCommit");
         }
 
         String countsLine() {
             return "sources=" + sources
-                + " tasks=" + taskCount
-                + " reused=" + sourcesReused
-                + " models=" + models
-                + " modern=" + modern
-                + " packs=" + packs
-                + " taskTotalMs=" + taskTotalMs
-                + " taskMaxMs=" + taskMaxMs
-                + " taskMaxModel=" + taskMaxModel
-                + " taskRegistrations=" + taskRegistrations
-                + " pruneRemoved=" + pruneRemoved
-                + " legacyWrites=" + legacyWrites
-                + " legacyReuses=" + legacyReuses
-                + " openYsmWrites=" + openYsmWrites
-                + " openYsmReuses=" + openYsmReuses
-                + " indexHits=" + indexHits
-                + " indexMisses=" + indexMisses
-                + " fullReads=" + fullReads
-                + " fullReadBytes=" + fullReadBytes
-                + " headerReads=" + headerReads
-                + " indexReadBytes=" + indexReadBytes
-                + " treeCaptures=" + treeCaptures
-                + " fallbackWalks=" + fallbackWalks
-                + " snapshotAnswers=" + snapshotAnswers
-                + " filesystemProbes=" + filesystemProbes;
+                + " tasks="
+                + taskCount
+                + " reused="
+                + sourcesReused
+                + " models="
+                + models
+                + " modern="
+                + modern
+                + " packs="
+                + packs
+                + " taskTotalMs="
+                + taskTotalMs
+                + " taskMaxMs="
+                + taskMaxMs
+                + " taskMaxModel="
+                + taskMaxModel
+                + " taskRegistrations="
+                + taskRegistrations
+                + " pruneRemoved="
+                + pruneRemoved
+                + " legacyWrites="
+                + legacyWrites
+                + " legacyReuses="
+                + legacyReuses
+                + " openYsmWrites="
+                + openYsmWrites
+                + " openYsmReuses="
+                + openYsmReuses
+                + " indexHits="
+                + indexHits
+                + " indexMisses="
+                + indexMisses
+                + " fullReads="
+                + fullReads
+                + " fullReadBytes="
+                + fullReadBytes
+                + " headerReads="
+                + headerReads
+                + " indexReadBytes="
+                + indexReadBytes
+                + " treeCaptures="
+                + treeCaptures
+                + " fallbackWalks="
+                + fallbackWalks
+                + " snapshotAnswers="
+                + snapshotAnswers
+                + " filesystemProbes="
+                + filesystemProbes;
         }
     }
 
@@ -1065,7 +1105,8 @@ public final class ServerModelManager {
      * observer). The motion-state packet is not deferred - it has no catalog dependency - so the caller sends it
      * before calling this.
      */
-    public static boolean deferStartupPlayerTracking(@Nullable EntityPlayerMP tracker, @Nullable EntityPlayerMP target) {
+    public static boolean deferStartupPlayerTracking(@Nullable EntityPlayerMP tracker,
+        @Nullable EntityPlayerMP target) {
         if (!STARTUP_RELOADING.get() || tracker == null || target == null) {
             return false;
         }
@@ -1081,8 +1122,8 @@ public final class ServerModelManager {
      * Defers the NPC-data and/or vehicle-state resend of a tracking start. Both are catalog-independent server
      * state, but the review puts them behind the same fence so a client cannot observe a half-published world.
      */
-    public static boolean deferStartupEntityTracking(@Nullable EntityPlayerMP viewer, @Nullable Entity target, boolean npc,
-        boolean vehicle) {
+    public static boolean deferStartupEntityTracking(@Nullable EntityPlayerMP viewer, @Nullable Entity target,
+        boolean npc, boolean vehicle) {
         if (!STARTUP_RELOADING.get() || viewer == null || target == null) {
             return false;
         }
@@ -1497,8 +1538,7 @@ public final class ServerModelManager {
         public final List<TrackedEntity> trackedEntities;
 
         private StartupWork(Object connection, boolean joinedWorld, boolean loggedIn, boolean syncRequested,
-            @Nullable Selection selection, List<TrackedPlayer> trackedPlayers,
-            List<TrackedEntity> trackedEntities) {
+            @Nullable Selection selection, List<TrackedPlayer> trackedPlayers, List<TrackedEntity> trackedEntities) {
             this.connection = connection;
             this.joinedWorld = joinedWorld;
             this.loggedIn = loggedIn;
@@ -1661,9 +1701,8 @@ public final class ServerModelManager {
             StartupWork.TrackedEntity existing = entry.trackedEntities.get(entityId);
             boolean alreadyNpc = existing != null && existing.npc;
             boolean alreadyVehicle = existing != null && existing.vehicle;
-            entry.trackedEntities.put(
-                entityId,
-                new StartupWork.TrackedEntity(entityId, alreadyNpc || npc, alreadyVehicle || vehicle));
+            entry.trackedEntities
+                .put(entityId, new StartupWork.TrackedEntity(entityId, alreadyNpc || npc, alreadyVehicle || vehicle));
         }
 
         synchronized List<StartupWork> drain() {
@@ -1738,7 +1777,8 @@ public final class ServerModelManager {
         }, candidate -> {
             try {
                 publishCatalog(candidate);
-                // Async reloads can overlap in-flight transfers; stale cache files are kept until the next idle startup.
+                // Async reloads can overlap in-flight transfers; stale cache files are kept until the next idle
+                // startup.
                 session.finish(Phase.COMPLETE, candidate.models.size());
             } finally {
                 finishScanPhases();

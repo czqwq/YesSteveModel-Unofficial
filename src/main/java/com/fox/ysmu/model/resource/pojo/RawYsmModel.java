@@ -203,6 +203,7 @@ public class RawYsmModel {
          * {@code toServerModelInfo}、{@code toLegacyModelData} 与序列化器因此共用一次解码/编码。
          */
         public transient byte[] convertedPngData;
+
         public static class SubTexture {
 
             public String hash = "";

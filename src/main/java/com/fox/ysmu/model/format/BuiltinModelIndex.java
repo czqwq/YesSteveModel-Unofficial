@@ -4,8 +4,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
-import java.nio.file.LinkOption;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -355,8 +355,9 @@ public final class BuiltinModelIndex {
                 .append('\u0000')
                 .append(attributes.size())
                 .append('\u0000')
-                .append(attributes.lastModifiedTime()
-                    .toMillis())
+                .append(
+                    attributes.lastModifiedTime()
+                        .toMillis())
                 .append('\n');
         }
         return signature.toString();

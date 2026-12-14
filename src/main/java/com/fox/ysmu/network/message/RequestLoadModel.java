@@ -224,9 +224,8 @@ public class RequestLoadModel implements IMessage {
                         // so it can replace the whole-payload hash this funnel would otherwise compute, and it keys
                         // the client's baked-geometry cache.
                         ClientModelManager.registerAll(data, "l:" + fileName);
-                        ClientModelManager.rememberLegacyModelCache(
-                            new ResourceLocation(ysmu.MODID, data.getModelId()),
-                            fileName);
+                        ClientModelManager
+                            .rememberLegacyModelCache(new ResourceLocation(ysmu.MODID, data.getModelId()), fileName);
                         ClientModelManager.markCatalogContentReloadable(data);
                     });
             } else {

@@ -110,8 +110,7 @@ public final class ClientPerfTimeline {
     static final ResourceLocation DEFAULT_MAIN_MODEL = ModelIdUtil
         .getMainId(new ResourceLocation(ysmu.MODID, "default"));
 
-    private static final ResourceLocation DEFAULT_BASE_MODEL = ModelIdUtil
-        .getParentModelId(DEFAULT_MAIN_MODEL);
+    private static final ResourceLocation DEFAULT_BASE_MODEL = ModelIdUtil.getParentModelId(DEFAULT_MAIN_MODEL);
 
     /** What a frame drew; mirrors {@code CustomPlayerRenderer.Drawn} without exposing the renderer's decision. */
     public enum DrawnKind {
@@ -122,9 +121,8 @@ public final class ClientPerfTimeline {
     }
 
     /** One world-pass draw report; the renderer fills this only after {@code super.doRender} returned. */
-    public record DrawReport(@Nullable ResourceLocation requestedModel,
-        @Nullable ResourceLocation drawnModel, DrawnKind kind, boolean preview, boolean textureMatched,
-        boolean rendered) {}
+    public record DrawReport(@Nullable ResourceLocation requestedModel, @Nullable ResourceLocation drawnModel,
+        DrawnKind kind, boolean preview, boolean textureMatched, boolean rendered) {}
 
     /** Terminal result of one sync round. */
     enum Outcome {
@@ -174,9 +172,9 @@ public final class ClientPerfTimeline {
     /** Read-only view of the current (or last closed) round. */
     record Snapshot(long roundId, Outcome outcome, @Nullable ResourceLocation target, boolean syncCompleted,
         long sinceSyncNanos, long sinceTargetNanos, WindowSnapshot waitingWindow, WindowSnapshot loadWindow,
-        WindowSnapshot postWindow, long publishCalls, long publishedTotal, long publishNanosTotal,
-        long publishNanosMax, long uploadCalls, long uploadsTotal, long uploadNanosTotal, long uploadNanosMax,
-        int pendingModelsMax, long peakHeapBytes, long gcCountDelta, long gcTimeDeltaMillis) {}
+        WindowSnapshot postWindow, long publishCalls, long publishedTotal, long publishNanosTotal, long publishNanosMax,
+        long uploadCalls, long uploadsTotal, long uploadNanosTotal, long uploadNanosMax, int pendingModelsMax,
+        long peakHeapBytes, long gcCountDelta, long gcTimeDeltaMillis) {}
 
     /**
      * Stage attribution for the startup/first-draw profile. Every timestamp is {@code 0} when the event never
@@ -264,8 +262,8 @@ public final class ClientPerfTimeline {
     private ClientPerfTimeline() {}
 
     private static boolean isDefaultModel(@Nullable ResourceLocation modelId) {
-        return modelId != null && (DEFAULT_BASE_MODEL.equals(modelId)
-            || DEFAULT_BASE_MODEL.equals(ModelIdUtil.getParentModelId(modelId)));
+        return modelId != null
+            && (DEFAULT_BASE_MODEL.equals(modelId) || DEFAULT_BASE_MODEL.equals(ModelIdUtil.getParentModelId(modelId)));
     }
 
     public static void markClientInitStart() {
@@ -346,7 +344,9 @@ public final class ClientPerfTimeline {
     // Opt-in stage tracing (registration / model-info / selection sampling). Everything below is diagnostics only.
     // ---------------------------------------------------------------------------------------------------------------
 
-    /** Whether the opt-in registration/sync stage tracing is on (the env var/property, or the model-load debug switch). */
+    /**
+     * Whether the opt-in registration/sync stage tracing is on (the env var/property, or the model-load debug switch).
+     */
     public static boolean perfTraceEnabled() {
         Boolean override = perfTraceOverride;
         if (override != null) {
@@ -439,8 +439,7 @@ public final class ClientPerfTimeline {
             selectionSampleCount++;
             selectionSampleNanosTotal += nanos;
             selectionSampleNanosMax = Math.max(selectionSampleNanosMax, nanos);
-            changed = modelId == null ? lastSelectionSampleModel != null
-                : !modelId.equals(lastSelectionSampleModel);
+            changed = modelId == null ? lastSelectionSampleModel != null : !modelId.equals(lastSelectionSampleModel);
             lastSelectionSampleModel = modelId;
             if (!changed && selectionSampleCount % SELECTION_SAMPLE_REPORT_INTERVAL != 0L) {
                 return;
@@ -449,8 +448,7 @@ public final class ClientPerfTimeline {
             maximum = selectionSampleNanosMax;
             average = selectionSampleNanosTotal / (double) selectionSampleCount / 1_000_000.0D;
             Round current = round;
-            syncToSelection = current == null ? -1L
-                : nanosBetween(current.syncStartedAt, current.selectionAt, true);
+            syncToSelection = current == null ? -1L : nanosBetween(current.syncStartedAt, current.selectionAt, true);
             selectionToRequest = current == null ? -1L
                 : nanosBetween(current.selectionAt, current.targetRequestAt, true);
         }
@@ -559,7 +557,9 @@ public final class ClientPerfTimeline {
         }
     }
 
-    /** The client task applied (or deliberately did not apply) the packet; {@code outcome} is the apply trace result. */
+    /**
+     * The client task applied (or deliberately did not apply) the packet; {@code outcome} is the apply trace result.
+     */
     public static void noteSelectionApplyOutcome(int entityId, long intentId, @Nullable String outcome) {
         if (!perfTraceEnabled() || outcome == null) {
             return;
@@ -662,8 +662,7 @@ public final class ClientPerfTimeline {
         long receiveToTick = receipt == null ? -1L : Math.max(0L, tickAt - receipt.receivedAtNanos);
         // Same convention as the startup profile and selection sampling: a selection observed before the round
         // started (it was already on the client) reports 0, not a negative duration.
-        long syncToSelection = current == null ? -1L
-            : nanosBetween(current.syncStartedAt, current.selectionAt, true);
+        long syncToSelection = current == null ? -1L : nanosBetween(current.syncStartedAt, current.selectionAt, true);
         long syncToReceive = receipt == null || current == null ? -1L
             : signedNanosSince(receipt.receivedAtNanos, current.syncStartedAt);
         long syncCompleteToReceive = receipt == null || current == null ? -1L
@@ -686,7 +685,9 @@ public final class ClientPerfTimeline {
             syncCompleteToReceive);
     }
 
-    /** Signed interval, or {@code -1} when {@code from} was never recorded. Negative means {@code to} lies before it. */
+    /**
+     * Signed interval, or {@code -1} when {@code from} was never recorded. Negative means {@code to} lies before it.
+     */
     private static long signedNanosSince(long to, long from) {
         return from == 0L ? -1L : to - from;
     }
@@ -762,8 +763,7 @@ public final class ClientPerfTimeline {
         long now = clock.nanoTime();
         synchronized (LOCK) {
             Round current = round;
-            if (current == null || current.selectionModel == null
-                || !modelId.equals(current.selectionModel)) {
+            if (current == null || current.selectionModel == null || !modelId.equals(current.selectionModel)) {
                 return;
             }
             switch (stage) {
@@ -801,8 +801,7 @@ public final class ClientPerfTimeline {
                 if (previous.outcome == null) {
                     // A full waiting window with no non-default request is the no-selection conclusion. Until a
                     // boundary, the round is still allowed to accept a late selection after the sample cap.
-                    previous.outcome = !previous.selectionSeen && previous.waitingTruncated
-                        ? Outcome.NO_SELECTION
+                    previous.outcome = !previous.selectionSeen && previous.waitingTruncated ? Outcome.NO_SELECTION
                         : Outcome.SUPERSEDED;
                     clearPhaseCompletion(previous);
                     finishOutcome(previous, now);
@@ -863,8 +862,7 @@ public final class ClientPerfTimeline {
             Round current = round;
             if (current != null) {
                 if (current.outcome == null) {
-                    current.outcome = !current.selectionSeen && current.waitingTruncated
-                        ? Outcome.NO_SELECTION
+                    current.outcome = !current.selectionSeen && current.waitingTruncated ? Outcome.NO_SELECTION
                         : Outcome.CONNECTION_RESET;
                     clearPhaseCompletion(current);
                     finishOutcome(current, now);
@@ -928,8 +926,7 @@ public final class ClientPerfTimeline {
             if (!report.rendered()) {
                 return;
             }
-            if (report.kind() != DrawnKind.REQUESTED
-                || !requested.equals(report.drawnModel())) {
+            if (report.kind() != DrawnKind.REQUESTED || !requested.equals(report.drawnModel())) {
                 // A fallback or an applied model is normal while the target is pending; keep waiting without
                 // pretending a frame was the target.
                 return;
@@ -1150,8 +1147,7 @@ public final class ClientPerfTimeline {
                 ? Math.max(0L, localRegistrationFinishedAt - localRegistrationStartedAt)
                 : -1L,
             clientInitAt > 0L && processStartNanos > 0L ? Math.max(0L, clientInitAt - processStartNanos) : -1L,
-            clientInitStartedAt > 0L && processStartNanos > 0L
-                ? Math.max(0L, clientInitStartedAt - processStartNanos)
+            clientInitStartedAt > 0L && processStartNanos > 0L ? Math.max(0L, clientInitStartedAt - processStartNanos)
                 : -1L,
             current != null && clientInitAt > 0L && syncAt > 0L ? Math.max(0L, syncAt - clientInitAt) : -1L);
     }

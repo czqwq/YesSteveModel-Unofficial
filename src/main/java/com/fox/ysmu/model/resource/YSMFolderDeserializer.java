@@ -1677,8 +1677,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
         "visible_bounds_height", "visible_bounds_width", "ysm_height_scale", "ysm_width_scale" };
     private static final String[] MODEL_PROPERTY_BOOLEAN_FIELDS = { "animationArmsDown", "animationArmsOutFront",
         "animationDontShowArmor", "animationInvertedCrouch", "animationNoHeadBob", "animationSingleArmAnimation",
-        "animationSingleLegAnimation", "animationStationaryLegs", "animationStatueOfLibertyArms",
-        "animationUpsideDown", "preserve_model_pose", "ysm_all_cutout", "ysm_render_layers_first" };
+        "animationSingleLegAnimation", "animationStationaryLegs", "animationStatueOfLibertyArms", "animationUpsideDown",
+        "preserve_model_pose", "ysm_all_cutout", "ysm_render_layers_first" };
     private static final String[] MODEL_PROPERTY_DOUBLE_ARRAY_FIELDS = { "visible_bounds_offset" };
     private static final String[] EXTRA_INFO_STRING_FIELDS = { "license", "name", "tips" };
     private static final String[] EXTRA_INFO_STRING_ARRAY_FIELDS = { "authors", "extra_animation_names" };

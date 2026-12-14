@@ -95,8 +95,8 @@ import com.fox.ysmu.network.message.SyncModelFiles;
 import com.fox.ysmu.util.GsonHelper;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ModelIdUtil;
-import com.fox.ysmu.util.UuidUtils;
 import com.fox.ysmu.util.ThreadTools;
+import com.fox.ysmu.util.UuidUtils;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -786,8 +786,8 @@ public class ClientModelManager {
 
     /** Read-only view of the last finished catalog reload, for the offline fixture. */
     record CatalogReloadProfileSnapshot(String model, String source, long queueNanos, long identityNanos,
-        long readNanos, long decryptNanos, long deserializeNanos, long bridgeNanos, long publishNanos,
-        long totalNanos, long bytes, String result) {}
+        long readNanos, long decryptNanos, long deserializeNanos, long bridgeNanos, long publishNanos, long totalNanos,
+        long bytes, String result) {}
 
     private static final ThreadLocal<CatalogReloadProfile> CATALOG_RELOAD_PROFILE = new ThreadLocal<>();
     @Nullable
@@ -849,8 +849,7 @@ public class ClientModelManager {
     private static volatile ExecutorService modelLoaderForTest;
     private static final AtomicInteger CATALOG_RELOAD_COMPLETED = new AtomicInteger();
 
-    static void installCatalogReloadHooksForTest(
-        @Nullable Function<ResourceLocation, ModelData> loader,
+    static void installCatalogReloadHooksForTest(@Nullable Function<ResourceLocation, ModelData> loader,
         @Nullable ExecutorService executor) {
         catalogReloadLoaderForTest = loader;
         catalogReloadExecutorForTest = executor;
@@ -946,7 +945,14 @@ public class ClientModelManager {
     static Object reserveBuiltModelForTest(ResourceLocation modelId, Map<String, byte[]> textures,
         Map<String, BufferedImage> images, ModelData data, long generation, long compressedBytes, long pixels) {
         BuildBudgetLease lease = new BuildBudgetLease(compressedBytes, pixels);
-        return new BuiltModel(modelId, new ArrayList<>(), textures, images, new LinkedHashMap<>(), data, generation,
+        return new BuiltModel(
+            modelId,
+            new ArrayList<>(),
+            textures,
+            images,
+            new LinkedHashMap<>(),
+            data,
+            generation,
             lease);
     }
 
@@ -1177,6 +1183,7 @@ public class ClientModelManager {
             this.modified = modified;
         }
     }
+
     /** How long a model sync waits for the client world before it gives up instead of blocking a thread. */
     private static final long SYNC_WORLD_WAIT_MILLIS = 30000L;
     /** Bumped on every sync request and on disconnect, so a superseded verification never sends its reply. */
@@ -1757,9 +1764,9 @@ public class ClientModelManager {
             }
             reserveCompressed = Math.min(estimatedCompressed, MAX_IN_FLIGHT_COMPRESSED_BYTES);
             reservePixels = Math.min(estimatedPixels, MAX_IN_FLIGHT_PIXELS);
-            if (!urgent && !oversized && (IN_FLIGHT_COMPRESSED_BYTES.get() + reserveCompressed
-                > MAX_IN_FLIGHT_COMPRESSED_BYTES
-                || IN_FLIGHT_PIXELS.get() + reservePixels > MAX_IN_FLIGHT_PIXELS)) {
+            if (!urgent && !oversized
+                && (IN_FLIGHT_COMPRESSED_BYTES.get() + reserveCompressed > MAX_IN_FLIGHT_COMPRESSED_BYTES
+                    || IN_FLIGHT_PIXELS.get() + reservePixels > MAX_IN_FLIGHT_PIXELS)) {
                 return;
             }
             if (GEOMETRY_REQUESTED.putIfAbsent(modelId, generation) != null) {
@@ -1771,7 +1778,11 @@ public class ClientModelManager {
             lease = new BuildBudgetLease(reserveCompressed, reservePixels);
         }
         try {
-            ClientPerfTimeline.markBuildQueued(modelId, geometryKeys(data).size(), data.getTexture().size());
+            ClientPerfTimeline.markBuildQueued(
+                modelId,
+                geometryKeys(data).size(),
+                data.getTexture()
+                    .size());
             modelLoader().submit(() -> {
                 try {
                     buildModel(modelId, data, generation, lease);
@@ -3407,15 +3418,7 @@ public class ClientModelManager {
         private BuiltModel(ResourceLocation modelId, List<BuiltGeo> geometry, Map<String, byte[]> textures,
             Map<String, BufferedImage> textureImages, Map<String, Map<Integer, BufferedImage>> componentImages,
             ModelData data, long generation) {
-            this(
-                modelId,
-                geometry,
-                textures,
-                textureImages,
-                componentImages,
-                data,
-                generation,
-                null);
+            this(modelId, geometry, textures, textureImages, componentImages, data, generation, null);
         }
 
         private BuiltModel(ResourceLocation modelId, List<BuiltGeo> geometry, Map<String, byte[]> textures,
@@ -4056,18 +4059,18 @@ public class ClientModelManager {
                 base != null,
                 componentImages.containsKey(entry.getKey()),
                 components.containsKey(entry.getKey()))) {
-                // A decoded base with only compressed PBR components: the no-shader/no-host case, where buildModel
-                // deliberately skipped the component decode. Hand the texture its base image so it is
-                // not decoded a second time, and keep the compressed bytes so the texture stays PBR-classified -
-                // OuterFileTexture.uploadImage does not downscale while either component map is non-empty, and
-                // preparePbr can still decode them if a host asks.
-                OuterFileTexture texture = new OuterFileTexture(base);
-                texture.setComponentData(components.get(entry.getKey()));
-                ModelTextureRegistry.register(textureId, texture);
-            } else if (components.containsKey(entry.getKey())) {
-                ModelTextureRegistry
-                    .register(textureId, new OuterFileTexture(entry.getValue(), components.get(entry.getKey())));
-            } else registerTexture(textureId, entry.getValue(), base);
+                    // A decoded base with only compressed PBR components: the no-shader/no-host case, where buildModel
+                    // deliberately skipped the component decode. Hand the texture its base image so it is
+                    // not decoded a second time, and keep the compressed bytes so the texture stays PBR-classified -
+                    // OuterFileTexture.uploadImage does not downscale while either component map is non-empty, and
+                    // preparePbr can still decode them if a host asks.
+                    OuterFileTexture texture = new OuterFileTexture(base);
+                    texture.setComponentData(components.get(entry.getKey()));
+                    ModelTextureRegistry.register(textureId, texture);
+                } else if (components.containsKey(entry.getKey())) {
+                    ModelTextureRegistry
+                        .register(textureId, new OuterFileTexture(entry.getValue(), components.get(entry.getKey())));
+                } else registerTexture(textureId, entry.getValue(), base);
             return true;
         } catch (Throwable failure) {
             // Throwable, like the other publish steps: an Error escaping into the client tick would take the tick
@@ -4896,7 +4899,8 @@ public class ClientModelManager {
         final CatalogReloadTask task = new CatalogReloadTask(modelId, generation, epoch, cacheKey, cachePath);
         synchronized (GEOMETRY_STATE_LOCK) {
             if (generation != SYNC_GENERATION || registrationEpoch(cacheKey) != epoch
-                || !CATALOG_RELOADABLE.contains(modelId) || CATALOG_RELOAD_FAILED.contains(modelId)
+                || !CATALOG_RELOADABLE.contains(modelId)
+                || CATALOG_RELOAD_FAILED.contains(modelId)
                 || !cachePath.equals(CACHED_MODEL_MD5.get(cacheKey))) {
                 return;
             }
@@ -5057,7 +5061,8 @@ public class ClientModelManager {
     }
 
     private static boolean isCurrentCatalogReload(ResourceLocation modelId, CatalogReloadTask task) {
-        return task != null && task.generation == SYNC_GENERATION && registrationEpoch(task.cacheKey) == task.epoch
+        return task != null && task.generation == SYNC_GENERATION
+            && registrationEpoch(task.cacheKey) == task.epoch
             && CATALOG_RELOADING.get(modelId) == task;
     }
 
@@ -5076,10 +5081,7 @@ public class ClientModelManager {
         Path file = root.resolve(task.cachePath)
             .normalize();
         if (!file.startsWith(root)) {
-            ysmu.LOG.warn(
-                "[YSMU-CACHE] refusing to invalidate out-of-root path {} for {}",
-                task.cachePath,
-                modelId);
+            ysmu.LOG.warn("[YSMU-CACHE] refusing to invalidate out-of-root path {} for {}", task.cachePath, modelId);
             return;
         }
         synchronized (GEOMETRY_STATE_LOCK) {
@@ -5101,7 +5103,8 @@ public class ClientModelManager {
                     return;
                 }
                 if (task.identity == null || task.identity == CacheFileIdentity.UNKNOWN
-                    || current == CacheFileIdentity.UNKNOWN || !task.identity.equals(current)) {
+                    || current == CacheFileIdentity.UNKNOWN
+                    || !task.identity.equals(current)) {
                     // UNKNOWN is absence of proof, not proof of the same version: never delete on two failed reads.
                     ysmu.LOG.info(
                         "[YSMU-CACHE] {} changed content (or its identity is unreadable) after the failed read; skipping invalidation",
@@ -5332,10 +5335,8 @@ public class ClientModelManager {
                         // would make the server grant a load request that can never succeed, and it would never
                         // resend the file.
                         CACHE_VERIFICATIONS.remove(cacheVerificationKey(file));
-                        ysmu.LOG.warn(
-                            "YSM client discarding stale model cache file {}: its content is not {}",
-                            file,
-                            name);
+                        ysmu.LOG
+                            .warn("YSM client discarding stale model cache file {}: its content is not {}", file, name);
                     }
                 }
             }
@@ -5479,16 +5480,11 @@ public class ClientModelManager {
             return false;
         }
         CacheVerification verified = CACHE_VERIFICATIONS.get(cacheVerificationKey(file));
-        return verified != null && verified.length == file.length()
-            && verified.modified == file.lastModified();
+        return verified != null && verified.length == file.length() && verified.modified == file.lastModified();
     }
 
     private static void rememberCacheVerified(File file) {
-        CACHE_VERIFICATIONS.put(
-            cacheVerificationKey(file),
-            new CacheVerification(
-                file.length(),
-                file.lastModified()));
+        CACHE_VERIFICATIONS.put(cacheVerificationKey(file), new CacheVerification(file.length(), file.lastModified()));
     }
 
     private static String cacheVerificationKey(File file) {
@@ -5567,8 +5563,7 @@ public class ClientModelManager {
             byte[] clearBytes;
             long decryptStartedAt = profile == null ? -1L : System.nanoTime();
             try {
-                clearBytes = com.fox.ysmu.client.sync.OpenYsmModelSyncClient
-                    .readClientCacheToClearBytes(fileBytes);
+                clearBytes = com.fox.ysmu.client.sync.OpenYsmModelSyncClient.readClientCacheToClearBytes(fileBytes);
             } finally {
                 if (profile != null) {
                     profile.decryptNanos = System.nanoTime() - decryptStartedAt;
@@ -6109,8 +6104,7 @@ public class ClientModelManager {
         PREPARED_ANIMATIONS.remove(mainId);
         ANIMATION_PREPARATION_FAILED.remove(mainId);
         // Texture ids are sub-ids of the model (model/skin.png), so their parent is the model id.
-        TRANSLUCENT_TEXTURES
-            .removeIf(textureId -> modelId.equals(ModelIdUtil.getParentModelId(textureId)));
+        TRANSLUCENT_TEXTURES.removeIf(textureId -> modelId.equals(ModelIdUtil.getParentModelId(textureId)));
         CATALOG_CONTENT.remove(modelId);
     }
 

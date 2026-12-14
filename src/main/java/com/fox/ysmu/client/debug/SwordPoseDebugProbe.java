@@ -116,10 +116,12 @@ final class SwordPoseDebugProbe {
             Object foldedBone = values.get(name);
             double[][] contribution = null;
             if (foldedBone != null) {
-                Field active = foldedBone.getClass().getDeclaredField("active");
+                Field active = foldedBone.getClass()
+                    .getDeclaredField("active");
                 active.setAccessible(true);
                 if (active.getBoolean(foldedBone)) {
-                    Field foldedValues = foldedBone.getClass().getDeclaredField("values");
+                    Field foldedValues = foldedBone.getClass()
+                        .getDeclaredField("values");
                     foldedValues.setAccessible(true);
                     contribution = (double[][]) foldedValues.get(foldedBone);
                 }

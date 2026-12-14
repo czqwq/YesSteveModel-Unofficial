@@ -453,11 +453,7 @@ public final class ModelIndexCache {
                     .info("Model index cache: restored {} model cache registration(s) from {}", restored, indexFile);
             }
             LoadingPerf.Snapshot perf = LoadingPerf.snapshotAndReset();
-            ysmu.LOG.info(
-                "[YSMU-PERF] reload {} indexEntries={} restored={}",
-                perf,
-                merged.size(),
-                restored);
+            ysmu.LOG.info("[YSMU-PERF] reload {} indexEntries={} restored={}", perf, merged.size(), restored);
             return true;
         } catch (Exception | LinkageError failure) {
             ysmu.LOG

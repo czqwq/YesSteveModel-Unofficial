@@ -376,8 +376,7 @@ public final class ModelCacheWriter {
                 if ("PASSWORD".equals(name) || !ServerModelInfo.hasWellFormedCacheFileName(name)) {
                     continue;
                 }
-                if (registered.contains(
-                    name.toLowerCase(Locale.ROOT))) {
+                if (registered.contains(name.toLowerCase(Locale.ROOT))) {
                     continue;
                 }
             }

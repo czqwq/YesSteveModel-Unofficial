@@ -215,7 +215,8 @@ public final class NativeFaces {
             return false;
         }
         Raster raster = image.getRaster();
-        if (raster.getMinX() != 0 || raster.getMinY() != 0 || raster.getWidth() != width
+        if (raster.getMinX() != 0 || raster.getMinY() != 0
+            || raster.getWidth() != width
             || raster.getHeight() != height) {
             return false;
         }

@@ -33,14 +33,12 @@ import net.minecraft.network.NetworkManager;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.ResourceLocation;
 
-import org.apache.commons.io.FileUtils;
-
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
-import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.client.ClientPackInfo;
 import com.fox.ysmu.client.ClientPackRegistry;
+import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.client.animation.molang.MolangScriptRegistry;
 import com.fox.ysmu.client.animation.molang.PackUserFunctions;
 import com.fox.ysmu.client.audio.YSMSoundManager;
@@ -873,9 +871,7 @@ public final class OpenYsmModelSyncClient {
             return;
         }
         // 评审 16：优先使用加密目录侧车；贴图/预览/语言/作者/脚本/声音名称都在侧车里，内容留到首次展示。
-        CatalogSidecar.StoredCatalog catalog = CatalogSidecar.read(
-            candidate.context.hash1,
-            candidate.context.hash2);
+        CatalogSidecar.StoredCatalog catalog = CatalogSidecar.read(candidate.context.hash1, candidate.context.hash2);
         if (catalog != null) {
             // The verified encrypted bytes are not needed for a catalog-only registration.
             cachedBytes = null;
@@ -1082,7 +1078,13 @@ public final class OpenYsmModelSyncClient {
         // Review B1: every logical ID of one content hash needs its own registration task and terminal state.
         // The sidecar hit used to queue one callback and settle the canonical ID only, so the other ID's pending
         // count never moved; each ID now walks the same bounded registration gate.
-        boolean anyQueued = queueCatalogSingle(catalog, context, cacheContext, generation, progress, cacheHit,
+        boolean anyQueued = queueCatalogSingle(
+            catalog,
+            context,
+            cacheContext,
+            generation,
+            progress,
+            cacheHit,
             downloaded);
         for (ServerModelContext alias : context.aliases) {
             // |= rather than &=: one rejected ID must not stop the remaining IDs from registering.
@@ -1448,7 +1450,8 @@ public final class OpenYsmModelSyncClient {
         String previous = localPlayerModelPath;
         if (path == null) {
             // P2-07: null must always reach the timeline. After a sync/connection reset the path cache is already null,
-            // so a plain "changed?" test would skip this clear while ClientPerfTimeline still holds the previous round's
+            // so a plain "changed?" test would skip this clear while ClientPerfTimeline still holds the previous
+            // round's
             // model; markSyncStart would then prefill it and ignore the next real selection. The timeline's clear is
             // cheap and idempotent (two volatile reads once the snapshot is empty).
             localPlayerModelPath = null;
@@ -1526,9 +1529,8 @@ public final class OpenYsmModelSyncClient {
         if (!anyMatch) {
             return;
         }
-        models.sort((left, right) -> Boolean.compare(
-            !selected.equals(idOf.apply(left)),
-            !selected.equals(idOf.apply(right))));
+        models.sort(
+            (left, right) -> Boolean.compare(!selected.equals(idOf.apply(left)), !selected.equals(idOf.apply(right))));
         ysmu.LOG.info("[YSMU-PERF] prioritized current player model {} in this sync round", selected);
     }
 
@@ -1685,7 +1687,9 @@ public final class OpenYsmModelSyncClient {
             null);
     }
 
-    /** Traced variant used by the local registration path; {@code trace == null} keeps the production path unchanged. */
+    /**
+     * Traced variant used by the local registration path; {@code trace == null} keeps the production path unchanged.
+     */
     private static boolean parseAndRegisterModel(byte[] clearBytes, ServerModelContext context,
         CacheContext cacheContext, long generation, Consumer<Boolean> onRegistered, SyncProgress publicationProgress,
         String sourceKey, @Nullable ClientPerfTimeline.RegistrationTrace trace) {
@@ -1817,147 +1821,146 @@ public final class OpenYsmModelSyncClient {
         ResourceLocation mainModelId = ModelIdUtil.getMainId(modelId);
         final long queuedAt = trace == null ? 0L : System.nanoTime();
         scheduleOnClientThread(() -> {
-                    final long taskStart = trace == null ? 0L : System.nanoTime();
-                    boolean registered = false;
-                    try {
-                        // This payload was parsed off the client thread, which takes long enough to outlive a
-                        // disconnect
-                        // and the join that follows. Registering after that would put the previous server's model into
-                        // the
-                        // new server's catalogue, where a build requested from it carries the new generation and passes
-                        // every guard, so the generation it was parsed on is checked first.
-                        if (generation != ClientModelManager.currentGeneration() || (publicationProgress != null
-                            && !isCurrentSync(publicationProgress.sessionId, publicationProgress.sessionToken))) {
-                            if (trace != null) {
-                                trace.generationStale = true;
-                                trace.publishGeneration = ClientModelManager.currentGeneration();
-                                trace.outcome = "stale-generation";
-                            }
-                            return;
-                        }
-                        if (clientLocal && ClientModelManager.isModelRegisteredByConnection(modelId)) {
-                            // The server registered a payload for this shared id after the local task bound its
-                            // generation. The remote catalog is authoritative while connected; overwriting it here
-                            // would make the next draw show the local copy of a server model.
-                            if (trace != null) {
-                                trace.connectionOverridden = true;
-                                trace.outcome = "connection-owned";
-                            }
-                            return;
-                        }
-                        if (registerFailureForTest != null && registerFailureForTest.equals(context.modelId)) {
-                            throw new RuntimeException("fixture injected payload registration failure");
-                        }
-                        long publishStart = trace == null ? 0L : System.nanoTime();
-                        // The server-derived hash pair is this payload's content identity: a hash of the model itself
-                        // plus the bake version. It replaces the whole-payload MD5 this funnel used to compute on the
-                        // client thread, and it keys the client's baked-geometry cache.
-                        ClientModelManager.registerAll(
-                            data,
-                            "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2),
-                            false,
-                            !clientLocal);
-                        if (trace != null) {
-                            trace.registerAllNanos = System.nanoTime() - publishStart;
-                        }
-                        YSMSoundManager.registerModelSoundNames(mainModelId, soundNamesAndSizes);
-                        ClientModelMetadataRegistry.acceptStructuredAuthors(modelId, authors);
-                        // Record the encrypted client cache file this payload was parsed from (relative to
-                        // CACHE_CLIENT), so the model's sound bytes stay reachable after `raw` is gone:
-                        // YSMSoundManager re-decrypts them from it on first play
-                        // (ClientModelManager.loadRawModelFromCache). The name is the one handlePacket03/
-                        // handlePacket05 wrote this payload's file under. The reference branch keeps the same
-                        // record (rememberOpenYsmModelCache) for its lazy geo/anim/texture reload; here it is
-                        // what makes the sound path work at all.
-                        String cacheFileName = YSMClientCache
-                            .generateCacheFileName(context.hash1, context.hash2, cacheContext.contextClientKey);
-                        if (cacheFileName != null) {
-                            String folder = cacheContext.cacheFolderName == null ? "0" : cacheContext.cacheFolderName;
-                            ClientModelManager.rememberOpenYsmModelCache(modelId, folder + "/" + cacheFileName,
-                                clientLocal);
-                            // 评审 16：内容已有可重读的客户端缓存，目录态可以丢掉压缩载荷。
-                            ClientModelManager.markCatalogContentReloadable(modelId);
-                        }
-                        // The pack's functions/*.molang bodies travel in this same payload; register them so the
-                        // model's
-                        // own scripts (fn.<name>) can be evaluated while it renders.
-                        PackUserFunctions.register(modelId, functionFiles);
-                        // The same bodies are also what AnimationManager reads as *animation control scripts*
-                        // (Config.MOLANG_CONTROL_SCRIPTS -> AnimationManager.applyControlScript ->
-                        // AnimationControlScripts.evaluate -> MolangScriptRegistry.controlScript), and until this
-                        // call MolangScriptRegistry had no writer at all in src/main, so hasScripts(animId) was
-                        // always false and that path was never reached. This is the reference branch's routing,
-                        // copied from ClientModelManager.collectMolangScript
-                        // (tmp/YesSteveModel-Unofficial-perf-previewUI .../client/ClientModelManager.java:967-994):
-                        // it decides the bucket by file name. `<anything>@player_ctrl_<slot>.molang` is the control
-                        // script for that slot; `name@<event>` is the function `name` subscribed to that event;
-                        // anything else is a plain `fn.<name>` function. The reference registers under the *main*
-                        // model id, which is the id CustomPlayerEntity.getAnimation() answers with - and therefore
-                        // the id AnimationManager.applyControlScript looks the registry up by.
-                        Map<String, String> scriptFunctions = new LinkedHashMap<>();
-                        Map<String, List<String>> scriptEvents = new LinkedHashMap<>();
-                        Map<String, String> scriptControls = new LinkedHashMap<>();
-                        for (Map.Entry<String, RawYsmModel.RawDataFile> functionFile : functionFiles.entrySet()) {
-                            RawYsmModel.RawDataFile functionData = functionFile.getValue();
-                            if (functionData == null || functionData.data == null) {
-                                continue;
-                            }
-                            String controlSlot = MolangScriptRegistry.controlSlotOf(functionFile.getKey());
-                            if (controlSlot != null) {
-                                // @player_ctrl_<槽位>.molang：动画控制脚本，按槽位登记（每帧由求值器执行）。
-                                String controlBody = MolangScriptRegistry.decode(functionData.data);
-                                if (controlBody != null && !controlBody.trim()
-                                    .isEmpty()) {
-                                    scriptControls.put(controlSlot, controlBody);
-                                }
-                                continue;
-                            }
-                            String functionName = MolangScriptRegistry.functionNameOf(functionFile.getKey());
-                            if (functionName == null) {
-                                continue;
-                            }
-                            String functionBody = MolangScriptRegistry.decode(functionData.data);
-                            if (functionBody == null || functionBody.trim()
-                                .isEmpty()) {
-                                continue;
-                            }
-                            scriptFunctions.put(functionName, functionBody);
-                            String event = MolangScriptRegistry.eventOf(functionFile.getKey());
-                            if (event != null) {
-                                scriptEvents.computeIfAbsent(event, key -> new ArrayList<>())
-                                    .add(functionName);
-                            }
-                        }
-                        MolangScriptRegistry.register(mainModelId, scriptFunctions, scriptEvents, scriptControls);
-                        if (trace != null) {
-                            trace.publishNanos = System.nanoTime() - publishStart;
-                        }
-                        // The model's preview_animation and its disable_preview_rotation are registered by the
-                        // registration funnel itself (ClientModelManager.registerAll above), because they now ride in
-                        // the
-                        // ModelData this payload bridged to - the same carrier the wheel/settings declarations and
-                        // their
-                        // roaming namespace already used. So the GUI gets all of them whichever channel delivered the
-                        // model, and none of them is registered a second time here.
-                        registered = true;
-                        if (trace != null) {
-                            trace.outcome = "registered";
-                        }
-                    } catch (Exception e) {
-                        if (trace != null) {
-                            trace.outcome = "publish-failed";
-                        }
-                        ysmu.LOG.warn("Failed to register OpenYSM synced model " + context.modelId, e);
-                    } finally {
-                        if (trace != null) {
-                            trace.publishGeneration = ClientModelManager.currentGeneration();
-                            trace.queueWaitNanos = queuedAt == 0L ? -1L : taskStart - queuedAt;
-                            ClientPerfTimeline.logRegistrationPublish(trace);
-                        }
-                        onRegistered.accept(registered);
+            final long taskStart = trace == null ? 0L : System.nanoTime();
+            boolean registered = false;
+            try {
+                // This payload was parsed off the client thread, which takes long enough to outlive a
+                // disconnect
+                // and the join that follows. Registering after that would put the previous server's model into
+                // the
+                // new server's catalogue, where a build requested from it carries the new generation and passes
+                // every guard, so the generation it was parsed on is checked first.
+                if (generation != ClientModelManager.currentGeneration() || (publicationProgress != null
+                    && !isCurrentSync(publicationProgress.sessionId, publicationProgress.sessionToken))) {
+                    if (trace != null) {
+                        trace.generationStale = true;
+                        trace.publishGeneration = ClientModelManager.currentGeneration();
+                        trace.outcome = "stale-generation";
                     }
-                });
-            return true;
+                    return;
+                }
+                if (clientLocal && ClientModelManager.isModelRegisteredByConnection(modelId)) {
+                    // The server registered a payload for this shared id after the local task bound its
+                    // generation. The remote catalog is authoritative while connected; overwriting it here
+                    // would make the next draw show the local copy of a server model.
+                    if (trace != null) {
+                        trace.connectionOverridden = true;
+                        trace.outcome = "connection-owned";
+                    }
+                    return;
+                }
+                if (registerFailureForTest != null && registerFailureForTest.equals(context.modelId)) {
+                    throw new RuntimeException("fixture injected payload registration failure");
+                }
+                long publishStart = trace == null ? 0L : System.nanoTime();
+                // The server-derived hash pair is this payload's content identity: a hash of the model itself
+                // plus the bake version. It replaces the whole-payload MD5 this funnel used to compute on the
+                // client thread, and it keys the client's baked-geometry cache.
+                ClientModelManager.registerAll(
+                    data,
+                    "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2),
+                    false,
+                    !clientLocal);
+                if (trace != null) {
+                    trace.registerAllNanos = System.nanoTime() - publishStart;
+                }
+                YSMSoundManager.registerModelSoundNames(mainModelId, soundNamesAndSizes);
+                ClientModelMetadataRegistry.acceptStructuredAuthors(modelId, authors);
+                // Record the encrypted client cache file this payload was parsed from (relative to
+                // CACHE_CLIENT), so the model's sound bytes stay reachable after `raw` is gone:
+                // YSMSoundManager re-decrypts them from it on first play
+                // (ClientModelManager.loadRawModelFromCache). The name is the one handlePacket03/
+                // handlePacket05 wrote this payload's file under. The reference branch keeps the same
+                // record (rememberOpenYsmModelCache) for its lazy geo/anim/texture reload; here it is
+                // what makes the sound path work at all.
+                String cacheFileName = YSMClientCache
+                    .generateCacheFileName(context.hash1, context.hash2, cacheContext.contextClientKey);
+                if (cacheFileName != null) {
+                    String folder = cacheContext.cacheFolderName == null ? "0" : cacheContext.cacheFolderName;
+                    ClientModelManager.rememberOpenYsmModelCache(modelId, folder + "/" + cacheFileName, clientLocal);
+                    // 评审 16：内容已有可重读的客户端缓存，目录态可以丢掉压缩载荷。
+                    ClientModelManager.markCatalogContentReloadable(modelId);
+                }
+                // The pack's functions/*.molang bodies travel in this same payload; register them so the
+                // model's
+                // own scripts (fn.<name>) can be evaluated while it renders.
+                PackUserFunctions.register(modelId, functionFiles);
+                // The same bodies are also what AnimationManager reads as *animation control scripts*
+                // (Config.MOLANG_CONTROL_SCRIPTS -> AnimationManager.applyControlScript ->
+                // AnimationControlScripts.evaluate -> MolangScriptRegistry.controlScript), and until this
+                // call MolangScriptRegistry had no writer at all in src/main, so hasScripts(animId) was
+                // always false and that path was never reached. This is the reference branch's routing,
+                // copied from ClientModelManager.collectMolangScript
+                // (tmp/YesSteveModel-Unofficial-perf-previewUI .../client/ClientModelManager.java:967-994):
+                // it decides the bucket by file name. `<anything>@player_ctrl_<slot>.molang` is the control
+                // script for that slot; `name@<event>` is the function `name` subscribed to that event;
+                // anything else is a plain `fn.<name>` function. The reference registers under the *main*
+                // model id, which is the id CustomPlayerEntity.getAnimation() answers with - and therefore
+                // the id AnimationManager.applyControlScript looks the registry up by.
+                Map<String, String> scriptFunctions = new LinkedHashMap<>();
+                Map<String, List<String>> scriptEvents = new LinkedHashMap<>();
+                Map<String, String> scriptControls = new LinkedHashMap<>();
+                for (Map.Entry<String, RawYsmModel.RawDataFile> functionFile : functionFiles.entrySet()) {
+                    RawYsmModel.RawDataFile functionData = functionFile.getValue();
+                    if (functionData == null || functionData.data == null) {
+                        continue;
+                    }
+                    String controlSlot = MolangScriptRegistry.controlSlotOf(functionFile.getKey());
+                    if (controlSlot != null) {
+                        // @player_ctrl_<槽位>.molang：动画控制脚本，按槽位登记（每帧由求值器执行）。
+                        String controlBody = MolangScriptRegistry.decode(functionData.data);
+                        if (controlBody != null && !controlBody.trim()
+                            .isEmpty()) {
+                            scriptControls.put(controlSlot, controlBody);
+                        }
+                        continue;
+                    }
+                    String functionName = MolangScriptRegistry.functionNameOf(functionFile.getKey());
+                    if (functionName == null) {
+                        continue;
+                    }
+                    String functionBody = MolangScriptRegistry.decode(functionData.data);
+                    if (functionBody == null || functionBody.trim()
+                        .isEmpty()) {
+                        continue;
+                    }
+                    scriptFunctions.put(functionName, functionBody);
+                    String event = MolangScriptRegistry.eventOf(functionFile.getKey());
+                    if (event != null) {
+                        scriptEvents.computeIfAbsent(event, key -> new ArrayList<>())
+                            .add(functionName);
+                    }
+                }
+                MolangScriptRegistry.register(mainModelId, scriptFunctions, scriptEvents, scriptControls);
+                if (trace != null) {
+                    trace.publishNanos = System.nanoTime() - publishStart;
+                }
+                // The model's preview_animation and its disable_preview_rotation are registered by the
+                // registration funnel itself (ClientModelManager.registerAll above), because they now ride in
+                // the
+                // ModelData this payload bridged to - the same carrier the wheel/settings declarations and
+                // their
+                // roaming namespace already used. So the GUI gets all of them whichever channel delivered the
+                // model, and none of them is registered a second time here.
+                registered = true;
+                if (trace != null) {
+                    trace.outcome = "registered";
+                }
+            } catch (Exception e) {
+                if (trace != null) {
+                    trace.outcome = "publish-failed";
+                }
+                ysmu.LOG.warn("Failed to register OpenYSM synced model " + context.modelId, e);
+            } finally {
+                if (trace != null) {
+                    trace.publishGeneration = ClientModelManager.currentGeneration();
+                    trace.queueWaitNanos = queuedAt == 0L ? -1L : taskStart - queuedAt;
+                    ClientPerfTimeline.logRegistrationPublish(trace);
+                }
+                onRegistered.accept(registered);
+            }
+        });
+        return true;
     }
 
     /**
@@ -2203,7 +2206,9 @@ public final class OpenYsmModelSyncClient {
         try {
             return YsmCrypt.read(cachedBytes, localKey);
         } catch (Exception unreadable) {
-            ysmu.LOG.warn("[YSMU-LOCAL] Verified client cache {} could not be decrypted: {}", cacheFileName,
+            ysmu.LOG.warn(
+                "[YSMU-LOCAL] Verified client cache {} could not be decrypted: {}",
+                cacheFileName,
                 unreadable.getMessage());
             return null;
         } finally {
@@ -2425,8 +2430,8 @@ public final class OpenYsmModelSyncClient {
         }
         lastCompletion = new CompletionFeedback(status, loaded, downloaded, cacheHits, total);
         if (!isTestTransport()) {
-            NetworkHandler.CHANNEL
-                .sendToServer(new C2SCompleteFeedback17(finishedSession, status, loaded, downloaded, cacheHits, message));
+            NetworkHandler.CHANNEL.sendToServer(
+                new C2SCompleteFeedback17(finishedSession, status, loaded, downloaded, cacheHits, message));
         }
         if (status == C2SCompleteFeedback17.STATUS_SUCCESS) {
             ysmu.LOG.info(

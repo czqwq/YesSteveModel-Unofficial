@@ -84,8 +84,7 @@ public final class NativeModel {
         long started = detailed ? System.nanoTime() : 0L;
         if (!NativeLoader.moduleUsable(MODULE)) {
             if (detailed) {
-                LAST_DECODE
-                    .set(new DecodeProfile(System.nanoTime() - started, -1L, -1L, -1L, -1L, -1L, "unavailable"));
+                LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, -1L, -1L, -1L, -1L, -1L, "unavailable"));
             }
             return null;
         }
@@ -134,7 +133,8 @@ public final class NativeModel {
                 raw = owner.read("", RawYsmModel.class, true);
                 raw.nativeOwner = owner;
                 Object index = owner.value("/properties/originIndex", false);
-                if (index instanceof Number n && !Boolean.TRUE.equals(owner.value("/properties/exactOriginVersion", false)))
+                if (index instanceof Number n
+                    && !Boolean.TRUE.equals(owner.value("/properties/exactOriginVersion", false)))
                     raw.properties.originVer = ModelOriginVersion.toModVersion(n.intValue());
             } finally {
                 if (detailed) {
@@ -181,15 +181,29 @@ public final class NativeModel {
                 }
             }
             if (detailed) {
-                LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, decodeNanos, projectNanos,
-                    validateNanos, imageValidateNanos, audioValidateNanos, null));
+                LAST_DECODE.set(
+                    new DecodeProfile(
+                        System.nanoTime() - started,
+                        decodeNanos,
+                        projectNanos,
+                        validateNanos,
+                        imageValidateNanos,
+                        audioValidateNanos,
+                        null));
             }
             return raw;
         } catch (RuntimeException | Error failure) {
             if (owner != null) owner.cleanup.clean();
             if (detailed) {
-                LAST_DECODE.set(new DecodeProfile(System.nanoTime() - started, decodeNanos, projectNanos,
-                    validateNanos, -1L, -1L, stage));
+                LAST_DECODE.set(
+                    new DecodeProfile(
+                        System.nanoTime() - started,
+                        decodeNanos,
+                        projectNanos,
+                        validateNanos,
+                        -1L,
+                        -1L,
+                        stage));
             }
             throw failure;
         }
@@ -257,8 +271,8 @@ public final class NativeModel {
     }
 
     private static void validateTexture(String label, RawYsmModel.RawTexture texture) {
-        NativeImages.ImageDiagnostics.beginImage(label, texture.data, texture.imageFormat, texture.width,
-            texture.height);
+        NativeImages.ImageDiagnostics
+            .beginImage(label, texture.data, texture.imageFormat, texture.width, texture.height);
         try {
             texture.convertedPngData = ModelImageConverter.validateHistoricalImage(
                 texture.data,
@@ -275,12 +289,15 @@ public final class NativeModel {
     }
 
     private static void validateTexture(String label, RawYsmModel.RawTexture.SubTexture texture) {
-        NativeImages.ImageDiagnostics.beginImage(label, texture.data, texture.imageFormat, texture.width,
-            texture.height);
+        NativeImages.ImageDiagnostics
+            .beginImage(label, texture.data, texture.imageFormat, texture.width, texture.height);
         try {
-            texture.convertedPngData = ModelImageConverter
-                .validateHistoricalImage(texture.data, texture.width, texture.height, texture.imageFormat,
-                    texture.unknownFlag);
+            texture.convertedPngData = ModelImageConverter.validateHistoricalImage(
+                texture.data,
+                texture.width,
+                texture.height,
+                texture.imageFormat,
+                texture.unknownFlag);
         } catch (RuntimeException | Error failure) {
             NativeImages.ImageDiagnostics.noteFailure(failure);
             throw failure;
@@ -292,9 +309,13 @@ public final class NativeModel {
     private static void validateImage(String label, RawYsmModel.RawImage image, boolean convert) {
         NativeImages.ImageDiagnostics.beginImage(label, image.data, image.format, image.width, image.height);
         try {
-            byte[] png = ModelImageConverter
-                .validateHistoricalImage(image.data, image.width, image.height, image.format, image.unknownFlag,
-                    convert);
+            byte[] png = ModelImageConverter.validateHistoricalImage(
+                image.data,
+                image.width,
+                image.height,
+                image.format,
+                image.unknownFlag,
+                convert);
             if (convert) {
                 image.convertedPngData = png;
             }

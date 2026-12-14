@@ -341,8 +341,7 @@ public class YsmCrypt {
             .getLong();
 
         CityHash ch = new CityHash();
-        long calculatedHash = ch
-            .hash64WithSeed(fileData, 0, fileData.length - 8, SEED_FILE_VERIFICATION);
+        long calculatedHash = ch.hash64WithSeed(fileData, 0, fileData.length - 8, SEED_FILE_VERIFICATION);
         if (calculatedHash != fileHash) {
             throw new RuntimeException("Corrupted YSM file: File hash mismatch.");
         }
@@ -486,8 +485,8 @@ public class YsmCrypt {
     }
 
     /** 评审 12：把 MT19937 流异或进调用方独占的数组，省掉一份整段临时结果。 */
-    private static void mt19937XorInPlace(byte[] data, int offset, int length, byte[] currentKeyIv,
-        long seedDerivation, byte[] out, int outOffset) {
+    private static void mt19937XorInPlace(byte[] data, int offset, int length, byte[] currentKeyIv, long seedDerivation,
+        byte[] out, int outOffset) {
         long mtSeed = new CityHash().hash64WithSeed(currentKeyIv, seedDerivation);
         MT19937 mt = new MT19937(mtSeed);
 

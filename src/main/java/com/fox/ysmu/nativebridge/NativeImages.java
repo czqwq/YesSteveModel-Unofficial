@@ -151,7 +151,8 @@ public final class NativeImages {
      * is advisory (RFC 9649 §3.4) and never decides the colour type, so decoding the PNG gives back the decoder's
      * pixels exactly, with unmultiplied alpha.
      *
-     * @param level deflate effort, 0..=9, bucketed on the native side exactly like {@link #encodePng(int, int, int[], int)}
+     * @param level deflate effort, 0..=9, bucketed on the native side exactly like
+     *              {@link #encodePng(int, int, int[], int)}
      * @return the PNG bytes, or {@code null} when the native module cannot handle this input or a DLL predating this
      *         additive entry is loaded
      */
@@ -181,7 +182,10 @@ public final class NativeImages {
      * decode pixels, and it never changes what {@link #probePngDimensions(byte[])} or {@link #decodePng(byte[])} do.
      */
     public static String describePng(byte[] source) {
-        if (source == null || source.length < 8 || (source[0] & 0xFF) != 0x89 || source[1] != 'P' || source[2] != 'N'
+        if (source == null || source.length < 8
+            || (source[0] & 0xFF) != 0x89
+            || source[1] != 'P'
+            || source[2] != 'N'
             || source[3] != 'G') {
             return "sig=bad";
         }
@@ -215,7 +219,9 @@ public final class NativeImages {
                 apng = true;
             }
             char first = kind.charAt(0);
-            if (Character.isUpperCase(first) && !"IHDR".equals(kind) && !"PLTE".equals(kind) && !"IDAT".equals(kind)
+            if (Character.isUpperCase(first) && !"IHDR".equals(kind)
+                && !"PLTE".equals(kind)
+                && !"IDAT".equals(kind)
                 && !"IEND".equals(kind)) {
                 unknownCritical = true;
             }
@@ -273,8 +279,15 @@ public final class NativeImages {
 
     /** Diagnostics only: RIFF/WebP container shape (lossless/lossy, alpha, animation, chunk names). */
     public static String describeWebp(byte[] source) {
-        if (source == null || source.length < 12 || source[0] != 'R' || source[1] != 'I' || source[2] != 'F'
-            || source[3] != 'F' || source[8] != 'W' || source[9] != 'E' || source[10] != 'B' || source[11] != 'P') {
+        if (source == null || source.length < 12
+            || source[0] != 'R'
+            || source[1] != 'I'
+            || source[2] != 'F'
+            || source[3] != 'F'
+            || source[8] != 'W'
+            || source[9] != 'E'
+            || source[10] != 'B'
+            || source[11] != 'P') {
             return "sig=bad";
         }
         int declared = littleEndian32(source, 4);
@@ -331,7 +344,8 @@ public final class NativeImages {
     }
 
     private static int littleEndian32(byte[] source, int offset) {
-        return (source[offset] & 0xFF) | ((source[offset + 1] & 0xFF) << 8) | ((source[offset + 2] & 0xFF) << 16)
+        return (source[offset] & 0xFF) | ((source[offset + 1] & 0xFF) << 8)
+            | ((source[offset + 2] & 0xFF) << 16)
             | ((source[offset + 3] & 0xFF) << 24);
     }
 
@@ -707,8 +721,10 @@ public final class NativeImages {
             private Snapshot snapshot() {
                 // Non-PNG is normal in shipped packs; log it only when the caller asked for image details. Failures,
                 // probe misses/rejections and fallbacks stay loud because they change either admission or cost.
-                boolean interesting = probeMisses > 0 || probeRejected > 0 || nativeDecodeFailures > 0
-                    || javaFallbacks > 0 || failures > 0;
+                boolean interesting = probeMisses > 0 || probeRejected > 0
+                    || nativeDecodeFailures > 0
+                    || javaFallbacks > 0
+                    || failures > 0;
                 return new Snapshot(
                     model,
                     png,

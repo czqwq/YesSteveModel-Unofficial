@@ -74,8 +74,7 @@ public final class FolderFormat {
                         return FileVisitResult.CONTINUE;
                     }
                     // 评审 17：目录探测由共享快照回答（符号链接节点仍回退到 Files.isRegularFile）。
-                    if (ModelScanWork.isRegularFile(dir.resolve("ysm.json"))
-                        && hasOpenYsmRegistration(rootPath, dir)) {
+                    if (ModelScanWork.isRegularFile(dir.resolve("ysm.json")) && hasOpenYsmRegistration(rootPath, dir)) {
                         return FileVisitResult.SKIP_SUBTREE;
                     }
                     if (!isModelDirectory(dir)) {

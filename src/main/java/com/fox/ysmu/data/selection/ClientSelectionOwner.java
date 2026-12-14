@@ -473,7 +473,8 @@ public final class ClientSelectionOwner {
     }
 
     /** Upstream ClientSelectionOwner accepts an assignment after checking its relation to the latest intent. */
-    public boolean acceptAuthority(long observedIntent, ResourceLocation observedModel, ResourceLocation observedTexture) {
+    public boolean acceptAuthority(long observedIntent, ResourceLocation observedModel,
+        ResourceLocation observedTexture) {
         if (isLocal()) {
             return false;
         }

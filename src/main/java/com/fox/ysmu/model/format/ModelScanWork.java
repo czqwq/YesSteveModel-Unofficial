@@ -14,8 +14,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionService;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
@@ -479,10 +479,8 @@ public final class ModelScanWork {
 
         private static Node captureNode(Path path) {
             try {
-                BasicFileAttributes attributes = Files.readAttributes(
-                    path,
-                    BasicFileAttributes.class,
-                    LinkOption.NOFOLLOW_LINKS);
+                BasicFileAttributes attributes = Files
+                    .readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
                 List<Node> children = new ArrayList<>();
                 if (attributes.isDirectory()) {
                     try (DirectoryStream<Path> stream = Files.newDirectoryStream(path)) {

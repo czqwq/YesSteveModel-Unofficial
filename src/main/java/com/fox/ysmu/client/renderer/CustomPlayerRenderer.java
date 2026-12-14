@@ -5,6 +5,7 @@ import java.util.Deque;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.scoreboard.Score;
@@ -14,8 +15,6 @@ import net.minecraft.util.ResourceLocation;
 import net.minecraftforge.common.MinecraftForge;
 
 import org.jetbrains.annotations.Nullable;
-
-import net.minecraft.client.Minecraft;
 
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientPerfTimeline;
@@ -108,8 +107,8 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
      * counter untouched.
      */
     @Override
-    public void render(GeoModel model, Object animatable, YsmRenderType type, float partialTicks,
-        float red, float green, float blue, float alpha) {
+    public void render(GeoModel model, Object animatable, YsmRenderType type, float partialTicks, float red,
+        float green, float blue, float alpha) {
         super.render(model, animatable, type, partialTicks, red, green, blue, alpha);
         completedBodyDraws++;
     }
@@ -231,10 +230,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
                 // No override at all, so there is no YSM model for an external renderer to claim.
                 return null;
             }
-            return new DrawnModel(
-                this.modelProvider.getModelLocation(this.animatable),
-                Drawn.FALLBACK,
-                null);
+            return new DrawnModel(this.modelProvider.getModelLocation(this.animatable), Drawn.FALLBACK, null);
         }
         // Not published yet: keep asking for it, because this is the call that submits the build - the acquire that
         // upstream drives on every checkModelUpdate - and it has to happen while an applied model is being kept, or
@@ -304,8 +300,8 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         // local player is measured, so other visible players do not pay for the extra resolution.
         Minecraft minecraft = Minecraft.getMinecraft();
         boolean measureLocalPlayer = minecraft != null && entityObj == minecraft.thePlayer;
-        boolean skinMatched = measureLocalPlayer
-            && (this.textureOverride != null || this.animatable.getTexture().equals(this.animatable.resolvedTexture()));
+        boolean skinMatched = measureLocalPlayer && (this.textureOverride != null || this.animatable.getTexture()
+            .equals(this.animatable.resolvedTexture()));
         // A preview may pose the model however its own animation wants; the world must not inherit that pose.
         ModelPoseSnapshot pose = previewRenderDepth > 0 ? ModelPoseSnapshot.capture(geoModel) : null;
         // Bone-transform tracking for the draw (reference branch CustomPlayerRenderer.java:170/192):

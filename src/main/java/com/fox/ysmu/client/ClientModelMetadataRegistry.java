@@ -42,7 +42,8 @@ import software.bernie.geckolib3.geo.raw.pojo.ExtraInfo;
  * model information screen. {@link #acceptStructuredAuthors} therefore replaces the flat list.
  * <p>
  * Avatar uploads happen on the client thread and are deferred until an author page draws the tile (评审 07); the
- * registry is client-only state that lives as long as the models do (see {@code ClientModelManager.clearRuntimeModelCaches}).
+ * registry is client-only state that lives as long as the models do (see
+ * {@code ClientModelManager.clearRuntimeModelCaches}).
  */
 @SideOnly(Side.CLIENT)
 public final class ClientModelMetadataRegistry {

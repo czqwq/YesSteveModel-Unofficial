@@ -118,9 +118,8 @@ public class SetModelAndTexture implements IMessage {
         // An unauthorized request returns false from handleEEP after resetting to the default; that reset is still a
         // selection-side effect and must publish its NPC/vehicle consequence. A rejected switch/incomplete packet
         // leaves the model untouched and therefore returns false.
-        return accepted
-            || (info != null && (!Objects.equals(beforeModel, info.getModelId())
-                || !Objects.equals(beforeTexture, info.getSelectTexture())));
+        return accepted || (info != null && (!Objects.equals(beforeModel, info.getModelId())
+            || !Objects.equals(beforeTexture, info.getSelectTexture())));
     }
 
     public static class Handler implements IMessageHandler<SetModelAndTexture, IMessage> {

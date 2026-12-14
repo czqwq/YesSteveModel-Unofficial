@@ -284,8 +284,7 @@ public class CommonEventHandler {
         // (ServerConfigurationManager.respawnPlayer -> worldserver.spawnEntityInWorld), and that join is queued with
         // the connection; publishing a FULL here would carry the not-yet-re-evaluated selection, so the queued join
         // emits the single FULL after publication instead.
-        if (event.entityPlayer instanceof EntityPlayerMP serverPlayer
-            && !ServerModelManager.isStartupReloading()) {
+        if (event.entityPlayer instanceof EntityPlayerMP serverPlayer && !ServerModelManager.isStartupReloading()) {
             S2CRoamingState.forgetBaseline(serverPlayer.getUniqueID());
             S2CRoamingState.broadcastFull(serverPlayer);
         }
@@ -295,8 +294,7 @@ public class CommonEventHandler {
     public static void onStartTracking(PlayerEvent.StartTracking event) {
         EntityPlayer trackingPlayer = event.entityPlayer;
         Entity trackedTarget = event.target;
-        boolean startupWaiting = trackingPlayer instanceof EntityPlayerMP
-            && ServerModelManager.isStartupReloading();
+        boolean startupWaiting = trackingPlayer instanceof EntityPlayerMP && ServerModelManager.isStartupReloading();
         if (startupWaiting) {
             ensureStartupReplayHook();
         }
@@ -494,7 +492,8 @@ public class CommonEventHandler {
             case WORLD_STATE:
                 replayTrackedEntities(player, work);
                 replayTrackedRoaming(player, work);
-                boolean roamingFull = work.joinedWorld || work.loggedIn || work.selectionApplied
+                boolean roamingFull = work.joinedWorld || work.loggedIn
+                    || work.selectionApplied
                     || plansStep(work, ReplayStep.ROAMING_FULL);
                 if (roamingFull && work.loggedIn) {
                     S2CRoamingState.forgetBaseline(player.getUniqueID());

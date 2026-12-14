@@ -509,8 +509,10 @@ public final class ModelDebugCapture {
                 }
                 break;
             case 1:
-                if (serverAddress != null && mc.theWorld == null && mc.currentScreen instanceof GuiDisconnected
-                    && connectAttempts < 20 && ticks % 100 == 0) {
+                if (serverAddress != null && mc.theWorld == null
+                    && mc.currentScreen instanceof GuiDisconnected
+                    && connectAttempts < 20
+                    && ticks % 100 == 0) {
                     // The dedicated server may still be starting when the client reaches the menu; retry instead of
                     // leaving the capture waiting on a dead connection. The tick counter is not reset, so the
                     // reconnect phase's own timeout still expires if every attempt fails.
@@ -558,9 +560,7 @@ public final class ModelDebugCapture {
         FMLClientHandler.instance()
             .setupServerList();
         FMLClientHandler.instance()
-            .connectToServer(
-                mc.currentScreen,
-                new ServerData("YSMU Debug Server", serverAddress));
+            .connectToServer(mc.currentScreen, new ServerData("YSMU Debug Server", serverAddress));
     }
 
     /**

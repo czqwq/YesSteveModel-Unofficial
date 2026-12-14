@@ -392,16 +392,15 @@ public final class ModelImageConverter {
         if (scanlineStride < width * pixelStride) {
             return null;
         }
-        long required = (long) start + (long) (height - 1) * scanlineStride
-            + (long) (width - 1) * pixelStride + 4L;
+        long required = (long) start + (long) (height - 1) * scanlineStride + (long) (width - 1) * pixelStride + 4L;
         if (required > data.length) {
             return null;
         }
         // The sample model's own offset is not exposed; verify the four corners through the raster accessor so a
         // translated/sub-raster layout falls back instead of reading a neighbouring row.
         int last = start + (height - 1) * scanlineStride + (width - 1) * pixelStride;
-        if (!matchesAbgrRaster(raster, data, start, 0, 0) || !matchesAbgrRaster(raster, data, last, width - 1,
-            height - 1)) {
+        if (!matchesAbgrRaster(raster, data, start, 0, 0)
+            || !matchesAbgrRaster(raster, data, last, width - 1, height - 1)) {
             return null;
         }
         int[] argb = new int[width * height];
