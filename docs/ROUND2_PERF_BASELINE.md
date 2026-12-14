@@ -416,9 +416,13 @@ selection:             syncToSelectionMs=1269.2
 apply/tick processing: <1ms
 ```
 
-因此 1.1s 的 selection 等待主要是**目标包在 sync 完成后约 860ms 才到客户端**，再加约 0.4s 的 tick 观察；
-不是实体查找、apply 或 tick 采样。该轮包的 `model_id` 在客户端载荷里为空，边界行未能匹配到目标模型名，
-但 enqueue/receive 两侧已足够定位等待方向。`CLIENT_PERF_TIMELINE pass=254`。
+因此目前能确定的只有：目标包在 sync 完成后约 860ms 才到客户端（`sinceSyncCompleteMs` 与收包同一侧，
+时间原点一致）。原文把 1269.2（从 sync 开始计）减去 859.7（从 sync 完成计）得到的约 0.4s 当作 tick 观察
+时长，两者基准不同、差值里包含同步自身耗时，**该 0.4s tick 观察结论撤回**；实体查找、apply 与 tick 采样
+都还没有被归因。等同一轮、同一实体、同一模型的 `receiveToTickMs` 出来（或把两边统一到同一时间原点做差）
+后再判断。该轮诊断行里的 `model_id` 为空是旧代码读根标签导致的，模型名实际在 `ysmu_ModelInfo` 子标签；
+现已改为从子标签读取并通过真实包往返夹具断言。`CLIENT_PERF_TIMELINE pass=254`。该修正不影响 1840ms
+首周结果。
 
 ### cold 缓存分配优化（无 wall 收益，已回退）
 
