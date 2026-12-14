@@ -122,9 +122,10 @@ public final class NativeImages {
      *
      * <p>
      * Only non-animated lossless input is handled; lossy (VP8 or VP8X carrying VP8/ALPH) and animated files return
-     * {@code null} so the caller keeps the Java {@code WebpDecoder}. The output is RGBA8 when the bitstream has an
-     * alpha channel and RGB8 otherwise, with unmultiplied alpha, so decoding it gives back the decoder's pixels
-     * exactly.
+     * {@code null} so the caller keeps the Java {@code WebpDecoder}. The output is RGBA8 as soon as any decoded pixel
+     * is not fully opaque, and RGB8 only when every decoded alpha sample is 255. The VP8L {@code alpha_is_used} hint
+     * is advisory (RFC 9649 §3.4) and never decides the colour type, so decoding the PNG gives back the decoder's
+     * pixels exactly, with unmultiplied alpha.
      *
      * @param level deflate effort, 0..=9, bucketed on the native side exactly like {@link #encodePng(int, int, int[], int)}
      * @return the PNG bytes, or {@code null} when the native module cannot handle this input or a DLL predating this

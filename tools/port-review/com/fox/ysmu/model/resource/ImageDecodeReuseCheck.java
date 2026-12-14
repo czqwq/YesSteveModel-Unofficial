@@ -255,6 +255,8 @@ public final class ImageDecodeReuseCheck {
         check(
             Arrays.equals(NativeImages.decodePng(nativePng), NativeImages.decodePng(converted)),
             "08 native WebP normalization preserves pixels");
+        // P1-01: the VP8L alpha hint must not change a single sample; compared against WebpDecoder#getRGB.
+        passed += WebpDecodeCheck.runAlphaHintParity();
     }
 
     private static byte[] losslessWebpBytes() throws Exception {
@@ -283,11 +285,29 @@ public final class ImageDecodeReuseCheck {
         byte[] data = ((DataBufferByte) raster.getDataBuffer()).getData();
         new Random(0x08_04_04L).nextBytes(data);
         int[] fast = ModelImageConverter.fastArgbForTest(image);
+        check(fast != null, "08 ABGR full image uses the fast path");
         int[] expected = image.getRGB(0, 0, image.getWidth(), image.getHeight(), null, 0, image.getWidth());
         check(Arrays.equals(fast, expected), "08 ABGR raster fast path matches getRGB pixel-for-pixel");
         check(
             ModelImageConverter.fastArgbForTest(new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB)) == null,
             "08 non-ABGR images keep the generic getRGB path");
+
+        // Review P2: `getSubimage` shares the parent's pixel buffer and reports the crop as the sample-model
+        // translation, so a reader that starts at the buffer offset picks the neighbouring pixel of every row.
+        // A 5x3 image whose only red pixel is at (2,1), cropped from (1,0), must place it at index 4; the buffer
+        // offset would land on index 5. The corners happen to match, so the old corner probe could not catch it.
+        BufferedImage source = new BufferedImage(5, 3, BufferedImage.TYPE_4BYTE_ABGR);
+        source.setRGB(2, 1, 0xFFFF0000);
+        BufferedImage sub = source.getSubimage(1, 0, 3, 3);
+        check(
+            sub.getRaster()
+                .getSampleModelTranslateX() != 0,
+            "08 ABGR sub-image raster reports a non-zero sample-model translation");
+        int[] subExpected = sub.getRGB(0, 0, 3, 3, null, 0, 3);
+        check(subExpected[4] == 0xFFFF0000, "08 ABGR sub-image fixture keeps the red pixel at index 4");
+        check(
+            ModelImageConverter.fastArgbForTest(sub) == null,
+            "08 ABGR sub-image with a translated raster keeps the generic getRGB path");
     }
 
     private static byte[] jpegBytes() throws Exception {

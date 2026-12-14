@@ -344,14 +344,29 @@ public final class ModelImageConverter {
      * The WebP lossless decoder returns exactly that type ({@code Frame.decodeLossless}, image type 6). Its raster is
      * interleaved as A,B,G,R, so {@link BufferedImage#getRGB(int, int, int, int, int[], int, int)} would copy every
      * pixel through the generic color-model path. This produces the same non-premultiplied ARGB values without that
-     * per-pixel dispatch. Any other image type, layout or colour model returns {@code null} so the caller keeps the
-     * proven generic path.
+     * per-pixel dispatch.
+     * <p>
+     * The layout is accepted only when the samples sit in this image's own untranslated bank, start at offset 0 and
+     * use the {@code TYPE_4BYTE_ABGR} sRGB, non-premultiplied model. Anything else - a sub-image (whose raster keeps
+     * the parent's buffer and reports a non-zero sample-model translate), a shifted origin, a multi-bank buffer, a
+     * premultiplied alpha model or a non-sRGB colour space - returns {@code null} so the caller keeps the proven
+     * generic path. Reading such a raster from the buffer offset alone would pick a neighbouring pixel.
      */
     private static int[] fastArgb(BufferedImage image) {
-        if (image.getType() != BufferedImage.TYPE_4BYTE_ABGR) {
+        if (image.getType() != BufferedImage.TYPE_4BYTE_ABGR || image.isAlphaPremultiplied()
+            || !image.getColorModel()
+                .getColorSpace()
+                .isCS_sRGB()) {
             return null;
         }
         Raster raster = image.getRaster();
+        // `getSubimage` returns a child raster that shares the parent's pixel buffer: the crop is reported as the
+        // sample-model translation, so the buffer offset is the parent's first pixel, not this image's.
+        if (raster.getSampleModelTranslateX() != 0 || raster.getSampleModelTranslateY() != 0
+            || raster.getMinX() != 0
+            || raster.getMinY() != 0) {
+            return null;
+        }
         if (!(raster.getSampleModel() instanceof ComponentSampleModel)) {
             return null;
         }
@@ -365,7 +380,7 @@ public final class ModelImageConverter {
             return null;
         }
         DataBuffer dataBuffer = raster.getDataBuffer();
-        if (!(dataBuffer instanceof DataBufferByte)) {
+        if (!(dataBuffer instanceof DataBufferByte) || dataBuffer.getNumBanks() != 1) {
             return null;
         }
         byte[] data = ((DataBufferByte) dataBuffer).getData();
