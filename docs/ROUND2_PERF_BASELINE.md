@@ -384,3 +384,51 @@ current target: sinceSync=1957ms build=213.6ms upload=80.8ms uploadToDraw=83.3ms
 结论：本地注册的 2.6s 中，已计时的最大项是 **sidecar 写 1115ms**；selection 的 1.1s **不**在包到达/
 实体查找/apply/tick 采样里（这些合计 <1ms），需要继续在服务端发送/客户端 tick 边界加时间戳。两者都不在
 目标首绘窗口；首绘当前仍约 1.96s。
+
+## Phase 5：sidecar 复用、selection 边界与 cold 负结果
+
+### sidecar 未变不重写（已合入）
+
+`CatalogSidecar.write` 先检查已有密文：文件存在、末尾 CityHash 匹配、前 128 字节用同一 key 解密出的
+`version` 等于当前 `VERSION`，就直接复用，不重新序列化/加密/原子写。版本/内容 hash/损坏/缺失仍走原写入；
+`VERSION` 的注释明确“改字段必须 bump”。
+
+真实客户端（25 个本地模型，侧车已存在）：
+
+```text
+before: sidecarMs=1115  local registration totalMs=2600
+after:  sidecarMs= 110  sidecarWrites=0 sidecarReuses=25
+        local registration totalMs=1920  modelAvgMs=76.5  modelMaxMs=261
+```
+
+`CATALOG_SIDECAR_RESULT pass=45`，覆盖首次写、复用、版本升级、等长损坏、缺失、新 hash；`CATALOG_LIFECYCLE`/
+`LEGACY_CATALOG_RELOAD`/`SAME_HASH_HOT_RECONNECT` 全绿。进服前的固定成本下降约 **0.68s**，不影响目标首绘窗口。
+
+### selection 边界（只加计时）
+
+服务端在 `SyncModelInfo.toBytes` 入队时记录，客户端 netty 收到、tick END 读取选择、apply 结果各自记录；
+默认关闭，集成服可算 send→receive，专用服只输出两侧时间戳。真实客户端：
+
+```text
+target packet enqueue: sinceSyncRequestMs=4466
+client received:       sinceSyncCompleteMs=859.7  sendToReceiveMs=46.2
+selection:             syncToSelectionMs=1269.2
+apply/tick processing: <1ms
+```
+
+因此 1.1s 的 selection 等待主要是**目标包在 sync 完成后约 860ms 才到客户端**，再加约 0.4s 的 tick 观察；
+不是实体查找、apply 或 tick 采样。该轮包的 `model_id` 在客户端载荷里为空，边界行未能匹配到目标模型名，
+但 enqueue/receive 两侧已足够定位等待方向。`CLIENT_PERF_TIMELINE pass=254`。
+
+### cold 缓存分配优化（无 wall 收益，已回退）
+
+尝试减少 `encryptServerCache`/legacy `EncryptTools`/`YSMBinarySerializer` 的整数组副本：writer 分配
+1MiB 载荷 **-33.4%**、约 5.9MB legacy 模型 **-47.6%**，逐字节 parity 216+32 项通过。但 11 次 cold scan 的
+`processingMs` 仅约 **-1.3%**（波动 ±200ms），未达 -5% wall 门槛；按规则回退，未改协议/缓存格式。
+
+### Gson 动画流式化（暂停，待 owner）
+
+只读 ExecPlan 完成：当前 146 个内置动画共 31MB，单线程热循环树解析约 0.17–0.21s，流式化预计只省
+0.05–0.2s；冷 processing 是 3 worker 墙钟，且 `RawYsmModelAdapter.putAnimationFile` 还有第二棵树，收益
+很可能落在噪声内，而接受集/重复键/lenient/数字源文本的等价性风险很高。**本轮不写生产流式代码**；若 owner
+接受高风险换 0.3s 量级，再按 ExecPlan 分阶段实现。
