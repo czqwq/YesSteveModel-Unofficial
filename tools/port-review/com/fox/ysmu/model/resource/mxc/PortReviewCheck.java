@@ -26,6 +26,7 @@ import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.format.FolderFormat;
 import com.fox.ysmu.model.format.YsmFormat;
 import com.fox.ysmu.model.format.ZipModelFormat;
+import com.fox.ysmu.model.resource.GeometryParseCheck;
 import com.fox.ysmu.model.resource.LegacyArrow;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
@@ -145,6 +146,7 @@ public final class PortReviewCheck {
         check(Math.abs(new MolangParser().parseExpression(source).get() - 1e-7) < 1e-12, "portable float evaluates in the production interpreter");
         expectFailure(() -> PortableMolang.source(MixelMessage.read(join(integer(1, 1), field(2, new byte[]{1, 127})))), "unknown portable node rejected");
         expectFailure(() -> MixelMessage.utf8(new byte[]{(byte) 0xc0}), "invalid protobuf UTF-8 rejected");
+        GeometryParseCheck.run();
         System.out.println("PORT_REVIEW_RESULT pass=" + passed + " fail=0 fixtures=" + OUT.toAbsolutePath());
     }
 

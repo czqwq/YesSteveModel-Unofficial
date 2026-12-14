@@ -1,0 +1,665 @@
+package com.fox.ysmu.model.resource;
+
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+import javax.imageio.ImageIO;
+
+import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+
+import software.bernie.geckolib3.geo.raw.pojo.Converter;
+
+/**
+ * 冷 processing 优化：{@code YSMFolderDeserializer.parseGeometry} 以前先 {@code Converter.fromJsonString} 绑定整棵
+ * Jackson POJO 再丢掉，随后又用 Gson 建同一份树。此夹具锁定替换后的结构门：
+ * <ul>
+ * <li>旧 Jackson 绑定拒绝的结构，新的 Gson 树校验也必须拒绝；</li>
+ * <li>旧绑定接受的合法几何，解析出的 identifier / 骨骼 / 枢轴保持不变；</li>
+ * <li>重复键、缺省 bones、空对象等旧行为保持（含“最后出现的键生效”）；</li>
+ * <li>结构错误的异常来自新的结构校验，而不是 Jackson（HEAD 上这一条是红灯；它证明新门在跑，不单独证明
+ * 被丢弃的 Jackson 调用已删——后者由生产代码 diff 与基准证明）。</li>
+ * </ul>
+ * 端到端部分用真实 {@code ysm.json} 走 main/arm、projectile、vehicle 三个调用点，并验证坏子实体只丢自己。
+ */
+public final class GeometryParseCheck {
+
+    private static int passed;
+
+    public static void main(String[] args) {
+        try {
+            run();
+            System.exit(0);
+        } catch (Throwable failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    public static void run() throws Exception {
+        Path root = Files.createTempDirectory("ysmu-geometry-parse-check");
+        try {
+            checkEndToEnd(root);
+            Path empty = root.resolve("empty");
+            Files.createDirectories(empty);
+            YSMFolderDeserializer reader = new YSMFolderDeserializer(empty);
+            Method parseGeometry = YSMFolderDeserializer.class.getDeclaredMethod(
+                "parseGeometry",
+                byte[].class,
+                int.class,
+                String.class);
+            parseGeometry.setAccessible(true);
+            checkDifferentialCorpus(reader, parseGeometry);
+            checkTreeReadFailures(reader, parseGeometry);
+            checkStrictDiagnostics(reader, parseGeometry);
+            System.out.println("GEOMETRY_PARSE_RESULT pass=" + passed + " fail=0");
+        } finally {
+            try {
+                deleteRecursively(root);
+            } catch (IOException ignored) {
+                // Best effort: a leftover temp directory must not turn a passing check red.
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- end to end
+
+    private static void checkEndToEnd(Path root) throws Exception {
+        Path model = root.resolve("model");
+        Files.createDirectories(model.resolve("models"));
+        Files.createDirectories(model.resolve("textures"));
+        Files.write(model.resolve("ysm.json"), utf8(ysmJson()));
+        Files.write(model.resolve("models/main.json"), utf8(mainGeometry()));
+        Files.write(model.resolve("models/arm.json"), utf8(armGeometry()));
+        Files.write(model.resolve("models/arrow.json"), utf8(arrowGeometry()));
+        Files.write(model.resolve("models/boat.json"), utf8(boatGeometry()));
+        Files.write(model.resolve("models/bad_arrow.json"), utf8("{\"minecraft:geometry\":{}}"));
+        Files.write(model.resolve("textures/skin.png"), pngBytes());
+
+        RawYsmModel raw;
+        try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(model)) {
+            raw = deserializer.deserialize();
+        }
+        check(raw.mainEntity.mainModel != null, "main geometry parsed");
+        check("geometry.main".equals(raw.mainEntity.mainModel.identifier), "main geometry identifier");
+        check(raw.mainEntity.mainModel.bones.size() == 2, "main geometry bone count");
+        check("root".equals(raw.mainEntity.mainModel.bones.get(0).name), "main geometry root bone");
+        check(raw.mainEntity.mainModel.textureWidth == 64f, "main geometry texture width");
+        check(raw.mainEntity.mainModel.bones.get(0).cubes.size() == 1, "main geometry root cube count");
+        check(
+            raw.mainEntity.mainModel.bones.get(0).cubes.get(0).faces.size() == 6,
+            "main geometry root cube keeps all six faces");
+        RawYsmModel.RawBone child = raw.mainEntity.mainModel.bones.get(1);
+        check("child".equals(child.name), "main geometry child bone");
+        check(
+            child.pivot[0] == -1f && child.pivot[1] == 2f && child.pivot[2] == 3f,
+            "main geometry child pivot keeps the X flip");
+        check(raw.mainEntity.armModel != null, "arm geometry parsed");
+        check("geometry.arm".equals(raw.mainEntity.armModel.identifier), "arm geometry identifier");
+        check(raw.mainEntity.armModel.bones.size() == 1, "arm geometry bone count");
+        check(raw.projectiles.containsKey("projectile_0"), "projectile geometry parsed");
+        check(
+            "geometry.arrow".equals(raw.projectiles.get("projectile_0").model.identifier),
+            "projectile geometry identifier");
+        check(!raw.projectiles.containsKey("projectile_1"), "malformed projectile dropped alone");
+        check(raw.vehicles.containsKey("vehicle_0"), "vehicle geometry parsed");
+        check(
+            "geometry.boat".equals(raw.vehicles.get("vehicle_0").model.identifier),
+            "vehicle geometry identifier");
+    }
+
+    private static String ysmJson() {
+        return "{\"metadata\":{\"name\":\"Geometry fixture\"},\"files\":{"
+            + "\"player\":{\"model\":{\"main\":\"models/main.json\",\"arm\":\"models/arm.json\"},"
+            + "\"texture\":[\"textures/skin.png\"]},"
+            + "\"projectiles\":["
+            + "{\"match\":[\"minecraft:arrow\"],\"model\":\"models/arrow.json\","
+            + "\"texture\":\"textures/skin.png\"},"
+            + "{\"match\":[\"minecraft:bad_arrow\"],\"model\":\"models/bad_arrow.json\","
+            + "\"texture\":\"textures/skin.png\"}],"
+            + "\"vehicles\":[{\"match\":[\"minecraft:boat\"],\"model\":\"models/boat.json\","
+            + "\"texture\":\"textures/skin.png\"}]}}";
+    }
+
+    private static String mainGeometry() {
+        return doc("{\"description\":{\"identifier\":\"geometry.main\",\"texture_width\":64,"
+            + "\"texture_height\":64,\"visible_bounds_width\":2,\"visible_bounds_height\":3,"
+            + "\"visible_bounds_offset\":[0,1,0]},\"bones\":["
+            + "{\"name\":\"root\",\"pivot\":[0,0,0],\"cubes\":["
+            + "{\"origin\":[-1,0,-1],\"size\":[2,2,2],\"uv\":[0,0]}]},"
+            + "{\"name\":\"child\",\"parent\":\"root\",\"pivot\":[1,2,3],\"inflate\":0.5,"
+            + "\"mirror\":true,\"cubes\":[{\"origin\":[-1,0,-1],\"size\":[2,2,2],"
+            + "\"uv\":{\"north\":{\"uv\":[0,0],\"uv_size\":[2,2]}}}]}]}");
+    }
+
+    private static String armGeometry() {
+        return doc("{\"description\":{\"identifier\":\"geometry.arm\",\"texture_width\":64,"
+            + "\"texture_height\":64},\"bones\":[{\"name\":\"arm\",\"pivot\":[0,0,0],"
+            + "\"cubes\":[{\"origin\":[-1,0,-1],\"size\":[2,2,2],\"uv\":[0,0]}]}]}");
+    }
+
+    private static String arrowGeometry() {
+        return doc("{\"description\":{\"identifier\":\"geometry.arrow\"},"
+            + "\"bones\":[{\"name\":\"arrow\",\"pivot\":[0,0,0]}]}");
+    }
+
+    private static String boatGeometry() {
+        return doc("{\"description\":{\"identifier\":\"geometry.boat\"},"
+            + "\"bones\":[{\"name\":\"boat\",\"pivot\":[0,0,0]}]}");
+    }
+
+    // ---------------------------------------------------------------- differential corpus
+
+    /*
+     * Known differences that are deliberately outside this corpus, because they are not type errors in the tree:
+     * 1) Gson's lenient reader accepts single-quoted names/values, unquoted names, trailing commas in arrays and NaN
+     *    literals; the old Jackson reader rejected them. These are not valid JSON, and the upload validator/client
+     *    still run Jackson, so they are recorded in the round report rather than asserted here.
+     * 2) A duplicate key whose first occurrence has the wrong type is rejected by Jackson's streamed bind, but the
+     *    Gson tree keeps only the last occurrence; the last value is what the tree parser uses. The duplicate cases
+     *    below are the valid-last-wins form.
+     */
+    private static void checkDifferentialCorpus(YSMFolderDeserializer reader, Method parseGeometry) {
+        List<GeometryCase> accepted = new ArrayList<>();
+        accepted.add(new GeometryCase(
+            "valid main",
+            mainGeometry(),
+            2,
+            "geometry.main",
+            "root"));
+        accepted.add(new GeometryCase("valid arm", armGeometry(), 1, "geometry.arm", "arm"));
+        accepted.add(new GeometryCase(
+            "missing bones",
+            doc("{\"description\":{\"identifier\":\"geometry.nobones\"}}"),
+            0,
+            "geometry.nobones",
+            null));
+        accepted.add(new GeometryCase("empty object", "{}", 0, "", null));
+        accepted.add(new GeometryCase(
+            "null geometry element",
+            "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":[null,"
+                + "{\"description\":{\"identifier\":\"geometry.nullfirst\"},"
+                + "\"bones\":[{\"name\":\"b\"}]}]}",
+            1,
+            "geometry.nullfirst",
+            "b"));
+        accepted.add(new GeometryCase(
+            "null bone element",
+            doc("{\"bones\":[null,{\"name\":\"b\"}]}"),
+            1,
+            "",
+            "b"));
+        accepted.add(new GeometryCase(
+            "format version 1.8.0",
+            "{\"format_version\":\"1.8.0\",\"minecraft:geometry\":[{\"bones\":[{\"name\":\"b\"}]}]}",
+            1,
+            "",
+            "b"));
+        accepted.add(new GeometryCase(
+            "format version 1.21.0",
+            "{\"format_version\":\"1.21.0\",\"minecraft:geometry\":[{\"bones\":[{\"name\":\"b\"}]}]}",
+            1,
+            "",
+            "b"));
+        accepted.add(new GeometryCase(
+            "duplicate geometry keys keep the last",
+            "{\"format_version\":\"1.12.0\","
+                + "\"minecraft:geometry\":[{\"description\":{\"identifier\":\"geometry.first\"},"
+                + "\"bones\":[{\"name\":\"first\"}]}],"
+                + "\"minecraft:geometry\":[{\"description\":{\"identifier\":\"geometry.last\"},"
+                + "\"bones\":[{\"name\":\"last\"}]}]}",
+            1,
+            "geometry.last",
+            "last"));
+        accepted.add(new GeometryCase(
+            "duplicate bones keep the last",
+            doc("{\"bones\":[{\"name\":\"first\"}],\"bones\":[{\"name\":\"last\"}]}"),
+            1,
+            "",
+            "last"));
+        accepted.add(new GeometryCase(
+            "comments",
+            "{\"format_version\":\"1.12.0\",/* keep */\"minecraft:geometry\":["
+                + "{\"bones\":[{\"name\":\"b\"}]}]}",
+            1,
+            "",
+            "b"));
+        accepted.add(new GeometryCase(
+            "numeric strings",
+            doc("{\"bones\":[{\"name\":\"b\",\"pivot\":[\"1\",2,3]}]}"),
+            1,
+            "",
+            "b"));
+        accepted.add(new GeometryCase(
+            "locators",
+            doc("{\"bones\":[{\"name\":\"b\",\"locators\":{\"a\":[1,2,3],"
+                + "\"b\":{\"offset\":[1,2,3],\"ignore_inherited_scale\":true}}}]}"),
+            1,
+            "",
+            "b"));
+        accepted.add(new GeometryCase(
+            "poly mesh",
+            doc("{\"bones\":[{\"name\":\"b\",\"poly_mesh\":{\"normalized_uvs\":true,"
+                + "\"positions\":[0,0,0],\"normals\":[0,1,0],\"uvs\":[0,0],"
+                + "\"polys\":[[[0,1,2]]]}}]}"),
+            1,
+            "",
+            "b"));
+        accepted.add(new GeometryCase(
+            "texture meshes",
+            doc("{\"bones\":[{\"name\":\"b\",\"texture_meshes\":[{\"texture\":\"skin\","
+                + "\"local_pivot\":[0,0,0],\"position\":[0,0,0],\"rotation\":[0,0,0],"
+                + "\"scale\":[1,1,1]}]}]}"),
+            1,
+            "",
+            "b"));
+        accepted.add(new GeometryCase(
+            "all description fields",
+            doc("{\"description\":{\"identifier\":\"geometry.all\",\"texture_width\":64,"
+                + "\"texture_height\":32,\"visible_bounds_width\":1,\"visible_bounds_height\":1,"
+                + "\"visible_bounds_offset\":[0,1,0],\"ysm_origin_version\":18,"
+                + "\"ysm_origin_release\":\"1.20\",\"ysm_model_id\":\"a/b@1\","
+                + "\"ysm_default_texture\":\"default\",\"ysm_all_cutout\":true,"
+                + "\"ysm_render_layers_first\":false,\"ysm_height_scale\":0.7,"
+                + "\"ysm_width_scale\":0.7,\"animationArmsDown\":true,"
+                + "\"preserve_model_pose\":false,\"ysm_extra_info\":{\"name\":\"n\","
+                + "\"tips\":\"t\",\"license\":\"l\",\"authors\":[\"a\"],"
+                + "\"extra_animation_names\":[\"x\"]}},\"bones\":[{\"name\":\"b\"}]}"),
+            1,
+            "geometry.all",
+            "b"));
+        accepted.add(new GeometryCase(
+            "unknown fields",
+            doc("{\"bones\":[{\"name\":\"b\",\"bogus\":{\"deep\":[1,2,{\"x\":true}]}}]}"),
+            1,
+            "",
+            "b"));
+
+        for (GeometryCase geometryCase : accepted) {
+            check(jacksonAccepts(geometryCase.json), "old Jackson accepted: " + geometryCase.name);
+            checkCase(reader, parseGeometry, geometryCase);
+        }
+        Outcome numeric = parse(
+            reader,
+            parseGeometry,
+            doc("{\"bones\":[{\"name\":\"b\",\"pivot\":[\"1\",2,3]}]}"));
+        check(numeric.ok(), "numeric strings parse");
+        check(
+            numeric.geometry.bones.get(0).pivot[0] == -1f
+                && numeric.geometry.bones.get(0).pivot[1] == 2f
+                && numeric.geometry.bones.get(0).pivot[2] == 3f,
+            "numeric strings keep the same pivot values");
+
+        List<GeometryCase> rejected = new ArrayList<>();
+        rejected.add(new GeometryCase("root array", "[{\"bones\":[]}]", -1, null, null));
+        rejected.add(new GeometryCase("root string", "\"x\"", -1, null, null));
+        rejected.add(new GeometryCase(
+            "geometry is an object",
+            "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":{}}",
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "geometry is a string",
+            "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":\"x\"}",
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase("geometry element is a number", doc("1"), -1, null, null));
+        rejected.add(new GeometryCase("bones is an object", doc("{\"bones\":{}}"), -1, null, null));
+        rejected.add(new GeometryCase("bones is a string", doc("{\"bones\":\"x\"}"), -1, null, null));
+        rejected.add(new GeometryCase("bone is a string", doc("{\"bones\":[\"x\"]}"), -1, null, null));
+        rejected.add(new GeometryCase("name is an object", doc("{\"bones\":[{\"name\":{}}]}"), -1, null, null));
+        rejected.add(new GeometryCase(
+            "pivot is a string",
+            doc("{\"bones\":[{\"name\":\"b\",\"pivot\":\"x\"}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "pivot element is an object",
+            doc("{\"bones\":[{\"name\":\"b\",\"pivot\":[1,{}]}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "pivot element is an array",
+            doc("{\"bones\":[{\"name\":\"b\",\"pivot\":[[1]]}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "pivot element is not numeric",
+            doc("{\"bones\":[{\"name\":\"b\",\"pivot\":[\"x\"]}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(
+            new GeometryCase(
+                "cubes is an object",
+                doc("{\"bones\":[{\"name\":\"b\",\"cubes\":{}}]}"),
+                -1,
+                null,
+                null));
+        rejected.add(
+            new GeometryCase(
+                "cube is a string",
+                doc("{\"bones\":[{\"name\":\"b\",\"cubes\":[\"x\"]}]}"),
+                -1,
+                null,
+                null));
+        rejected.add(new GeometryCase(
+            "uv is a string",
+            doc("{\"bones\":[{\"name\":\"b\",\"cubes\":[{\"uv\":\"x\"}]}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "uv face is a number",
+            doc("{\"bones\":[{\"name\":\"b\",\"cubes\":[{\"uv\":{\"north\":1}}]}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "uv rotation is fractional string",
+            doc("{\"bones\":[{\"name\":\"b\",\"cubes\":[{\"uv\":{\"north\":"
+                + "{\"uv_rotation\":\"1.5\"}}}]}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "mirror is a fractional number",
+            doc("{\"bones\":[{\"name\":\"b\",\"mirror\":1.5}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "mirror is not boolean text",
+            doc("{\"bones\":[{\"name\":\"b\",\"mirror\":\"yes\"}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "inflate is a boolean",
+            doc("{\"bones\":[{\"name\":\"b\",\"inflate\":true}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "locators is an array",
+            doc("{\"bones\":[{\"name\":\"b\",\"locators\":[]}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "locator value is a string",
+            doc("{\"bones\":[{\"name\":\"b\",\"locators\":{\"a\":\"x\"}}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "description is a string",
+            doc("{\"description\":\"x\"}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "description number is a boolean",
+            doc("{\"description\":{\"texture_width\":true}}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "extra info is an array",
+            doc("{\"description\":{\"ysm_extra_info\":[]}}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "authors is a string",
+            doc("{\"description\":{\"ysm_extra_info\":{\"authors\":\"x\"}}}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "author entry is an object",
+            doc("{\"description\":{\"ysm_extra_info\":{\"authors\":[{}]}}}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "texture meshes is an object",
+            doc("{\"bones\":[{\"name\":\"b\",\"texture_meshes\":{}}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "render group id overflows long",
+            doc("{\"bones\":[{\"name\":\"b\",\"render_group_id\":999999999999999999999}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "polys element is a number",
+            doc("{\"bones\":[{\"name\":\"b\",\"poly_mesh\":{\"polys\":[1]}}]}"),
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "unsupported format version",
+            "{\"format_version\":\"1.13.0\",\"minecraft:geometry\":[{\"bones\":[]}]}",
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "numeric format version",
+            "{\"format_version\":1.12,\"minecraft:geometry\":[{\"bones\":[]}]}",
+            -1,
+            null,
+            null));
+        rejected.add(new GeometryCase(
+            "boolean format version",
+            "{\"format_version\":true,\"minecraft:geometry\":[{\"bones\":[]}]}",
+            -1,
+            null,
+            null));
+
+        for (GeometryCase geometryCase : rejected) {
+            check(!jacksonAccepts(geometryCase.json), "old Jackson rejected: " + geometryCase.name);
+            checkCase(reader, parseGeometry, geometryCase);
+        }
+    }
+
+    private static void checkCase(YSMFolderDeserializer reader, Method parseGeometry, GeometryCase geometryCase) {
+        boolean oldAccepts = jacksonAccepts(geometryCase.json);
+        Outcome outcome = parse(reader, parseGeometry, geometryCase.json);
+        check(
+            oldAccepts == outcome.ok(),
+            "accept/reject parity: " + geometryCase.name + " (old=" + oldAccepts + ", new=" + outcome.ok() + ")"
+                + (outcome.failure == null ? "" : " " + outcome.failure));
+        if (!outcome.ok()) {
+            return;
+        }
+        if (geometryCase.expectedBones >= 0) {
+            check(
+                outcome.geometry.bones.size() == geometryCase.expectedBones,
+                "bone count: " + geometryCase.name + " expected " + geometryCase.expectedBones + " got "
+                    + outcome.geometry.bones.size());
+        }
+        if (geometryCase.expectedIdentifier != null) {
+            check(
+                geometryCase.expectedIdentifier.equals(outcome.geometry.identifier),
+                "identifier: " + geometryCase.name + " expected " + geometryCase.expectedIdentifier + " got "
+                    + outcome.geometry.identifier);
+        }
+        if (geometryCase.expectedFirstBone != null) {
+            check(
+                !outcome.geometry.bones.isEmpty()
+                    && geometryCase.expectedFirstBone.equals(
+                        outcome.geometry.bones.get(0).name),
+                "first bone: " + geometryCase.name);
+        }
+    }
+
+    // ---------------------------------------------------------------- tree read failures
+
+    /**
+     * The old bind accepted these and the old tree read rejected them at the same Gson accessor. They are listed
+     * separately so the differential corpus does not claim the structural gate is the thing rejecting them.
+     */
+    private static void checkTreeReadFailures(YSMFolderDeserializer reader, Method parseGeometry) {
+        String[] cases = { doc("{\"bones\":[{\"name\":\"b\",\"pivot\":[1,null]}]}"),
+            doc("{\"bones\":[{\"name\":\"b\",\"cubes\":[{\"uv\":[1,null]}]}]}"),
+            doc("{\"description\":{\"texture_width\":\"\"}}") };
+        String[] labels = { "null pivot element", "null uv element", "empty numeric string" };
+        for (int i = 0; i < cases.length; i++) {
+            check(jacksonAccepts(cases[i]), labels[i] + " was accepted by the old Jackson bind");
+            check(!parse(reader, parseGeometry, cases[i]).ok(), labels[i] + " still fails in the tree read");
+        }
+    }
+
+    // ---------------------------------------------------------------- diagnostics
+
+    /**
+     * HEAD fails this block: the exception came from Jackson and carried no structural path. After the change the
+     * rejection is produced by {@code validateGeometryDocument} and names the offending path.
+     */
+    private static void checkStrictDiagnostics(YSMFolderDeserializer reader, Method parseGeometry) {
+        expectDiagnostic(
+            reader,
+            parseGeometry,
+            "geometry array",
+            "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":{}}",
+            "minecraft:geometry must be an array");
+        expectDiagnostic(
+            reader,
+            parseGeometry,
+            "bones array",
+            doc("{\"bones\":{}}"),
+            "bones must be an array");
+        expectDiagnostic(
+            reader,
+            parseGeometry,
+            "bone pivot",
+            doc("{\"bones\":[{\"name\":\"b\",\"pivot\":\"x\"}]}"),
+            "bones[0].pivot must be an array of numbers");
+        expectDiagnostic(
+            reader,
+            parseGeometry,
+            "cube uv face",
+            doc("{\"bones\":[{\"name\":\"b\",\"cubes\":[{\"uv\":{\"north\":1}}]}]}"),
+            "bones[0].cubes[0].uv.north must be an object");
+    }
+
+    private static void expectDiagnostic(YSMFolderDeserializer reader, Method parseGeometry, String label,
+        String json, String expected) {
+        Outcome outcome = parse(reader, parseGeometry, json);
+        check(!outcome.ok(), label + " rejected");
+        check(outcome.failure instanceof IOException, label + " rejected as IOException");
+        String message = String.valueOf(outcome.failure.getMessage());
+        check(message.contains(expected), label + " diagnostic mentions '" + expected + "' (was: " + message + ")");
+        check(message.contains("fixture.json"), label + " diagnostic names the source file");
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private static boolean jacksonAccepts(String json) {
+        try {
+            Converter.fromJsonString(json);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Outcome parse(YSMFolderDeserializer reader, Method parseGeometry, String json) {
+        try {
+            RawYsmModel.RawGeometry geometry = (RawYsmModel.RawGeometry) parseGeometry.invoke(
+                reader,
+                json.getBytes(StandardCharsets.UTF_8),
+                1,
+                "fixture.json");
+            return new Outcome(geometry, null);
+        } catch (InvocationTargetException failure) {
+            return new Outcome(null, failure.getCause());
+        } catch (Throwable failure) {
+            return new Outcome(null, failure);
+        }
+    }
+
+    private static String doc(String geometry) {
+        return "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":[" + geometry + "]}";
+    }
+
+    private static byte[] utf8(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static byte[] pngBytes() throws IOException {
+        BufferedImage image = new BufferedImage(8, 8, BufferedImage.TYPE_INT_ARGB);
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            ImageIO.write(image, "png", out);
+            return out.toByteArray();
+        }
+    }
+
+    private static void check(boolean condition, String label) {
+        if (!condition) {
+            throw new AssertionError(label);
+        }
+        passed++;
+    }
+
+    private static void deleteRecursively(Path root) throws IOException {
+        if (!Files.exists(root)) {
+            return;
+        }
+        try (var stream = Files.walk(root)) {
+            List<Path> paths = stream.sorted((left, right) -> right.getNameCount() - left.getNameCount())
+                .toList();
+            for (Path path : paths) {
+                Files.deleteIfExists(path);
+            }
+        }
+    }
+
+    private static final class GeometryCase {
+
+        final String name;
+        final String json;
+        final int expectedBones;
+        final String expectedIdentifier;
+        final String expectedFirstBone;
+
+        GeometryCase(String name, String json, int expectedBones, String expectedIdentifier,
+            String expectedFirstBone) {
+            this.name = name;
+            this.json = json;
+            this.expectedBones = expectedBones;
+            this.expectedIdentifier = expectedIdentifier;
+            this.expectedFirstBone = expectedFirstBone;
+        }
+    }
+
+    private static final class Outcome {
+
+        final RawYsmModel.RawGeometry geometry;
+        final Throwable failure;
+
+        Outcome(RawYsmModel.RawGeometry geometry, Throwable failure) {
+            this.geometry = geometry;
+            this.failure = failure;
+        }
+
+        boolean ok() {
+            return failure == null;
+        }
+    }
+}

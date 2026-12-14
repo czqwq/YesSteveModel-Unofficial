@@ -2,6 +2,7 @@ package com.fox.ysmu.model.resource;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -25,7 +26,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 
-import software.bernie.geckolib3.geo.raw.pojo.Converter;
+import software.bernie.geckolib3.geo.raw.pojo.FormatVersion;
 
 public class YSMFolderDeserializer implements AutoCloseable {
 
@@ -571,15 +572,32 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
     }
 
+    /**
+     * Parses one geometry JSON file into the bone/cube tree the binary serializer understands.
+     * <p>
+     * The old implementation ran {@code Converter.fromJsonString} first and discarded the bound POJOs, only to build
+     * the same document as a Gson tree right after. The round-2 JFR sample put Jackson at about 10.8% of cold
+     * processing, and this call's result is thrown away, so the gate is now a structure check over the tree this
+     * method already needs
+     * ({@link #validateGeometryDocument}); it mirrors the POJO fields the old bind checked, so malformed documents
+     * keep being refused without paying for a second object graph.
+     * {@code ModelFileValidator} still runs the full Jackson bind on upload, and the client still runs it when it
+     * builds the geometry, so neither of those gates loses its answer.
+     */
     private RawYsmModel.RawGeometry parseGeometry(byte[] data, int modelType, String sourcePath) throws IOException {
-        String json = new String(data, StandardCharsets.UTF_8);
-        Converter.fromJsonString(json);
+        JsonObject root;
+        try {
+            root = parseObject(data, sourcePath);
+        } catch (RuntimeException malformed) {
+            // The removed Jackson bind used to report syntax errors as IOException before this point.
+            throw new IOException("Invalid geometry JSON " + sourcePath, malformed);
+        }
+        validateGeometryDocument(root, sourcePath);
 
         RawYsmModel.RawGeometry geometry = new RawYsmModel.RawGeometry();
         geometry.modelType = modelType;
         geometry.sha256 = sha256Hex(data);
         geometry.sourceJson = data;
-        JsonObject root = parseObject(data, sourcePath);
         JsonObject description = findGeometryDescription(root);
         if (description != null) {
             geometry.identifier = getStr(description, "identifier", "");
@@ -1625,6 +1643,500 @@ public class YSMFolderDeserializer implements AutoCloseable {
             throw new IllegalArgumentException("Expected JSON object in " + sourceName);
         }
         return element.getAsJsonObject();
+    }
+
+    /*
+     * Structure gate for geometry files. `Converter.fromJsonString` used to bind the whole Jackson POJO graph only to
+     * have its result thrown away; the equivalent acceptance rules are mirrored here over the tree parseGeometry
+     * already needs. Missing fields stay legal because the POJOs declare no required properties, and a JSON null is
+     * legal wherever the POJO field is a wrapper/array/object - matching the old bind rather than inventing a stricter
+     * schema. Unknown fields were ignored by the old mapper too (FAIL_ON_UNKNOWN_PROPERTIES=false), so they are not
+     * inspected. Keep the field groups in sync with the POJOs they mirror.
+     * <p>
+     * Known narrow difference: Gson's tree keeps the last duplicate key, while the old stream bind validated the
+     * first value before overwriting it. A duplicate key whose first value has the wrong type is therefore accepted
+     * here instead of rejected; valid JSON and the full shipped/real corpus are unaffected. Upload validation still
+     * runs the complete Jackson bind in {@code ModelFileValidator}.
+     */
+
+    private static final String[] BONE_STRING_FIELDS = { "name", "parent" };
+    private static final String[] BONE_NUMBER_FIELDS = { "inflate" };
+    private static final String[] BONE_BOOLEAN_FIELDS = { "debug", "mirror", "neverRender", "reset" };
+    private static final String[] BONE_DOUBLE_ARRAY_FIELDS = { "bind_pose_rotation", "pivot", "rotation" };
+    private static final String[] CUBE_DOUBLE_ARRAY_FIELDS = { "origin", "pivot", "rotation", "size" };
+    private static final String[] FACE_UV_DOUBLE_ARRAY_FIELDS = { "uv", "uv_size" };
+    private static final String[] UV_FACE_NAMES = { "down", "east", "north", "south", "up", "west" };
+    private static final String[] MODEL_PROPERTY_STRING_FIELDS = { "identifier", "ysm_default_texture", "ysm_model_id",
+        "ysm_origin_release" };
+    private static final String[] MODEL_PROPERTY_NUMBER_FIELDS = { "texture_height", "texture_width",
+        "visible_bounds_height", "visible_bounds_width", "ysm_height_scale", "ysm_width_scale" };
+    private static final String[] MODEL_PROPERTY_BOOLEAN_FIELDS = { "animationArmsDown", "animationArmsOutFront",
+        "animationDontShowArmor", "animationInvertedCrouch", "animationNoHeadBob", "animationSingleArmAnimation",
+        "animationSingleLegAnimation", "animationStationaryLegs", "animationStatueOfLibertyArms",
+        "animationUpsideDown", "preserve_model_pose", "ysm_all_cutout", "ysm_render_layers_first" };
+    private static final String[] MODEL_PROPERTY_DOUBLE_ARRAY_FIELDS = { "visible_bounds_offset" };
+    private static final String[] EXTRA_INFO_STRING_FIELDS = { "license", "name", "tips" };
+    private static final String[] EXTRA_INFO_STRING_ARRAY_FIELDS = { "authors", "extra_animation_names" };
+    private static final String[] TEXTURE_MESH_STRING_FIELDS = { "texture" };
+    private static final String[] TEXTURE_MESH_DOUBLE_ARRAY_FIELDS = { "local_pivot", "position", "rotation", "scale" };
+    private static final String[] LOCATOR_CLASS_DOUBLE_ARRAY_FIELDS = { "offset", "rotation" };
+    private static final String[] POLY_MESH_DOUBLE_ARRAY_FIELDS = { "normals", "positions", "uvs" };
+
+    private interface GeometryObjectValidator {
+
+        void validate(JsonObject object, String sourceName, String path) throws IOException;
+    }
+
+    private static void validateGeometryDocument(JsonObject root, String sourceName) throws IOException {
+        // FolderFormat.isGeometryObject() stays the cheap scan gate for flat folders (root object + the key present).
+        // This parse-time gate mirrors the old POJO bind instead, which accepted a missing key (a flat-root geometry
+        // and an empty object both bind without error), so tightening it here would also change the flat-root fallback
+        // in findFirstGeometry(). Keep the two roles separate unless FolderFormat's behavior is being revisited.
+        validateOptionalFormatVersion(root, sourceName);
+        validateObjectArray(
+            root,
+            "minecraft:geometry",
+            sourceName,
+            "minecraft:geometry",
+            YSMFolderDeserializer::validateGeometryObject);
+    }
+
+    /**
+     * {@code format_version} was the one field the old bind validated before the tree parser ever looked at a bone.
+     * Reusing {@link FormatVersion#forValue} keeps the accepted strings identical instead of forking a second list.
+     */
+    private static void validateOptionalFormatVersion(JsonObject root, String sourceName) throws IOException {
+        JsonElement version = root.get("format_version");
+        if (version == null || version.isJsonNull()) {
+            return;
+        }
+        if (!version.isJsonPrimitive() || !version.getAsJsonPrimitive()
+            .isString()) {
+            throw invalidGeometry(sourceName, "format_version", "must be a string");
+        }
+        String value = version.getAsString();
+        try {
+            FormatVersion.forValue(value);
+        } catch (IOException unsupported) {
+            throw invalidGeometry(sourceName, "format_version", "has an unsupported value: " + value);
+        }
+    }
+
+    private static void validateGeometryObject(JsonObject geometry, String sourceName, String path) throws IOException {
+        validateOptionalString(geometry, "cape", sourceName, path);
+        validateOptionalObject(
+            geometry,
+            "description",
+            sourceName,
+            path,
+            YSMFolderDeserializer::validateModelProperties);
+        validateObjectArray(geometry, "bones", sourceName, path + ".bones", YSMFolderDeserializer::validateBone);
+    }
+
+    private static void validateBone(JsonObject bone, String sourceName, String path) throws IOException {
+        validateOptionalStringFields(bone, BONE_STRING_FIELDS, sourceName, path);
+        validateOptionalNumberFields(bone, BONE_NUMBER_FIELDS, sourceName, path);
+        validateOptionalBooleanFields(bone, BONE_BOOLEAN_FIELDS, sourceName, path);
+        validateOptionalDoubleArrayFields(bone, BONE_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        validateOptionalInteger(bone, "render_group_id", sourceName, path, Long.MIN_VALUE, Long.MAX_VALUE);
+        validateObjectArray(bone, "cubes", sourceName, path + ".cubes", YSMFolderDeserializer::validateCube);
+        validateObjectArray(
+            bone,
+            "texture_meshes",
+            sourceName,
+            path + ".texture_meshes",
+            YSMFolderDeserializer::validateTextureMesh);
+        validateOptionalObject(bone, "poly_mesh", sourceName, path, YSMFolderDeserializer::validatePolyMesh);
+        validateOptionalObject(bone, "__ysm_neg_mesh", sourceName, path, YSMFolderDeserializer::validatePolyMesh);
+        validateLocators(bone, sourceName, path);
+    }
+
+    private static void validateCube(JsonObject cube, String sourceName, String path) throws IOException {
+        validateOptionalNumber(cube, "inflate", sourceName, path);
+        validateOptionalBoolean(cube, "mirror", sourceName, path);
+        validateOptionalDoubleArrayFields(cube, CUBE_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        JsonElement uv = cube.get("uv");
+        if (uv == null || uv.isJsonNull()) {
+            return;
+        }
+        if (uv.isJsonArray()) {
+            validateDoubleArray(uv, sourceName, path + ".uv");
+        } else if (uv.isJsonObject()) {
+            validateUvFaces(uv.getAsJsonObject(), sourceName, path + ".uv");
+        } else {
+            throw invalidGeometry(sourceName, path + ".uv", "must be an array or object");
+        }
+    }
+
+    private static void validateUvFaces(JsonObject faces, String sourceName, String path) throws IOException {
+        for (String face : UV_FACE_NAMES) {
+            validateOptionalObject(faces, face, sourceName, path, YSMFolderDeserializer::validateFaceUv);
+        }
+    }
+
+    private static void validateFaceUv(JsonObject face, String sourceName, String path) throws IOException {
+        validateOptionalString(face, "material_instance", sourceName, path);
+        validateOptionalDoubleArrayFields(face, FACE_UV_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        validateOptionalInteger(face, "uv_rotation", sourceName, path, Integer.MIN_VALUE, Integer.MAX_VALUE);
+    }
+
+    private static void validateModelProperties(JsonObject properties, String sourceName, String path)
+        throws IOException {
+        validateOptionalInteger(
+            properties,
+            "ysm_origin_version",
+            sourceName,
+            path,
+            Integer.MIN_VALUE,
+            Integer.MAX_VALUE);
+        validateOptionalStringFields(properties, MODEL_PROPERTY_STRING_FIELDS, sourceName, path);
+        validateOptionalNumberFields(properties, MODEL_PROPERTY_NUMBER_FIELDS, sourceName, path);
+        validateOptionalBooleanFields(properties, MODEL_PROPERTY_BOOLEAN_FIELDS, sourceName, path);
+        validateOptionalDoubleArrayFields(properties, MODEL_PROPERTY_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        validateOptionalObject(
+            properties,
+            "ysm_extra_info",
+            sourceName,
+            path,
+            YSMFolderDeserializer::validateExtraInfo);
+    }
+
+    private static void validateExtraInfo(JsonObject extra, String sourceName, String path) throws IOException {
+        validateOptionalStringFields(extra, EXTRA_INFO_STRING_FIELDS, sourceName, path);
+        for (String key : EXTRA_INFO_STRING_ARRAY_FIELDS) {
+            validateOptionalStringArray(extra, key, sourceName, path);
+        }
+    }
+
+    /**
+     * {@code locators} is a map of union values: an array of numbers or a locator object. A JSON null map value was
+     * accepted by the old bind without invoking the union creator, so it stays accepted here.
+     */
+    private static void validateLocators(JsonObject bone, String sourceName, String path) throws IOException {
+        JsonElement locators = bone.get("locators");
+        if (locators == null || locators.isJsonNull()) {
+            return;
+        }
+        if (!locators.isJsonObject()) {
+            throw invalidGeometry(sourceName, path + ".locators", "must be an object");
+        }
+        for (Map.Entry<String, JsonElement> entry : locators.getAsJsonObject()
+            .entrySet()) {
+            JsonElement value = entry.getValue();
+            if (value.isJsonNull()) {
+                continue;
+            }
+            String valuePath = path + ".locators." + entry.getKey();
+            if (value.isJsonArray()) {
+                validateDoubleArray(value, sourceName, valuePath);
+            } else if (value.isJsonObject()) {
+                validateLocatorClass(value.getAsJsonObject(), sourceName, valuePath);
+            } else {
+                throw invalidGeometry(sourceName, valuePath, "must be an array or object");
+            }
+        }
+    }
+
+    private static void validateLocatorClass(JsonObject locator, String sourceName, String path) throws IOException {
+        validateOptionalBoolean(locator, "ignore_inherited_scale", sourceName, path);
+        validateOptionalDoubleArrayFields(locator, LOCATOR_CLASS_DOUBLE_ARRAY_FIELDS, sourceName, path);
+    }
+
+    private static void validatePolyMesh(JsonObject mesh, String sourceName, String path) throws IOException {
+        validateOptionalBoolean(mesh, "normalized_uvs", sourceName, path);
+        validateOptionalDoubleArrayFields(mesh, POLY_MESH_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        JsonElement polys = mesh.get("polys");
+        if (polys == null || polys.isJsonNull()) {
+            return;
+        }
+        if (polys.isJsonPrimitive()) {
+            // PolysUnion swallows an unknown enum string and leaves the field null, so any string is accepted.
+            if (polys.getAsJsonPrimitive()
+                .isString()) {
+                return;
+            }
+            throw invalidGeometry(sourceName, path + ".polys", "must be a string or array");
+        }
+        if (!polys.isJsonArray()) {
+            throw invalidGeometry(sourceName, path + ".polys", "must be a string or array");
+        }
+        validateNestedDoubleArray(polys, 3, sourceName, path + ".polys");
+    }
+
+    private static void validateTextureMesh(JsonObject mesh, String sourceName, String path) throws IOException {
+        validateOptionalStringFields(mesh, TEXTURE_MESH_STRING_FIELDS, sourceName, path);
+        validateOptionalDoubleArrayFields(mesh, TEXTURE_MESH_DOUBLE_ARRAY_FIELDS, sourceName, path);
+    }
+
+    private static void validateObjectArray(JsonObject parent, String key, String sourceName, String path,
+        GeometryObjectValidator validator) throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!element.isJsonArray()) {
+            throw invalidGeometry(sourceName, path, "must be an array");
+        }
+        JsonArray array = element.getAsJsonArray();
+        for (int i = 0; i < array.size(); i++) {
+            JsonElement item = array.get(i);
+            if (item.isJsonNull()) {
+                // An object-array element may be null without failing the old bind; the tree parser skips it.
+                continue;
+            }
+            if (!item.isJsonObject()) {
+                throw invalidGeometry(sourceName, path + "[" + i + "]", "must be an object");
+            }
+            validator.validate(item.getAsJsonObject(), sourceName, path + "[" + i + "]");
+        }
+    }
+
+    private static void validateOptionalObject(JsonObject parent, String key, String sourceName, String path,
+        GeometryObjectValidator validator) throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!element.isJsonObject()) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be an object");
+        }
+        validator.validate(element.getAsJsonObject(), sourceName, path + "." + key);
+    }
+
+    private static void validateOptionalStringFields(JsonObject parent, String[] keys, String sourceName, String path)
+        throws IOException {
+        for (String key : keys) {
+            validateOptionalString(parent, key, sourceName, path);
+        }
+    }
+
+    private static void validateOptionalNumberFields(JsonObject parent, String[] keys, String sourceName, String path)
+        throws IOException {
+        for (String key : keys) {
+            validateOptionalNumber(parent, key, sourceName, path);
+        }
+    }
+
+    private static void validateOptionalBooleanFields(JsonObject parent, String[] keys, String sourceName, String path)
+        throws IOException {
+        for (String key : keys) {
+            validateOptionalBoolean(parent, key, sourceName, path);
+        }
+    }
+
+    private static void validateOptionalDoubleArrayFields(JsonObject parent, String[] keys, String sourceName,
+        String path) throws IOException {
+        for (String key : keys) {
+            validateOptionalDoubleArray(parent, key, sourceName, path);
+        }
+    }
+
+    private static void validateOptionalString(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        // Jackson's StringDeserializer coerces numbers/booleans through getText(), so `"name": 1` was accepted too.
+        if (!element.isJsonPrimitive()) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be a string");
+        }
+    }
+
+    private static void validateOptionalNumber(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!isJsonDouble(element)) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be a number");
+        }
+    }
+
+    private static void validateOptionalBoolean(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!isJsonBoolean(element)) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be a boolean");
+        }
+    }
+
+    private static void validateOptionalInteger(JsonObject parent, String key, String sourceName, String path,
+        long minimum, long maximum) throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!isJsonInteger(element, minimum, maximum)) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be an integer");
+        }
+    }
+
+    private static void validateOptionalDoubleArray(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        validateDoubleArray(element, sourceName, path + "." + key);
+    }
+
+    private static void validateDoubleArray(JsonElement element, String sourceName, String path) throws IOException {
+        if (!element.isJsonArray()) {
+            throw invalidGeometry(sourceName, path, "must be an array of numbers");
+        }
+        JsonArray array = element.getAsJsonArray();
+        for (int i = 0; i < array.size(); i++) {
+            JsonElement item = array.get(i);
+            if (item.isJsonNull()) {
+                // Primitive array elements: the old bind coerces a null element to 0.
+                continue;
+            }
+            if (!isJsonDouble(item)) {
+                throw invalidGeometry(sourceName, path + "[" + i + "]", "must be a number");
+            }
+        }
+    }
+
+    private static void validateOptionalStringArray(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!element.isJsonArray()) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be an array of strings");
+        }
+        JsonArray array = element.getAsJsonArray();
+        for (int i = 0; i < array.size(); i++) {
+            JsonElement item = array.get(i);
+            if (item.isJsonNull()) {
+                continue;
+            }
+            if (!item.isJsonPrimitive()) {
+                throw invalidGeometry(sourceName, path + "." + key + "[" + i + "]", "must be a string");
+            }
+        }
+    }
+
+    private static void validateNestedDoubleArray(JsonElement element, int depth, String sourceName, String path)
+        throws IOException {
+        if (depth == 0) {
+            if (!isJsonDouble(element)) {
+                throw invalidGeometry(sourceName, path, "must be a number");
+            }
+            return;
+        }
+        if (!element.isJsonArray()) {
+            throw invalidGeometry(sourceName, path, "must be a nested array");
+        }
+        JsonArray array = element.getAsJsonArray();
+        for (int i = 0; i < array.size(); i++) {
+            JsonElement item = array.get(i);
+            if (item.isJsonNull()) {
+                continue;
+            }
+            validateNestedDoubleArray(item, depth - 1, sourceName, path + "[" + i + "]");
+        }
+    }
+
+    private static boolean isJsonDouble(JsonElement element) {
+        if (!element.isJsonPrimitive()) {
+            return false;
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        if (primitive.isNumber()) {
+            return true;
+        }
+        if (!primitive.isString()) {
+            return false;
+        }
+        String text = primitive.getAsString();
+        if (text.isEmpty()) {
+            // Jackson reads an empty String property as 0.
+            return true;
+        }
+        try {
+            Double.parseDouble(text);
+            return true;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean isJsonBoolean(JsonElement element) {
+        if (!element.isJsonPrimitive()) {
+            return false;
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        if (primitive.isBoolean()) {
+            return true;
+        }
+        if (primitive.isNumber()) {
+            // Only an integer token was accepted for a Boolean field; 1.5 was a mismatch.
+            return isIntegerText(primitive.getAsString());
+        }
+        if (!primitive.isString()) {
+            return false;
+        }
+        String text = primitive.getAsString();
+        // Jackson accepts the exact strings "true"/"false" and treats "" as false; "TRUE" and "1" are rejected.
+        return text.isEmpty() || "true".equals(text) || "false".equals(text);
+    }
+
+    private static boolean isJsonInteger(JsonElement element, long minimum, long maximum) {
+        if (!element.isJsonPrimitive()) {
+            return false;
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        String text;
+        if (primitive.isNumber()) {
+            text = primitive.getAsString();
+        } else if (primitive.isString()) {
+            text = primitive.getAsString()
+                .trim();
+            // A String property had to be integral ("2"), while a number token could be fractional and truncated.
+            if (!text.isEmpty() && !isIntegerText(text)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if (text.isEmpty()) {
+            return true;
+        }
+        try {
+            BigDecimal value = new BigDecimal(text);
+            return value.compareTo(BigDecimal.valueOf(minimum)) >= 0
+                && value.compareTo(BigDecimal.valueOf(maximum)) <= 0;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean isIntegerText(String text) {
+        if (text.isEmpty()) {
+            return false;
+        }
+        int start = text.charAt(0) == '-' ? 1 : 0;
+        if (start == text.length()) {
+            return false;
+        }
+        for (int i = start; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static IOException invalidGeometry(String sourceName, String path, String problem) {
+        return new IOException("Invalid geometry JSON " + sourceName + ": " + path + " " + problem);
     }
 
     private static String[] readStringArray(JsonElement elem) {
