@@ -1,6 +1,5 @@
 package com.fox.ysmu.client.sync;
 
-import java.io.File;
 import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -14,6 +13,8 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import net.minecraft.util.ResourceLocation;
@@ -45,7 +46,8 @@ import rip.ysm.security.YsmCrypt;
  * </p>
  *
  * <p>
- * 侧车以内容 hash 对命名；同一路径上已有完整且版本匹配的侧车时直接复用，不重复序列化/加密/原子写。
+ * 侧车以内容 hash 对命名；同一路径上已有完整且版本匹配的侧车时直接复用，不重复序列化/加密/原子写。完整读取失败过
+ * 的路径会被记下，下一次成功解析后的写入绕过前缀复用修复一次，随后恢复正常复用。
  * </p>
  */
 final class CatalogSidecar {
@@ -60,6 +62,14 @@ final class CatalogSidecar {
     private static final int HEADER_BYTES = 128;
     private static final AtomicLong WRITES = new AtomicLong();
     private static final AtomicLong REUSES = new AtomicLong();
+    /**
+     * Sidecars whose full read failed in this process. The reuse check only inspects the encrypted prefix and the
+     * trailer, so a body that no longer parses (truncated JSON, a duplicate field whose last value is invalid, a damaged
+     * GUI image) would otherwise be reused forever. Keyed by the sidecar path, which is the content hash pair, so one
+     * model never inherits another's mark; a {@link #VERSION} bump ships in a new process with an empty set. Concurrent
+     * because sync workers read and parse different models in parallel.
+     */
+    private static final Set<Path> REFRESH_REQUIRED = ConcurrentHashMap.newKeySet();
 
     private CatalogSidecar() {}
 
@@ -70,7 +80,10 @@ final class CatalogSidecar {
             return;
         }
         Path target = file(hash1, hash2);
-        if (hasCurrentSidecar(target, key)) {
+        // A failed full read is the one piece of evidence the prefix check cannot see: the body can be unparseable
+        // while the version prefix and trailer are still intact. Honour such a mark once, then clear it after the
+        // successful atomic replace below; an ordinary hot start has no mark and keeps the reuse shortcut.
+        if (!REFRESH_REQUIRED.contains(target) && hasCurrentSidecar(target, key)) {
             REUSES.incrementAndGet();
             return;
         }
@@ -98,6 +111,7 @@ final class CatalogSidecar {
             byte[] encrypted = YsmCrypt.encrypt(json, key, false)
                 .data();
             writeAtomically(target, encrypted);
+            REFRESH_REQUIRED.remove(target);
             WRITES.incrementAndGet();
         } catch (Exception failure) {
             ysmu.LOG.warn("Failed to write catalog sidecar for {}: {}", data.getModelId(), failure.getMessage());
@@ -124,6 +138,12 @@ final class CatalogSidecar {
      * reach several megabytes; serializing, encrypting and atomically replacing one costs far more than one read
      * plus a hash pass. A missing, truncated, damaged, old-version or differently keyed sidecar returns
      * {@code false}, and the caller keeps the original write path and its failure handling.
+     * </p>
+     *
+     * <p>
+     * This is a reuse gate, not a readability proof: the body is never parsed here. A {@link #read} that fails on an
+     * existing file leaves its path in {@link #REFRESH_REQUIRED}, and {@link #write} consults that set before trusting
+     * this check.
      * </p>
      */
     private static boolean hasCurrentSidecar(Path target, byte[] key) {
@@ -189,18 +209,27 @@ final class CatalogSidecar {
         if (key == null) {
             return null;
         }
-        File file = file(hash1, hash2).toFile();
-        if (!file.isFile()) {
+        Path target = file(hash1, hash2);
+        if (!Files.isRegularFile(target)) {
             return null;
         }
         try {
-            byte[] clear = YsmCrypt.decrypt(Files.readAllBytes(file.toPath()), key);
+            byte[] clear = YsmCrypt.decrypt(Files.readAllBytes(target), key);
             if (clear == null) {
+                REFRESH_REQUIRED.add(target);
                 return null;
             }
             StoredCatalog stored = ysmu.GSON.fromJson(new String(clear, StandardCharsets.UTF_8), StoredCatalog.class);
-            return stored != null && stored.version == VERSION ? stored : null;
+            if (stored == null || stored.version != VERSION) {
+                // Includes a duplicate version key whose first value satisfied hasCurrentSidecar's prefix read but
+                // whose last value (the one Gson applies) does not match.
+                REFRESH_REQUIRED.add(target);
+                return null;
+            }
+            REFRESH_REQUIRED.remove(target);
+            return stored;
         } catch (Exception failure) {
+            REFRESH_REQUIRED.add(target);
             return null;
         }
     }
@@ -228,8 +257,10 @@ final class CatalogSidecar {
 
     /** 夹具清理；生产路径不做删除，侧车按内容 hash 命名，旧 hash 不会命中。 */
     static void delete(long hash1, long hash2) {
+        Path target = file(hash1, hash2);
+        REFRESH_REQUIRED.remove(target);
         try {
-            Files.deleteIfExists(file(hash1, hash2));
+            Files.deleteIfExists(target);
         } catch (Exception ignored) {
             // best effort
         }

@@ -162,7 +162,7 @@ public final class CatalogSidecarCheck {
         try {
             check(CatalogSidecar.read(11L, 22L) == null, "16 old sidecar version falls back to a full parse");
         } finally {
-            Files.deleteIfExists(file);
+            CatalogSidecar.delete(11L, 22L);
         }
     }
 
@@ -178,8 +178,8 @@ public final class CatalogSidecarCheck {
         Path directory = ServerModelManager.CACHE_CLIENT.resolve("catalog");
         Path file = directory.resolve(String.format("%016x%016x.ysmc", hash1, hash2));
         Path changedFile = directory.resolve(String.format("%016x%016x.ysmc", 55L, 66L));
-        Files.deleteIfExists(file);
-        Files.deleteIfExists(changedFile);
+        CatalogSidecar.delete(hash1, hash2);
+        CatalogSidecar.delete(55L, 66L);
         try {
             long writes = CatalogSidecar.writeCount();
             long reuses = CatalogSidecar.reuseCount();
@@ -227,23 +227,48 @@ public final class CatalogSidecarCheck {
                 "16 damage repair reproduces the same encrypted bytes");
             check(CatalogSidecar.read(hash1, hash2) != null, "16 repaired sidecar reads back");
 
+            // The version prefix and the encrypted trailer are both valid, but the JSON body lost its final brace.
+            // hasCurrentSidecar cannot see that; only the full read can, and it must stop the next write from
+            // reusing the unreadable file.
+            writeEncryptedSidecar(
+                file,
+                key,
+                "{\"version\":2,\"modelId\":\"truncated_body\",\"pad\":\"" + "x".repeat(600) + "\"");
+            check(
+                CatalogSidecar.read(hash1, hash2) == null,
+                "16 valid header/trailer with a truncated body fails the full read");
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(
+                CatalogSidecar.writeCount() == writes + 4L,
+                "16 a failed full read forces the write past prefix reuse");
+            check(
+                CatalogSidecar.reuseCount() == reuses + 1L,
+                "16 the forced repair rewrite is not counted as a reuse");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 truncated-body repair reproduces the same encrypted bytes");
+            check(CatalogSidecar.read(hash1, hash2) != null, "16 repaired truncated body reads back");
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 4L, "16 a repaired sidecar is not rewritten again");
+            check(CatalogSidecar.reuseCount() == reuses + 2L, "16 a repaired sidecar returns to prefix reuse");
+
             Files.delete(file);
             CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
-            check(CatalogSidecar.writeCount() == writes + 4L, "16 missing sidecar is written");
+            check(CatalogSidecar.writeCount() == writes + 5L, "16 missing sidecar is written");
             check(Files.isRegularFile(file), "16 missing sidecar is recreated");
 
             // A pack updated under the same model id has a new content hash: its sidecar is a new file, and the
             // previous content's sidecar is not touched.
             CatalogSidecar.write(55L, 66L, data, authors, sounds, functions);
-            check(CatalogSidecar.writeCount() == writes + 5L, "16 changed content identity writes its own sidecar");
+            check(CatalogSidecar.writeCount() == writes + 6L, "16 changed content identity writes its own sidecar");
             check(Files.isRegularFile(changedFile), "16 changed content identity has its own file");
             check(CatalogSidecar.read(55L, 66L) != null, "16 changed content identity reads back");
             check(
                 Arrays.equals(first, Files.readAllBytes(file)),
                 "16 a new content identity leaves the old sidecar alone");
         } finally {
-            Files.deleteIfExists(file);
-            Files.deleteIfExists(changedFile);
+            CatalogSidecar.delete(hash1, hash2);
+            CatalogSidecar.delete(55L, 66L);
         }
     }
 
