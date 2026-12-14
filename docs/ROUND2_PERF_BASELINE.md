@@ -465,6 +465,21 @@ old DLL: webpDeclined=true pngRoundTrip=true
 - **P2-03/P2-04/P2-05**：SyncModelInfo 读 `ysmu_ModelInfo` 子标签；选择改为变化驱动并在 null/default 清空；
   binary/native 详细 profile 由诊断开关保护，默认只保留轻量汇总。`CLIENT_PERF_TIMELINE` 254→**264**，
   `CATALOG_LIFECYCLE` 158→**168**。
+- **P1-04 几何镜像语义**：实际烘焙恢复基线 Gson `getBool`，Jackson 的布尔接受范围只留在验证门；
+  `" true "`、`1`、`-1` 仍被验证门接受，但烘焙为 false，与 `86c8923` 一致。`GeometryParseCheck` 逐 token 对照
+  native true/false 的**面签名与同步载荷字节**，证明 16 版缓存可继续复用；`OPEN_YSM_BAKE_VERSION` 保持 16。
+  `GEOMETRY_PARSE` 312→**358**。
+- **P2-06 侧车结构校验**：读取时要求 `modelId`、`textures`、替换索引、预览、语言、GUI、车轮、作者、声音、脚本
+  字段均非 null；合法加密、合法 JSON 但 `"textures":null` 的侧车按未命中处理并强制重写一次，随后恢复复用。
+  `CATALOG_SIDECAR` 52→**64**。
+- **P2-07/P2-08/P3-01 诊断边界**：三项只影响统计，不改变选模或首绘结论，**1840ms 首绘结论不变**。正式夹具
+  `ClientPerfTimelineCheck` 追加：A→`resetConnectionState`→null→新轮→B 的选择归因（trace 开/关都要求 B 的时间
+  从 B 到达起算）、Java 回退截断 footer 在 detail 关/开时 `summary` 的 failures/decodes 各 +1，以及连接边界后
+  相同 entity/intent 的旧 `SEND_TRACES` 不参与新连接（intent 精确匹配，歧义上报 unavailable）。旧 DLL 的
+  `UnsatisfiedLinkError → webpUnavailable → PNG 仍可用` 由 `NativeWebpFallbackCheck`（经
+  `catalogLifecycleCheck` 进入）固化；它只替换 JNI 符号调用边界，生产 catch/latch/module 状态路径不变，真正
+  加载旧 DLL 的发布检查仍是 `nativeParity`/`nativeModelLibrary`。`CLIENT_PERF_TIMELINE` 264→**284**，
+  `CATALOG_LIFECYCLE` 168→**177**。
 
 修复后真实客户端：`sinceSync=1880ms`、`nativeImageMs≈250ms`、`build=130.5ms`、`upload=158.8ms`、
 `framesSeen=70`、`EXIT=0`；本地注册 `1653ms`、`sidecarMs=244ms`、`sidecarReuses=25`。本机重编 DLL 与合并后的
