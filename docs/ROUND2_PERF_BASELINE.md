@@ -252,4 +252,8 @@ phase 2:          cold 6212  (builtinExtract 2837, processing 2427, discovery 35
 `YSMFolderDeserializer.parseGeometry` 删除了丢弃结果的 Jackson 全量绑定，改为一次 Gson 树 + 严格结构校验。
 132 个真实几何 JSON 的旧/新接受集对比为 `oldFail=0 newFail=0 mismatches=0`。已知窄差异：Gson 树对重复键保留
 最后一个，旧 Jackson 流式绑定会先校验第一个值；重复键且第一个值类型错误时新路径会接受。上传路径
-`ModelFileValidator` 仍跑完整 Jackson 校验；`GeometryParseCheck pass=192`、完整 21 项检查通过。
+`ModelFileValidator` 仍跑完整 Jackson 校验；`GeometryParseCheck pass=192`。
+
+最终验证在 21 项上全部通过；本机 Windows 环境偶发 JavaExec 进程以 exit -1 终止且无断言输出（同一任务重跑
+即通过），因此最后几项采用分批/重试执行。`assemble`、`nativeParity --modules=webp` 和六平台 native PR 构建均
+通过。
