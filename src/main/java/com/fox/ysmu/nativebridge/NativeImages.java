@@ -41,8 +41,32 @@ public final class NativeImages {
     private static final String MODULE = "image";
     private static volatile boolean pngProbeUnavailable;
     private static volatile boolean webpUnavailable;
+    /**
+     * Offline seam for the additive WebP entry. {@code null} in production, so {@link #encodeWebpAsPng} calls the JNI
+     * symbol exactly as before; the fixture installs a throwing encoder to reproduce an older ABI-compatible DLL
+     * that lacks the symbol and asserts the fallback/latch/module-stays-usable contract without carrying a DLL.
+     */
+    private static volatile WebpEncoder webpEncoderForTest;
 
     private NativeImages() {}
+
+    /** Package-private seam for the old-DLL fallback fixture; {@code null} restores the JNI symbol and the latch. */
+    interface WebpEncoder {
+
+        byte[] encode(byte[] source, int level);
+    }
+
+    static void installWebpEncoderForTest(WebpEncoder encoder) {
+        webpEncoderForTest = encoder;
+        // A previous real miss (or an earlier fixture run) may have latched the fallback; the seam test starts from
+        // "symbol present" so the first call deterministically reaches the override.
+        webpUnavailable = false;
+    }
+
+    /** Diagnostics only: whether the optional WebP entry was found missing and the Java decoder took over. */
+    static boolean webpUnavailableForTest() {
+        return webpUnavailable;
+    }
 
     /**
      * Decodes a PNG into {@code [width, height, argb...]}, row-major {@code 0xAARRGGBB}.
@@ -136,6 +160,10 @@ public final class NativeImages {
             return null;
         }
         try {
+            WebpEncoder override = webpEncoderForTest;
+            if (override != null) {
+                return override.encode(source, Math.max(0, Math.min(9, level)));
+            }
             return encodeWebpAsPngNative(source, Math.max(0, Math.min(9, level)));
         } catch (UnsatisfiedLinkError missingOptionalEntry) {
             // An older ABI-compatible DLL may lack this additive symbol. Keep its PNG entries (and the module) usable

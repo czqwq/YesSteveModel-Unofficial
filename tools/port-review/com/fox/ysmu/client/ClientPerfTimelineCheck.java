@@ -4,11 +4,17 @@ import javax.annotation.Nullable;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.Config;
+import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
+import com.fox.ysmu.model.resource.YSMBinarySerializer;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.network.message.SyncModelInfo;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import rip.ysm.security.YSMByteBuf;
 
 /**
  * Offline regression fixture for the B3 client loading measurements.
@@ -55,7 +61,7 @@ public final class ClientPerfTimelineCheck {
         }
     }
 
-    private static void run() {
+    private static void run() throws Exception {
         defaultAppliedThenTarget();
         defaultRequestedThenTarget();
         sameIdSecondRoundAndSupersede();
@@ -83,6 +89,9 @@ public final class ClientPerfTimelineCheck {
         selectionSamplingTrace();
         selectionBoundaryTrace();
         selectionChangeDriven();
+        selectionSnapshotClearedBySyncReset();
+        footerFailureCountsWithoutDetail();
+        sendTraceDoesNotCrossConnection();
         modelInfoRoundTrip();
     }
 
@@ -997,6 +1006,131 @@ public final class ClientPerfTimelineCheck {
             "a repeated selection keeps the first observation's timestamp");
         ClientPerfTimeline.markSelection(null);
         check(CLOCK.reads() == reads, "clearing the selection reads no clock");
+    }
+
+    /**
+     * P2-07: A → sync/connection reset → null → new round → B. {@code resetConnectionState()} clears the path cache
+     * and the timeline snapshot in one step, because a path-only clear makes the following
+     * {@code updateLocalPlayerSelection(null)} a no-op ({@code null == null}) and the next {@code markSyncStart()}
+     * would prefill A, making B look like an already-recorded selection. The new round must start with no selection
+     * and time B from B's own arrival, with the optional trace both off and on.
+     */
+    private static void selectionSnapshotClearedBySyncReset() {
+        for (boolean trace : new boolean[] { false, true }) {
+            reset();
+            ClientPerfTimeline.installPerfTraceForTest(trace);
+            try {
+                OpenYsmModelSyncClient.resetLocalPlayerSelection();
+                ClientPerfTimeline.markSyncStart();
+                CLOCK.advanceMillis(5);
+                OpenYsmModelSyncClient.updateLocalPlayerSelection(location("a"));
+                OpenYsmModelSyncClient.resetConnectionState();
+                OpenYsmModelSyncClient.updateLocalPlayerSelection(null);
+                CLOCK.advanceMillis(5);
+                ClientPerfTimeline.markSyncStart();
+                ClientPerfTimeline.StartupProfile empty = ClientPerfTimeline.startupProfile();
+                check(empty.model() == null,
+                    "P2-07 trace=" + trace + ": a sync reset does not prefill the previous round's selection");
+                check(empty.syncToSelectionNanos() == -1L,
+                    "P2-07 trace=" + trace + ": the new round starts without a selection timestamp");
+                CLOCK.advanceMillis(3);
+                OpenYsmModelSyncClient.updateLocalPlayerSelection(location("b"));
+                ClientPerfTimeline.StartupProfile next = ClientPerfTimeline.startupProfile();
+                check(next.model() != null && "b".equals(next.model().getResourcePath()),
+                    "P2-07 trace=" + trace + ": the new round records B, not the previous A");
+                check(next.syncToSelectionNanos() == 3L * MS,
+                    "P2-07 trace=" + trace + ": B is timed from its own arrival");
+            } finally {
+                ClientPerfTimeline.installPerfTraceForTest(null);
+                OpenYsmModelSyncClient.resetLocalPlayerSelection();
+            }
+        }
+    }
+
+    /**
+     * P2-08: the Java fallback's footer is parsed by a separate call, so its failure has to reach the lightweight
+     * summary with the detailed profile off. The payload is the production serializer's own stream (empty model,
+     * footer disabled) followed by a truncated footer: the body still parses and only {@code parseYSMFooter} fails.
+     */
+    private static void footerFailureCountsWithoutDetail() throws Exception {
+        boolean nativeBefore = Config.ENABLE_RUST_NATIVE;
+        Config.ENABLE_RUST_NATIVE = false;
+        try {
+            byte[] truncatedFooter;
+            try (YSMByteBuf payload = YSMBinarySerializer.serialize(new RawYsmModel(), 32, false)) {
+                // unkInt1 != 0 means a random string follows, but the stream ends here, exactly like a truncated
+                // export footer. The modern body before it is intact.
+                payload.writeVarInt(1);
+                truncatedFooter = payload.toArray();
+            }
+            for (boolean detail : new boolean[] { false, true }) {
+                YSMBinaryDeserializer.installProfileTraceForTest(detail);
+                YSMBinaryDeserializer.DeserializeSummary before = YSMBinaryDeserializer.summary();
+                boolean threw = false;
+                try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(truncatedFooter, 32)) {
+                    RawYsmModel footer = deserializer.deserializeKeepOpen();
+                    try {
+                        deserializer.parseYSMFooter(footer);
+                    } catch (RuntimeException expected) {
+                        threw = true;
+                    }
+                }
+                YSMBinaryDeserializer.DeserializeSummary after = YSMBinaryDeserializer.summary();
+                check(threw, "P2-08 detail=" + detail + ": the truncated footer still fails");
+                check(after.failures() - before.failures() == 1L,
+                    "P2-08 detail=" + detail + ": the footer failure reaches the light summary");
+                check(after.decodes() - before.decodes() == 1L,
+                    "P2-08 detail=" + detail + ": the failed decode is counted exactly once");
+                if (detail) {
+                    YSMBinaryDeserializer.DeserializeProfileSnapshot profile = YSMBinaryDeserializer
+                        .lastProfileForTest();
+                    check(profile != null && "footer".equals(profile.failure),
+                        "P2-08 detail on: the footer failure is still profiled");
+                    check(profile.footerNanos >= 0L, "P2-08 detail on: the footer phase is still timed");
+                }
+            }
+        } finally {
+            YSMBinaryDeserializer.installProfileTraceForTest(null);
+            Config.ENABLE_RUST_NATIVE = nativeBefore;
+        }
+    }
+
+    /**
+     * P3-01: the integrated-server enqueue table is per connection. A send recorded before a connection boundary must
+     * not pair with a receive for the same entity id and intent afterwards, while a send from the new connection still
+     * does. Intent matching stays exact.
+     */
+    private static void sendTraceDoesNotCrossConnection() {
+        SyncModelInfo.installPerfTraceForTest(true);
+        try {
+            SyncModelInfo.resetSendTracesForConnection();
+            sendSelectionPacket(456);
+            long first = SyncModelInfo.sendTraceEnqueuedAtForTest(456, 0L);
+            check(first >= 0L, "P3-01: a same-jvm send is available to its own connection");
+
+            ClientPerfTimeline.resetForConnection();
+            OpenYsmModelSyncClient.clearConnectionState();
+            check(SyncModelInfo.sendTraceEnqueuedAtForTest(456, 0L) == -1L,
+                "P3-01: a connection boundary drops the previous send record");
+
+            sendSelectionPacket(456);
+            long second = SyncModelInfo.sendTraceEnqueuedAtForTest(456, 0L);
+            check(second >= 0L, "P3-01: the new connection records its own send for the same entity and intent");
+            check(SyncModelInfo.sendTraceEnqueuedAtForTest(456, 1L) == -1L,
+                "P3-01: an intent mismatch still reports unavailable");
+        } finally {
+            SyncModelInfo.installPerfTraceForTest(null);
+            SyncModelInfo.resetSendTracesForConnection();
+        }
+    }
+
+    private static void sendSelectionPacket(int entityId) {
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            new SyncModelInfo(entityId, null).toBytes(buffer);
+        } finally {
+            buffer.release();
+        }
     }
 
     /**

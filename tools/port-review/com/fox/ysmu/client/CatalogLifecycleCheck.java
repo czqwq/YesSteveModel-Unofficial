@@ -46,6 +46,7 @@ import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.nativebridge.NativeImages;
 import com.fox.ysmu.nativebridge.NativeLoader;
+import com.fox.ysmu.nativebridge.NativeWebpFallbackCheck;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
@@ -130,6 +131,7 @@ public final class CatalogLifecycleCheck {
         rejectedSubmissionIsTerminal();
         lazyReloadFailureInvalidatesCache();
         binaryProfileGating();
+        passed += NativeWebpFallbackCheck.run();
         String previousImageProbe = System.getProperty("ysmu.perf.imageProbe");
         System.setProperty("ysmu.perf.imageProbe", "true");
         try {

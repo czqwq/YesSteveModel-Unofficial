@@ -264,44 +264,51 @@ public class YSMBinaryDeserializer implements AutoCloseable {
     }
 
     public void parseYSMFooter(RawYsmModel footer) {
-        if (nativeBacked) {
-            finish(model, format, true);
-            return;
-        }
-        if (historical != null) {
-            timed(Section.FOOTER, () -> historical.finish(footer));
-            finish(model, format, false);
-            return;
-        }
-        timed(Section.FOOTER, () -> {
-            try {
-                if (format < 9) { // 《9没有
-                    return;
-                }
-                if (reader.getRawBuf()
-                    .readableBytes() == 0) {
-                    return;
-                }
-                model.footer.unkInt1 = reader.readVarInt(); // always 1
-
-                if (model.footer.unkInt1 != 0) {
-                    model.footer.rand = reader.readString(); // 随机字符串
-                }
-
-                model.footer.time = reader.readVarLong(); // Unix 时间戳 如 1775738769
-
-                if (model.footer.unkInt1 != 0) {
-                    model.footer.extra = reader.readString(); // 导出时的额外字符串
-
-                    if (format >= 24) {
-                        model.footer.unkInt2 = reader.readVarInt(); // always 0，暂时没看到过其他的情况，似乎是字符串
-                    }
-                }
-            } catch (RuntimeException t) {
-                throw new RuntimeException("Failed to parse YSM footer", t);
+        try {
+            if (nativeBacked) {
+                return;
             }
-        });
-        finish(model, format, false);
+            if (historical != null) {
+                timed(Section.FOOTER, () -> historical.finish(footer));
+                return;
+            }
+            timed(Section.FOOTER, () -> {
+                try {
+                    if (format < 9) { // 《9没有
+                        return;
+                    }
+                    if (reader.getRawBuf()
+                        .readableBytes() == 0) {
+                        return;
+                    }
+                    model.footer.unkInt1 = reader.readVarInt(); // always 1
+
+                    if (model.footer.unkInt1 != 0) {
+                        model.footer.rand = reader.readString(); // 随机字符串
+                    }
+
+                    model.footer.time = reader.readVarLong(); // Unix 时间戳 如 1775738769
+
+                    if (model.footer.unkInt1 != 0) {
+                        model.footer.extra = reader.readString(); // 导出时的额外字符串
+
+                        if (format >= 24) {
+                            model.footer.unkInt2 = reader.readVarInt(); // always 0，暂时没看到过其他的情况，似乎是字符串
+                        }
+                    }
+                } catch (RuntimeException t) {
+                    throw new RuntimeException("Failed to parse YSM footer", t);
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            // The footer is parsed by a separate call on every keep-open reader. Its failure has to reach the
+            // lightweight summary even when the detailed profile (whose timed() wrapper does the marking) is off;
+            // finish() below stays the single, idempotent place that counts the decode.
+            markFailure(Section.FOOTER.key);
+            throw failure;
+        } finally {
+            finish(model, format, nativeBacked);
+        }
     }
 
     /**

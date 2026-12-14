@@ -4,6 +4,7 @@ import java.lang.management.ManagementFactory;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.entity.Entity;
@@ -48,6 +49,14 @@ public class SyncModelInfo implements IMessage {
         .getStartTime();
     /** Bound for the integrated-server send table; a few dozen tracked players is the realistic size. */
     private static final int SEND_TRACE_LIMIT = 128;
+    /**
+     * P3-01: connection generation for the send table. Records are stamped with the generation they were enqueued
+     * under and only pair while that generation is still current; a connection/sync boundary increments it and drops
+     * the table, so a packet from the previous connection can never be attributed as {@code same-jvm} to a packet
+     * whose entity id and intent happen to match. Ambiguity (a record from another generation) reads as
+     * {@code unavailable}, which is what a dedicated server already reports.
+     */
+    private static final AtomicLong SEND_TRACE_EPOCH = new AtomicLong();
     /** Enqueue records keyed by the entity the packet names; written on the server, read by a same-JVM client. */
     private static final Map<Integer, SendTrace> SEND_TRACES = new ConcurrentHashMap<>();
 
@@ -107,14 +116,31 @@ public class SyncModelInfo implements IMessage {
     }
 
     /**
-     * The enqueue record of the last packet sent for this entity in the current JVM, or {@code null} when the sender
-     * is a different JVM (a dedicated server). Only the intent-exact record is accepted so a stale send cannot be
-     * paired with a newer receive.
+     * The enqueue record of the last packet sent for this entity in the current connection, or {@code null} when the
+     * sender is a different JVM (a dedicated server) or the record belongs to a previous connection. Only the
+     * intent-exact record of the current {@link #SEND_TRACE_EPOCH} is accepted so a stale send cannot be paired with
+     * a newer receive.
      */
     @Nullable
     static SendTrace takeSendTrace(int entityId, long intentId) {
         SendTrace trace = SEND_TRACES.get(entityId);
-        return trace == null || trace.intentId != intentId ? null : trace;
+        return trace == null || trace.intentId != intentId || trace.epoch != SEND_TRACE_EPOCH.get() ? null : trace;
+    }
+
+    /**
+     * Connection boundary: forget every enqueue receipt and start a new generation. Called from the sync round
+     * teardown and from the client disconnect cleanup; both are points where the next {@code toBytes} belongs to a
+     * new connection. Safe to call more than once.
+     */
+    public static void resetSendTracesForConnection() {
+        SEND_TRACE_EPOCH.incrementAndGet();
+        SEND_TRACES.clear();
+    }
+
+    /** Diagnostics only: enqueue time of a send record usable by this connection, or {@code -1}. */
+    public static long sendTraceEnqueuedAtForTest(int entityId, long intentId) {
+        SendTrace trace = takeSendTrace(entityId, intentId);
+        return trace == null ? -1L : trace.enqueuedAtNanos;
     }
 
     /** Diagnostics only: one server-side enqueue observation. */
@@ -122,10 +148,12 @@ public class SyncModelInfo implements IMessage {
 
         private final long intentId;
         private final long enqueuedAtNanos;
+        private final long epoch;
 
-        private SendTrace(long intentId, long enqueuedAtNanos) {
+        private SendTrace(long intentId, long enqueuedAtNanos, long epoch) {
             this.intentId = intentId;
             this.enqueuedAtNanos = enqueuedAtNanos;
+            this.epoch = epoch;
         }
     }
 
@@ -172,9 +200,9 @@ public class SyncModelInfo implements IMessage {
             long wall = System.currentTimeMillis();
             long sinceSyncRequest = ServerModelManager.perfSyncRequestedAt(entityId);
             if (SEND_TRACES.size() >= SEND_TRACE_LIMIT) {
-                SEND_TRACES.clear();
+                resetSendTracesForConnection();
             }
-            SEND_TRACES.put(entityId, new SendTrace(intentId, now));
+            SEND_TRACES.put(entityId, new SendTrace(intentId, now, SEND_TRACE_EPOCH.get()));
             String sinceRequest = sinceSyncRequest < 0L ? "-1"
                 : String.format(Locale.ROOT, "%.3f", (now - sinceSyncRequest) / 1_000_000.0D);
             ysmu.LOG.info(

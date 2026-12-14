@@ -53,6 +53,7 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.C2SCompleteFeedback17;
 import com.fox.ysmu.network.message.C2SModelSyncPayload17;
+import com.fox.ysmu.network.message.SyncModelInfo;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.ThreadTools;
@@ -345,6 +346,9 @@ public final class OpenYsmModelSyncClient {
      * 换服务器则清空，避免把上一个服务器的内容当成当前服务器的授权结果。
      */
     public static synchronized void beginConnection(@Nullable NetworkManager manager) {
+        // P3-01: a new connection starts a new send-record generation. The disconnect path clears it too; this covers a
+        // switch that reaches the new server without the old connection's cleanup having run to completion.
+        SyncModelInfo.resetSendTracesForConnection();
         String next;
         if (manager == null) {
             next = "unknown";
@@ -362,7 +366,8 @@ public final class OpenYsmModelSyncClient {
         }
     }
 
-    public static synchronized void resetConnectionState() {        SyncProgress previousProgress = currentProgress;
+    public static synchronized void resetConnectionState() {
+        SyncProgress previousProgress = currentProgress;
         if (previousProgress != null) {
             synchronized (previousProgress) {
                 previousProgress.downloadRequests.clear();
@@ -392,7 +397,14 @@ public final class OpenYsmModelSyncClient {
         // reference branch's resetConnectionState/clearConnectionState.
         currentCacheFolderName = null;
         localPlayerModelPath = null;
-        SERVER_MODELS.clear();    }
+        // P2-07: clear the timeline snapshot at the boundary itself, not only when the next tick observes null. The
+        // reset (packet 01) and markSyncStart (packet 03) can both complete before that tick, and markSyncStart would
+        // then prefill the previous round's A and treat the new B as an already-seen selection.
+        // updateLocalPlayerSelection(null) forwards the same clear; this closes the window before it runs.
+        ClientPerfTimeline.markSelection(null);
+        SyncModelInfo.resetSendTracesForConnection();
+        SERVER_MODELS.clear();
+    }
 
     public static synchronized void clearConnectionState() {
         resetConnectionState();
@@ -1427,14 +1439,23 @@ public final class OpenYsmModelSyncClient {
      * 客户端 tick 在本地玩家选择变化后调用；包线程不直接读 Minecraft/EEP。
      * <p>
      * Change-driven: the tick already reads the EEP every tick for the packet-priority cache, so the per-tick work
-     * here is one path comparison. {@link ClientPerfTimeline#markSelection} only runs when the selection really
-     * changed, so a steady selection costs no clock read, volatile write, lock or parent-id allocation. The recording
-     * itself is not trace-gated: it feeds the always-on startup profile.
+     * here is one path comparison. A steady non-null selection therefore costs no clock read, volatile write, lock or
+     * parent-id allocation; the null case forwards a clear that is itself a no-op once the snapshot is empty. The
+     * recording itself is not trace-gated: it feeds the always-on startup profile.
      */
     public static void updateLocalPlayerSelection(@Nullable ResourceLocation modelId) {
         String path = modelId == null ? null : modelId.getResourcePath();
         String previous = localPlayerModelPath;
-        if (path == null ? previous == null : path.equals(previous)) {
+        if (path == null) {
+            // P2-07: null must always reach the timeline. After a sync/connection reset the path cache is already null,
+            // so a plain "changed?" test would skip this clear while ClientPerfTimeline still holds the previous round's
+            // model; markSyncStart would then prefill it and ignore the next real selection. The timeline's clear is
+            // cheap and idempotent (two volatile reads once the snapshot is empty).
+            localPlayerModelPath = null;
+            ClientPerfTimeline.markSelection(null);
+            return;
+        }
+        if (path.equals(previous)) {
             return;
         }
         localPlayerModelPath = path;
@@ -1448,9 +1469,15 @@ public final class OpenYsmModelSyncClient {
     /**
      * Connection boundary: forget the cached selection. Without this, a reconnect that keeps the same model would see
      * "no change" and never re-record it after {@link ClientPerfTimeline#resetForConnection()} cleared the snapshot.
+     * <p>
+     * The timeline snapshot is cleared in the same step: this method is the disconnect path, and a path-only clear
+     * would leave {@code latestSelectionModel} pointing at the previous connection's model, which the next round would
+     * prefill (P2-07). {@link ClientPerfTimeline#resetForConnection()} already clears it on a full disconnect; this
+     * keeps the two resets equivalent for callers that only reset the selection.
      */
     public static void resetLocalPlayerSelection() {
         localPlayerModelPath = null;
+        ClientPerfTimeline.markSelection(null);
     }
 
     /**

@@ -58,6 +58,7 @@ import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.HandshakeMessage;
 import com.fox.ysmu.network.message.RequestLoadModel;
 import com.fox.ysmu.network.message.SetPlayAnimation;
+import com.fox.ysmu.network.message.SyncModelInfo;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.RenderUtil;
 import com.fox.ysmu.util.SessionScope;
@@ -858,6 +859,11 @@ public class ClientEventHandler {
         ClientModelManager.clearConnectionState();
         ClientPerfTimeline.resetForConnection();
         OpenYsmModelSyncClient.resetLocalPlayerSelection();
+        // P3-01: the selection enqueue table is keyed by entity id and ordinary intent ids repeat, so a same-process
+        // integrated server's last send for an entity could otherwise pair with the first receive of the next
+        // connection and be reported as same-jvm. ClientModelManager's clear already reaches the sync client; this is
+        // the disconnect site's direct pairing with the timeline reset, so the two boundaries stay together.
+        SyncModelInfo.resetSendTracesForConnection();
         RequestLoadModel.clearPendingLoads();
         com.fox.ysmu.util.TickScheduler.client()
             .clear();
