@@ -56,10 +56,11 @@ public final class EVP8L {
         writeImageBitstream(b, pixels, image.getWidth(), image.getHeight());
         b.align();
         byte[] compressed = b.byteBuffer.toArray();
-        byte[] temp = new byte[compressed.length + 20];
-        DataWriter w = new WriterByteLittle(temp);
+        // WriterByteLittle may grow its backing array while the container is written; send its live buffer, not
+        // the pre-sized temporary (which would drop the compressed payload).
+        WriterByteLittle w = new WriterByteLittle(new byte[compressed.length + 20]);
         writeContainer(w, compressed);
-        out.write(temp);
+        out.write(w.data, 0, w.bp);
     }
 
     private static void writeImageBitstream(EBit b, int[] image, int iw, int ih) {
