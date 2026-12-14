@@ -1,8 +1,10 @@
 package com.fox.ysmu.model.format;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.Arrays;
 import java.util.Collections;
@@ -45,6 +47,8 @@ public final class LoadingPerfCheck {
             checkModernHotReloadReadsSourceOnce(root, temp);
             checkIndexSaveSkipsUnchanged(temp);
             checkWhitespaceProbe(temp);
+            checkFolderPredicateChecksPngFirst(temp);
+            checkScanTreeIndex(temp);
             checkLegacyScannerSkipsModernHeader(root);
             checkLegacyHeaderStillScanned(root);
             checkVerifiedLocalClientCacheHit(temp);
@@ -99,6 +103,184 @@ public final class LoadingPerfCheck {
         Files.writeString(model.resolve("arm.json"), "{}");
         Files.write(model.resolve("skin.png"), new byte[] { 1 });
         check(FolderFormat.isModelDirectory(model), "13 non-blank main.json is still accepted");
+    }
+
+    /**
+     * 评审 17：{@code isModelDirectory} 先看文件名单里有没有 {@code .png}，没有就不再打开 main.json/arm.json。
+     * 打开次数由 {@code FolderFormat} 的夹具计数按前后差读出；HEAD 没有这个计数，断言因此红灯（消息里写明）。
+     */
+    private static void checkFolderPredicateChecksPngFirst(Path temp) throws Exception {
+        Path noPng = Files.createDirectories(temp.resolve("no_png_probe"));
+        Files.writeString(noPng.resolve("main.json"), "{\"minecraft:geometry\":[]}");
+        Files.writeString(noPng.resolve("arm.json"), "{}");
+        Long before = folderOpenCounter();
+        check(!FolderFormat.isModelDirectory(noPng), "17 main.json + arm.json without a png is not a flat model");
+        Long after = folderOpenCounter();
+        check(
+            before != null && after != null && after - before == 0,
+            "17 the png check answers before main.json/arm.json are opened, opens=" + openDelta(before, after));
+
+        Path withPng = Files.createDirectories(temp.resolve("png_probe"));
+        Files.writeString(withPng.resolve("main.json"), "{\"minecraft:geometry\":[]}");
+        Files.writeString(withPng.resolve("arm.json"), "{}");
+        Files.write(withPng.resolve("skin.png"), new byte[] { 1 });
+        before = folderOpenCounter();
+        check(FolderFormat.isModelDirectory(withPng), "17 a directory with a png still gets the full check");
+        after = folderOpenCounter();
+        check(
+            before != null && after != null && after - before == 2,
+            "17 a directory with a png still opens both model files once each, opens=" + openDelta(before, after));
+    }
+
+    /** {@code FolderFormat} 的模型文件打开计数；HEAD 没有这个方法，返回 {@code null}（不是异常）。 */
+    private static Long folderOpenCounter() throws Exception {
+        try {
+            return (Long) FolderFormat.class.getDeclaredMethod("modelFileOpenCount")
+                .invoke(null);
+        } catch (NoSuchMethodException missing) {
+            return null;
+        }
+    }
+
+    private static String openDelta(Long before, Long after) {
+        if (before == null || after == null) {
+            return "unavailable (HEAD has no counter and still opens main.json/arm.json)";
+        }
+        return String.valueOf(after - before);
+    }
+
+    /**
+     * 评审 17：{@link ModelScanWork.ScanTree} 按规范化路径索引节点，{@code hasChild}/{@code attributesOf} 不再从根递归
+     * {@code find}，也不再为每个候选目录 {@code stat}；符号链接节点必须交回 {@link Files#isRegularFile}。
+     * <p>
+     * 新方法用反射调用：HEAD 上它们不存在，取不到就是一条带名字的红灯，而不是编译失败。
+     * </p>
+     */
+    private static void checkScanTreeIndex(Path temp) throws Exception {
+        Path root = Files.createDirectories(temp.resolve("scan_tree_probe"));
+        Path model = Files.createDirectories(root.resolve("group/model"));
+        Files.writeString(model.resolve("main.json"), "{\"minecraft:geometry\":[]}");
+        Files.writeString(model.resolve("arm.json"), "{}");
+        Files.write(model.resolve("skin.png"), new byte[] { 1 });
+        Files.createDirectories(root.resolve("empty"));
+
+        ModelScanWork.ScanTree tree = ModelScanWork.ScanTree.capture(root);
+        check(tree != null, "17 the scan root is captured once");
+        List<Path> direct = tree.regularFilesUnder(model);
+        check(direct != null && direct.size() == 3, "17 regularFilesUnder still lists the three direct files");
+        check(tree.regularFilesUnder(root.resolve("empty")).isEmpty(), "17 an empty directory answers with an empty list");
+        check(tree.regularFilesUnder(root.resolve("missing")) == null, "17 a directory outside the snapshot stays unknown");
+
+        check(
+            Boolean.TRUE.equals(
+                snapshotCall(tree, "hasChild", new Class<?>[] { Path.class, String.class }, model, "main.json")),
+            "17 hasChild answers a direct child from the snapshot index");
+        check(
+            Boolean.FALSE.equals(
+                snapshotCall(tree, "hasChild", new Class<?>[] { Path.class, String.class }, model, "absent.json")),
+            "17 hasChild answers absence without a filesystem probe");
+        check(
+            snapshotCall(tree, "attributesOf", new Class<?>[] { Path.class }, model.resolve("skin.png")) != null,
+            "17 attributesOf returns the attributes captured with the tree");
+
+        // NOFOLLOW 语义：快照里的链接节点不算普通文件，扫描器必须回退到跟随链接的旧判定。
+        check(
+            snapshotCall(tree, "isRegularFile", new Class<?>[] { Path.class }, model.resolve("skin.png")) == Boolean.TRUE,
+            "17 a real regular file is answered from the snapshot");
+        check(
+            Boolean.TRUE.equals(nextRegularFileRule(model.resolve("skin.png"), new LinkAttributes())),
+            "17 a symbolic-link node defers to Files.isRegularFile, so link targets still count");
+
+        try {
+            Path link = root.resolve("linked.png");
+            Files.deleteIfExists(link);
+            Files.createSymbolicLink(link, model.resolve("skin.png"));
+            ModelScanWork.ScanTree linkedTree = ModelScanWork.ScanTree.capture(root);
+            BasicFileAttributes captured = (BasicFileAttributes) snapshotCall(
+                linkedTree,
+                "attributesOf",
+                new Class<?>[] { Path.class },
+                link);
+            check(captured != null && captured.isSymbolicLink(), "17 the snapshot keeps the link itself (NOFOLLOW)");
+            check(
+                snapshotCall(linkedTree, "isRegularFile", new Class<?>[] { Path.class }, link) == null,
+                "17 a link node is unknown to the snapshot, so the caller must fall back");
+            check(
+                Boolean.TRUE.equals(nextRegularFileRule(link, captured)),
+                "17 the fallback still follows the link and sees the png target");
+        } catch (IOException | UnsupportedOperationException | SecurityException unavailable) {
+            System.out.println("SKIP 17 symbolic link fixture unavailable: " + unavailable.getMessage());
+        }
+    }
+
+    /** 评审 17 的计数/规则探针：HEAD 上不存在，取不到就以断言失败报出来。 */
+    private static Object snapshotCall(Object tree, String name, Class<?>[] types, Object... args) throws Exception {
+        try {
+            return tree.getClass()
+                .getMethod(name, types)
+                .invoke(tree, args);
+        } catch (NoSuchMethodException missing) {
+            throw new AssertionError(
+                "review 17: ScanTree." + name + "() is missing; HEAD still finds nodes by recursion / stats on demand");
+        }
+    }
+
+    private static Object nextRegularFileRule(Path path, BasicFileAttributes attributes) throws Exception {
+        try {
+            return ModelScanWork.class.getMethod("isRegularFile", Path.class, BasicFileAttributes.class)
+                .invoke(null, path, attributes);
+        } catch (NoSuchMethodException missing) {
+            throw new AssertionError("review 17: ModelScanWork.isRegularFile(Path, BasicFileAttributes) is missing");
+        }
+    }
+
+    /** 假装是符号链接的节点属性；用来在没有建链接权限的机器上也能钉住 NOFOLLOW 回退规则。 */
+    private static final class LinkAttributes implements BasicFileAttributes {
+
+        @Override
+        public FileTime lastModifiedTime() {
+            return FileTime.fromMillis(0);
+        }
+
+        @Override
+        public FileTime lastAccessTime() {
+            return FileTime.fromMillis(0);
+        }
+
+        @Override
+        public FileTime creationTime() {
+            return FileTime.fromMillis(0);
+        }
+
+        @Override
+        public boolean isRegularFile() {
+            return false;
+        }
+
+        @Override
+        public boolean isDirectory() {
+            return false;
+        }
+
+        @Override
+        public boolean isSymbolicLink() {
+            return true;
+        }
+
+        @Override
+        public boolean isOther() {
+            return false;
+        }
+
+        @Override
+        public long size() {
+            return 0;
+        }
+
+        @Override
+        public Object fileKey() {
+            return null;
+        }
     }
 
     /** 04：有有效索引的现代 .ysm 热启动只整读源文件一次（源指纹），而不是扫描器各读一次。 */

@@ -741,27 +741,88 @@ public class ClientModelManager {
     static int cacheFileIdentityReadsForTest() {
         return CACHE_FILE_IDENTITY_READS.get();
     }
+
+    /**
+     * Stage attribution for one lazily re-read catalog payload. {@code totalNanos} is the sum of the measured stages,
+     * not a wall-clock span: gaps that are not instrumented (for example failure cleanup) are deliberately excluded
+     * instead of being folded into a stage. An unmeasured stage stays {@code -1}.
+     */
+    private static final class CatalogReloadProfile {
+
+        private final String model;
+        private final long submittedAt;
+        private long startedAt = -1L;
+        private long identityNanos = -1L;
+        private long readNanos = -1L;
+        private long decryptNanos = -1L;
+        private long deserializeNanos = -1L;
+        private long bridgeNanos = -1L;
+        private long publishNanos = -1L;
+        private long bytes = -1L;
+        private String source = "unknown";
+        private boolean published;
+
+        private CatalogReloadProfile(ResourceLocation modelId) {
+            this.model = String.valueOf(modelId);
+            this.submittedAt = System.nanoTime();
+        }
+
+        private long queueNanos() {
+            return startedAt < 0L ? -1L : Math.max(0L, startedAt - submittedAt);
+        }
+
+        private long totalNanos() {
+            long total = 0L;
+            long[] stages = { queueNanos(), identityNanos, readNanos, decryptNanos, deserializeNanos, bridgeNanos,
+                publishNanos };
+            for (long stage : stages) {
+                if (stage >= 0L) {
+                    total += stage;
+                }
+            }
+            return total;
+        }
+    }
+
+    /** Read-only view of the last finished catalog reload, for the offline fixture. */
+    record CatalogReloadProfileSnapshot(String model, String source, long queueNanos, long identityNanos,
+        long readNanos, long decryptNanos, long deserializeNanos, long bridgeNanos, long publishNanos,
+        long totalNanos, long bytes, String result) {}
+
+    private static final ThreadLocal<CatalogReloadProfile> CATALOG_RELOAD_PROFILE = new ThreadLocal<>();
+    @Nullable
+    private static volatile CatalogReloadProfileSnapshot lastCatalogReloadProfile;
+
+    @Nullable
+    static CatalogReloadProfileSnapshot lastCatalogReloadProfileForTest() {
+        return lastCatalogReloadProfile;
+    }
+
     private static final class CatalogReloadTask {
 
         private final long generation;
         private final long epoch;
         private final ResourceLocation cacheKey;
         private final String cachePath;
+        private final CatalogReloadProfile profile;
         /** Captured once on the loader thread, before the model is read. */
         @Nullable
         private volatile CacheFileIdentity identity;
 
-        private CatalogReloadTask(long generation, long epoch, ResourceLocation cacheKey, String cachePath) {
+        private CatalogReloadTask(ResourceLocation modelId, long generation, long epoch, ResourceLocation cacheKey,
+            String cachePath) {
             this.generation = generation;
             this.epoch = epoch;
             this.cacheKey = cacheKey;
             this.cachePath = cachePath;
+            this.profile = new CatalogReloadProfile(modelId);
         }
 
         private void captureIdentity() {
             if (identity != null) {
                 return;
             }
+            long startedAt = System.nanoTime();
             Path root = ServerModelManager.CACHE_CLIENT.toAbsolutePath()
                 .normalize();
             Path file = root.resolve(cachePath)
@@ -772,6 +833,7 @@ public class ClientModelManager {
                     identity = readCacheFileIdentity(cachePath);
                 }
             }
+            profile.identityNanos = System.nanoTime() - startedAt;
         }
     }
 
@@ -972,6 +1034,14 @@ public class ClientModelManager {
     private static final long MIN_BATCHED_TEXTURE_PIXELS = 8L * 1024 * 1024;
     /** 队列里最多挂多少个模型；满了就先暂停发布，避免已发布几何的模型把解码图无限期留在堆里。 */
     private static final int MAX_PENDING_TEXTURE_MODELS = 8;
+    /**
+     * Build sub-stage timing, opt-in and diagnostics-only. Enable with {@code -Dysmu.perf.buildStages=true},
+     * {@code YSMU_PERF_BUILD_STAGES=1} or {@code Config.DEBUG_MODEL_LOAD}; off by default so a normal client emits
+     * nothing. The env var is read once because it cannot change at runtime, while the property/Config are consulted
+     * per build so a config toggle takes effect without a restart.
+     */
+    private static final String BUILD_STAGES_PROPERTY = "ysmu.perf.buildStages";
+    private static final boolean BUILD_STAGES_ENV_ENABLED = "1".equals(System.getenv("YSMU_PERF_BUILD_STAGES"));
     /** Client thread only: publishBuiltModelChecked enqueues, tick drains. */
     private static final Deque<PendingTextureUpload> PENDING_TEXTURE_UPLOADS = new ArrayDeque<>();
 
@@ -1701,6 +1771,7 @@ public class ClientModelManager {
             lease = new BuildBudgetLease(reserveCompressed, reservePixels);
         }
         try {
+            ClientPerfTimeline.markBuildQueued(modelId, geometryKeys(data).size(), data.getTexture().size());
             modelLoader().submit(() -> {
                 try {
                     buildModel(modelId, data, generation, lease);
@@ -1787,11 +1858,21 @@ public class ClientModelManager {
      * are still plain maps - the client thread remains their only writer.
      */
     private static void buildModel(ResourceLocation modelId, ModelData data, long generation, BuildBudgetLease lease) {
+        ClientPerfTimeline.markBuildStarted(modelId);
+        boolean stageTiming = buildStageTimingEnabled();
+        long buildStartedAt = stageTiming ? System.nanoTime() : 0L;
+        long geometryNanos = 0L;
+        long decodeNanos = 0L;
+        long pbrNanos = 0L;
         boolean handedOff = false;
         try {
             List<BuiltGeo> built = new ArrayList<>();
             for (String key : geometryKeys(data)) {
+                long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
                 built.add(buildGeometry(modelId, data, key));
+                if (stageTiming) {
+                    geometryNanos += System.nanoTime() - stageStartedAt;
+                }
             }
             // Decode the textures here too, on the loader thread. Reading a PNG header, checking the limits against a
             // decompression bomb and decoding the image are all CPU work; only the upload that follows is a GL call,
@@ -1802,7 +1883,11 @@ public class ClientModelManager {
             for (Map.Entry<String, byte[]> entry : data.getTexture()
                 .entrySet()) {
                 try {
+                    long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
                     images.put(entry.getKey(), OuterFileTexture.decode(entry.getValue()));
+                    if (stageTiming) {
+                        decodeNanos += System.nanoTime() - stageStartedAt;
+                    }
                 } catch (Exception failure) {
                     // Leave it to the client thread, which registers the id and lets the texture manager substitute
                     // its shared missing texture - the behaviour this had before the decode moved here.
@@ -1817,25 +1902,32 @@ public class ClientModelManager {
                         .report(modelId, com.fox.ysmu.client.render.ModelFailureNotifier.Outcome.PARTIAL);
                 }
             }
-            // PBR components (normal/specular images) are decoded only when a host will consume them: the only caller
-            // of OuterFileTexture.preparePbr is the loader AngelicaPbrCompat registers with the host's PBR texture
-            // manager (client/compat/AngelicaPbrCompat.java:30-43), and without a host those pixels have no reader.
-            // They are also the largest thing a PBR texture adds to the heap (2 × w·h·4 per texture, wine_fox
-            // 01/11/15 and others ship PBR), and the published texture keeps them for the whole session - so decoding
-            // them for nobody is pure residency. The compressed bytes still travel with the texture (they are passed
-            // to uploadTextures as data.getPbrComponents() below), so preparePbr can decode them on demand if a host
-            // ever asks and the non-empty component map keeps uploadImage from treating a PBR texture as an ordinary
-            // one (it does not downscale when components are present). See AngelicaPbrCompat#isAvailable for why the
-            // answer is fixed before the first decode.
+            // PBR components (normal/specular images) are decoded only when a shader pack will consume them: the only
+            // caller of OuterFileTexture.preparePbr is the loader AngelicaPbrCompat registers with the host's PBR
+            // texture manager, and Angelica routes textures through that loader only while a shader pack is in use.
+            // With shaders off the host renders fixed-function and never asks for normal/specular maps, so decoding
+            // them in the build is pure work and pure residency - the largest thing a PBR texture adds to the heap
+            // (2 × w·h·4 per texture; a 4096² specular map alone is 64 MiB), kept by the published texture for the
+            // whole session. A host that cannot answer (old Angelica without IrisApi) stays on the eager path:
+            // isConsumingPbr returns true for "unknown" rather than moving the decode to the render thread.
+            // The compressed bytes still travel with the texture (they are passed to uploadTextures as
+            // data.getPbrComponents() below), so preparePbr can decode them on demand when a shader pack is enabled
+            // later, and the non-empty component map keeps uploadImage from treating a PBR texture as an ordinary one
+            // (it does not downscale when components are present). See AngelicaPbrCompat#isConsumingPbr for why the
+            // host answer is fixed before the first decode.
             Map<String, Map<Integer, BufferedImage>> components = new LinkedHashMap<>();
-            if (AngelicaPbrCompat.isAvailable()) {
+            if (AngelicaPbrCompat.isConsumingPbr()) {
                 for (Map.Entry<String, Map<Integer, byte[]>> base : data.getPbrComponents()
                     .entrySet()) {
                     Map<Integer, BufferedImage> roles = new LinkedHashMap<>();
                     for (Map.Entry<Integer, byte[]> role : base.getValue()
                         .entrySet()) {
                         try {
+                            long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
                             roles.put(role.getKey(), OuterFileTexture.decode(role.getValue()));
+                            if (stageTiming) {
+                                pbrNanos += System.nanoTime() - stageStartedAt;
+                            }
                         } catch (Exception failure) {
                             ysmu.LOG
                                 .warn("Could not decode PBR component {} of {}", role.getKey(), base.getKey(), failure);
@@ -1847,6 +1939,19 @@ public class ClientModelManager {
             COMPLETED_BUILDS
                 .add(new BuiltModel(modelId, built, data.getTexture(), images, components, data, generation, lease));
             handedOff = true;
+            if (stageTiming) {
+                long totalNanos = System.nanoTime() - buildStartedAt;
+                long otherNanos = totalNanos - geometryNanos - decodeNanos - pbrNanos;
+                ysmu.LOG.info(
+                    "[YSMU-PERF] build stages model={} geoMs={} decodeMs={} pbrMs={} otherMs={} totalMs={}",
+                    modelId,
+                    geometryNanos / 1_000_000.0,
+                    decodeNanos / 1_000_000.0,
+                    pbrNanos / 1_000_000.0,
+                    otherNanos / 1_000_000.0,
+                    totalNanos / 1_000_000.0);
+            }
+            ClientPerfTimeline.markBuildFinished(modelId);
         } catch (Throwable failure) {
             if (isTransientBuildFailure(failure)) {
                 // Environmental, not content: an OOM or a linkage error says nothing about the bytes, and the same
@@ -1881,6 +1986,14 @@ public class ClientModelManager {
                 lease.release();
             }
         }
+    }
+
+    /**
+     * E1: whether the loader should emit the per-build sub-stage line. Diagnostics only - it changes no build or
+     * publish decision, and the timestamps are skipped entirely while it is off.
+     */
+    private static boolean buildStageTimingEnabled() {
+        return BUILD_STAGES_ENV_ENABLED || Boolean.getBoolean(BUILD_STAGES_PROPERTY) || Config.DEBUG_MODEL_LOAD;
     }
 
     /**
@@ -2100,6 +2213,7 @@ public class ClientModelManager {
             }
         }
         built.geometryPublished = true;
+        ClientPerfTimeline.markGeometryPublished(built.modelId);
         // A texture that could not be uploaded must stop the publish, because the ready marker is the promise that
         // every texture of this model can be bound: marking it ready anyway would let the renderer bind an id that
         // never reached the texture manager, which is the resource-pack fallback and the shared missing texture.
@@ -2126,6 +2240,7 @@ public class ClientModelManager {
             finishPublishedModel(built);
         } else {
             PENDING_TEXTURE_UPLOADS.addLast(new PendingTextureUpload(built));
+            ClientPerfTimeline.markUploadQueued(built.modelId);
             ysmu.LOG.info(
                 "[YSMU-PERF] texture upload queued model={} textures={} pendingModels={}",
                 built.modelId,
@@ -2254,6 +2369,9 @@ public class ClientModelManager {
                 }
                 markGeometryReady(built.modelId);
                 committed = true;
+            }
+            if (committed) {
+                ClientPerfTimeline.markUploadComplete(built.modelId);
             }
             if (committed && isDefaultModelId(built.modelId)) {
                 // 评审 14：默认模型的动画仍在安装半边补齐；有后台准备包时直接安装，否则走原来的 inline 回退。
@@ -3895,6 +4013,26 @@ public class ClientModelManager {
         return complete;
     }
 
+    /**
+     * Whether {@link #uploadTexture} keeps a decoded base texture's <em>compressed</em> PBR components attached
+     * ({@code componentData}) instead of registering a plain texture.
+     * <p>
+     * That is the route when {@code buildModel} skipped the component decode - no shader pack, no host, or the eager
+     * default path - so the texture must keep the compressed bytes rather than fall through to
+     * {@link #registerTexture}. Keeping them matters twice: {@link OuterFileTexture#uploadImage} skips the
+     * {@code TEXTURE_TARGET_SIZE} downscale while either component map is non-empty, and
+     * {@link OuterFileTexture#preparePbr} can decode them on demand if a shader pack is enabled later.
+     * <p>
+     * Pure and package-visible so the headless fixture can pin the route without constructing a texture or touching GL.
+     *
+     * @param hasDecodedBase     whether the loader thread already decoded the base image
+     * @param hasComponentImages whether decoded PBR component images are present
+     * @param hasComponents      whether compressed PBR component bytes are present
+     */
+    static boolean pbrComponentDataRoute(boolean hasDecodedBase, boolean hasComponentImages, boolean hasComponents) {
+        return hasDecodedBase && !hasComponentImages && hasComponents;
+    }
+
     /** One texture of {@link #uploadTextures}; split out so the tick-budgeted queue uses the same rules. */
     private static boolean uploadTexture(ResourceLocation id, Map.Entry<String, byte[]> entry,
         Map<String, BufferedImage> decoded, Map<String, Map<Integer, byte[]>> components,
@@ -3914,9 +4052,12 @@ public class ClientModelManager {
             if (base != null && componentImages.containsKey(entry.getKey())) {
                 ModelTextureRegistry
                     .register(textureId, new OuterFileTexture(base, componentImages.get(entry.getKey())));
-            } else if (base != null && components.containsKey(entry.getKey())) {
-                // A decoded base with only compressed PBR components: the no-host case (buildModel skipped the
-                // component decode) or a component that failed to decode. Hand the texture its base image so it is
+            } else if (pbrComponentDataRoute(
+                base != null,
+                componentImages.containsKey(entry.getKey()),
+                components.containsKey(entry.getKey()))) {
+                // A decoded base with only compressed PBR components: the no-shader/no-host case, where buildModel
+                // deliberately skipped the component decode. Hand the texture its base image so it is
                 // not decoded a second time, and keep the compressed bytes so the texture stays PBR-classified -
                 // OuterFileTexture.uploadImage does not downscale while either component map is non-empty, and
                 // preparePbr can still decode them if a host asks.
@@ -4752,7 +4893,7 @@ public class ClientModelManager {
             return;
         }
         final long epoch = registrationEpoch(cacheKey);
-        final CatalogReloadTask task = new CatalogReloadTask(generation, epoch, cacheKey, cachePath);
+        final CatalogReloadTask task = new CatalogReloadTask(modelId, generation, epoch, cacheKey, cachePath);
         synchronized (GEOMETRY_STATE_LOCK) {
             if (generation != SYNC_GENERATION || registrationEpoch(cacheKey) != epoch
                 || !CATALOG_RELOADABLE.contains(modelId) || CATALOG_RELOAD_FAILED.contains(modelId)
@@ -4797,57 +4938,108 @@ public class ClientModelManager {
      * failure, and its cleanup must not remove the newer task's in-flight marker.
      */
     private static void runCatalogReload(ResourceLocation modelId, CatalogReloadTask task) {
+        CatalogReloadProfile profile = task.profile;
         try {
             runCatalogReloadBody(modelId, task);
         } finally {
-            CATALOG_RELOAD_COMPLETED.incrementAndGet();
+            try {
+                logCatalogReloadProfile(profile);
+            } finally {
+                CATALOG_RELOAD_COMPLETED.incrementAndGet();
+            }
         }
     }
 
     private static void runCatalogReloadBody(ResourceLocation modelId, CatalogReloadTask task) {
-        task.captureIdentity();
-        ModelData loaded = null;
-        Throwable failure = null;
+        CatalogReloadProfile profile = task.profile;
+        profile.startedAt = System.nanoTime();
+        CATALOG_RELOAD_PROFILE.set(profile);
         try {
-            loaded = loadCatalogContent(modelId);
-        } catch (Throwable thrown) {
-            failure = thrown;
-        }
-        boolean current;
-        boolean published = false;
-        synchronized (GEOMETRY_STATE_LOCK) {
-            current = isCurrentCatalogReload(modelId, task);
-            if (current) {
-                if (loaded != null) {
-                    CATALOG_CONTENT.put(modelId, loaded);
-                    CATALOG_RELOAD_FAILED.remove(modelId);
-                    published = true;
-                } else {
-                    CATALOG_RELOAD_FAILED.add(modelId);
-                }
+            task.captureIdentity();
+            ModelData loaded = null;
+            Throwable failure = null;
+            try {
+                loaded = loadCatalogContent(modelId);
+            } catch (Throwable thrown) {
+                failure = thrown;
             }
-            // remove(key, value) keeps a newer round's marker for the same id intact.
-            CATALOG_RELOADING.remove(modelId, task);
+            boolean current;
+            boolean published = false;
+            long publishStartedAt = System.nanoTime();
+            synchronized (GEOMETRY_STATE_LOCK) {
+                current = isCurrentCatalogReload(modelId, task);
+                if (current) {
+                    if (loaded != null) {
+                        CATALOG_CONTENT.put(modelId, loaded);
+                        CATALOG_RELOAD_FAILED.remove(modelId);
+                        published = true;
+                    } else {
+                        CATALOG_RELOAD_FAILED.add(modelId);
+                    }
+                }
+                // remove(key, value) keeps a newer round's marker for the same id intact.
+                CATALOG_RELOADING.remove(modelId, task);
+            }
+            profile.publishNanos = System.nanoTime() - publishStartedAt;
+            profile.published = published;
+            if (!current) {
+                return;
+            }
+            if (published) {
+                return;
+            }
+            if (failure != null) {
+                ysmu.LOG.warn("Failed to reload catalog content for {}", modelId, failure);
+            } else {
+                ysmu.LOG.warn("Catalog content for {} could not be re-read from the client cache", modelId);
+            }
+            // The sync round that delivered this id may already be complete, so no packet-04 may be sent from here.
+            // Drop the unreadable cache entry instead: that is the durable signal the next round reads as a cache miss.
+            // An Error (OOM, linkage) says nothing about the file's content, so a transient environment failure keeps
+            // it for the next round's normal sidecar path instead of forcing a re-download.
+            if (task.generation == SYNC_GENERATION && CATALOG_RELOAD_FAILED.contains(modelId)
+                && (failure == null || !(failure instanceof Error))) {
+                invalidateClientCacheFile(modelId, task);
+            }
+        } finally {
+            CATALOG_RELOAD_PROFILE.remove();
         }
-        if (!current) {
-            return;
-        }
-        if (published) {
-            return;
-        }
-        if (failure != null) {
-            ysmu.LOG.warn("Failed to reload catalog content for {}", modelId, failure);
-        } else {
-            ysmu.LOG.warn("Catalog content for {} could not be re-read from the client cache", modelId);
-        }
-        // The sync round that delivered this id may already be complete, so no packet-04 may be sent from here. Drop
-        // the unreadable cache entry instead: that is the durable signal the next round reads as a cache miss. An
-        // Error (OOM, linkage) says nothing about the file's content, so a transient environment failure keeps it for
-        // the next round's normal sidecar path instead of forcing a re-download.
-        if (task.generation == SYNC_GENERATION && CATALOG_RELOAD_FAILED.contains(modelId)
-            && (failure == null || !(failure instanceof Error))) {
-            invalidateClientCacheFile(modelId, task);
-        }
+    }
+
+    private static void logCatalogReloadProfile(CatalogReloadProfile profile) {
+        CatalogReloadProfileSnapshot snapshot = new CatalogReloadProfileSnapshot(
+            profile.model,
+            profile.source,
+            profile.queueNanos(),
+            profile.identityNanos,
+            profile.readNanos,
+            profile.decryptNanos,
+            profile.deserializeNanos,
+            profile.bridgeNanos,
+            profile.publishNanos,
+            profile.totalNanos(),
+            profile.bytes,
+            profile.published ? "ok" : "fail");
+        // Publish the read-only snapshot before the completion counter so a fixture that waits on the counter sees it.
+        lastCatalogReloadProfile = snapshot;
+        ysmu.LOG.info(
+            "[YSMU-PERF] catalog reload phases model={} source={} queueMs={} identityMs={} readMs={} decryptMs={} deserializeMs={} bridgeMs={} publishMs={} totalMs={} bytes={} result={}",
+            profile.model,
+            profile.source,
+            catalogMillis(snapshot.queueNanos()),
+            catalogMillis(snapshot.identityNanos()),
+            catalogMillis(snapshot.readNanos()),
+            catalogMillis(snapshot.decryptNanos()),
+            catalogMillis(snapshot.deserializeNanos()),
+            catalogMillis(snapshot.bridgeNanos()),
+            catalogMillis(snapshot.publishNanos()),
+            catalogMillis(snapshot.totalNanos()),
+            snapshot.bytes(),
+            snapshot.result());
+    }
+
+    private static double catalogMillis(long nanos) {
+        return nanos < 0L ? -1.0 : nanos / 1_000_000.0;
     }
 
     @Nullable
@@ -5022,6 +5214,8 @@ public class ClientModelManager {
 
     /** Client thread: resets the sync state, clears the runtime caches, then reads the cache directory. */
     private static void prepareModelSync() {
+        boolean tracing = ClientPerfTimeline.perfTraceEnabled();
+        long prepareStart = tracing ? System.nanoTime() : 0L;
         final long generation;
         synchronized (com.fox.ysmu.network.message.RequestLoadModel.class) {
             generation = SYNC_GENERATION + 1L;
@@ -5030,45 +5224,124 @@ public class ClientModelManager {
             PASSWORD_UUID = null;
             com.fox.ysmu.network.message.RequestLoadModel.clearPendingLoads();
         }
+        long generationDone = tracing ? System.nanoTime() : 0L;
         pendingModelSync = null;
         ysmu.LOG.info(
             "YSM client starting model sync: currentModels={}, rememberedCachedModels={}",
             MODELS.size(),
             CACHE_MD5.size());
         clearCachedModelMd5(false);
+        long md5Cleared = tracing ? System.nanoTime() : 0L;
         // CUI-01: the cache reset and the cache-directory listing run in this one client task, in this order, so
         // the reply describes the state the client is actually in when it is built.
         clearRuntimeModelCaches();
+        long cachesCleared = tracing ? System.nanoTime() : 0L;
         long deadline = System.currentTimeMillis() + SYNC_WORLD_WAIT_MILLIS;
         // M-10: a name is only a claim until the bytes behind it are checked, and that is file IO. 评审 15 moves the
         // directory listing into the same pool task, so the client thread no longer walks the cache root.
+        final boolean traceEnabled = tracing;
+        final long generationNanos = tracing ? generationDone - prepareStart : -1L;
+        final long md5Nanos = tracing ? md5Cleared - generationDone : -1L;
+        final long clearNanos = tracing ? cachesCleared - md5Cleared : -1L;
         Runnable verification = () -> {
+            long listingStart = traceEnabled ? System.nanoTime() : 0L;
             String[] candidates = getMd5Info();
-            verifyCachedModelFiles(candidates, generation, deadline);
+            long listingNanos = traceEnabled ? System.nanoTime() - listingStart : -1L;
+            LegacyVerificationTrace verifyTrace = traceEnabled ? new LegacyVerificationTrace() : null;
+            verifyCachedModelFiles(candidates, generation, deadline, verifyTrace);
+            if (traceEnabled) {
+                ysmu.LOG.info(
+                    "[YSMU-PERF] model sync prepare generationMs={} md5ClearMs={} runtimeClearMs={} listingMs={} verifyMs={} candidates={} checked={} verified={} hashed={} hashMs={} aborted={}",
+                    millisOf(generationNanos),
+                    millisOf(md5Nanos),
+                    millisOf(clearNanos),
+                    millisOf(listingNanos),
+                    millisOf(verifyTrace.verifyNanos),
+                    verifyTrace.total,
+                    verifyTrace.checked,
+                    verifyTrace.verified,
+                    verifyTrace.hashed,
+                    millisOf(verifyTrace.hashNanos),
+                    verifyTrace.aborted);
+            }
         };
         ThreadTools.THREAD_POOL.submit(verification);
     }
 
+    /**
+     * Diagnostics for one legacy cache verification pass; only allocated when the opt-in stage trace is on, so the
+     * production pass records nothing.
+     */
+    private static final class LegacyVerificationTrace {
+
+        private int total;
+        private int checked;
+        private int verified;
+        private int hashed;
+        private long hashNanos;
+        private long verifyNanos = -1L;
+        private boolean aborted;
+    }
+
+    private static double millisOf(long nanos) {
+        return nanos < 0L ? -1.0D : nanos / 1_000_000.0D;
+    }
+
     /** Pool thread: keeps the names whose file content really hashes to them, then reschedules the reply. */
-    private static void verifyCachedModelFiles(String[] candidates, long generation, long deadline) {
+    private static void verifyCachedModelFiles(String[] candidates, long generation, long deadline,
+        @Nullable LegacyVerificationTrace trace) {
         List<String> verified = new ArrayList<>(candidates.length);
-        for (String name : candidates) {
-            if (generation != SYNC_GENERATION || Thread.currentThread()
-                .isInterrupted()) {
-                return;
+        if (trace != null) {
+            trace.total = candidates.length;
+        }
+        long verifyStart = trace == null ? 0L : System.nanoTime();
+        try {
+            for (String name : candidates) {
+                if (generation != SYNC_GENERATION || Thread.currentThread()
+                    .isInterrupted()) {
+                    if (trace != null) {
+                        trace.aborted = true;
+                    }
+                    return;
+                }
+                if (trace != null) {
+                    trace.checked++;
+                }
+                File file = ServerModelManager.CACHE_CLIENT.resolve(name)
+                    .toFile();
+                if (cacheFileStillVerified(file, name)) {
+                    verified.add(name);
+                    if (trace != null) {
+                        trace.verified++;
+                    }
+                } else {
+                    long hashStart = trace == null ? 0L : System.nanoTime();
+                    boolean matches = contentMatchesFileName(file, name);
+                    if (trace != null) {
+                        trace.hashed++;
+                        trace.hashNanos += System.nanoTime() - hashStart;
+                    }
+                    if (matches) {
+                        rememberCacheVerified(file);
+                        verified.add(name);
+                        if (trace != null) {
+                            trace.verified++;
+                        }
+                    } else {
+                        // A crash or a disconnect can leave a half-written file under a full MD5 name; reporting it
+                        // would make the server grant a load request that can never succeed, and it would never
+                        // resend the file.
+                        CACHE_VERIFICATIONS.remove(cacheVerificationKey(file));
+                        ysmu.LOG.warn(
+                            "YSM client discarding stale model cache file {}: its content is not {}",
+                            file,
+                            name);
+                    }
+                }
             }
-            File file = ServerModelManager.CACHE_CLIENT.resolve(name)
-                .toFile();
-            if (cacheFileStillVerified(file, name)) {
-                verified.add(name);
-            } else if (contentMatchesFileName(file, name)) {
-                rememberCacheVerified(file);
-                verified.add(name);
-            } else {
-                // A crash or a disconnect can leave a half-written file under a full MD5 name; reporting it would
-                // make the server grant a load request that can never succeed, and it would never resend the file.
-                CACHE_VERIFICATIONS.remove(cacheVerificationKey(file));
-                ysmu.LOG.warn("YSM client discarding stale model cache file {}: its content is not {}", file, name);
+        } finally {
+            if (trace != null) {
+                trace.verifyNanos = System.nanoTime() - verifyStart;
             }
         }
         String[] md5Info = verified.toArray(new String[0]);
@@ -5274,13 +5547,35 @@ public class ClientModelManager {
             java.io.File cacheFile = ServerModelManager.CACHE_CLIENT.resolve(path)
                 .toFile();
             if (!cacheFile.isFile()) return null;
-            byte[] fileBytes = org.apache.commons.io.FileUtils.readFileToByteArray(cacheFile);
+            CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
+            byte[] fileBytes;
+            long readStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                fileBytes = org.apache.commons.io.FileUtils.readFileToByteArray(cacheFile);
+            } finally {
+                if (profile != null) {
+                    profile.readNanos = System.nanoTime() - readStartedAt;
+                }
+            }
+            if (profile != null) {
+                profile.bytes = fileBytes.length;
+            }
             passRawCacheReadFenceForTest();
             if (generation != currentGeneration()) {
                 return null;
             }
-            byte[] clearBytes = com.fox.ysmu.client.sync.OpenYsmModelSyncClient.readClientCacheToClearBytes(fileBytes);
+            byte[] clearBytes;
+            long decryptStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                clearBytes = com.fox.ysmu.client.sync.OpenYsmModelSyncClient
+                    .readClientCacheToClearBytes(fileBytes);
+            } finally {
+                if (profile != null) {
+                    profile.decryptNanos = System.nanoTime() - decryptStartedAt;
+                }
+            }
             if (clearBytes == null) return null;
+            long deserializeStartedAt = profile == null ? -1L : System.nanoTime();
             try (
                 com.fox.ysmu.model.resource.YSMBinaryDeserializer deserializer = new com.fox.ysmu.model.resource.YSMBinaryDeserializer(
                     clearBytes,
@@ -5298,6 +5593,10 @@ public class ClientModelManager {
                 // 使首播不再在主线程解密（消除 ~0.5s 卡顿）。
                 com.fox.ysmu.client.audio.YSMSoundManager.cacheModelSounds(mainModelId, raw);
                 return raw;
+            } finally {
+                if (profile != null) {
+                    profile.deserializeNanos = System.nanoTime() - deserializeStartedAt;
+                }
             }
         } catch (Exception e) {
             ysmu.LOG.warn("Failed to load raw model from cache for {}: {}", mainModelId, e.getMessage());
@@ -5325,7 +5624,12 @@ public class ClientModelManager {
             return null;
         }
         String cachePath = CACHED_MODEL_MD5.get(mainModelId);
-        if (cachePath != null && !OPENYSM_CACHE_FORMAT.contains(mainModelId)) {
+        CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
+        boolean openYsmCache = OPENYSM_CACHE_FORMAT.contains(mainModelId);
+        if (profile != null) {
+            profile.source = cachePath != null && !openYsmCache ? "legacy" : openYsmCache ? "openysm" : "unknown";
+        }
+        if (cachePath != null && !openYsmCache) {
             ModelData legacy = loadLegacyCachedModelData(mainModelId, cachePath);
             if (legacy != null) {
                 return legacy;
@@ -5336,7 +5640,15 @@ public class ClientModelManager {
             return null;
         }
         try {
-            ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, raw.modelId, true);
+            ModelData data;
+            long bridgeStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                data = RawYsmModelAdapter.toLegacyModelData(raw, raw.modelId, true);
+            } finally {
+                if (profile != null) {
+                    profile.bridgeNanos = System.nanoTime() - bridgeStartedAt;
+                }
+            }
             // Give the reload the same content identity the original registration used, so an evicted-then-reloaded
             // geometry can come back from the baked cache instead of being rebuilt from the payload.
             if (cachePath != null) {
@@ -5366,10 +5678,31 @@ public class ClientModelManager {
             if (!cacheFile.isFile()) {
                 return null;
             }
-            ModelData data = EncryptTools.decryptModel(
-                UuidUtils.asBytes(passwordUuid),
-                password,
-                FileUtils.readFileToByteArray(cacheFile));
+            CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
+            byte[] fileBytes;
+            long readStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                fileBytes = FileUtils.readFileToByteArray(cacheFile);
+            } finally {
+                if (profile != null) {
+                    profile.readNanos = System.nanoTime() - readStartedAt;
+                }
+            }
+            if (profile != null) {
+                profile.bytes = fileBytes.length;
+            }
+            ModelData data;
+            // EncryptTools.decryptModel performs AES, inflate and the container deserialization in one call and is
+            // outside this file's instrumentation scope. decryptNanos is that whole call; deserializeNanos stays -1
+            // rather than being guessed.
+            long decryptStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                data = EncryptTools.decryptModel(UuidUtils.asBytes(passwordUuid), password, fileBytes);
+            } finally {
+                if (profile != null) {
+                    profile.decryptNanos = System.nanoTime() - decryptStartedAt;
+                }
+            }
             if (data == null) {
                 return null;
             }
@@ -5471,6 +5804,9 @@ public class ClientModelManager {
     }
 
     private static void clearRuntimeModelCaches() {
+        boolean tracing = ClientPerfTimeline.perfTraceEnabled();
+        long clearStart = tracing ? System.nanoTime() : 0L;
+        int modelsBefore = tracing ? MODELS.size() : 0;
         ysmu.LOG.info(
             "YSM client clearing runtime model caches: models={}, scales={}, extraInfo={}, extraAnimations={}",
             MODELS.size(),
@@ -5591,6 +5927,12 @@ public class ClientModelManager {
         // The engine's two caches are the last piece: they outlive every table above and are not cleared by anything
         // else in this method. See releaseEngineCaches.
         releaseEngineCaches();
+        if (tracing) {
+            ysmu.LOG.info(
+                "[YSMU-PERF] runtime cache clear models={} ms={}",
+                modelsBefore,
+                millisOf(System.nanoTime() - clearStart));
+        }
     }
 
     /**
@@ -5817,6 +6159,7 @@ public class ClientModelManager {
      * reload does not change the server (see {@link #clearRuntimeModelCaches}, review RB-2).
      */
     public static void clearConnectionState() {
+        lastCatalogReloadProfile = null;
         PASSWORD = null;
         PASSWORD_UUID = null;
         // A reply still waiting for a world belongs to the connection that just ended, so drop it and invalidate the

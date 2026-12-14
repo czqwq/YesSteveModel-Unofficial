@@ -1,9 +1,12 @@
 package com.fox.ysmu.client.sync;
 
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -18,6 +21,9 @@ import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 
 import rip.ysm.security.YsmCrypt;
 
@@ -136,6 +142,8 @@ public final class CatalogSidecarCheck {
             CatalogSidecar.delete(11L, 22L);
         }
         checkOldVersionFallsBack();
+        checkUnchangedSidecarReuses(data, authors, sounds, functions);
+        checkMissingTexturesRewrites(data, authors, sounds, functions);
     }
 
     /** v1 sidecars written by the previous build must be rejected once, then rewritten by the full parse. */
@@ -159,8 +167,203 @@ public final class CatalogSidecarCheck {
         try {
             check(CatalogSidecar.read(11L, 22L) == null, "16 old sidecar version falls back to a full parse");
         } finally {
-            Files.deleteIfExists(file);
+            CatalogSidecar.delete(11L, 22L);
         }
+    }
+
+    /**
+     * A sidecar whose content hash is unchanged must not be rewritten: a second write of the same content is an
+     * integrity-checked reuse (same bytes, same mtime). A version bump, damage, absence or a changed content hash
+     * all keep the original write path and reproduce the same deterministic bytes.
+     */
+    private static void checkUnchangedSidecarReuses(ModelData data, List<RawYsmModel.RawMetadata.Author> authors,
+        Map<String, Integer> sounds, Map<String, RawYsmModel.RawDataFile> functions) throws Exception {
+        long hash1 = 33L;
+        long hash2 = 44L;
+        Path directory = ServerModelManager.CACHE_CLIENT.resolve("catalog");
+        Path file = directory.resolve(String.format("%016x%016x.ysmc", hash1, hash2));
+        Path changedFile = directory.resolve(String.format("%016x%016x.ysmc", 55L, 66L));
+        CatalogSidecar.delete(hash1, hash2);
+        CatalogSidecar.delete(55L, 66L);
+        try {
+            long writes = CatalogSidecar.writeCount();
+            long reuses = CatalogSidecar.reuseCount();
+
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(Files.isRegularFile(file), "16 sidecar first write creates the file");
+            check(CatalogSidecar.writeCount() == writes + 1L, "16 sidecar first write is counted");
+            check(CatalogSidecar.reuseCount() == reuses, "16 sidecar first write is not a reuse");
+            byte[] first = Files.readAllBytes(file);
+            FileTime firstModified = Files.getLastModifiedTime(file);
+            CatalogSidecar.StoredCatalog firstRead = CatalogSidecar.read(hash1, hash2);
+            check(firstRead != null, "16 first sidecar reads back at the current version");
+
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 1L, "16 unchanged sidecar is not rewritten");
+            check(CatalogSidecar.reuseCount() == reuses + 1L, "16 unchanged sidecar is counted as a reuse");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 unchanged sidecar keeps byte-identical ciphertext");
+            check(firstModified.equals(Files.getLastModifiedTime(file)), "16 unchanged sidecar keeps its mtime");
+            check(CatalogSidecar.read(hash1, hash2) != null, "16 reused sidecar still decrypts and parses");
+
+            byte[] key = OpenYsmModelSyncClient.localClientKey();
+            check(key != null, "16 local client key is available for the rewrite fixture");
+            writeEncryptedSidecar(
+                file,
+                key,
+                "{\"version\":1,\"modelId\":\"old_reuse\",\"pad\":\""
+                    + "x".repeat(600)
+                    + "\"}");
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 2L, "16 old-version sidecar is rewritten");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 rewrite reproduces the same encrypted bytes");
+            check(CatalogSidecar.read(hash1, hash2) != null, "16 rewritten sidecar reads back");
+
+            byte[] damaged = first.clone();
+            damaged[damaged.length / 2] ^= 0x5A;
+            Files.write(file, damaged);
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 3L, "16 damaged sidecar is rewritten");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 damage repair reproduces the same encrypted bytes");
+            check(CatalogSidecar.read(hash1, hash2) != null, "16 repaired sidecar reads back");
+
+            // The version prefix and the encrypted trailer are both valid, but the JSON body lost its final brace.
+            // hasCurrentSidecar cannot see that; only the full read can, and it must stop the next write from
+            // reusing the unreadable file.
+            writeEncryptedSidecar(
+                file,
+                key,
+                "{\"version\":2,\"modelId\":\"truncated_body\",\"pad\":\"" + "x".repeat(600) + "\"");
+            check(
+                CatalogSidecar.read(hash1, hash2) == null,
+                "16 valid header/trailer with a truncated body fails the full read");
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(
+                CatalogSidecar.writeCount() == writes + 4L,
+                "16 a failed full read forces the write past prefix reuse");
+            check(
+                CatalogSidecar.reuseCount() == reuses + 1L,
+                "16 the forced repair rewrite is not counted as a reuse");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 truncated-body repair reproduces the same encrypted bytes");
+            check(CatalogSidecar.read(hash1, hash2) != null, "16 repaired truncated body reads back");
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 4L, "16 a repaired sidecar is not rewritten again");
+            check(CatalogSidecar.reuseCount() == reuses + 2L, "16 a repaired sidecar returns to prefix reuse");
+
+            Files.delete(file);
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 5L, "16 missing sidecar is written");
+            check(Files.isRegularFile(file), "16 missing sidecar is recreated");
+
+            // A pack updated under the same model id has a new content hash: its sidecar is a new file, and the
+            // previous content's sidecar is not touched.
+            CatalogSidecar.write(55L, 66L, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 6L, "16 changed content identity writes its own sidecar");
+            check(Files.isRegularFile(changedFile), "16 changed content identity has its own file");
+            check(CatalogSidecar.read(55L, 66L) != null, "16 changed content identity reads back");
+            check(
+                Arrays.equals(first, Files.readAllBytes(file)),
+                "16 a new content identity leaves the old sidecar alone");
+        } finally {
+            CatalogSidecar.delete(hash1, hash2);
+            CatalogSidecar.delete(55L, 66L);
+        }
+    }
+
+    /**
+     * A v2 sidecar may decrypt, parse as JSON and carry a valid trailer while still being unusable: `"textures": null`
+     * is the shape the review probe produced. The reuse prefix check cannot see the body, so the read itself must
+     * reject it, the next write must repair the file, and the repaired file must return to the ordinary reuse path.
+     */
+    private static void checkMissingTexturesRewrites(ModelData data, List<RawYsmModel.RawMetadata.Author> authors,
+        Map<String, Integer> sounds, Map<String, RawYsmModel.RawDataFile> functions) throws Exception {
+        long hash1 = 77L;
+        long hash2 = 88L;
+        Path directory = ServerModelManager.CACHE_CLIENT.resolve("catalog");
+        Path file = directory.resolve(String.format("%016x%016x.ysmc", hash1, hash2));
+        CatalogSidecar.delete(hash1, hash2);
+        try {
+            long writes = CatalogSidecar.writeCount();
+            long reuses = CatalogSidecar.reuseCount();
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(CatalogSidecar.writeCount() == writes + 1L, "16 null-textures fixture writes initially");
+
+            byte[] key = OpenYsmModelSyncClient.localClientKey();
+            check(key != null, "16 local client key is available for the null-textures fixture");
+            String original = new String(YsmCrypt.decrypt(Files.readAllBytes(file), key), StandardCharsets.UTF_8);
+            JsonObject body = new JsonParser().parse(original)
+                .getAsJsonObject();
+            body.add("textures", JsonNull.INSTANCE);
+            String edited = body.toString();
+            check(!original.equals(edited), "16 null-textures fixture actually changes the body");
+            check(
+                new JsonParser().parse(edited)
+                    .getAsJsonObject()
+                    .get("textures")
+                    .isJsonNull(),
+                "16 null-textures fixture is still valid JSON with an explicit null");
+            writeEncryptedSidecar(file, key, edited);
+
+            // Version prefix and encrypted trailer are intact, so hasCurrentSidecar would still call this current.
+            // Assert that directly: the miss below must come from the structural read, not from a damaged packet.
+            try {
+                Method prefixCheck = CatalogSidecar.class
+                    .getDeclaredMethod("hasCurrentSidecar", Path.class, byte[].class);
+                prefixCheck.setAccessible(true);
+                check(
+                    (boolean) prefixCheck.invoke(null, file, key),
+                    "16 null-textures fixture still passes the encrypted-prefix reuse check");
+            } catch (ReflectiveOperationException failure) {
+                throw new AssertionError("16 cannot inspect the sidecar prefix check", failure);
+            }
+            check(
+                CatalogSidecar.read(hash1, hash2) == null,
+                "16 JSON-valid sidecar with null textures is rejected");
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(
+                CatalogSidecar.writeCount() == writes + 2L,
+                "16 rejected sidecar body is rewritten past prefix reuse");
+            check(
+                CatalogSidecar.reuseCount() == reuses,
+                "16 the null-textures repair is not counted as a reuse");
+
+            CatalogSidecar.StoredCatalog repaired = CatalogSidecar.read(hash1, hash2);
+            check(repaired != null && repaired.textures.contains("skin.png"),
+                "16 repaired sidecar reads back with its textures");
+            check(
+                repaired != null && repaired.toCatalogData()
+                    .getPlayerTextureNames()
+                    .contains("skin.png"),
+                "16 repaired sidecar builds catalog data");
+
+            CatalogSidecar.write(hash1, hash2, data, authors, sounds, functions);
+            check(
+                CatalogSidecar.writeCount() == writes + 2L,
+                "16 repaired sidecar is not rewritten again");
+            check(
+                CatalogSidecar.reuseCount() == reuses + 1L,
+                "16 repaired sidecar returns to prefix reuse");
+        } finally {
+            CatalogSidecar.delete(hash1, hash2);
+        }
+    }
+
+    private static void writeEncryptedSidecar(Path file, byte[] key, String json) throws Exception {
+        Files.createDirectories(file.getParent());
+        Files.write(
+            file,
+            YsmCrypt.encrypt(
+                json.getBytes(StandardCharsets.UTF_8),
+                key,
+                false)
+                .data());
     }
 
     private static void check(boolean condition, String label) {

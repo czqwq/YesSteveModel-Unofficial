@@ -121,6 +121,10 @@ public final class ModelCacheWriter {
     // rejected payload with a duplicate legacy origin field; invalidate it as well as pre-origin caches.
     // 15 -> 16: historical decoder now follows upstream v1..32 layouts, property order,
     // nullable resources and replacement match vectors; old baked meanings must be rebuilt.
+    // 16 stays: the Jackson boolean-coercion acceptance fix only widened the validation gate, while the folder bake
+    // keeps Gson's getBool for `mirror` (YSMFolderDeserializer.parseGeometry/parseCube). That makes the baked mirror
+    // geometry byte-identical to 86c8923 again; the intermediate Jackson-valued bake existed only on this unmerged
+    // branch, so a salt bump would force a full re-bake for no payload difference.
     static final int OPEN_YSM_BAKE_VERSION = 16;
 
     /**

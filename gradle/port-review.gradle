@@ -231,7 +231,17 @@ tasks.register('scanBenchmark', JavaExec) {
     mainClass.set('com.fox.ysmu.perf.ScanBenchmark')
     maxHeapSize = '1536m'
     workingDir = file(providers.gradleProperty('benchWorkDir').orElse('tmp/scan-benchmark').get())
-    doFirst { workingDir.mkdirs() }
+    doFirst {
+        workingDir.mkdirs()
+        systemProperty 'ysmu.scanPhases.detail',
+            providers.gradleProperty('scanPhaseDetail').orElse('false').get()
+        def recording = providers.gradleProperty('scanJfr').orNull
+        if (recording != null && !recording.isBlank()) {
+            def target = file(recording)
+            target.parentFile.mkdirs()
+            jvmArgs "-XX:StartFlightRecording=filename=${target.absolutePath},settings=profile,dumponexit=true,maxsize=256m"
+        }
+    }
 }
 
 tasks.register('keepAliveCheck', JavaExec) {

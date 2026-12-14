@@ -4,6 +4,18 @@ import javax.annotation.Nullable;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.Config;
+import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
+import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
+import com.fox.ysmu.model.resource.YSMBinarySerializer;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.network.message.SyncModelInfo;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import rip.ysm.security.YSMByteBuf;
+
 /**
  * Offline regression fixture for the B3 client loading measurements.
  *
@@ -49,7 +61,7 @@ public final class ClientPerfTimelineCheck {
         }
     }
 
-    private static void run() {
+    private static void run() throws Exception {
         defaultAppliedThenTarget();
         defaultRequestedThenTarget();
         sameIdSecondRoundAndSupersede();
@@ -65,9 +77,22 @@ public final class ClientPerfTimelineCheck {
         tailSlowFramesAndPostTruncation();
         injectedHeapAndGc();
         publishAndUploadStatistics();
+        startupProfileStages();
+        startupProfileMissingAndTimeout();
+        startupProfileConnectionReset();
+        defaultDoesNotOwnTargetProfile();
+        defaultUploadBeforeTargetDoesNotShiftDraw();
         missingEndDoesNotAccumulate();
         syncStartMidFrameDoesNotLeak();
         syncCompletionCountSemantics();
+        perfTraceGatingAndStageFields();
+        selectionSamplingTrace();
+        selectionBoundaryTrace();
+        selectionChangeDriven();
+        selectionSnapshotClearedBySyncReset();
+        footerFailureCountsWithoutDetail();
+        sendTraceDoesNotCrossConnection();
+        modelInfoRoundTrip();
     }
 
     /** default -> old applied -> requested target: only the third frame terminates the round. */
@@ -164,6 +189,8 @@ public final class ClientPerfTimelineCheck {
         ClientPerfTimeline.Snapshot second = require("second target");
         check(second.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN, "same id draws again in the second round");
         check(second.roundId() > firstClosed.roundId(), "the second round has its own round id");
+        check(ClientPerfTimeline.startupProfile().roundId() == second.roundId(),
+            "the second round profile uses its own round id");
 
         ClientPerfTimeline.markSyncStart();
         ClientPerfTimeline.markSyncStart();
@@ -512,6 +539,195 @@ public final class ClientPerfTimelineCheck {
         check(snapshot.pendingModelsMax() == 7, "pending upload models maximum is kept");
     }
 
+    /** Stage attribution from sync through selection/request/build/publish/upload/draw, with exact clock deltas. */
+    private static void startupProfileStages() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(2);
+        ClientPerfTimeline.markSelection(location("target"));
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 2);
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(50);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        CLOCK.advanceMillis(6);
+        ClientPerfTimeline.markGeometryPublished(location("target"));
+        CLOCK.advanceMillis(7);
+        ClientPerfTimeline.markUploadQueued(location("target"));
+        CLOCK.advanceMillis(8);
+        ClientPerfTimeline.markUploadComplete(location("target"));
+        CLOCK.advanceMillis(9);
+        ClientPerfTimeline.markDrawnModel(
+            report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+
+        ClientPerfTimeline.StartupProfile profile = ClientPerfTimeline.startupProfile();
+        check(profile.outcome() == ClientPerfTimeline.Outcome.TARGET_DRAWN, "profile keeps the target outcome");
+        check(profile.syncToSelectionNanos() == 2L * MS, "profile sync-to-selection delta");
+        check(profile.selectionToRequestNanos() == 3L * MS, "profile selection-to-request delta");
+        check(profile.requestToBuildStartNanos() == 4L * MS, "profile request-to-build-start delta");
+        check(profile.buildNanos() == 50L * MS, "profile build delta");
+        check(profile.publishQueueNanos() == 6L * MS, "profile build-finish-to-publish delta");
+        check(profile.requestToPublishNanos() == 60L * MS, "profile request-to-publish delta");
+        check(profile.publishToUploadNanos() == 15L * MS, "profile publish-to-upload-complete delta");
+        check(profile.uploadQueueNanos() == 7L * MS, "profile publish-to-upload-queue delta");
+        check(profile.uploadNanos() == 8L * MS, "profile upload delta");
+        check(profile.uploadToDrawNanos() == 9L * MS, "profile upload-to-draw delta");
+        check(profile.syncToDrawNanos() == 89L * MS, "profile sync-to-draw delta");
+        check(profile.geometryCount() == 1 && profile.textureCount() == 2, "profile records build and texture counts");
+        check("target".equals(profile.model().getResourcePath()), "profile records the selected model");
+    }
+
+    /** Missing stages stay -1 and a timeout still reports the stages that did happen. */
+    private static void startupProfileMissingAndTimeout() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSyncComplete(1, 0, 2);
+        ClientPerfTimeline.StartupProfile missing = ClientPerfTimeline.startupProfile();
+        check(missing.syncToSelectionNanos() == -1L, "missing selection is -1");
+        check(missing.selectionToRequestNanos() == -1L, "missing request is -1");
+        check(missing.requestToPublishNanos() == -1L, "missing publish is -1");
+        check(missing.publishToUploadNanos() == -1L, "missing upload is -1");
+        check(missing.uploadToDrawNanos() == -1L, "missing draw is -1");
+        check(missing.syncToDrawNanos() == -1L, "missing sync-to-draw is -1");
+        check(missing.cacheHit() && missing.cacheHits() == 2 && missing.downloaded() == 0,
+            "profile reports a cache-hit round");
+
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 1);
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        for (int i = 0; i < 600; i++) {
+            frameWithDraw(1, targetFallback());
+        }
+        ClientPerfTimeline.StartupProfile timeout = ClientPerfTimeline.startupProfile();
+        check(timeout.outcome() == ClientPerfTimeline.Outcome.TIMEOUT, "profile reports a timeout outcome");
+        check(timeout.buildNanos() == 10L * MS, "timeout keeps the completed build stage");
+        check(timeout.publishToUploadNanos() == -1L && timeout.uploadToDrawNanos() == -1L,
+            "timeout leaves unreached upload/draw stages as -1");
+    }
+
+    /** A connection boundary reports the last closed profile with the stages it actually reached. */
+    private static void startupProfileConnectionReset() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 1);
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markGeometryPublished(location("target"));
+        ClientPerfTimeline.resetForConnection();
+
+        ClientPerfTimeline.StartupProfile closed = ClientPerfTimeline.startupProfile();
+        check(closed.outcome() == ClientPerfTimeline.Outcome.CONNECTION_RESET,
+            "connection reset keeps its profile outcome");
+        check(closed.requestToPublishNanos() == 20L * MS, "connection reset keeps the reached publish stage");
+        check(closed.publishToUploadNanos() == -1L && closed.uploadToDrawNanos() == -1L,
+            "connection reset leaves unreached upload/draw stages as -1");
+    }
+
+    /** Default selection/build/upload before the real target must not populate the target profile. */
+    private static void defaultDoesNotOwnTargetProfile() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("default"));
+        ClientPerfTimeline.markBuildQueued(location("default"), 9, 9);
+        ClientPerfTimeline.markBuildStarted(location("default"));
+        CLOCK.advanceMillis(20);
+        ClientPerfTimeline.markBuildFinished(location("default"));
+        ClientPerfTimeline.markGeometryPublished(location("default"));
+        ClientPerfTimeline.markUploadComplete(location("default"));
+        ClientPerfTimeline.StartupProfile waiting = ClientPerfTimeline.startupProfile();
+        check(waiting.model() == null, "default selection is not the target model");
+        check(waiting.syncToSelectionNanos() == -1L, "default selection does not set target selection");
+        check(waiting.requestToBuildStartNanos() == -1L && waiting.buildNanos() == -1L,
+            "default build does not fill target build stages");
+        check(waiting.publishToUploadNanos() == -1L && waiting.uploadToDrawNanos() == -1L,
+            "default upload/draw does not fill target upload/draw stages");
+        check(waiting.geometryCount() == 0 && waiting.textureCount() == 0,
+            "default request does not fill target geometry/texture counts");
+
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markSelection(location("target"));
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.markBuildQueued(location("target"), 2, 3);
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(30);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        CLOCK.advanceMillis(6);
+        ClientPerfTimeline.markGeometryPublished(location("target"));
+        CLOCK.advanceMillis(7);
+        ClientPerfTimeline.markUploadComplete(location("target"));
+        CLOCK.advanceMillis(8);
+        ClientPerfTimeline.markDrawnModel(
+            report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+
+        ClientPerfTimeline.StartupProfile target = ClientPerfTimeline.startupProfile();
+        check("target".equals(target.model().getResourcePath()), "profile switches to the real target after default");
+        check(target.selectionToRequestNanos() == 4L * MS, "target selection-to-request is measured from target");
+        check(target.buildNanos() == 30L * MS, "target build delta is used");
+        check(target.uploadToDrawNanos() == 8L * MS, "target upload-to-draw starts at target upload completion");
+        check(target.geometryCount() == 2 && target.textureCount() == 3,
+            "target geometry/texture counts are used");
+    }
+
+    /** The target's own uploadComplete is the uploadToDraw origin, not the earlier default upload. */
+    private static void defaultUploadBeforeTargetDoesNotShiftDraw() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("default"));
+        ClientPerfTimeline.markBuildQueued(location("default"), 1, 1);
+        ClientPerfTimeline.markGeometryPublished(location("default"));
+        ClientPerfTimeline.markUploadComplete(location("default"));
+        CLOCK.advanceMillis(100);
+
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 1);
+        ClientPerfTimeline.markBuildStarted(location("target"));
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markBuildFinished(location("target"));
+        ClientPerfTimeline.markGeometryPublished(location("target"));
+        CLOCK.advanceMillis(2);
+        ClientPerfTimeline.markUploadComplete(location("target"));
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markDrawnModel(
+            report("target/main", "target/main", ClientPerfTimeline.DrawnKind.REQUESTED, false, true));
+
+        ClientPerfTimeline.StartupProfile profile = ClientPerfTimeline.startupProfile();
+        check(profile.publishToUploadNanos() == 2L * MS, "publish-to-upload uses the target upload completion");
+        check(profile.uploadToDrawNanos() == 3L * MS, "upload-to-draw does not use the default upload time");
+    }
+
+    /** Without a non-default selection, default events leave the whole target profile at -1. */
+    private static void noTargetProfileStaysMissing() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("default"));
+        ClientPerfTimeline.markBuildQueued(location("default"), 9, 9);
+        ClientPerfTimeline.markBuildStarted(location("default"));
+        ClientPerfTimeline.markBuildFinished(location("default"));
+        ClientPerfTimeline.markGeometryPublished(location("default"));
+        ClientPerfTimeline.markUploadQueued(location("default"));
+        ClientPerfTimeline.markUploadComplete(location("default"));
+        ClientPerfTimeline.StartupProfile profile = ClientPerfTimeline.startupProfile();
+        check(profile.model() == null, "no target model without a non-default selection");
+        check(profile.syncToSelectionNanos() == -1L && profile.selectionToRequestNanos() == -1L,
+            "no target selection/request remains -1");
+        check(profile.requestToBuildStartNanos() == -1L && profile.buildNanos() == -1L,
+            "no target build remains -1");
+        check(profile.publishToUploadNanos() == -1L && profile.uploadToDrawNanos() == -1L,
+            "no target upload/draw remains -1");
+        check(profile.syncToDrawNanos() == -1L, "no target draw remains -1");
+    }
+
     /** START always replaces the previous start; a missing END must not become a 1005 ms frame. */
     private static void missingEndDoesNotAccumulate() {
         reset();
@@ -560,6 +776,396 @@ public final class ClientPerfTimelineCheck {
         ClientPerfTimeline.resetForConnection();
         check(ClientPerfTimeline.syncCompletionCount() == baseline + 2, "connection reset keeps the sync count");
         check(ClientPerfTimeline.snapshot() == null, "completion without a draw keeps no active round after reset");
+    }
+
+    /**
+     * The opt-in stage trace allocates and records nothing while it is off - every emission point takes a nullable
+     * trace and returns before formatting, so "off" is exactly the old behaviour - and every stage that ran is
+     * recorded as a non-negative duration while it is on.
+     */
+    private static void perfTraceGatingAndStageFields() {
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(false);
+        check(!ClientPerfTimeline.perfTraceEnabled(), "stage trace is off when the switch is off");
+        check(ClientPerfTimeline.beginRegistrationTrace("gated") == null, "no trace object is allocated while off");
+        ClientPerfTimeline.clearRegistrationTracesForTest();
+        ClientPerfTimeline.noteSelectionSample(1L * MS, location("target"));
+        check(ClientPerfTimeline.selectionSampleCountForTest() == 0L, "selection sampling records nothing while off");
+
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        check(ClientPerfTimeline.perfTraceEnabled(), "stage trace can be forced on for the check");
+        ClientPerfTimeline.RegistrationTrace trace = ClientPerfTimeline.beginRegistrationTrace("traced");
+        check(trace != null, "tracing on creates one trace");
+        check(trace.totalNanos == -1L, "a fresh trace has no total yet");
+        trace.path = "cache";
+        trace.outcome = "queued-cache";
+        trace.generation = 7L;
+        trace.publishGeneration = 7L;
+        trace.cacheVerifyNanos = 2L * MS;
+        trace.decryptNanos = 3L * MS;
+        // Synthetic value must stay below the wall clock elapsed since beginRegistrationTrace; the production
+        // trace's total covers its real parse. Using 5 ms here made the assertion compare against a fabricated value
+        // larger than the test's own elapsed time.
+        trace.deserializeNanos = 1L;
+        trace.footerNanos = 1L * MS;
+        trace.bridgeNanos = 1L * MS;
+        trace.sidecarNanos = 2L * MS;
+        trace.queueWaitNanos = 4L * MS;
+        trace.publishNanos = 6L * MS;
+        trace.registerAllNanos = 5L * MS;
+        ClientPerfTimeline.logRegistrationTrace(trace);
+        ClientPerfTimeline.logRegistrationPublish(trace);
+        check(trace.totalNanos >= 0L, "registration total is recorded");
+        check(trace.totalNanos >= trace.deserializeNanos, "registration total covers the parse");
+        check(trace.registerAllNanos >= 0L && trace.registerAllNanos <= trace.publishNanos,
+            "the registerAll stage is inside the publish stage");
+        check(ClientPerfTimeline.registrationTraceForTest("traced") == trace, "the trace is recorded by model id");
+        check(!trace.generationStale && !trace.connectionOverridden,
+            "a matched publish is neither stale nor overridden");
+        ClientPerfTimeline.installPerfTraceForTest(null);
+    }
+
+    /** Tick-END selection sampling is counted without touching the round's outcome or frame windows. */
+    private static void selectionSamplingTrace() {
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.noteSelectionSample(2L * MS, location("target"));
+        check(ClientPerfTimeline.selectionSampleCountForTest() == 1L, "one tick sample is counted");
+        ClientPerfTimeline.markBuildQueued(location("target"), 1, 1);
+        ClientPerfTimeline.Snapshot snapshot = require("selection sampling");
+        check(snapshot.outcome() == null, "selection sampling does not conclude the round");
+        check(snapshot.waitingWindow().framesSeen() == 0, "selection sampling adds no frame samples");
+        check(snapshot.loadWindow().framesSeen() == 0, "selection sampling starts no target window");
+        ClientPerfTimeline.installPerfTraceForTest(null);
+    }
+
+    /**
+     * The opt-in selection boundary trace: while off it allocates no receipt and emits no boundary; while on it
+     * reports the integrated-server send-to-receive half, the receive-to-tick half, the tick-read cost and the
+     * round-relative sync deltas. It also keeps a "packet applied but the tick still reads the old model" line
+     * without losing the receipt, so the later tick that finally shows the new model still reports its full delta.
+     */
+    private static void selectionBoundaryTrace() {
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(false);
+        ClientPerfTimeline.noteSelectionPacketReceived(7, 1L, "ysmu:target", 6_000_000_000L, 1_000L, -1L);
+        check(
+            ClientPerfTimeline.selectionReceiptCountForTest() == 0,
+            "selection boundary keeps no receipt while the trace is off");
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        check(
+            ClientPerfTimeline.lastSelectionBoundaryForTest() == null,
+            "selection boundary emits nothing while the trace is off");
+
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markSyncComplete(1, 0, 1);
+        CLOCK.advanceMillis(2);
+        long sentAt = CLOCK.nanoTime();
+        CLOCK.advanceMillis(28);
+        long receivedAt = CLOCK.nanoTime();
+        ClientPerfTimeline.noteSelectionPacketReceived(7, 1L, "ysmu:target", receivedAt, 1_000L, sentAt);
+        check(ClientPerfTimeline.selectionReceiptCountForTest() == 1, "one traced packet leaves one receipt");
+        ClientPerfTimeline.noteSelectionApplyOutcome(7, 1L, "applied-model-changed");
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), 2L * MS);
+        ClientPerfTimeline.SelectionBoundary boundary = ClientPerfTimeline.lastSelectionBoundaryForTest();
+        check(boundary != null, "an observed packet and tick produce a boundary");
+        check("packet-then-tick".equals(boundary.outcome()), "matching packet and tick name the boundary");
+        check(boundary.sendToReceiveNanos() == 28L * MS, "same-JVM send-to-receive delta");
+        check(boundary.receiveToTickNanos() == 5L * MS, "receive-to-tick delta");
+        check(boundary.tickSampleNanos() == 2L * MS, "tick-read cost is carried into the boundary");
+        check(boundary.syncCompleteToSendNanos() == 2L * MS, "sync-complete-to-enqueue delta");
+        check(boundary.syncToSelectionNanos() == 45L * MS, "sync-to-selection delta");
+        check(boundary.syncToReceiveNanos() == 40L * MS, "sync-to-receive delta");
+        check(boundary.syncCompleteToReceiveNanos() == 30L * MS, "sync-complete-to-receive delta");
+        check(
+            "applied-model-changed".equals(boundary.applyOutcome()),
+            "the receipt carries the client-task apply outcome");
+        check(ClientPerfTimeline.selectionReceiptCountForTest() == 0, "a reported boundary drops its receipt");
+
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        ClientPerfTimeline.SelectionBoundary unprompted = ClientPerfTimeline.lastSelectionBoundaryForTest();
+        check(unprompted != null, "a selection without a traced packet still reports a boundary");
+        check(
+            "tick-without-packet".equals(unprompted.outcome()),
+            "a local selection without a traced packet has its own outcome");
+        check(
+            unprompted.sendToReceiveNanos() == -1L && unprompted.receiveToTickNanos() == -1L,
+            "a packetless boundary leaves the packet halves at -1");
+        check(
+            unprompted.syncCompleteToSendNanos() == -1L && unprompted.syncCompleteToReceiveNanos() == -1L,
+            "a packetless boundary leaves the sync-complete deltas at -1");
+        check(unprompted.syncToSelectionNanos() == 5L * MS, "a packetless boundary still reports sync-to-selection");
+
+        reset();
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(10);
+        ClientPerfTimeline.markSyncComplete(1, 0, 1);
+        ClientPerfTimeline.markSelection(location("target"));
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        check(
+            "tick-without-packet".equals(ClientPerfTimeline.lastSelectionBoundaryForTest().outcome()),
+            "the first tick establishes the locally read model");
+
+        CLOCK.advanceMillis(3);
+        long otherReceivedAt = CLOCK.nanoTime();
+        long otherSentAt = otherReceivedAt - 5L * MS;
+        ClientPerfTimeline.noteSelectionPacketReceived(7, 2L, "ysmu:other", otherReceivedAt, 2_000L, otherSentAt);
+        ClientPerfTimeline.noteSelectionApplyOutcome(7, 2L, "applied-model-changed");
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        ClientPerfTimeline.SelectionBoundary notYet = ClientPerfTimeline.lastSelectionBoundaryForTest();
+        check(notYet != null, "an applied packet the tick has not observed still reports a boundary");
+        check(
+            "packet-arrived-tick-not-yet".equals(notYet.outcome()),
+            "an applied packet the tick has not observed has its own outcome");
+        check(notYet.receiveToTickNanos() == 4L * MS, "the not-yet line reports how long the tick has waited");
+        check(notYet.syncCompleteToSendNanos() == -2L * MS, "a pre-sync-complete enqueue keeps its negative sign");
+        check(
+            ClientPerfTimeline.selectionReceiptCountForTest() == 1,
+            "the not-yet line keeps the receipt for the later tick");
+
+        CLOCK.advanceMillis(2);
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("target"), MS);
+        check(
+            ClientPerfTimeline.lastSelectionBoundaryForTest() == notYet,
+            "a repeated not-yet tick emits no second line");
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("other"), MS);
+        ClientPerfTimeline.SelectionBoundary later = ClientPerfTimeline.lastSelectionBoundaryForTest();
+        check(later != notYet, "the tick that finally sees the packet reports its own boundary");
+        check("packet-then-tick".equals(later.outcome()), "the retained receipt still resolves packet-then-tick");
+        check(later.receiveToTickNanos() == 10L * MS, "the retained receipt reports the full receive-to-tick wait");
+        check(ClientPerfTimeline.selectionReceiptCountForTest() == 0, "the resolved receipt is dropped");
+
+        ClientPerfTimeline.noteSelectionPacketReceived(7, 3L, "ysmu:fourth", CLOCK.nanoTime(), 3_000L, -1L);
+        ClientPerfTimeline.noteSelectionApplyOutcome(7, 3L, "applied");
+        ClientPerfTimeline.noteSelectionTickBoundary(7, location("fifth"), MS);
+        check(
+            "tick-other-model".equals(ClientPerfTimeline.lastSelectionBoundaryForTest().outcome()),
+            "a tick that changed to another model reports tick-other-model");
+        ClientPerfTimeline.installPerfTraceForTest(null);
+    }
+
+    /**
+     * The selection snapshot is change-driven and clears on an empty/default selection: A → null → new round → B must
+     * prefill nothing from A, a default selection must not survive into the next round, and repeating A must not read
+     * the clock again (the per-tick caller only reaches this method on a real change).
+     */
+    private static void selectionChangeDriven() {
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markSelection(location("a"));
+        ClientPerfTimeline.markSelection(null);
+        CLOCK.advanceMillis(5);
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.StartupProfile empty = ClientPerfTimeline.startupProfile();
+        check(empty.model() == null, "an empty selection does not prefill the next round");
+        check(empty.syncToSelectionNanos() == -1L, "an empty selection leaves the next round's selection time unset");
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markSelection(location("b"));
+        ClientPerfTimeline.StartupProfile next = ClientPerfTimeline.startupProfile();
+        check(next.model() != null && "b".equals(next.model().getResourcePath()),
+            "the next round records its own selection");
+        check(next.syncToSelectionNanos() == 3L * MS, "the next round times B from its own arrival, not a stale A");
+
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(2);
+        ClientPerfTimeline.markSelection(location("a"));
+        CLOCK.advanceMillis(1);
+        ClientPerfTimeline.markSelection(location("default"));
+        CLOCK.advanceMillis(1);
+        ClientPerfTimeline.markSyncStart();
+        ClientPerfTimeline.StartupProfile afterDefault = ClientPerfTimeline.startupProfile();
+        check(afterDefault.model() == null && afterDefault.syncToSelectionNanos() == -1L,
+            "a default selection clears the cached model");
+
+        reset();
+        ClientPerfTimeline.markSyncStart();
+        CLOCK.advanceMillis(4);
+        ClientPerfTimeline.markSelection(location("a"));
+        int reads = CLOCK.reads();
+        CLOCK.advanceMillis(3);
+        ClientPerfTimeline.markSelection(location("a"));
+        check(CLOCK.reads() == reads, "a repeated selection reads no clock");
+        check(ClientPerfTimeline.startupProfile().syncToSelectionNanos() == 4L * MS,
+            "a repeated selection keeps the first observation's timestamp");
+        ClientPerfTimeline.markSelection(null);
+        check(CLOCK.reads() == reads, "clearing the selection reads no clock");
+    }
+
+    /**
+     * P2-07: A → sync/connection reset → null → new round → B. {@code resetConnectionState()} clears the path cache
+     * and the timeline snapshot in one step, because a path-only clear makes the following
+     * {@code updateLocalPlayerSelection(null)} a no-op ({@code null == null}) and the next {@code markSyncStart()}
+     * would prefill A, making B look like an already-recorded selection. The new round must start with no selection
+     * and time B from B's own arrival, with the optional trace both off and on.
+     */
+    private static void selectionSnapshotClearedBySyncReset() {
+        for (boolean trace : new boolean[] { false, true }) {
+            reset();
+            ClientPerfTimeline.installPerfTraceForTest(trace);
+            try {
+                OpenYsmModelSyncClient.resetLocalPlayerSelection();
+                ClientPerfTimeline.markSyncStart();
+                CLOCK.advanceMillis(5);
+                OpenYsmModelSyncClient.updateLocalPlayerSelection(location("a"));
+                OpenYsmModelSyncClient.resetConnectionState();
+                OpenYsmModelSyncClient.updateLocalPlayerSelection(null);
+                CLOCK.advanceMillis(5);
+                ClientPerfTimeline.markSyncStart();
+                ClientPerfTimeline.StartupProfile empty = ClientPerfTimeline.startupProfile();
+                check(empty.model() == null,
+                    "P2-07 trace=" + trace + ": a sync reset does not prefill the previous round's selection");
+                check(empty.syncToSelectionNanos() == -1L,
+                    "P2-07 trace=" + trace + ": the new round starts without a selection timestamp");
+                CLOCK.advanceMillis(3);
+                OpenYsmModelSyncClient.updateLocalPlayerSelection(location("b"));
+                ClientPerfTimeline.StartupProfile next = ClientPerfTimeline.startupProfile();
+                check(next.model() != null && "b".equals(next.model().getResourcePath()),
+                    "P2-07 trace=" + trace + ": the new round records B, not the previous A");
+                check(next.syncToSelectionNanos() == 3L * MS,
+                    "P2-07 trace=" + trace + ": B is timed from its own arrival");
+            } finally {
+                ClientPerfTimeline.installPerfTraceForTest(null);
+                OpenYsmModelSyncClient.resetLocalPlayerSelection();
+            }
+        }
+    }
+
+    /**
+     * P2-08: the Java fallback's footer is parsed by a separate call, so its failure has to reach the lightweight
+     * summary with the detailed profile off. The payload is the production serializer's own stream (empty model,
+     * footer disabled) followed by a truncated footer: the body still parses and only {@code parseYSMFooter} fails.
+     */
+    private static void footerFailureCountsWithoutDetail() throws Exception {
+        boolean nativeBefore = Config.ENABLE_RUST_NATIVE;
+        Config.ENABLE_RUST_NATIVE = false;
+        try {
+            byte[] truncatedFooter;
+            try (YSMByteBuf payload = YSMBinarySerializer.serialize(new RawYsmModel(), 32, false)) {
+                // unkInt1 != 0 means a random string follows, but the stream ends here, exactly like a truncated
+                // export footer. The modern body before it is intact.
+                payload.writeVarInt(1);
+                truncatedFooter = payload.toArray();
+            }
+            for (boolean detail : new boolean[] { false, true }) {
+                YSMBinaryDeserializer.installProfileTraceForTest(detail);
+                YSMBinaryDeserializer.DeserializeSummary before = YSMBinaryDeserializer.summary();
+                boolean threw = false;
+                try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(truncatedFooter, 32)) {
+                    RawYsmModel footer = deserializer.deserializeKeepOpen();
+                    try {
+                        deserializer.parseYSMFooter(footer);
+                    } catch (RuntimeException expected) {
+                        threw = true;
+                    }
+                }
+                YSMBinaryDeserializer.DeserializeSummary after = YSMBinaryDeserializer.summary();
+                check(threw, "P2-08 detail=" + detail + ": the truncated footer still fails");
+                check(after.failures() - before.failures() == 1L,
+                    "P2-08 detail=" + detail + ": the footer failure reaches the light summary");
+                check(after.decodes() - before.decodes() == 1L,
+                    "P2-08 detail=" + detail + ": the failed decode is counted exactly once");
+                if (detail) {
+                    YSMBinaryDeserializer.DeserializeProfileSnapshot profile = YSMBinaryDeserializer
+                        .lastProfileForTest();
+                    check(profile != null && "footer".equals(profile.failure),
+                        "P2-08 detail on: the footer failure is still profiled");
+                    check(profile.footerNanos >= 0L, "P2-08 detail on: the footer phase is still timed");
+                }
+            }
+        } finally {
+            YSMBinaryDeserializer.installProfileTraceForTest(null);
+            Config.ENABLE_RUST_NATIVE = nativeBefore;
+        }
+    }
+
+    /**
+     * P3-01: the integrated-server enqueue table is per connection. A send recorded before a connection boundary must
+     * not pair with a receive for the same entity id and intent afterwards, while a send from the new connection still
+     * does. Intent matching stays exact.
+     */
+    private static void sendTraceDoesNotCrossConnection() {
+        SyncModelInfo.installPerfTraceForTest(true);
+        try {
+            SyncModelInfo.resetSendTracesForConnection();
+            sendSelectionPacket(456);
+            long first = SyncModelInfo.sendTraceEnqueuedAtForTest(456, 0L);
+            check(first >= 0L, "P3-01: a same-jvm send is available to its own connection");
+
+            ClientPerfTimeline.resetForConnection();
+            OpenYsmModelSyncClient.clearConnectionState();
+            check(SyncModelInfo.sendTraceEnqueuedAtForTest(456, 0L) == -1L,
+                "P3-01: a connection boundary drops the previous send record");
+
+            sendSelectionPacket(456);
+            long second = SyncModelInfo.sendTraceEnqueuedAtForTest(456, 0L);
+            check(second >= 0L, "P3-01: the new connection records its own send for the same entity and intent");
+            check(SyncModelInfo.sendTraceEnqueuedAtForTest(456, 1L) == -1L,
+                "P3-01: an intent mismatch still reports unavailable");
+        } finally {
+            SyncModelInfo.installPerfTraceForTest(null);
+            SyncModelInfo.resetSendTracesForConnection();
+        }
+    }
+
+    private static void sendSelectionPacket(int entityId) {
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            new SyncModelInfo(entityId, null).toBytes(buffer);
+        } finally {
+            buffer.release();
+        }
+    }
+
+    /**
+     * P2-03: the diagnostic model id must come from the EEP sub-tag. A real {@link ExtendedModelInfo} written through
+     * {@link SyncModelInfo#toBytes} and read back through {@link SyncModelInfo#fromBytes} has to keep {@code ysmu:probe};
+     * reading the root tag (the old shape) always yielded an empty string. The wire layout itself is unchanged: the
+     * round trip consumes exactly int + NBT + long and parses.
+     */
+    private static void modelInfoRoundTrip() {
+        ExtendedModelInfo info = new ExtendedModelInfo(null);
+        info.setModelAndTexture(location("probe"), location("probe_skin"));
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            // Force the switch off for the send half so an ambient developer switch cannot call the server-side
+            // enqueue diagnostics from this offline fixture; only the receive half needs the trace.
+            SyncModelInfo.installPerfTraceForTest(false);
+            try {
+                new SyncModelInfo(42, info).toBytes(buffer);
+            } finally {
+                SyncModelInfo.installPerfTraceForTest(null);
+            }
+            SyncModelInfo inbound = new SyncModelInfo();
+            SyncModelInfo.installPerfTraceForTest(true);
+            try {
+                inbound.fromBytes(buffer);
+            } finally {
+                SyncModelInfo.installPerfTraceForTest(null);
+            }
+            check("ysmu:probe".equals(inbound.traceModelIdForTest()),
+                "model info round trip keeps the diagnostic model id from the EEP sub-tag");
+            check(!buffer.isReadable(), "model info round trip consumes the whole packet");
+        } finally {
+            buffer.release();
+            SyncModelInfo.installPerfTraceForTest(null);
+        }
     }
 
     private static void reset() {
@@ -641,9 +1247,11 @@ public final class ClientPerfTimelineCheck {
     private static final class TestClock implements ClientPerfTimeline.NanoClock {
 
         private long now = 5_000_000_000L;
+        private int reads;
 
         @Override
         public long nanoTime() {
+            reads++;
             return now;
         }
 
@@ -651,8 +1259,13 @@ public final class ClientPerfTimelineCheck {
             now += millis * MS;
         }
 
+        private int reads() {
+            return reads;
+        }
+
         private void reset() {
             now = 5_000_000_000L;
+            reads = 0;
         }
     }
 

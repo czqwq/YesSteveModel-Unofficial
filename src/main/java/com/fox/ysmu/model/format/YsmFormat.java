@@ -44,7 +44,8 @@ public final class YsmFormat {
 
                 @Override
                 public FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attrs) {
-                    if (!Files.isRegularFile(file) || !file.getFileName()
+                    // 评审 17：regular/目录项判定直接用本次遍历已读到的属性；符号链接节点回退到跟随链接的旧判定。
+                    if (!ModelScanWork.isRegularFile(file, attrs) || !file.getFileName()
                         .toString()
                         .endsWith(".ysm")) {
                         return FileVisitResult.CONTINUE;

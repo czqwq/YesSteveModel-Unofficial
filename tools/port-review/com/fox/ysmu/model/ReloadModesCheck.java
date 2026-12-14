@@ -50,7 +50,9 @@ public final class ReloadModesCheck {
         check(size >= 28, "actual built-in corpus plus both flat fixtures loaded");
         ModelScanWork.resetTreeStats();
         ServerModelManager.reloadPacks();
-        check(ModelScanWork.treeCaptureCount() == 3, "each scan root captures one directory tree");
+        check(
+            ModelScanWork.treeCaptureCount() == 4,
+            "each scan root plus builtin verification captures one directory tree");
         check(ModelScanWork.fallbackWalkCount() == 0, "all five discovery steps replay the captured tree");
         Set<String> original = Set.copyOf(ServerModelManager.CACHE_NAME_INFO.keySet());
         ReloadProgress full = run(Mode.FULL);

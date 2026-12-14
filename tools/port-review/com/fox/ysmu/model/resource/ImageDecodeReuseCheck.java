@@ -1,6 +1,8 @@
 package com.fox.ysmu.model.resource;
 
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferByte;
+import java.awt.image.WritableRaster;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -12,7 +14,10 @@ import javax.imageio.ImageIO;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.nativebridge.NativeImages;
 import com.fox.ysmu.nativebridge.NativeModel;
+
+import rip.ysm.imagestream.webp.WebpEncoder;
 
 /**
  * 评审 08：校验阶段解码的 JPEG/WebP/AVIF 必须转换成 PNG 一次并释放像素；合法 PNG 必须逐字节直通且不编码；
@@ -39,6 +44,9 @@ public final class ImageDecodeReuseCheck {
         byte[] png = pngBytes();
         byte[] plainPng = plainPngBytes();
         byte[] rgba = rgbaBytes(64, 64);
+        checkAbgrFastPath();
+        // WebP lossless decode: the direct A,B,G,R byte path must match the generic raster path pixel for pixel.
+        passed += WebpDecodeCheck.run();
         for (boolean nativeEnabled : new boolean[] { false, true }) {
             boolean previous = Config.ENABLE_RUST_NATIVE;
             Config.ENABLE_RUST_NATIVE = nativeEnabled;
@@ -51,6 +59,9 @@ public final class ImageDecodeReuseCheck {
                 checkAuthorOnly(jpeg, nativeEnabled);
                 checkRgbaCache(rgba, nativeEnabled);
                 checkNativeValidationAndSerializer(jpeg, nativeEnabled);
+                if (nativeEnabled) {
+                    checkNativeWebpReuse();
+                }
             } finally {
                 ModelImageConverter.stopTrackingCallsForTest();
                 Config.ENABLE_RUST_NATIVE = previous;
@@ -219,6 +230,84 @@ public final class ImageDecodeReuseCheck {
         }
         check(ModelImageConverter.decodeCallsForTest() == 1, "08 bridge-first serializer does not decode again");
         check(ModelImageConverter.pngEncodeCallsForTest() == 1, "08 bridge-first serializer does not encode again");
+    }
+
+    /**
+     * When the loaded DLL carries the additive WebP entry, model-image validation must take it and skip the Java
+     * decoder/PNG encoder. An older DLL returns null here and this check stays silent; the Java fallback is covered by
+     * the normal validation checks in the same run.
+     */
+    private static void checkNativeWebpReuse() throws Exception {
+        byte[] webp = losslessWebpBytes();
+        byte[] nativePng = NativeImages.encodeWebpAsPng(webp, 2);
+        if (nativePng == null) {
+            return;
+        }
+        ModelImageConverter.resetDecodeCallsForTest();
+        byte[] converted = ModelImageConverter.validateHistoricalImage(webp, 16, 16, 4, 1);
+        check(converted != null && isPng(converted), "08 native WebP normalization returns PNG");
+        check(
+            ModelImageConverter.decodeCallsForTest() == 0,
+            "08 native WebP normalization skips the Java decoder");
+        check(
+            ModelImageConverter.pngEncodeCallsForTest() == 0,
+            "08 native WebP normalization skips the Java PNG encoder");
+        check(
+            Arrays.equals(NativeImages.decodePng(nativePng), NativeImages.decodePng(converted)),
+            "08 native WebP normalization preserves pixels");
+        // P1-01: the VP8L alpha hint must not change a single sample; compared against WebpDecoder#getRGB.
+        passed += WebpDecodeCheck.runAlphaHintParity();
+    }
+
+    private static byte[] losslessWebpBytes() throws Exception {
+        BufferedImage image = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                image.setRGB(
+                    x,
+                    y,
+                    ((x * 16) & 0xFF) << 24 | ((x * 17 + y * 3) & 0xFF) << 16
+                        | ((y * 19) & 0xFF) << 8
+                        | ((x + y) & 0xFF));
+            }
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        WebpEncoder encoder = new WebpEncoder();
+        encoder.setLossless(true);
+        encoder.write(image, out);
+        return out.toByteArray();
+    }
+
+    /** The WebP lossless decoder returns TYPE_4BYTE_ABGR; the fast raster read must equal getRGB exactly. */
+    private static void checkAbgrFastPath() {
+        BufferedImage image = new BufferedImage(7, 5, BufferedImage.TYPE_4BYTE_ABGR);
+        WritableRaster raster = image.getRaster();
+        byte[] data = ((DataBufferByte) raster.getDataBuffer()).getData();
+        new Random(0x08_04_04L).nextBytes(data);
+        int[] fast = ModelImageConverter.fastArgbForTest(image);
+        check(fast != null, "08 ABGR full image uses the fast path");
+        int[] expected = image.getRGB(0, 0, image.getWidth(), image.getHeight(), null, 0, image.getWidth());
+        check(Arrays.equals(fast, expected), "08 ABGR raster fast path matches getRGB pixel-for-pixel");
+        check(
+            ModelImageConverter.fastArgbForTest(new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB)) == null,
+            "08 non-ABGR images keep the generic getRGB path");
+
+        // Review P2: `getSubimage` shares the parent's pixel buffer and reports the crop as the sample-model
+        // translation, so a reader that starts at the buffer offset picks the neighbouring pixel of every row.
+        // A 5x3 image whose only red pixel is at (2,1), cropped from (1,0), must place it at index 4; the buffer
+        // offset would land on index 5. The corners happen to match, so the old corner probe could not catch it.
+        BufferedImage source = new BufferedImage(5, 3, BufferedImage.TYPE_4BYTE_ABGR);
+        source.setRGB(2, 1, 0xFFFF0000);
+        BufferedImage sub = source.getSubimage(1, 0, 3, 3);
+        check(
+            sub.getRaster()
+                .getSampleModelTranslateX() != 0,
+            "08 ABGR sub-image raster reports a non-zero sample-model translation");
+        int[] subExpected = sub.getRGB(0, 0, 3, 3, null, 0, 3);
+        check(subExpected[4] == 0xFFFF0000, "08 ABGR sub-image fixture keeps the red pixel at index 4");
+        check(
+            ModelImageConverter.fastArgbForTest(sub) == null,
+            "08 ABGR sub-image with a translated raster keeps the generic getRGB path");
     }
 
     private static byte[] jpegBytes() throws Exception {

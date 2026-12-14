@@ -288,13 +288,31 @@ public final class BuiltinModelIndex {
      * </p>
      */
     public static String sha256OfModelDir(Path modelDir) throws IOException {
+        return sha256OfModelDir(modelDir, null);
+    }
+
+    /**
+     * 与 {@link #sha256OfModelDir(Path)} 同一份定义，但目录清单与每个文件的 stat 都取自一次
+     * {@link ModelScanWork.ScanTree} 捕获（{@link #verifyActual(Path)} 的路径）：不再对每个模型目录
+     * {@code Files.walk} 一次、再对每个文件 {@code readAttributes} 一次。快照里没有该目录时退回文件系统，
+     * 结果与旧实现逐字相同。
+     */
+    static String sha256OfModelDir(Path modelDir, ModelScanWork.ScanTree tree) throws IOException {
         List<String> relativePaths = new ArrayList<>();
-        try (Stream<Path> walk = Files.walk(modelDir)) {
-            walk.filter(Files::isRegularFile)
-                .forEach(file -> relativePaths.add(normalizeRelative(modelDir.relativize(file))));
+        List<Path> snapshotFiles = tree == null ? null : tree.regularFilesRecursively(modelDir);
+        ModelScanWork.ScanTree statSource = snapshotFiles == null ? null : tree;
+        if (snapshotFiles != null) {
+            for (Path file : snapshotFiles) {
+                relativePaths.add(normalizeRelative(modelDir.relativize(file)));
+            }
+        } else {
+            try (Stream<Path> walk = Files.walk(modelDir)) {
+                walk.filter(Files::isRegularFile)
+                    .forEach(file -> relativePaths.add(normalizeRelative(modelDir.relativize(file))));
+            }
         }
         Collections.sort(relativePaths);
-        String signature = statSignature(modelDir, relativePaths);
+        String signature = statSignature(modelDir, relativePaths, statSource);
         String key = modelDir.toAbsolutePath()
             .normalize()
             .toString();
@@ -319,14 +337,20 @@ public final class BuiltinModelIndex {
     /**
      * 仅用于判断缓存是否还能复用：路径、文件大小、mtime。正常解压/替换会改 mtime；内置目录的
      * 对抗性同 mtime 同大小改字节不在诊断缓存的威胁模型内，实际内容哈希仍是首次计算值。
+     * <p>
+     * 有快照时大小/mtime 直接取捕获时的 {@code NOFOLLOW_LINKS} 属性——与这里本来就走
+     * {@code readAttributes(..., NOFOLLOW_LINKS)} 逐字一致，符号链接节点不需要回退。
+     * </p>
      */
-    private static String statSignature(Path modelDir, List<String> relativePaths) throws IOException {
+    private static String statSignature(Path modelDir, List<String> relativePaths, ModelScanWork.ScanTree tree)
+        throws IOException {
         StringBuilder signature = new StringBuilder(relativePaths.size() * 64);
         for (String relative : relativePaths) {
-            BasicFileAttributes attributes = Files.readAttributes(
-                modelDir.resolve(relative),
-                BasicFileAttributes.class,
-                LinkOption.NOFOLLOW_LINKS);
+            Path file = modelDir.resolve(relative);
+            BasicFileAttributes attributes = tree == null ? null : tree.attributesOf(file);
+            if (attributes == null) {
+                attributes = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            }
             signature.append(relative)
                 .append('\u0000')
                 .append(attributes.size())
@@ -367,35 +391,62 @@ public final class BuiltinModelIndex {
      * </p>
      */
     public static Set<String> discoverModelPaths(Path root) throws IOException {
+        return discoverModelPaths(root, null);
+    }
+
+    /**
+     * 与 {@link #discoverModelPaths(Path)} 同一套认领规则，目录项属性取自一次 {@link ModelScanWork.ScanTree}
+     * 捕获（{@link #verifyActual(Path)} 用）。{@code tree == null} 时退回原来的 {@link Files#walkFileTree}。
+     */
+    static Set<String> discoverModelPaths(Path root, ModelScanWork.ScanTree tree) throws IOException {
         Set<String> found = new TreeSet<>();
-        if (root == null || !Files.isDirectory(root)) {
+        if (root == null) {
             return found;
         }
-        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+        if (tree == null && !Files.isDirectory(root)) {
+            return found;
+        }
+        SimpleFileVisitor<Path> visitor = new SimpleFileVisitor<Path>() {
 
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (dir.equals(root)) {
                     return FileVisitResult.CONTINUE;
                 }
-                if (Files.isRegularFile(dir.resolve(PACK_INFO))) {
+                if (regularFile(dir.resolve(PACK_INFO), tree)) {
                     return FileVisitResult.CONTINUE;
                 }
-                if (!isModelDirectory(dir)) {
+                if (!isModelDirectory(dir, tree)) {
                     return FileVisitResult.CONTINUE;
                 }
                 found.add(normalizeRelative(root.relativize(dir)));
                 return FileVisitResult.SKIP_SUBTREE;
             }
-        });
+        };
+        if (tree == null) {
+            Files.walkFileTree(root, visitor);
+        } else {
+            tree.walk(visitor);
+        }
         return found;
     }
 
-    private static boolean isModelDirectory(Path dir) {
-        if (Files.isRegularFile(dir.resolve(YSM_JSON))) {
+    private static boolean isModelDirectory(Path dir, ModelScanWork.ScanTree tree) {
+        if (regularFile(dir.resolve(YSM_JSON), tree)) {
             return true;
         }
-        return Files.isRegularFile(dir.resolve(MAIN_JSON)) && Files.isRegularFile(dir.resolve(ARM_JSON));
+        return regularFile(dir.resolve(MAIN_JSON), tree) && regularFile(dir.resolve(ARM_JSON), tree);
+    }
+
+    /** 快照能回答就用它（目录里没有这个文件时是确定的 false）；符号链接节点/不在快照里时回退。 */
+    private static boolean regularFile(Path path, ModelScanWork.ScanTree tree) {
+        if (tree != null) {
+            Boolean answer = tree.isRegularFile(path);
+            if (answer != null) {
+                return answer;
+            }
+        }
+        return Files.isRegularFile(path);
     }
 
     private static String normalizeRelative(Path path) {
@@ -551,9 +602,16 @@ public final class BuiltinModelIndex {
 
         /** 扫 {@code builtRoot}、算每个模型目录的摘要，再做双向覆盖 + 哈希比对。 */
         public Report verifyActual(Path builtRoot) throws IOException {
+            // 评审 17：整棵树只捕获一次。旧路径是三段独立 I/O——discoverModelPaths 走一遍 walkFileTree，
+            // 每个模型目录再 Files.walk，statSignature 再对每个文件 readAttributes；现在目录清单与每个文件的
+            // size/mtime 都来自同一份快照（内容哈希仍逐个文件读取，见 sha256OfModelDir）。
+            return verifyActual(builtRoot, ModelScanWork.ScanTree.capture(builtRoot));
+        }
+
+        Report verifyActual(Path builtRoot, ModelScanWork.ScanTree tree) throws IOException {
             Map<String, String> actual = new LinkedHashMap<>();
-            for (String path : discoverModelPaths(builtRoot)) {
-                actual.put(path, sha256OfModelDir(builtRoot.resolve(path)));
+            for (String path : discoverModelPaths(builtRoot, tree)) {
+                actual.put(path, sha256OfModelDir(builtRoot.resolve(path), tree));
             }
             return report(actual);
         }

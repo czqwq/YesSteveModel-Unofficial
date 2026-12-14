@@ -1,6 +1,10 @@
 package com.fox.ysmu.nativebridge;
 
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBuffer;
+import java.awt.image.DataBufferInt;
+import java.awt.image.Raster;
+import java.awt.image.SinglePixelPackedSampleModel;
 import java.lang.ref.Cleaner;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -33,10 +37,12 @@ public final class NativeFaces {
         private final Cleaner.Cleanable cleanup;
 
         public Pixels(BufferedImage image) {
-            handle = textureNative(
-                image.getWidth(),
-                image.getHeight(),
-                image.getRGB(0, 0, image.getWidth(), image.getHeight(), null, 0, image.getWidth()));
+            int width = image.getWidth();
+            int height = image.getHeight();
+            // The extraction may hand back the image's own int[]: textureNative copies it synchronously (it never
+            // retains the Java array), so keeping the whole image alive for one JNI call is not a leak. See
+            // argbPixels for when the copy is exactly getRGB's result and when it has to build one.
+            handle = textureNative(width, height, argbPixels(image, width, height));
             if (handle == 0) throw new IllegalStateException("Native material texture has no owner");
             try {
                 cleanup = CLEANER.register(this, new Release(handle));
@@ -165,6 +171,76 @@ public final class NativeFaces {
      */
     public static boolean samplesTranslucent(long geometry, Pixels pixels) {
         return samplesNative(geometry, pixels.handle(), pixels);
+    }
+
+    /**
+     * The ARGB pixels a {@link Pixels} copy is built from: the image's own {@code int[]} when that is exactly what
+     * {@code getRGB} would return, otherwise a new array from {@code getRGB}.
+     * <p>
+     * The fast path exists because the publish-time translucency classification and {@code nativeMaterial()} both copy
+     * a whole decoded texture (64 MiB for a 4096² image): an sRGB {@code TYPE_INT_ARGB} is a direct-colour image whose
+     * raster already stores one non-premultiplied ARGB int per pixel, so a full {@code getRGB} copy would duplicate it
+     * only for JNI to copy again. It only applies when the layout really is one contiguous row-major bank: a
+     * single-bank {@link DataBufferInt} at offset 0, a raster starting at (0,0) with the image's dimensions, a backing
+     * array of exactly {@code width * height}, and a {@link SinglePixelPackedSampleModel} whose scanline stride is the
+     * width. Anything else (another image type, a non-sRGB colour space, a sub-image raster, a custom sample model)
+     * keeps the exact old behaviour.
+     * <p>
+     * Package-visible for the offline fixture, which pins that the returned array is identical to the backing array
+     * on the fast path and pixel-identical to {@code getRGB} on both paths. The returned array is read-only to the
+     * caller: on the fast path it is the image's own storage, so nobody may modify it or keep it as an independent
+     * snapshot.
+     */
+    static int[] argbPixels(BufferedImage image) {
+        return argbPixels(image, image.getWidth(), image.getHeight());
+    }
+
+    private static int[] argbPixels(BufferedImage image, int width, int height) {
+        if (supportsDirectArgb(image, width, height)) {
+            return ((DataBufferInt) image.getRaster()
+                .getDataBuffer()).getData();
+        }
+        return image.getRGB(0, 0, width, height, null, 0, width);
+    }
+
+    private static boolean supportsDirectArgb(BufferedImage image, int width, int height) {
+        if (image.getType() != BufferedImage.TYPE_INT_ARGB) {
+            return false;
+        }
+        // TYPE_INT_ARGB says nothing about the colour space: a linear-RGB DirectColorModel can report the same type,
+        // and getRGB converts its samples to sRGB, so the raster ints are not what the old copy produced.
+        if (!image.getColorModel()
+            .getColorSpace()
+            .isCS_sRGB()) {
+            return false;
+        }
+        Raster raster = image.getRaster();
+        if (raster.getMinX() != 0 || raster.getMinY() != 0 || raster.getWidth() != width
+            || raster.getHeight() != height) {
+            return false;
+        }
+        if (!(raster.getSampleModel() instanceof SinglePixelPackedSampleModel sampleModel)) {
+            return false;
+        }
+        return isContiguousArgbBank(raster.getDataBuffer(), width, height, sampleModel.getScanlineStride());
+    }
+
+    /**
+     * The bank half of the fast-path test: one {@link DataBufferInt}, offset 0, exactly {@code width * height} ints
+     * and a row stride equal to the width. Package-visible so a fixture can drive the multi-bank rejection even though
+     * AWT refuses to build a {@link BufferedImage} whose raster has more than one bank.
+     */
+    static boolean isContiguousArgbBank(DataBuffer buffer, int width, int height, int scanlineStride) {
+        if (!(buffer instanceof DataBufferInt ints)) {
+            return false;
+        }
+        if (ints.getNumBanks() != 1 || ints.getOffset() != 0) {
+            return false;
+        }
+        if ((long) ints.getData().length != (long) width * height) {
+            return false;
+        }
+        return scanlineStride == width;
     }
 
     private static native long textureNative(int width, int height, int[] argb);

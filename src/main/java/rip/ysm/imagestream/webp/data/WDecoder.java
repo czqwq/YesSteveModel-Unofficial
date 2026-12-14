@@ -79,6 +79,7 @@ class WDecoder {
         int height = raster.getHeight();
         int huffmanMask = huffmanInfo.metaCodeBits == 0 ? -1 : (1 << huffmanInfo.metaCodeBits) - 1;
         HuffmanGroup curCodeGroup = huffmanInfo.huffmanGroups[0];
+        PixelRasterAccess pixels = PixelRasterAccess.of(raster);
         byte[] rgba = new byte[4];
 
         for (int y = 0; y < height; y++) {
@@ -91,9 +92,9 @@ class WDecoder {
 
                 short code = curCodeGroup.mainCode.readSymbol(this.wbit);
                 if (code < 256) {
-                    this.decodeLiteral(raster, colorMap, curCodeGroup, rgba, y, x, code);
+                    this.decodeLiteral(pixels, colorMap, curCodeGroup, rgba, y, x, code);
                 } else if (code < 280) {
-                    int length = this.decodeBackwardReference(raster, colorMap, width, curCodeGroup, rgba, code, x, y);
+                    int length = this.decodeBackwardReference(pixels, colorMap, width, curCodeGroup, rgba, code, x, y);
                     x--;
                     y += (x + length) / width;
                     x = (x + length) % width;
@@ -103,23 +104,23 @@ class WDecoder {
                         curCodeGroup = huffmanInfo.huffmanGroups[index];
                     }
                 } else {
-                    decodeCached(raster, colorMap, rgba, y, x, code);
+                    decodeCached(pixels, colorMap, rgba, y, x, code);
                 }
             }
         }
     }
 
-    private static void decodeCached(WritableRaster raster, ColorMap colorCache, byte[] rgba, int y, int x,
+    private static void decodeCached(PixelRasterAccess pixels, ColorMap colorCache, byte[] rgba, int y, int x,
         short code) {
         int argb = colorCache.lookup(code - 256 - 24);
         rgba[0] = (byte) (argb >> 16 & 0xFF);
         rgba[1] = (byte) (argb >> 8 & 0xFF);
         rgba[2] = (byte) (argb & 0xFF);
         rgba[3] = (byte) (argb >>> 24);
-        raster.setDataElements(x, y, rgba);
+        pixels.set(x, y, rgba);
     }
 
-    private void decodeLiteral(WritableRaster raster, ColorMap colorCache, HuffmanGroup curCodeGroup, byte[] rgba,
+    private void decodeLiteral(PixelRasterAccess pixels, ColorMap colorCache, HuffmanGroup curCodeGroup, byte[] rgba,
         int y, int x, short code) {
         byte red = (byte) curCodeGroup.redCode.readSymbol(this.wbit);
         byte blue = (byte) curCodeGroup.blueCode.readSymbol(this.wbit);
@@ -128,14 +129,14 @@ class WDecoder {
         rgba[1] = (byte) code;
         rgba[2] = blue;
         rgba[3] = alpha;
-        raster.setDataElements(x, y, rgba);
+        pixels.set(x, y, rgba);
         if (colorCache != null) {
             colorCache.insert((alpha & 255) << 24 | (red & 255) << 16 | (code & 255) << 8 | blue & 255);
         }
     }
 
-    private int decodeBackwardReference(WritableRaster raster, ColorMap colorMap, int width, HuffmanGroup curCodeGroup,
-        byte[] rgba, short code, int x, int y) {
+    private int decodeBackwardReference(PixelRasterAccess pixels, ColorMap colorMap, int width,
+        HuffmanGroup curCodeGroup, byte[] rgba, short code, int x, int y) {
         int length = this.getCopyDistance(code - 256);
         short distancePrefix = curCodeGroup.distanceCode.readSymbol(this.wbit);
         int distanceCode = this.getCopyDistance(distancePrefix);
@@ -164,8 +165,8 @@ class WDecoder {
                 y++;
             }
 
-            raster.getDataElements(xSrc++, ySrc, rgba);
-            raster.setDataElements(x, y, rgba);
+            pixels.get(xSrc++, ySrc, rgba);
+            pixels.set(x, y, rgba);
             if (xSrc == width) {
                 xSrc = 0;
                 ySrc++;

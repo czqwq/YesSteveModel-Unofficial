@@ -319,6 +319,10 @@ GRADLE_OPTS="-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=12000 \
 | `performanceCheck` | `PERFORMANCE_RESULT pass=1119 fail=0 corpus=154`，动画检查 48972 项通过 |
 | `portReviewCheck` | `PORT_REVIEW_RESULT pass=58 fail=0` |
 
+> Round 2 的扫描快照新增了 `CatalogScanCheck` 来源/断言与 `LoadingPerfCheck` 快照断言，当前分别为
+> `CATALOG_SCAN_RESULT pass=27 models=28` 和 `LOADING_PERF_RESULT pass=43`；`IMAGE_DECODE_REUSE_RESULT` 在包含
+> WebP 夹具与原生 DLL 时为 `pass=127`。上表保留 Round 1 的原始数字用于对照。
+
 Round3 外部探针（评审包，不在仓库内）：`ReviewProbe failedExpectations=0`（same-round success/null/throw、失败后重读、上传中断线、超大准入 6/6），`FormatProbe failures=0`（PNG/JPEG/WebP/AVIF × native 开关 8/8）。
 
 Round3-followup 外部探针：`old_success`/`old_failure` 的旧构建上传次数为 0 且不写 READY/FAILED，

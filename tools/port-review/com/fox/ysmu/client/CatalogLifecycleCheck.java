@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -32,17 +33,24 @@ import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.sync.LocalModelLoader;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.nativebridge.NativeImages;
+import com.fox.ysmu.nativebridge.NativeLoader;
+import com.fox.ysmu.nativebridge.NativeWebpFallbackCheck;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
+import rip.ysm.imagestream.webp.WebpDecoder;
 import rip.ysm.security.YSMByteBuf;
 import rip.ysm.security.YSMClientCache;
 import rip.ysm.security.YsmCrypt;
@@ -102,6 +110,9 @@ public final class CatalogLifecycleCheck {
         deleteTree(WORK);
         ServerModelManager.OPEN_YSM_SERVER_KEY = key(7);
         resolveSeams();
+        // Initialize Log4j on the fixture's main thread: the new per-reload profile logs from the reload worker,
+        // and a first-time Log4j class scan there can exceed the fixture's completion timeout.
+        ysmu.LOG.info("YSMU catalog lifecycle fixture starting");
         installTestTransport();
         ClientModelManager.installModelLoaderForTest(BUILDS);
         ClientModelManager.installCatalogReloadHooksForTest(CatalogLifecycleCheck::runPlan, RELOADS);
@@ -119,11 +130,26 @@ public final class CatalogLifecycleCheck {
         waitingFramesReadFileIdentityOnce();
         rejectedSubmissionIsTerminal();
         lazyReloadFailureInvalidatesCache();
+        binaryProfileGating();
+        passed += NativeWebpFallbackCheck.run();
+        String previousImageProbe = System.getProperty("ysmu.perf.imageProbe");
+        System.setProperty("ysmu.perf.imageProbe", "true");
+        try {
+            catalogReloadProfilePhases();
+        } finally {
+            if (previousImageProbe == null) {
+                System.clearProperty("ysmu.perf.imageProbe");
+            } else {
+                System.setProperty("ysmu.perf.imageProbe", previousImageProbe);
+            }
+        }
         staleBuildKeepsReplacementRequestMarker();
         localModelRebuildsAfterReconnect();
         remoteSameNameIsNotInherited();
         localRegistrationBoundToItsGeneration();
+        localRegistrationTraceStages();
         rawCacheReadBindsGeneration();
+        checkRealTargetWebpParity();
 
         ClientModelManager.installCatalogReloadHooksForTest(null, null);
         ClientModelManager.installModelLoaderForTest(null);
@@ -131,6 +157,103 @@ public final class CatalogLifecycleCheck {
         ClientModelManager.installCacheFileDeleterForTest(null);
         installLocalFence.invoke(null, new Object[] { null });
         RELOADS.shutdownNow();
+    }
+
+    /**
+     * Local-only validation: decrypt the real AK_Rosmontis client cache and compare the native VP8L→PNG pixels with
+     * the Java decoder. Skips when the developer's run/client cache is absent, so CI remains self-contained.
+     */
+    private static void checkRealTargetWebpParity() throws Exception {
+        Path repo = Path.of(System.getenv().getOrDefault("YSMU_REPO",
+            Path.of("..", "..")
+                .toAbsolutePath()
+                .normalize()
+                .toString()));
+        Path keyFile = repo.resolve("run/client/config/ysmu/cache/server_index");
+        Path cacheDir = repo.resolve("run/client/config/ysmu/cache/client/0");
+        if (!Files.isRegularFile(keyFile) || !Files.isDirectory(cacheDir)) {
+            System.out.println("SKIP real target WebP parity: local client cache is unavailable");
+            return;
+        }
+        JsonObject root = new JsonParser().parse(Files.readString(keyFile, StandardCharsets.UTF_8))
+            .getAsJsonObject();
+        byte[] key = Base64.getDecoder()
+            .decode(root.get("server_key")
+                .getAsString());
+        byte[] previous = ServerModelManager.OPEN_YSM_SERVER_KEY;
+        ServerModelManager.OPEN_YSM_SERVER_KEY = key;
+        try {
+            int textures = 0;
+            int compared = 0;
+            try (var files = Files.list(cacheDir)) {
+                for (Path file : files.toList()) {
+                    if (!Files.isRegularFile(file)) continue;
+                    byte[] clear = OpenYsmModelSyncClient.readClientCacheToClearBytes(Files.readAllBytes(file));
+                    if (clear == null) continue;
+                    RawYsmModel raw;
+                    try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(clear, 32)) {
+                        raw = deserializer.deserializeKeepOpen();
+                        deserializer.parseYSMFooter(raw);
+                    } catch (Exception ignored) {
+                        continue;
+                    }
+                    if (raw == null || raw.mainEntity == null) continue;
+                    String name = raw.properties == null ? null : raw.properties.stableModelId;
+                    if (name == null || !name.contains("Rosmontis")) {
+                        if (raw.metadata == null || raw.metadata.name == null
+                            || !raw.metadata.name.contains("Rosmontis")) {
+                            continue;
+                        }
+                    }
+                    List<RawYsmModel.RawTexture> all = new ArrayList<>(raw.mainEntity.textures.values());
+                    if (raw.projectiles != null) {
+                        for (RawYsmModel.RawSubEntity sub : raw.projectiles.values()) {
+                            all.addAll(sub.textures.values());
+                        }
+                    }
+                    if (raw.vehicles != null) {
+                        for (RawYsmModel.RawSubEntity sub : raw.vehicles.values()) {
+                            all.addAll(sub.textures.values());
+                        }
+                    }
+                    for (RawYsmModel.RawTexture texture : all) {
+                        if (texture.imageFormat != 4 || texture.data == null) continue;
+                        textures++;
+                        byte[] png = NativeImages.encodeWebpAsPng(texture.data, 2);
+                        if (png == null) continue;
+                        BufferedImage javaImage = new WebpDecoder().read(texture.data);
+                        int width = javaImage.getWidth();
+                        int height = javaImage.getHeight();
+                        int[] javaPixels = javaImage.getRGB(0, 0, width, height, null, 0, width);
+                        int[] nativePixels = NativeImages.decodePng(png);
+                        check(
+                            nativePixels != null && nativePixels.length == javaPixels.length + 2,
+                            "real target WebP PNG decodes natively");
+                        check(
+                            nativePixels[0] == width && nativePixels[1] == height,
+                            "real target WebP dimensions match");
+                        for (int pixel = 0; pixel < javaPixels.length; pixel++) {
+                            if (nativePixels[pixel + 2] != javaPixels[pixel]) {
+                                throw new AssertionError(
+                                    "real target WebP pixel mismatch at " + (pixel % width) + "," + (pixel / width)
+                                        + ": java=" + Integer.toHexString(javaPixels[pixel]) + " native="
+                                        + Integer.toHexString(nativePixels[pixel + 2]));
+                            }
+                        }
+                        compared++;
+                    }
+                    break;
+                }
+            }
+            System.out.println("TARGET_WEBP_PARITY textures=" + textures + " compared=" + compared);
+            if (textures == 0) {
+                System.out.println("SKIP real target WebP parity: AK_Rosmontis is not in this cache");
+                return;
+            }
+            check(compared == textures, "every real target lossless WebP texture was compared");
+        } finally {
+            ServerModelManager.OPEN_YSM_SERVER_KEY = previous;
+        }
     }
 
     /** A's success after B took ownership must neither publish nor remove B's in-flight marker. */
@@ -159,7 +282,6 @@ public final class CatalogLifecycleCheck {
 
         int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
         planA.release.countDown();
-        await(planA.done, "B2 stale success: A finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 stale success: A's reload task finished");
         check(ClientModelManager.catalogContentForTest(id) == null,
@@ -172,7 +294,6 @@ public final class CatalogLifecycleCheck {
         check(planB.calls.get() == callsAfterA, "B2 stale success: B is not read twice");
 
         planB.release.countDown();
-        await(planB.done, "B2 stale success: B finished");
         waitUntil(() -> ClientModelManager.catalogContentForTest(id) == b, "B2 stale success: B publishes");
         check(!ClientModelManager.catalogReloadInFlightForTest(id), "B2 stale success: B releases its marker");
         check(!ClientModelManager.catalogReloadFailedForTest(id), "B2 stale success: no failure is recorded");
@@ -215,7 +336,6 @@ public final class CatalogLifecycleCheck {
 
         int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
         planA.release.countDown();
-        await(planA.done, "B2 " + name + ": A finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 " + name + ": A's reload task finished");
         check(!ClientModelManager.catalogReloadFailedForTest(id),
@@ -224,7 +344,6 @@ public final class CatalogLifecycleCheck {
             "B2 " + name + ": A's cleanup keeps B's in-flight marker");
 
         planB.release.countDown();
-        await(planB.done, "B2 " + name + ": B finished");
         waitUntil(() -> ClientModelManager.catalogContentForTest(id) == b, "B2 " + name + ": B publishes");
         check(!ClientModelManager.catalogReloadFailedForTest(id), "B2 " + name + ": B publishes without a failure");
     }
@@ -272,7 +391,6 @@ public final class CatalogLifecycleCheck {
         ClientModelManager.ensureGeometry(id);
         await(planB.entered, "B2 rejected: B starts after the rejected round ended");
         planB.release.countDown();
-        await(planB.done, "B2 rejected: B finished");
         waitUntil(() -> ClientModelManager.catalogContentForTest(id) == b, "B2 rejected: B publishes");
         check(planA.calls.get() == 0, "B2 rejected: the rejected task never ran");
     }
@@ -297,9 +415,21 @@ public final class CatalogLifecycleCheck {
         ClientModelManager.ensureGeometry(id);
         await(planA.entered, "B2 invalidate: the reload started");
         planA.release.countDown();
-        await(planA.done, "B2 invalidate: the reload failed");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 invalidate: the reload task finished");
+        ClientModelManager.CatalogReloadProfileSnapshot failedProfile = ClientModelManager
+            .lastCatalogReloadProfileForTest();
+        check(failedProfile != null, "B2 profile: a failed reload records a profile");
+        check("fail".equals(failedProfile.result()), "B2 profile: the failure result is reported");
+        check("unknown".equals(failedProfile.source()), "B2 profile: a test loader reports no cache source");
+        check(failedProfile.readNanos() == -1L && failedProfile.decryptNanos() == -1L,
+            "B2 profile: an uninstrumented test read leaves read/decrypt at -1");
+        check(failedProfile.deserializeNanos() == -1L && failedProfile.bridgeNanos() == -1L,
+            "B2 profile: an uninstrumented test bridge leaves deserialize/bridge at -1");
+        check(failedProfile.queueNanos() >= 0L && failedProfile.publishNanos() >= 0L,
+            "B2 profile: queue and publish are still measured");
+        check(failedProfile.totalNanos() == stageSum(failedProfile),
+            "B2 profile: failed total equals the sum of its measured stages");
         check(ClientModelManager.catalogReloadFailedForTest(id), "B2 invalidate: failure is recorded");
         check(!Files.exists(cacheFile), "B2 invalidate: the unreadable cache entry is deleted");
         check(!ClientModelManager.hasReloadableClientCache(id), "B2 invalidate: the file association is dropped");
@@ -311,6 +441,159 @@ public final class CatalogLifecycleCheck {
         Thread.sleep(100L);
         check(planA.calls.get() == calls, "B2 invalidate: a failed entry is not retried every frame");
         check(SENT_PAYLOADS.get() == sent, "B2 invalidate: no request is sent from the finished round");
+    }
+
+    /** The per-model binary profile is opt-in; enable it for the fixture that asserts its phases. */
+    private static void catalogReloadProfilePhases() throws Exception {
+        YSMBinaryDeserializer.installProfileTraceForTest(true);
+        try {
+            catalogReloadProfilePhasesTraced();
+        } finally {
+            YSMBinaryDeserializer.installProfileTraceForTest(null);
+        }
+    }
+
+    /** A real OpenYSM cache re-read must report every phase and have total equal to the sum of those phases. */
+    private static void catalogReloadProfilePhasesTraced() throws Exception {
+        reset("reload_profile_success");
+        String name = "reload_profile_success";
+        ResourceLocation id = id(name);
+        String path = registerLocalCatalogueModel(name, hash(151), hash(152), localPayload());
+        ClientModelManager.rememberOpenYsmModelCache(id, path, true);
+        ClientModelManager.markCatalogContentReloadable(id);
+        ClientModelManager.installCatalogReloadHooksForTest(null, RELOADS);
+
+        int completedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(id);
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
+            "B2 profile: the real reload finished");
+        waitUntil(() -> ClientModelManager.catalogHasContentForTest(id),
+            "B2 profile: the real reload published content");
+
+        ClientModelManager.CatalogReloadProfileSnapshot profile = ClientModelManager
+            .lastCatalogReloadProfileForTest();
+        check(profile != null, "B2 profile: a successful reload records a profile");
+        check("ok".equals(profile.result()), "B2 profile: the success result is reported");
+        check("openysm".equals(profile.source()), "B2 profile: the OpenYSM source is reported");
+        check(profile.queueNanos() >= 0L, "B2 profile: queue time is measured");
+        check(profile.identityNanos() >= 0L, "B2 profile: identity time is measured");
+        check(profile.readNanos() >= 0L, "B2 profile: cache read time is measured");
+        check(profile.decryptNanos() >= 0L, "B2 profile: decrypt time is measured");
+        check(profile.deserializeNanos() >= 0L, "B2 profile: deserialization time is measured");
+        check(profile.bridgeNanos() >= 0L, "B2 profile: bridge time is measured");
+        check(profile.publishNanos() >= 0L, "B2 profile: publish time is measured");
+        check(profile.bytes() > 0L, "B2 profile: the cache byte count is recorded");
+        check(profile.totalNanos() == stageSum(profile), "B2 profile: success total equals the sum of its stages");
+
+        YSMBinaryDeserializer.DeserializeProfileSnapshot binary = YSMBinaryDeserializer.lastProfileForTest();
+        check(binary != null, "B2 binary profile: the real OpenYSM re-read records a deserialize profile");
+        check(binary.bytes > 0, "B2 binary profile: input bytes are recorded");
+        check(binary.format == FORMAT, "B2 binary profile: the sync format is recorded");
+        check(binary.totalNanos >= 0L, "B2 binary profile: total time is measured");
+        check(
+            binary.stageSumNanos() == binary.totalNanos,
+            "B2 binary profile: total equals the sum of its phases");
+        NativeImages.ImageDiagnostics.Snapshot imageProfile = NativeImages.ImageDiagnostics.lastProfileForTest();
+        if (imageProfile != null) {
+            check(imageProfile.images > 0, "B2 image profile: at least one image was validated");
+            check(imageProfile.totalNanos >= 0L, "B2 image profile: total image time is measured");
+            boolean pngSample = false;
+            for (NativeImages.ImageDiagnostics.Sample sample : imageProfile.samples) {
+                if (sample.encoding == 2) {
+                    pngSample = true;
+                    String shape = sample.describeShape();
+                    check(
+                        shape.startsWith("chunks=") && shape.contains("IHDR") && shape.contains("crc=ok"),
+                        "B2 image profile: PNG chunk summary is complete");
+                    break;
+                }
+            }
+            check(pngSample, "B2 image profile: the PNG fixture texture is recorded");
+        } else {
+            check(
+                !NativeLoader.moduleUsable("model"),
+                "B2 image profile: the native model path records a profile");
+        }
+
+        reset("reload_profile_fail");
+        ResourceLocation failedId = id("reload_profile_fail");
+        ClientModelManager.rememberOpenYsmModelCache(failedId, "0/missing_profile.bin", true);
+        ClientModelManager.markCatalogContentReloadable(failedId);
+        ClientModelManager.installCatalogReloadHooksForTest(null, RELOADS);
+        int failedBefore = ClientModelManager.catalogReloadCompletedForTest();
+        ClientModelManager.ensureGeometry(failedId);
+        waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > failedBefore,
+            "B2 profile: the failing real reload finished");
+        ClientModelManager.CatalogReloadProfileSnapshot failure = ClientModelManager
+            .lastCatalogReloadProfileForTest();
+        check(failure != null && "fail".equals(failure.result()), "B2 profile: a real failure is reported as fail");
+        check("openysm".equals(failure.source()), "B2 profile: the failing real reload keeps its cache source");
+        check(failure.readNanos() == -1L && failure.decryptNanos() == -1L,
+            "B2 profile: a missing cache file leaves read/decrypt at -1");
+        check(failure.deserializeNanos() == -1L && failure.bridgeNanos() == -1L,
+            "B2 profile: a missing cache file leaves deserialize/bridge at -1");
+        check(failure.queueNanos() >= 0L && failure.publishNanos() >= 0L,
+            "B2 profile: a real failure still measures queue and publish");
+        check(failure.totalNanos() == stageSum(failure),
+            "B2 profile: failure total equals the sum of its measured stages");
+    }
+
+    private static long stageSum(ClientModelManager.CatalogReloadProfileSnapshot profile) {
+        long total = 0L;
+        long[] stages = { profile.queueNanos(), profile.identityNanos(), profile.readNanos(), profile.decryptNanos(),
+            profile.deserializeNanos(), profile.bridgeNanos(), profile.publishNanos() };
+        for (long stage : stages) {
+            if (stage >= 0L) {
+                total += stage;
+            }
+        }
+        return total;
+    }
+
+    /**
+     * P2-05: the per-model binary profile and its INFO line are opt-in. With the detail switch off a real decode only
+     * updates the lightweight counters and leaves the detail snapshot alone; with it on the same payload records every
+     * phase and a snapshot whose phases add up to the total.
+     */
+    private static void binaryProfileGating() throws Exception {
+        byte[] payload = localPayload();
+        YSMBinaryDeserializer.DeserializeProfileSnapshot before = YSMBinaryDeserializer.lastProfileForTest();
+        YSMBinaryDeserializer.installProfileTraceForTest(false);
+        try {
+            YSMBinaryDeserializer.DeserializeSummary summaryBefore = YSMBinaryDeserializer.summary();
+            RawYsmModel model;
+            try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(payload, FORMAT)) {
+                model = deserializer.deserialize();
+            }
+            check(model != null, "B2 binary profile: the payload still deserializes with the detail switch off");
+            check(YSMBinaryDeserializer.lastProfileForTest() == before,
+                "B2 binary profile: the detail switch off records no snapshot");
+            YSMBinaryDeserializer.DeserializeSummary summaryAfter = YSMBinaryDeserializer.summary();
+            check(summaryAfter.decodes() == summaryBefore.decodes() + 1L,
+                "B2 binary profile: the light summary still counts the decode");
+            check(summaryAfter.bytes() == summaryBefore.bytes() + payload.length,
+                "B2 binary profile: the light summary counts the input bytes");
+            check(summaryAfter.totalNanos() >= summaryBefore.totalNanos(),
+                "B2 binary profile: the light summary accumulates the total time");
+        } finally {
+            YSMBinaryDeserializer.installProfileTraceForTest(null);
+        }
+
+        YSMBinaryDeserializer.installProfileTraceForTest(true);
+        try {
+            try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(payload, FORMAT)) {
+                check(deserializer.deserialize() != null,
+                    "B2 binary profile: the detail switch on still deserializes the payload");
+            }
+        } finally {
+            YSMBinaryDeserializer.installProfileTraceForTest(null);
+        }
+        YSMBinaryDeserializer.DeserializeProfileSnapshot detail = YSMBinaryDeserializer.lastProfileForTest();
+        check(detail != null && detail != before, "B2 binary profile: the detail switch on records a new snapshot");
+        check(detail.bytes == payload.length, "B2 binary profile: the detail snapshot records the input bytes");
+        check(detail.format == FORMAT, "B2 binary profile: the detail snapshot records the sync format");
+        check(detail.totalNanos >= 0L && detail.stageSumNanos() == detail.totalNanos,
+            "B2 binary profile: the detail snapshot total equals the sum of its phases");
     }
 
     /** A stale build's cleanup must not remove the replacement round's geometry request marker. */
@@ -446,6 +729,62 @@ public final class CatalogLifecycleCheck {
         installLocalFence.invoke(null, new Object[] { null });
     }
 
+    /**
+     * The opt-in registration trace measures the local cache-hit path (verify/decrypt/parse/bridge/sidecar/publish)
+     * and records whether the generation fence or a connection-owned payload dropped the publish. With the switch off
+     * the same registration must still succeed and must produce no trace object.
+     */
+    private static void localRegistrationTraceStages() throws Exception {
+        reset("local_trace");
+        String name = "local_trace";
+        registerLocalCatalogueModel(name, hash(141), hash(142), localPayload());
+
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        ClientPerfTimeline.clearRegistrationTracesForTest();
+        try {
+            int registered = registerLocal();
+            check(registered >= 1, "B2 trace: the local loader reports registrations");
+            check(ClientModelManager.hasModelContent(id(name)), "B2 trace: the traced model has client content");
+            ClientPerfTimeline.RegistrationTrace trace = ClientPerfTimeline.registrationTraceForTest(name);
+            check(trace != null, "B2 trace: the cache-hit registration is traced");
+            check("cache".equals(trace.path), "B2 trace: the verified client cache path is used");
+            check(trace.cacheVerifyNanos >= 0L, "B2 trace: cache verification is measured");
+            check(trace.decryptNanos >= 0L, "B2 trace: cache decryption is measured");
+            check(trace.parseOpenNanos >= 0L, "B2 trace: the parser open is measured");
+            check(trace.deserializeNanos >= 0L, "B2 trace: binary deserialization is measured");
+            check(trace.footerNanos >= 0L, "B2 trace: footer parsing is measured");
+            check(trace.bridgeNanos >= 0L, "B2 trace: the bridge to ModelData is measured");
+            check(trace.sidecarNanos >= 0L, "B2 trace: the catalog sidecar write is measured");
+            check(trace.queueWaitNanos >= 0L, "B2 trace: the client-task queue wait is measured");
+            check(trace.publishNanos >= 0L, "B2 trace: the client-thread publish is measured");
+            check(trace.registerAllNanos >= 0L, "B2 trace: registerAll is measured on the client thread");
+            check(trace.generation >= 0L && trace.generation == trace.publishGeneration,
+                "B2 trace: the captured and published generations match");
+            check(!trace.generationStale, "B2 trace: the publish was not fenced by a newer generation");
+            check(!trace.connectionOverridden, "B2 trace: no server payload claimed the shared id");
+            check("registered".equals(trace.outcome), "B2 trace: the queued publish registered the model");
+            check(trace.totalNanos >= trace.deserializeNanos, "B2 trace: the total covers the parse");
+        } finally {
+            ClientPerfTimeline.installPerfTraceForTest(null);
+        }
+
+        ClientPerfTimeline.RegistrationTrace traced = ClientPerfTimeline.registrationTraceForTest(name);
+        check(traced != null, "B2 trace: the traced record survives the switch being turned off");
+        ClientPerfTimeline.clearRegistrationTracesForTest();
+        ClientPerfTimeline.installPerfTraceForTest(false);
+        try {
+            reset("local_trace_off");
+            registerLocalCatalogueModel("local_trace_off", hash(143), hash(144), localPayload());
+            check(registerLocal() >= 1, "B2 trace: the local loader still registers with tracing off");
+            check(ClientModelManager.hasModelContent(id("local_trace_off")),
+                "B2 trace: the untraced model has client content");
+            check(ClientPerfTimeline.registrationTraceForTest("local_trace_off") == null,
+                "B2 trace: no trace object is recorded while tracing is off");
+        } finally {
+            ClientPerfTimeline.installPerfTraceForTest(null);
+        }
+    }
+
     /** A same-round replacement retires the old task before its success/null/throw can publish or invalidate. */
     private static void sameRoundReplacement(String mode) throws Exception {
         String name = "same_round_" + mode;
@@ -468,7 +807,6 @@ public final class CatalogLifecycleCheck {
         bind(alias, model(alias.getResourcePath(), "b_only"), pathB, false);
 
         planA.release.countDown();
-        await(planA.done, "B2 same-round " + mode + ": A finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 same-round " + mode + ": A's reload task finished");
 
@@ -501,7 +839,6 @@ public final class CatalogLifecycleCheck {
         Files.write(file, new byte[] { 9, 8, 7 });
         Files.setLastModifiedTime(file, modified);
         planA.release.countDown();
-        await(planA.done, "B2 rewrite: the reload finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 rewrite: the reload task finished");
 
@@ -531,7 +868,6 @@ public final class CatalogLifecycleCheck {
             throw new IOException("fixture injected delete failure");
         });
         planA.release.countDown();
-        await(planA.done, "B2 delete failure: the reload finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 delete failure: the reload task finished");
 
@@ -607,7 +943,6 @@ public final class CatalogLifecycleCheck {
             "B2 identity: 600 waiting frames do not repeat file identity queries");
 
         plan.release.countDown();
-        await(plan.done, "B2 identity: the reload finished");
         waitUntil(() -> ClientModelManager.catalogReloadCompletedForTest() > completedBefore,
             "B2 identity: the reload task finished");
         check(ClientModelManager.cacheFileIdentityReadsForTest() == readsAfterStart,

@@ -8,6 +8,7 @@ import net.minecraft.util.ResourceLocation;
 import org.apache.commons.io.FileUtils;
 
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.util.ModelIdUtil;
@@ -58,41 +59,84 @@ public final class LocalModelLoader {
         int registered = 0, skipped = 0, failed = 0;
         int cacheHits = 0, serverReads = 0;
         long started = System.nanoTime();
+        boolean tracing = ClientPerfTimeline.perfTraceEnabled();
+        LocalRegistrationSummary summary = tracing ? new LocalRegistrationSummary() : null;
+        // Process-wide counters sampled around this pass; a concurrent server sync would be included too.
+        long sidecarWritesBefore = tracing ? CatalogSidecar.writeCount() : 0L;
+        long sidecarReusesBefore = tracing ? CatalogSidecar.reuseCount() : 0L;
         Map<String, OpenYsmSyncInfo> index = ServerModelManager.OPEN_YSM_SYNC_INFO;
         if (index == null || index.isEmpty()) {
             ysmu.LOG.info("[YSMU-LOCAL] No locally scanned models to register");
             return new int[] { 0, 0, 0 };
         }
         for (OpenYsmSyncInfo info : index.values()) {
+            ClientPerfTimeline.RegistrationTrace trace = tracing
+                ? ClientPerfTimeline.beginRegistrationTrace(info.getModelId())
+                : null;
             // 已经有可构建内容的模型（服务器同名模型 / default / 之前已加载的本地模型）跳过：重新登记只会让
             // 停放负载与贴图再走一遍，还可能让同名的本地版本顶掉对端已经发布的那一份。
             ResourceLocation mainId = ModelIdUtil.getMainId(new ResourceLocation(ysmu.MODID, info.getModelId()));
             if (ClientModelManager.isModelAvailable(mainId)) {
                 skipped++;
+                if (trace != null) {
+                    trace.path = "skip";
+                    trace.outcome = "skipped-available";
+                    ClientPerfTimeline.logRegistrationTrace(trace);
+                    summary.add(trace);
+                }
                 continue;
             }
             // 评审 06a：先试已经验签的 cache/client/0。有效命中时不再读服务端缓存、不再转码、不再写盘。
-            if (OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(info)) {
+            if (OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(info, trace)) {
                 cacheHits++;
                 registered++;
+                if (trace != null) {
+                    trace.outcome = "queued-cache";
+                    ClientPerfTimeline.logRegistrationTrace(trace);
+                    summary.add(trace);
+                }
                 continue;
             }
             File serverCache = ServerModelManager.CACHE_SERVER.resolve(info.getCacheFileName())
                 .toFile();
             if (!serverCache.isFile()) {
                 failed++;
+                if (trace != null) {
+                    markFailure(trace, "missing-server-cache");
+                    ClientPerfTimeline.logRegistrationTrace(trace);
+                    summary.add(trace);
+                }
                 continue;
             }
             try {
                 serverReads++;
+                long readStart = trace == null ? 0L : System.nanoTime();
                 byte[] serverBytes = FileUtils.readFileToByteArray(serverCache);
-                if (OpenYsmModelSyncClient.registerLocalModel(info, serverBytes)) {
+                if (trace != null) {
+                    trace.serverReadNanos = System.nanoTime() - readStart;
+                }
+                if (OpenYsmModelSyncClient.registerLocalModel(info, serverBytes, trace)) {
                     registered++;
+                    if (trace != null) {
+                        trace.outcome = "queued-server";
+                        ClientPerfTimeline.logRegistrationTrace(trace);
+                        summary.add(trace);
+                    }
                 } else {
                     failed++;
+                    if (trace != null) {
+                        markFailure(trace, "failed-server");
+                        ClientPerfTimeline.logRegistrationTrace(trace);
+                        summary.add(trace);
+                    }
                 }
             } catch (Exception e) {
                 failed++;
+                if (trace != null) {
+                    markFailure(trace, "failed-exception");
+                    ClientPerfTimeline.logRegistrationTrace(trace);
+                    summary.add(trace);
+                }
                 ysmu.LOG.warn("[YSMU-LOCAL] Failed to register local model {}: {}", info.getModelId(), e.getMessage());
             }
         }
@@ -104,6 +148,100 @@ public final class LocalModelLoader {
             cacheHits,
             serverReads,
             (System.nanoTime() - started) / 1_000_000L);
+        if (summary != null) {
+            summary.log(
+                System.nanoTime() - started,
+                registered,
+                skipped,
+                failed,
+                cacheHits,
+                serverReads,
+                CatalogSidecar.writeCount() - sidecarWritesBefore,
+                CatalogSidecar.reuseCount() - sidecarReusesBefore);
+        }
         return new int[] { registered, skipped, failed };
+    }
+
+    /** Keeps a specific in-stage reason (e.g. {@code not-bridgeable}) instead of overwriting it with the fallback. */
+    private static void markFailure(ClientPerfTimeline.RegistrationTrace trace, String fallback) {
+        if (trace != null && "pending".equals(trace.outcome)) {
+            trace.outcome = fallback;
+        }
+    }
+
+    /**
+     * One-line aggregate of the opt-in per-model stage lines. Diagnostics only; it never feeds a loading decision.
+     * Stages that did not run on any model stay {@code -1}.
+     */
+    private static final class LocalRegistrationSummary {
+
+        private int models;
+        private int traced;
+        private long modelSumNanos;
+        private long modelMaxNanos = -1L;
+        private long cacheVerifyNanos = -1L;
+        private long decryptNanos = -1L;
+        private long serverReadNanos = -1L;
+        private long transcodeNanos = -1L;
+        private long cacheWriteNanos = -1L;
+        private long deserializeNanos = -1L;
+        private long bridgeNanos = -1L;
+        private long sidecarNanos = -1L;
+
+        private void add(ClientPerfTimeline.RegistrationTrace trace) {
+            if (trace == null) {
+                return;
+            }
+            models++;
+            if (trace.totalNanos >= 0L) {
+                traced++;
+                modelSumNanos += trace.totalNanos;
+                modelMaxNanos = Math.max(modelMaxNanos, trace.totalNanos);
+            }
+            cacheVerifyNanos = add(cacheVerifyNanos, trace.cacheVerifyNanos);
+            decryptNanos = add(decryptNanos, trace.decryptNanos);
+            serverReadNanos = add(serverReadNanos, trace.serverReadNanos);
+            transcodeNanos = add(transcodeNanos, trace.transcodeNanos);
+            cacheWriteNanos = add(cacheWriteNanos, trace.cacheWriteNanos);
+            deserializeNanos = add(deserializeNanos, trace.deserializeNanos);
+            bridgeNanos = add(bridgeNanos, trace.bridgeNanos);
+            sidecarNanos = add(sidecarNanos, trace.sidecarNanos);
+        }
+
+        private static long add(long current, long value) {
+            return value < 0L ? current : current < 0L ? value : current + value;
+        }
+
+        private void log(long totalNanos, int registered, int skipped, int failed, int cacheHits, int serverReads,
+            long sidecarWrites, long sidecarReuses) {
+            double modelAverage = traced == 0 ? -1.0D : modelSumNanos / (double) traced / 1_000_000.0D;
+            ysmu.LOG.info(
+                "[YSMU-PERF] local registration stages models={} traced={} registered={} skipped={} failed={} cacheHits={} serverReads={} totalMs={} modelSumMs={} modelAvgMs={} modelMaxMs={} cacheVerifyMs={} decryptMs={} readMs={} transcodeMs={} writeMs={} deserializeMs={} bridgeMs={} sidecarMs={} sidecarWrites={} sidecarReuses={}",
+                models,
+                traced,
+                registered,
+                skipped,
+                failed,
+                cacheHits,
+                serverReads,
+                totalNanos / 1_000_000.0D,
+                modelSumNanos / 1_000_000.0D,
+                modelAverage,
+                modelMaxNanos < 0L ? -1.0D : modelMaxNanos / 1_000_000.0D,
+                millis(cacheVerifyNanos),
+                millis(decryptNanos),
+                millis(serverReadNanos),
+                millis(transcodeNanos),
+                millis(cacheWriteNanos),
+                millis(deserializeNanos),
+                millis(bridgeNanos),
+                millis(sidecarNanos),
+                sidecarWrites,
+                sidecarReuses);
+        }
+
+        private static double millis(long nanos) {
+            return nanos < 0L ? -1.0D : nanos / 1_000_000.0D;
+        }
     }
 }

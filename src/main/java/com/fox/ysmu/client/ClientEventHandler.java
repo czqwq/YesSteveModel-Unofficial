@@ -58,6 +58,7 @@ import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.HandshakeMessage;
 import com.fox.ysmu.network.message.RequestLoadModel;
 import com.fox.ysmu.network.message.SetPlayAnimation;
+import com.fox.ysmu.network.message.SyncModelInfo;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.RenderUtil;
 import com.fox.ysmu.util.SessionScope;
@@ -202,12 +203,24 @@ public class ClientEventHandler {
         ClientModelManager.markClientThread();
         // 评审 09：把本地玩家的当前选择缓存成包线程可读的路径；同步 packet 03 的优先级排序不直接触碰
         // Minecraft/EEP，避免工作线程读客户端实体状态。
-        ExtendedModelInfo localSelection = Minecraft.getMinecraft().thePlayer == null ? null
-            : ExtendedModelInfo.get(Minecraft.getMinecraft().thePlayer);
-        OpenYsmModelSyncClient
-            .updateLocalPlayerSelection(localSelection == null ? null : localSelection.getModelId());
-        if (localSelection != null && localSelection.getModelId() != null) {
-            YSMSoundManager.prefetchModelSounds(ModelIdUtil.getMainId(localSelection.getModelId()));
+        boolean selectionTracing = ClientPerfTimeline.perfTraceEnabled();
+        long selectionSampleStart = selectionTracing ? System.nanoTime() : 0L;
+        EntityPlayer localPlayer = Minecraft.getMinecraft().thePlayer;
+        ExtendedModelInfo localSelection = localPlayer == null ? null : ExtendedModelInfo.get(localPlayer);
+        ResourceLocation selectedModelId = localSelection == null ? null : localSelection.getModelId();
+        OpenYsmModelSyncClient.updateLocalPlayerSelection(selectedModelId);
+        if (localSelection != null && selectedModelId != null) {
+            YSMSoundManager.prefetchModelSounds(ModelIdUtil.getMainId(selectedModelId));
+        }
+        if (selectionTracing) {
+            long selectionSampleNanos = System.nanoTime() - selectionSampleStart;
+            ClientPerfTimeline.noteSelectionSample(selectionSampleNanos, selectedModelId);
+            // The selection packet's netty receipt was recorded on the network thread; this is the first client
+            // tick that can observe the EEP it wrote. -1 means there is no local player (menu/connection boundary).
+            ClientPerfTimeline.noteSelectionTickBoundary(
+                localPlayer == null ? -1 : localPlayer.getEntityId(),
+                selectedModelId,
+                selectionSampleNanos);
         }
         // Install at most a few models that finished building on the loader thread. This is the publish half of
         // on-demand model loading: the parse happens off this thread and only the cache write and the texture upload
@@ -845,6 +858,12 @@ public class ClientEventHandler {
     private static void clearClientRuntimeState() {
         ClientModelManager.clearConnectionState();
         ClientPerfTimeline.resetForConnection();
+        OpenYsmModelSyncClient.resetLocalPlayerSelection();
+        // P3-01: the selection enqueue table is keyed by entity id and ordinary intent ids repeat, so a same-process
+        // integrated server's last send for an entity could otherwise pair with the first receive of the next
+        // connection and be reported as same-jvm. ClientModelManager's clear already reaches the sync client; this is
+        // the disconnect site's direct pairing with the timeline reset, so the two boundaries stay together.
+        SyncModelInfo.resetSendTracesForConnection();
         RequestLoadModel.clearPendingLoads();
         com.fox.ysmu.util.TickScheduler.client()
             .clear();

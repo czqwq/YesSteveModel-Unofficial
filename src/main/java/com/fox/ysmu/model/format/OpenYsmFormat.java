@@ -2,7 +2,6 @@ package com.fox.ysmu.model.format;
 
 import static com.fox.ysmu.model.ServerModelManager.removeExtension;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.FileVisitResult;
@@ -57,7 +56,11 @@ public final class OpenYsmFormat {
                         // 包根本身不是模型（即使里面还残留 ysm.json）；继续下钻登记包内模型。
                         return FileVisitResult.CONTINUE;
                     }
-                    if (!Files.isRegularFile(dir.resolve("ysm.json")) || !YSMFolderDeserializer.isModelFolder(dir)) {
+                    // 评审 17：目录探测改由共享快照回答。原来的第二个条件
+                    // `YSMFolderDeserializer.isModelFolder(dir)` 在这里是恒真的：它只做
+                    // `isDirectory(dir)`（preVisitDirectory 恒真）与"有 ysm.json 或 main+arm"，而本行已经要求
+                    // ysm.json 是普通文件；同一个 `Files.isRegularFile` 每次都对每个候选目录再 stat 一遍没有意义。
+                    if (!ModelScanWork.isRegularFile(dir.resolve("ysm.json"))) {
                         return FileVisitResult.CONTINUE;
                     }
 
@@ -74,9 +77,9 @@ public final class OpenYsmFormat {
 
                 @Override
                 public FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attrs) {
-                    File diskFile = file.toFile();
-                    if (diskFile.isFile()) {
-                        String name = diskFile.getName()
+                    if (ModelScanWork.isRegularFile(file, attrs)) {
+                        String name = file.getFileName()
+                            .toString()
                             .toLowerCase(Locale.ROOT);
                         if (name.endsWith(".mxc")) ModelScanWork.submit(file, () -> cacheMxcModel(rootPath, file));
                         else if (name.endsWith(".ysm"))

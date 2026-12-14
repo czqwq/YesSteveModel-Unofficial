@@ -1,4 +1,4 @@
-//! M2 — PNG decode/encode for model textures.
+//! M2 — PNG decode/encode and WebP→PNG normalisation for model textures.
 //!
 //! Reference: upstream `natives/image/Image.java` plus
 //! `tmp/YesSteveModel-Native-dev/modules/codec/src/codec/image/png.cc`. Upstream's native decoder
@@ -57,6 +57,8 @@ use png::{BitDepth, ColorType, Encoder, Limits, Transformations};
 
 use crate::jni_util;
 
+mod webp;
+
 /// Mirrors `com.fox.ysmu.client.texture.OuterFileTexture#MAX_DIMENSION`; keep the two in sync.
 ///
 /// An image above the limit is declined here (null) *before* its pixels are allocated, so the Java
@@ -96,13 +98,18 @@ fn pixel_count(width: u32, height: u32) -> Option<usize> {
 /// published. Walking chunk lengths/CRCs through IEND keeps malformed/truncated containers from
 /// passing admission without paying for a second full pixel decode here. Deflate/filter errors are
 /// reported by the actual texture decoder, as in upstream's probe/decode split.
+///
+/// The envelope walk also enforces the PNG chunk order: only ancillary metadata chunks may appear
+/// before the first and after the last IDAT, and a chunk between IDAT chunks ends the sequence. An
+/// IDAT after that point makes the verdict "unknown" so the full decoder decides, instead of admission
+/// accepting an image that the texture decoder and ImageIO both reject.
 fn probe_png(source: &[u8]) -> i64 {
     if source.len() < 33 || source[..8] != PNG_SIGNATURE {
         return 0;
     }
 
     let mut offset = 8usize;
-    let mut seen_idat = false;
+    let mut idat = IdatState::Before;
     let mut dimensions = None;
     loop {
         let Some(header_end) = offset.checked_add(8) else { return 0 };
@@ -141,14 +148,21 @@ fn probe_png(source: &[u8]) -> i64 {
         }
 
         match kind {
-            b"IDAT" if dimensions.is_some() => seen_idat = true,
-            b"IEND" => {
-                if length != 0 || !seen_idat || chunk_end != source.len() {
+            b"IDAT" if dimensions.is_some() => {
+                // An IDAT after any other chunk ends the sequence; the probe does not model how the
+                // texture decoder recovers from that, so the full decoder owns the verdict.
+                if idat == IdatState::After {
                     return 0;
                 }
-                // Restrict the fast path to the simple static form IHDR + contiguous IDAT + IEND.
-                // APNG (acTL), palette/transparency metadata, ancillary chunks and unknown critical
-                // chunks all return to the historical ImageIO decoder, which remains their authority.
+                idat = IdatState::Inside;
+            }
+            b"IEND" => {
+                if length != 0 || idat == IdatState::Before || chunk_end != source.len() {
+                    return 0;
+                }
+                // The probe only validates the container envelope and dimensions; pixel/filter errors
+                // stay the job of the texture decoder. Allow CRC-checked ancillary metadata chunks,
+                // but keep animated PNGs and unknown critical chunks on the full Java decoder path.
                 let mut decoder = png::Decoder::new(Cursor::new(source));
                 decoder.set_limits(Limits { bytes: MAX_DECODE_ALLOCATION });
                 let Ok(reader) = decoder.read_info() else { return 0 };
@@ -159,15 +173,36 @@ fn probe_png(source: &[u8]) -> i64 {
                 return ((width as i64) << 32) | height as i64;
             }
             b"IHDR" | b"IDAT" => {}
-            // Any other chunk (including APNG control, unknown critical chunks, and trailing metadata)
-            // is deliberately inconclusive: the existing full decoder decides its historical behavior.
+            b"acTL" | b"fcTL" | b"fdAT" => return 0,
+            // PNG's ancillary bit is bit 5 of the first chunk-type byte. Ancillary chunks cannot change
+            // the image dimensions; their CRCs were verified above. Unknown critical chunks remain a
+            // fallback because they may change the required decoding semantics.
+            _ if is_ancillary(kind) => {}
             _ => return 0,
         }
-        if seen_idat && kind != b"IDAT" && kind != b"IEND" {
-            return 0;
+        // Ancillary chunks are legal before the first IDAT and after the last one; a chunk of any kind
+        // between two IDAT chunks ends the sequence (handled above when the next IDAT arrives).
+        if idat == IdatState::Inside && kind != b"IDAT" {
+            idat = IdatState::After;
         }
         offset = chunk_end;
     }
+}
+
+/// IDAT sequence state. PNG requires the IDAT chunks to be consecutive, with only ancillary metadata
+/// chunks allowed before the first and after the last one ([PNG third edition §5.6]).
+///
+/// [PNG third edition §5.6]: https://www.w3.org/TR/png-3/#5ChunkOrdering
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdatState {
+    Before,
+    Inside,
+    After,
+}
+
+/// PNG ancillary bit: lowercase first byte means the chunk is non-critical metadata.
+fn is_ancillary(kind: &[u8]) -> bool {
+    kind.first().is_some_and(|byte| byte.is_ascii_lowercase())
 }
 
 fn pack_opaque(red: u8, green: u8, blue: u8) -> i32 {
@@ -684,6 +719,8 @@ mod tests {
         assert_eq!(probe_png(&valid[..valid.len() - 12]), 0, "missing IEND");
         assert_eq!(probe_png(b"not a PNG"), 0, "wrong format");
 
+        let ancillary = insert_before_idat(&valid, *b"gAMA", &[0, 0, 0, 1]);
+        assert_eq!(probe_png(&ancillary), (3i64 << 32) | 2, "ancillary metadata is accepted");
         let apng = insert_before_idat(&valid, *b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
         assert_eq!(probe_png(&apng), 0, "APNG stays on the full decoder path");
         let unknown_critical = insert_before_idat(&valid, *b"ABCD", &[]);
@@ -694,19 +731,90 @@ mod tests {
     }
 
     fn insert_before_idat(png: &[u8], kind: [u8; 4], data: &[u8]) -> Vec<u8> {
-        let mut chunk = Vec::with_capacity(data.len() + 12);
-        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        chunk.extend_from_slice(&kind);
-        chunk.extend_from_slice(data);
+        let mut result = png[..33].to_vec(); // PNG signature and 25-byte IHDR chunk
+        push_png_chunk(&mut result, kind, data);
+        result.extend_from_slice(&png[33..]);
+        result
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(data);
         let mut crc = crc32fast::Hasher::new();
         crc.update(&kind);
         crc.update(data);
-        chunk.extend_from_slice(&crc.finalize().to_be_bytes());
+        out.extend_from_slice(&crc.finalize().to_be_bytes());
+    }
 
-        let mut result = png[..33].to_vec(); // PNG signature and 25-byte IHDR chunk
-        result.extend_from_slice(&chunk);
-        result.extend_from_slice(&png[33..]);
-        result
+    /// Splits a single-IDAT fixture into `[IHDR, IDAT(first), <kind>, IDAT(rest), IEND]`; the data
+    /// still adds up to the same compressed stream, only the chunk sequence changes.
+    fn split_idat_around(png: &[u8], kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunks = png_chunks(png);
+        let idat = chunks
+            .iter()
+            .position(|(chunk, _)| chunk == b"IDAT")
+            .expect("fixture must have one IDAT");
+        let payload = chunks.remove(idat).1;
+        let (first, rest) = payload.split_at(payload.len() / 2);
+        let mut replacement = vec![(*b"IDAT", first.to_vec())];
+        if kind != *b"IDAT" {
+            replacement.push((kind, data.to_vec()));
+        }
+        replacement.push((*b"IDAT", rest.to_vec()));
+        chunks.splice(idat..idat, replacement);
+        rebuild_png(&chunks)
+    }
+
+    fn png_chunks(png: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+        assert_eq!(&png[..8], &PNG_SIGNATURE, "fixture must be a PNG");
+        let mut chunks = Vec::new();
+        let mut offset = 8;
+        while offset + 12 <= png.len() {
+            let length = u32::from_be_bytes(png[offset..offset + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = png[offset + 4..offset + 8].try_into().unwrap();
+            let data = png[offset + 8..offset + 8 + length].to_vec();
+            chunks.push((kind, data));
+            offset += 12 + length;
+        }
+        chunks
+    }
+
+    fn rebuild_png(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut png = PNG_SIGNATURE.to_vec();
+        for (kind, data) in chunks {
+            push_png_chunk(&mut png, *kind, data);
+        }
+        png
+    }
+
+    /// PNG requires the IDAT chunks to be consecutive ([PNG third edition §5.6]). A probe that only
+    /// remembers "an IDAT was seen" accepts `IDAT, tEXt, IDAT`, which the full decoder and ImageIO
+    /// both reject, so model admission advertises an image that can never be published.
+    #[test]
+    fn probe_requires_a_contiguous_idat_sequence() {
+        let valid = fixture(3, 2, ColorType::Rgba, BitDepth::Eight, &[7; 24], None, None);
+        let chunks = png_chunks(&valid);
+        assert_eq!(chunks.len(), 3, "fixture is a single-IDAT PNG");
+
+        // Two consecutive IDAT chunks are the same image and stay on the fast path.
+        let contiguous = split_idat_around(&valid, *b"IDAT", &[]);
+        assert_eq!(png_chunks(&contiguous).len(), 4, "IDAT was split in two");
+        assert_eq!(probe_png(&contiguous), (3i64 << 32) | 2, "contiguous IDAT is accepted");
+        assert!(decode_png(&contiguous).is_some(), "the contiguous split must still decode");
+
+        // An ancillary chunk between two IDAT chunks ends the sequence.
+        let split = split_idat_around(&valid, *b"tEXt", b"A\0B");
+        assert_eq!(probe_png(&split), 0, "IDAT after an ancillary chunk is not provable");
+        assert!(decode_png(&split).is_none(), "the full decoder rejects the split stream");
+
+        // Legal ancillary chunks before the first and after the last IDAT stay accepted.
+        let mut legal = chunks;
+        legal.insert(1, (*b"gAMA", vec![0, 0, 0, 1]));
+        legal.insert(3, (*b"tEXt", b"A\0B".to_vec()));
+        let legal = rebuild_png(&legal);
+        assert_eq!(probe_png(&legal), (3i64 << 32) | 2, "pre/post-IDAT ancillary chunks are legal");
+        assert!(decode_png(&legal).is_some(), "pre/post-IDAT ancillary chunks decode");
     }
 
     #[test]

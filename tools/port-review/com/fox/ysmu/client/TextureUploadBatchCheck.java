@@ -3,6 +3,7 @@ package com.fox.ysmu.client;
 import java.awt.image.BufferedImage;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -15,9 +16,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.compat.PbrConsumptionCheck;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.nativebridge.NativeFacesPixelsCheck;
 import com.fox.ysmu.ysmu;
+
+import software.bernie.geckolib3.geo.raw.pojo.Cube;
+import software.bernie.geckolib3.geo.raw.pojo.ModelProperties;
+import software.bernie.geckolib3.geo.raw.pojo.UvUnion;
+import software.bernie.geckolib3.geo.render.built.GeoBone;
+import software.bernie.geckolib3.geo.render.built.GeoCube;
+import software.bernie.geckolib3.geo.render.built.GeoModel;
 
 /**
  * 评审 11b / B3b：分批上传策略与构建预算转移的离线夹具。GL 上传本身只能在真实客户端测，这里固定：
@@ -27,7 +37,9 @@ import com.fox.ysmu.ysmu;
  * <li>构建完成但尚未 tick 发布时，压缩/像素预算仍由 BuiltModel 持有；</li>
  * <li>分批上传期间预算继续持有，上传完成/失败/过期才恰好释放一次；</li>
  * <li>断线不跨线程清 deque，下一次 tick 丢弃过期项并释放；</li>
- * <li>超大单任务、urgent default 与队列满门不自锁。</li>
+ * <li>超大单任务、urgent default 与队列满门不自锁；</li>
+ * <li>E2: {@link com.fox.ysmu.nativebridge.NativeFaces.Pixels} 的 ARGB backing-array 快路径与透明度分类一致性。</li>
+ * <li>P3: PBR 组件门控表与“无 shader pack 仍保留压缩组件”的上传分支。</li>
  * </ul>
  *
  * <p>使用 {@link ClientModelManager#installTextureUploadProbeForTest} 代替真实 GL，使用
@@ -53,7 +65,11 @@ public final class TextureUploadBatchCheck {
     }
 
     private static void run() {
+        passed += NativeFacesPixelsCheck.run();
+        passed += PbrConsumptionCheck.run();
+        fastPathTextureClassification();
         thresholdPolicy();
+        pbrComponentDataRoute();
         completedBuildHoldsBudgetUntilTick();
         batchHoldsBudgetUntilUploadsFinish();
         blockedUploadHoldsBudgetThenPublishes();
@@ -78,6 +94,76 @@ public final class TextureUploadBatchCheck {
         ClientModelManager.clearBuildQueuesForTest();
     }
 
+    /**
+     * E2: the translucency classification reads the same alpha values whether the pixels came from the fast backing
+     * array or from a {@code getRGB} copy. The check replays the exact array {@link NativeFacesPixelsCheck#pixelsOf}
+     * hands the native copy into a fresh image and runs the production rule on both, so a channel/offset mistake in
+     * the extraction would change the answer.
+     */
+    private static void fastPathTextureClassification() {
+        GeoModel model = classificationModel();
+        check(!ClientModelManager.samplesTranslucentTexel(classificationTexture(255), model),
+            "E2 an opaque texture is not classified translucent");
+        check(ClientModelManager.samplesTranslucentTexel(classificationTexture(128), model),
+            "E2 a semi-transparent texture is classified translucent");
+        checkClassificationAgrees(classificationTexture(255), model, "opaque ARGB");
+        checkClassificationAgrees(classificationTexture(128), model, "semi-transparent ARGB");
+
+        BufferedImage abgr = new BufferedImage(64, 64, BufferedImage.TYPE_4BYTE_ABGR);
+        seedClassificationPixels(abgr, 128);
+        checkClassificationAgrees(abgr, model, "semi-transparent ABGR fallback");
+    }
+
+    private static void checkClassificationAgrees(BufferedImage source, GeoModel model, String label) {
+        int width = source.getWidth();
+        int height = source.getHeight();
+        int[] pixels = NativeFacesPixelsCheck.pixelsOf(source);
+        check(Arrays.equals(pixels, source.getRGB(0, 0, width, height, null, 0, width)),
+            "E2 " + label + " extraction is pixel-identical to getRGB");
+        BufferedImage replayed = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        replayed.setRGB(0, 0, width, height, pixels, 0, width);
+        check(ClientModelManager.samplesTranslucentTexel(source, model)
+            == ClientModelManager.samplesTranslucentTexel(replayed, model),
+            "E2 " + label + " translucency classification agrees between the image and the extracted pixels");
+    }
+
+    private static BufferedImage classificationTexture(int alpha) {
+        BufferedImage image = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+        seedClassificationPixels(image, alpha);
+        return image;
+    }
+
+    private static void seedClassificationPixels(BufferedImage image, int alpha) {
+        int argb = alpha << 24 | 0x00336699;
+        for (int y = 0; y < image.getHeight(); y++) {
+            for (int x = 0; x < image.getWidth(); x++) {
+                image.setRGB(x, y, argb);
+            }
+        }
+    }
+
+    /** A single box-UV cube, so the production sampler has real quad vertices to visit. */
+    private static GeoModel classificationModel() {
+        ModelProperties properties = new ModelProperties();
+        properties.setTextureWidth(64.0);
+        properties.setTextureHeight(64.0);
+        Cube cube = new Cube();
+        cube.setOrigin(new double[] { 0, 0, 0 });
+        cube.setPivot(new double[] { 0, 0, 0 });
+        cube.setRotation(new double[] { 0, 0, 0 });
+        cube.setSize(new double[] { 16, 16, 16 });
+        UvUnion uv = new UvUnion();
+        uv.boxUVCoords = new double[] { 0, 0 };
+        uv.isBoxUV = true;
+        cube.setUv(uv);
+        GeoBone bone = new GeoBone();
+        bone.name = "root";
+        bone.childCubes.add(GeoCube.createFromPojoCube(cube, properties, 0.0, false));
+        GeoModel model = new GeoModel();
+        model.topLevelBones.add(bone);
+        return model;
+    }
+
     /** The original 11b boundary, unchanged. */
     private static void thresholdPolicy() {
         check(!ClientModelManager.shouldBatchTextures(1, 64L * 1024 * 1024),
@@ -88,6 +174,22 @@ public final class TextureUploadBatchCheck {
             "11b large multi-texture model is queued");
         check(ClientModelManager.shouldBatchTextures(2, 8L * 1024 * 1024),
             "11b threshold is inclusive");
+    }
+
+    /**
+     * Phase 3 PBR gate: with no shader pack the loader thread produces a decoded base but no component images, and the
+     * published texture must still receive the compressed component bytes. Falling through to the plain route would
+     * lose the PBR classification and let {@code uploadImage} downscale the base.
+     */
+    private static void pbrComponentDataRoute() {
+        check(ClientModelManager.pbrComponentDataRoute(true, false, true),
+            "P3 an empty component image map with compressed components stays on the componentData route");
+        check(!ClientModelManager.pbrComponentDataRoute(true, true, true),
+            "P3 decoded components take the componentImages route instead");
+        check(!ClientModelManager.pbrComponentDataRoute(false, false, true),
+            "P3 an undecoded base with compressed components keeps the byte constructor");
+        check(!ClientModelManager.pbrComponentDataRoute(true, false, false),
+            "P3 a base without PBR components is a plain texture");
     }
 
     /** A finished build keeps its reservation while it waits on COMPLETED_BUILDS. */
