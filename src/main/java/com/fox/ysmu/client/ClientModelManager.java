@@ -1034,6 +1034,14 @@ public class ClientModelManager {
     private static final long MIN_BATCHED_TEXTURE_PIXELS = 8L * 1024 * 1024;
     /** 队列里最多挂多少个模型；满了就先暂停发布，避免已发布几何的模型把解码图无限期留在堆里。 */
     private static final int MAX_PENDING_TEXTURE_MODELS = 8;
+    /**
+     * Build sub-stage timing, opt-in and diagnostics-only. Enable with {@code -Dysmu.perf.buildStages=true},
+     * {@code YSMU_PERF_BUILD_STAGES=1} or {@code Config.DEBUG_MODEL_LOAD}; off by default so a normal client emits
+     * nothing. The env var is read once because it cannot change at runtime, while the property/Config are consulted
+     * per build so a config toggle takes effect without a restart.
+     */
+    private static final String BUILD_STAGES_PROPERTY = "ysmu.perf.buildStages";
+    private static final boolean BUILD_STAGES_ENV_ENABLED = "1".equals(System.getenv("YSMU_PERF_BUILD_STAGES"));
     /** Client thread only: publishBuiltModelChecked enqueues, tick drains. */
     private static final Deque<PendingTextureUpload> PENDING_TEXTURE_UPLOADS = new ArrayDeque<>();
 
@@ -1851,11 +1859,20 @@ public class ClientModelManager {
      */
     private static void buildModel(ResourceLocation modelId, ModelData data, long generation, BuildBudgetLease lease) {
         ClientPerfTimeline.markBuildStarted(modelId);
+        boolean stageTiming = buildStageTimingEnabled();
+        long buildStartedAt = stageTiming ? System.nanoTime() : 0L;
+        long geometryNanos = 0L;
+        long decodeNanos = 0L;
+        long pbrNanos = 0L;
         boolean handedOff = false;
         try {
             List<BuiltGeo> built = new ArrayList<>();
             for (String key : geometryKeys(data)) {
+                long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
                 built.add(buildGeometry(modelId, data, key));
+                if (stageTiming) {
+                    geometryNanos += System.nanoTime() - stageStartedAt;
+                }
             }
             // Decode the textures here too, on the loader thread. Reading a PNG header, checking the limits against a
             // decompression bomb and decoding the image are all CPU work; only the upload that follows is a GL call,
@@ -1866,7 +1883,11 @@ public class ClientModelManager {
             for (Map.Entry<String, byte[]> entry : data.getTexture()
                 .entrySet()) {
                 try {
+                    long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
                     images.put(entry.getKey(), OuterFileTexture.decode(entry.getValue()));
+                    if (stageTiming) {
+                        decodeNanos += System.nanoTime() - stageStartedAt;
+                    }
                 } catch (Exception failure) {
                     // Leave it to the client thread, which registers the id and lets the texture manager substitute
                     // its shared missing texture - the behaviour this had before the decode moved here.
@@ -1899,7 +1920,11 @@ public class ClientModelManager {
                     for (Map.Entry<Integer, byte[]> role : base.getValue()
                         .entrySet()) {
                         try {
+                            long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
                             roles.put(role.getKey(), OuterFileTexture.decode(role.getValue()));
+                            if (stageTiming) {
+                                pbrNanos += System.nanoTime() - stageStartedAt;
+                            }
                         } catch (Exception failure) {
                             ysmu.LOG
                                 .warn("Could not decode PBR component {} of {}", role.getKey(), base.getKey(), failure);
@@ -1911,6 +1936,18 @@ public class ClientModelManager {
             COMPLETED_BUILDS
                 .add(new BuiltModel(modelId, built, data.getTexture(), images, components, data, generation, lease));
             handedOff = true;
+            if (stageTiming) {
+                long totalNanos = System.nanoTime() - buildStartedAt;
+                long otherNanos = totalNanos - geometryNanos - decodeNanos - pbrNanos;
+                ysmu.LOG.info(
+                    "[YSMU-PERF] build stages model={} geoMs={} decodeMs={} pbrMs={} otherMs={} totalMs={}",
+                    modelId,
+                    geometryNanos / 1_000_000.0,
+                    decodeNanos / 1_000_000.0,
+                    pbrNanos / 1_000_000.0,
+                    otherNanos / 1_000_000.0,
+                    totalNanos / 1_000_000.0);
+            }
             ClientPerfTimeline.markBuildFinished(modelId);
         } catch (Throwable failure) {
             if (isTransientBuildFailure(failure)) {
@@ -1946,6 +1983,14 @@ public class ClientModelManager {
                 lease.release();
             }
         }
+    }
+
+    /**
+     * E1: whether the loader should emit the per-build sub-stage line. Diagnostics only - it changes no build or
+     * publish decision, and the timestamps are skipped entirely while it is off.
+     */
+    private static boolean buildStageTimingEnabled() {
+        return BUILD_STAGES_ENV_ENABLED || Boolean.getBoolean(BUILD_STAGES_PROPERTY) || Config.DEBUG_MODEL_LOAD;
     }
 
     /**
