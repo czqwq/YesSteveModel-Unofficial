@@ -257,3 +257,51 @@ phase 2:          cold 6212  (builtinExtract 2837, processing 2427, discovery 35
 最终验证在 21 项上全部通过；本机 Windows 环境偶发 JavaExec 进程以 exit -1 终止且无断言输出（同一任务重跑
 即通过），因此最后几项采用分批/重试执行。`assemble`、`nativeParity --modules=webp` 和六平台 native PR 构建均
 通过。
+
+## Phase 3：build/upload 拆账、level A/B 与冷 processing JFR
+
+### E1：客户端 build 子阶段
+
+`ClientModelManager.buildModel` 增加默认关闭的 `YSMU_PERF_BUILD_STAGES=1` / `-Dysmu.perf.buildStages=true`
+计时。AK_Rosmontis 实测：
+
+```text
+level 2 + E2 #1: geo=7.1 decode=259.0 pbr=188.4 total=455.4  sinceSync=2463
+level 2 + E2 #2: geo=4.0 decode=132.3 pbr=146.8 total=283.1  sinceSync=2179
+level 6:         geo=6.8 decode=142.8 pbr=123.7 total=273.4  sinceSync=2542
+```
+
+几何只有 4–7ms，build 主要花在 **PNG 解码** 和 **PBR 组件解码**，不是几何。PBR `#sub2` 是 4096² specular；
+本轮 `shaderPack=` 为空、`gpuKb≈68MB`，说明它被预解码但没有上传/消费。
+
+### E2：NativeFaces ARGB 快路径
+
+`NativeFaces.Pixels` 对 sRGB `TYPE_INT_ARGB` + 单 bank `DataBufferInt` offset 0 直接复用 backing `int[]`，
+其他布局继续 `getRGB`。4096² 每张少一次 64MiB Java `int[]` 分配/拷贝；`TextureUploadBatchCheck` 从 99 增到
+**138** 项，像素与透明度分类结果一致。两次 E2 运行的 `uploadTotalMs=79–97ms`、`uploadMaxMs=41–55ms`，
+此前无 E2 的 native 轮次 `uploadMs=355ms`；`uploadMs` 本身还含 tick 等待，不能把 355→143 全归给 E2。
+
+### level 2 vs 6
+
+```text
+level 2: nativeImageMs=270.5  build=283–455  sinceSync=2179 / 2463
+level 6: nativeImageMs=610.0  build=273      sinceSync=2542
+```
+
+level 6 让 build 解码/PBR 少约 10–180ms，但 native 编码 admission 多约 340ms，端到端反而慢约 80–360ms。
+**保留 level 2**；PNG 等级不是 build 解码的主要杠杆。
+
+### 冷 processing JFR
+
+`tmp/round3-scan.jfr`（cold 窗口 260 个 Java 样本，20ms 周期）：
+
+- Gson/JSON **41.5%**（其中动画 68 个样本、几何 16+11+8、`Streams.parse` 47）；
+- 缓存写入/加密 **21.9%**（OpenYSM writer 47、legacy 7；另有 20 个 native Deflater 样本）；
+- 图片 **15.0%**（AVIF 23 个样本/8.8%，JPEG 10、WebP 7）；
+- SHA/MD5 7.3%、几何烘焙 3.8%、目录 IO 1.5%；
+- writer 分配 561.6MB/27.5%，cold 49 次 GC/238.8ms 停顿；
+- hot 的 10 个样本全部落在 `ModelIndexCache`（6 SHA-256 + 2 CityHash 验签），没有 JSON/图片/缓存写入。
+
+JFR 有采样和录制开销，cold 绝对值不能与无 JFR 的 2427ms 直接比较；它只用于排序。下一刀按 ROI 选
+**OpenYSM 缓存 writer 从 worker 尾部剥离**（W1a），Gson 动画流式化留到下一轮；5a 每文件摘要缓存只改善
+同 JVM hot，不改善进程重启后的第一次冷启动。
