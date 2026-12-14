@@ -436,3 +436,37 @@ apply/tick processing: <1ms
 0.05–0.2s；冷 processing 是 3 worker 墙钟，且 `RawYsmModelAdapter.putAnimationFile` 还有第二棵树，收益
 很可能落在噪声内，而接受集/重复键/lenient/数字源文本的等价性风险很高。**本轮不写生产流式代码**；若 owner
 接受高风险换 0.3s 量级，再按 ExecPlan 分阶段实现。
+
+## Phase 6：PR #29 评审修复
+
+评审发现的三项 P1 和五项 P2 均已修复并加入正式断言；评审包的 `ReviewProbe` 全部转绿，旧 DLL
+`LegacyProbe` 也通过：
+
+```text
+webp alphaHint=0/1: java=6f010203 converted=6f010203
+split IDAT: probe=0 nativeFull=false imageio=false accepted=false
+ABGR subimage: fast=null expected red at index 4
+mirror True/False/whitespace/null accepted, TRUE rejected
+packet: before/after ysmu:probe
+sidecar valid-trailer incomplete JSON: recovered=true
+selection: trace off timestamp unchanged; A→null→new round→B => B
+old DLL: webpDeclined=true pngRoundTrip=true
+```
+
+- **P1-01 VP8L alpha**：native 不再用 `decoder.has_alpha()` 决定输出色型；hint=0 时在私有副本上强制
+  VP8L/VP8X alpha 提示位，解 RGBA，扫描全部 alpha，只有全 255 才压成 RGB8。`IMAGE_DECODE_REUSE` 从 127
+  增到 **171**，覆盖 hint 0/1 半透明、全透明但 RGB 非零、部分透明、完全不透明，以及 VP8X 静图。
+- **P1-02 PNG probe**：IDAT 状态机 BEFORE/INSIDE/AFTER；`IDAT → tEXt → IDAT` 返回 0，交给完整解码。
+- **P2-01 ABGR 子图**：`fastArgb` 拒绝非零 translate/minX/minY、多 bank、非 sRGB、预乘；5×3 子图回归通过。
+- **P1-03 Jackson 布尔**：精确匹配 Jackson 2.9 的 trim/`true`/`True`/`false`/`False`/`"null"`/空白/整数规则，
+  `"TRUE"` 仍拒绝；`GEOMETRY_PARSE_RESULT` 从 192 增到 **312**。
+- **P2-02 sidecar 自愈**：完整 `read` 失败后标记该路径，下一次 `write` 强制重写一次；正常热启动仍前缀复用。
+  `CATALOG_SIDECAR_RESULT` 从 45 增到 **52**。
+- **P2-03/P2-04/P2-05**：SyncModelInfo 读 `ysmu_ModelInfo` 子标签；选择改为变化驱动并在 null/default 清空；
+  binary/native 详细 profile 由诊断开关保护，默认只保留轻量汇总。`CLIENT_PERF_TIMELINE` 254→**264**，
+  `CATALOG_LIFECYCLE` 158→**168**。
+
+修复后真实客户端：`sinceSync=1880ms`、`nativeImageMs≈250ms`、`build=130.5ms`、`upload=158.8ms`、
+`framesSeen=70`、`EXIT=0`；本地注册 `1653ms`、`sidecarMs=244ms`、`sidecarReuses=25`。完整 21 项和
+`assemble` 在新 DLL 上通过。`AGENTS.md` 增加“可选、仅新增、独立回退的 JNI 入口可保持 ABI”的例外，并要求
+旧 DLL 兼容性测试；既有签名/布局变化仍必须 bump。
