@@ -1,14 +1,12 @@
 package rip.ysm.imagestream.avif.dec;
 
-import rip.ysm.imagestream.avif.dec.D;
-import rip.ysm.imagestream.avif.dec.Mem;
-import rip.ysm.imagestream.avif.dec.Quant;
-import rip.ysm.imagestream.avif.dec.RawBit;
 import java.util.ArrayList;
 import java.util.Arrays;
+
 import rip.ysm.imagestream.internal.LogWriter;
 
 class Obu {
+
     int operating_point_;
     int size_;
     RawBit bitReader;
@@ -75,8 +73,7 @@ class Obu {
         if (size > Integer.MAX_VALUE) {
             return -1;
         }
-        for (i = size - 1; i >= 0 && (data[dataOffset + i] & 0xFF) == 0; --i) {
-        }
+        for (i = size - 1; i >= 0 && (data[dataOffset + i] & 0xFF) == 0; --i) {}
         return i;
     }
 
@@ -93,16 +90,17 @@ class Obu {
         } else {
             int n = color_config.bitdepth = high_bitdepth ? 10 : 8;
         }
-        color_config.is_monochrome = sequence_header.profile == 1 ? false : (scratch = (long)this.bitReader.readBit()) != 0L;
+        color_config.is_monochrome = sequence_header.profile == 1 ? false
+            : (scratch = (long) this.bitReader.readBit()) != 0L;
         scratch = this.bitReader.readBit();
         boolean bl2 = color_description_present_flag = scratch != 0L;
         if (color_description_present_flag) {
             scratch = this.bitReader.readLiteral(8);
-            color_config.color_primary = (int)scratch;
+            color_config.color_primary = (int) scratch;
             scratch = this.bitReader.readLiteral(8);
-            color_config.transfer_characteristics = (int)scratch;
+            color_config.transfer_characteristics = (int) scratch;
             scratch = this.bitReader.readLiteral(8);
-            color_config.matrix_coefficients = (int)scratch;
+            color_config.matrix_coefficients = (int) scratch;
         } else {
             color_config.color_primary = 2;
             color_config.transfer_characteristics = 2;
@@ -110,12 +108,13 @@ class Obu {
         }
         if (color_config.is_monochrome) {
             scratch = this.bitReader.readBit();
-            color_config.color_range = (int)scratch;
+            color_config.color_range = (int) scratch;
             color_config.subsampling_x = 1;
             color_config.subsampling_y = 1;
             color_config.chroma_sample_position = 0;
         } else {
-            if (color_config.color_primary == 1 && color_config.transfer_characteristics == 13 && color_config.matrix_coefficients == 0) {
+            if (color_config.color_primary == 1 && color_config.transfer_characteristics == 13
+                && color_config.matrix_coefficients == 0) {
                 color_config.color_range = 1;
                 color_config.subsampling_x = 0;
                 color_config.subsampling_y = 0;
@@ -124,7 +123,7 @@ class Obu {
                 }
             } else {
                 scratch = this.bitReader.readBit();
-                color_config.color_range = (int)scratch;
+                color_config.color_range = (int) scratch;
                 if (sequence_header.profile == 0) {
                     color_config.subsampling_x = 1;
                     color_config.subsampling_y = 1;
@@ -133,10 +132,10 @@ class Obu {
                     color_config.subsampling_y = 0;
                 } else if (color_config.bitdepth == 12) {
                     scratch = this.bitReader.readBit();
-                    color_config.subsampling_x = (int)scratch;
+                    color_config.subsampling_x = (int) scratch;
                     if (color_config.subsampling_x == 1) {
                         scratch = this.bitReader.readBit();
-                        color_config.subsampling_y = (int)scratch;
+                        color_config.subsampling_y = (int) scratch;
                     } else {
                         color_config.subsampling_y = 0;
                     }
@@ -146,12 +145,13 @@ class Obu {
                 }
                 if (color_config.subsampling_x == 1 && color_config.subsampling_y == 1) {
                     scratch = this.bitReader.readLiteral(2);
-                    color_config.chroma_sample_position = (int)scratch;
+                    color_config.chroma_sample_position = (int) scratch;
                 }
             }
-            boolean bl3 = color_config.separate_uv_delta_q = (scratch = (long)this.bitReader.readBit()) != 0L;
+            boolean bl3 = color_config.separate_uv_delta_q = (scratch = (long) this.bitReader.readBit()) != 0L;
         }
-        if (color_config.matrix_coefficients == 0 && (color_config.subsampling_x != 0 || color_config.subsampling_y != 0)) {
+        if (color_config.matrix_coefficients == 0
+            && (color_config.subsampling_x != 0 || color_config.subsampling_y != 0)) {
             LogWriter.writeLog("OBU: color config error");
             return false;
         }
@@ -166,12 +166,12 @@ class Obu {
         }
         D.TimingInfo info = sequence_header.timing_info;
         scratch = this.bitReader.readLiteral(32);
-        info.num_units_in_tick = (int)scratch;
+        info.num_units_in_tick = (int) scratch;
         if (info.num_units_in_tick == 0) {
             return false;
         }
         scratch = this.bitReader.readLiteral(32);
-        info.time_scale = (int)scratch;
+        info.time_scale = (int) scratch;
         scratch = this.bitReader.readBit();
         boolean bl2 = info.equal_picture_interval = scratch != 0L;
         if (info.equal_picture_interval) {
@@ -191,13 +191,13 @@ class Obu {
         }
         D.DecoderModelInfo info = sequence_header.decoder_model_info;
         scratch = this.bitReader.readLiteral(5);
-        info.encoder_decoder_buffer_delay_length = (int)(1L + scratch);
+        info.encoder_decoder_buffer_delay_length = (int) (1L + scratch);
         scratch = this.bitReader.readLiteral(32);
-        info.num_units_in_decoding_tick = (int)scratch;
+        info.num_units_in_decoding_tick = (int) scratch;
         scratch = this.bitReader.readLiteral(5);
-        info.buffer_removal_time_length = (int)(1L + scratch);
+        info.buffer_removal_time_length = (int) (1L + scratch);
         scratch = this.bitReader.readLiteral(5);
-        info.frame_presentation_time_length = (int)(1L + scratch);
+        info.frame_presentation_time_length = (int) (1L + scratch);
         return true;
     }
 
@@ -209,9 +209,9 @@ class Obu {
         }
         D.OperatingParameters params = sequence_header.operating_parameters;
         scratch = this.bitReader.readLiteral(sequence_header.decoder_model_info.encoder_decoder_buffer_delay_length);
-        params.decoder_buffer_delay[index] = (int)scratch;
+        params.decoder_buffer_delay[index] = (int) scratch;
         scratch = this.bitReader.readLiteral(sequence_header.decoder_model_info.encoder_decoder_buffer_delay_length);
-        params.encoder_buffer_delay[index] = (int)scratch;
+        params.encoder_buffer_delay[index] = (int) scratch;
         scratch = this.bitReader.readBit();
         params.low_delay_mode_flag[index] = scratch != 0L;
         return true;
@@ -224,7 +224,7 @@ class Obu {
             LogWriter.writeLog("OBU: max profile exceeded");
             return false;
         }
-        sequence_header.profile = (int)scratch;
+        sequence_header.profile = (int) scratch;
         scratch = this.bitReader.readBit();
         sequence_header.still_picture = scratch != 0L;
         scratch = this.bitReader.readBit();
@@ -236,7 +236,7 @@ class Obu {
             sequence_header.operating_points = 1;
             sequence_header.operating_point_idc[0] = 0;
             scratch = this.bitReader.readLiteral(5);
-            Obu.parseBitStreamLevel(sequence_header.level[0], (int)scratch);
+            Obu.parseBitStreamLevel(sequence_header.level[0], (int) scratch);
         } else {
             if (!this.parseTimingInfo(sequence_header) || !this.parseDecoderModelInfo(sequence_header)) {
                 return false;
@@ -244,54 +244,56 @@ class Obu {
             scratch = this.bitReader.readBit();
             boolean initial_display_delay_present_flag = scratch != 0L;
             scratch = this.bitReader.readLiteral(5);
-            sequence_header.operating_points = (int)(1L + scratch);
+            sequence_header.operating_points = (int) (1L + scratch);
             if (this.operating_point_ >= sequence_header.operating_points) {
                 return false;
             }
             for (int i = 0; i < sequence_header.operating_points; ++i) {
                 scratch = this.bitReader.readLiteral(12);
-                sequence_header.operating_point_idc[i] = (int)scratch;
+                sequence_header.operating_point_idc[i] = (int) scratch;
                 for (int j = 0; j < i; ++j) {
                     if (sequence_header.operating_point_idc[i] != sequence_header.operating_point_idc[j]) continue;
                     return false;
                 }
                 scratch = this.bitReader.readLiteral(5);
-                Obu.parseBitStreamLevel(sequence_header.level[i], (int)scratch);
+                Obu.parseBitStreamLevel(sequence_header.level[i], (int) scratch);
                 if (sequence_header.level[i].major > 3) {
                     scratch = this.bitReader.readBit();
-                    sequence_header.tier[i] = (int)scratch;
+                    sequence_header.tier[i] = (int) scratch;
                 }
-                if (sequence_header.decoder_model_info_present_flag && !this.parseOperatingParameters(sequence_header, i)) {
+                if (sequence_header.decoder_model_info_present_flag
+                    && !this.parseOperatingParameters(sequence_header, i)) {
                     return false;
                 }
-                if (!initial_display_delay_present_flag || (scratch = (long)this.bitReader.readBit()) == 0L) continue;
+                if (!initial_display_delay_present_flag || (scratch = (long) this.bitReader.readBit()) == 0L) continue;
                 scratch = this.bitReader.readLiteral(4);
-                sequence_header.initial_display_delay[i] = (int)(1L + scratch);
+                sequence_header.initial_display_delay[i] = (int) (1L + scratch);
             }
         }
         scratch = this.bitReader.readLiteral(4);
-        sequence_header.frame_width_bits = (int)(1L + scratch);
+        sequence_header.frame_width_bits = (int) (1L + scratch);
         scratch = this.bitReader.readLiteral(4);
-        sequence_header.frame_height_bits = (int)(1L + scratch);
+        sequence_header.frame_height_bits = (int) (1L + scratch);
         scratch = this.bitReader.readLiteral(sequence_header.frame_width_bits);
-        sequence_header.max_frame_width = (int)(1L + scratch);
+        sequence_header.max_frame_width = (int) (1L + scratch);
         scratch = this.bitReader.readLiteral(sequence_header.frame_height_bits);
-        sequence_header.max_frame_height = (int)(1L + scratch);
+        sequence_header.max_frame_height = (int) (1L + scratch);
         if (!sequence_header.reduced_still_picture_header) {
             scratch = this.bitReader.readBit();
             boolean bl2 = sequence_header.frame_id_numbers_present = scratch != 0L;
         }
         if (sequence_header.frame_id_numbers_present) {
             scratch = this.bitReader.readLiteral(4);
-            sequence_header.delta_frame_id_length_bits = (int)(2L + scratch);
+            sequence_header.delta_frame_id_length_bits = (int) (2L + scratch);
             scratch = this.bitReader.readLiteral(3);
-            sequence_header.frame_id_length_bits = (int)((long)(sequence_header.delta_frame_id_length_bits + 1) + scratch);
+            sequence_header.frame_id_length_bits = (int) ((long) (sequence_header.delta_frame_id_length_bits + 1)
+                + scratch);
             if (sequence_header.frame_id_length_bits > 16) {
                 LogWriter.writeLog("OBU: max frameidlength bits exceeded");
                 return false;
             }
         }
-        sequence_header.use_128x128_superblock = (scratch = (long)this.bitReader.readBit()) != 0L;
+        sequence_header.use_128x128_superblock = (scratch = (long) this.bitReader.readBit()) != 0L;
         scratch = this.bitReader.readBit();
         sequence_header.enable_filter_intra = scratch != 0L;
         scratch = this.bitReader.readBit();
@@ -316,12 +318,13 @@ class Obu {
                 scratch = this.bitReader.readBit();
                 sequence_header.enable_ref_frame_mvs = scratch != 0L;
             }
-            boolean bl5 = sequence_header.choose_screen_content_tools = (scratch = (long)this.bitReader.readBit()) != 0L;
+            boolean bl5 = sequence_header.choose_screen_content_tools = (scratch = (long) this.bitReader.readBit())
+                != 0L;
             if (sequence_header.choose_screen_content_tools) {
                 sequence_header.force_screen_content_tools = 2;
             } else {
                 scratch = this.bitReader.readBit();
-                sequence_header.force_screen_content_tools = (int)scratch;
+                sequence_header.force_screen_content_tools = (int) scratch;
             }
             if (sequence_header.force_screen_content_tools > 0) {
                 scratch = this.bitReader.readBit();
@@ -330,14 +333,14 @@ class Obu {
                     sequence_header.force_integer_mv = 2;
                 } else {
                     scratch = this.bitReader.readBit();
-                    sequence_header.force_integer_mv = (int)scratch;
+                    sequence_header.force_integer_mv = (int) scratch;
                 }
             } else {
                 sequence_header.force_integer_mv = 2;
             }
             if (sequence_header.enable_order_hint) {
                 scratch = this.bitReader.readLiteral(3);
-                sequence_header.order_hint_bits = (int)(1L + scratch);
+                sequence_header.order_hint_bits = (int) (1L + scratch);
                 sequence_header.order_hint_shift_bits = D.Mod32(32 - sequence_header.order_hint_bits);
             }
         }
@@ -370,7 +373,8 @@ class Obu {
     }
 
     void markInvalidReferenceFrames() {
-        int lower_bound = this.decoder_state_.current_frame_id - (1 << this.sequence_header_.delta_frame_id_length_bits);
+        int lower_bound = this.decoder_state_.current_frame_id
+            - (1 << this.sequence_header_.delta_frame_id_length_bits);
         boolean lower_bound_is_smaller = true;
         if (lower_bound <= 0) {
             lower_bound += 1 << this.sequence_header_.frame_id_length_bits;
@@ -379,11 +383,13 @@ class Obu {
         for (int i = 0; i < 8; ++i) {
             int reference_frame_id = this.decoder_state_.reference_frame_id[i];
             if (lower_bound_is_smaller) {
-                if (reference_frame_id <= this.decoder_state_.current_frame_id && reference_frame_id >= lower_bound) continue;
+                if (reference_frame_id <= this.decoder_state_.current_frame_id && reference_frame_id >= lower_bound)
+                    continue;
                 this.decoder_state_.reference_frame[i] = null;
                 continue;
             }
-            if (reference_frame_id <= this.decoder_state_.current_frame_id || reference_frame_id >= lower_bound) continue;
+            if (reference_frame_id <= this.decoder_state_.current_frame_id || reference_frame_id >= lower_bound)
+                continue;
             this.decoder_state_.reference_frame[i] = null;
         }
     }
@@ -392,10 +398,11 @@ class Obu {
         long scratch;
         if (this.frame_header_.frame_size_override_flag) {
             scratch = this.bitReader.readLiteral(this.sequence_header_.frame_width_bits);
-            this.frame_header_.width = (int)(1L + scratch);
+            this.frame_header_.width = (int) (1L + scratch);
             scratch = this.bitReader.readLiteral(this.sequence_header_.frame_height_bits);
-            this.frame_header_.height = (int)(1L + scratch);
-            if (this.frame_header_.width > this.sequence_header_.max_frame_width || this.frame_header_.height > this.sequence_header_.max_frame_height) {
+            this.frame_header_.height = (int) (1L + scratch);
+            if (this.frame_header_.width > this.sequence_header_.max_frame_width
+                || this.frame_header_.height > this.sequence_header_.max_frame_height) {
                 return false;
             }
         } else {
@@ -409,9 +416,9 @@ class Obu {
         boolean bl = this.frame_header_.render_and_frame_size_different = scratch != 0L;
         if (this.frame_header_.render_and_frame_size_different) {
             scratch = this.bitReader.readLiteral(16);
-            this.frame_header_.render_width = (int)(1L + scratch);
+            this.frame_header_.render_width = (int) (1L + scratch);
             scratch = this.bitReader.readLiteral(16);
-            this.frame_header_.render_height = (int)(1L + scratch);
+            this.frame_header_.render_height = (int) (1L + scratch);
         } else {
             this.frame_header_.render_width = this.frame_header_.upscaled_width;
             this.frame_header_.render_height = this.frame_header_.height;
@@ -429,8 +436,9 @@ class Obu {
         }
         if (this.frame_header_.use_superres) {
             scratch = this.bitReader.readLiteral(3);
-            this.frame_header_.superres_scale_denominator = (int)(scratch + 9L);
-            this.frame_header_.width = (this.frame_header_.upscaled_width * 8 + this.frame_header_.superres_scale_denominator / 2) / this.frame_header_.superres_scale_denominator;
+            this.frame_header_.superres_scale_denominator = (int) (scratch + 9L);
+            this.frame_header_.width = (this.frame_header_.upscaled_width * 8
+                + this.frame_header_.superres_scale_denominator / 2) / this.frame_header_.superres_scale_denominator;
         } else {
             this.frame_header_.superres_scale_denominator = 8;
         }
@@ -445,7 +453,10 @@ class Obu {
     private boolean validateInterFrameSize() {
         for (int index : this.frame_header_.reference_frame_index) {
             D.RefCountedBuffer reference_frame = this.decoder_state_.reference_frame[index];
-            if (2 * this.frame_header_.width >= reference_frame.upscaled_width() && 2 * this.frame_header_.height >= reference_frame.frame_height() && this.frame_header_.width <= 16 * reference_frame.upscaled_width() && this.frame_header_.height <= 16 * reference_frame.frame_height()) continue;
+            if (2 * this.frame_header_.width >= reference_frame.upscaled_width()
+                && 2 * this.frame_header_.height >= reference_frame.frame_height()
+                && this.frame_header_.width <= 16 * reference_frame.upscaled_width()
+                && this.frame_header_.height <= 16 * reference_frame.frame_height()) continue;
             return false;
         }
         return true;
@@ -457,7 +468,7 @@ class Obu {
         }
         for (int i = 0; i < 8; ++i) {
             long scratch = this.bitReader.readLiteral(this.sequence_header_.order_hint_bits);
-            this.frame_header_.reference_order_hint[i] = (int)scratch;
+            this.frame_header_.reference_order_hint[i] = (int) scratch;
             if (this.frame_header_.reference_order_hint[i] == this.decoder_state_.reference_order_hint[i]) continue;
             this.decoder_state_.reference_frame[i] = null;
         }
@@ -488,7 +499,8 @@ class Obu {
         return ref;
     }
 
-    private static int findEarliestBackwardReference(int currentFrameHint, int[] shiftedOrderHints, boolean[] usedFrame) {
+    private static int findEarliestBackwardReference(int currentFrameHint, int[] shiftedOrderHints,
+        boolean[] usedFrame) {
         int ref = -1;
         int earliest_order_hint = Integer.MAX_VALUE;
         for (int i = 0; i < 8; ++i) {
@@ -525,7 +537,10 @@ class Obu {
         int current_frame_hint = 1 << this.sequence_header_.order_hint_bits - 1;
         int[] shifted_order_hints = new int[8];
         for (int i = 0; i < 8; ++i) {
-            int relative_distance = D.GetRelativeDistance(this.decoder_state_.reference_order_hint[i], this.frame_header_.order_hint, this.sequence_header_.order_hint_shift_bits);
+            int relative_distance = D.GetRelativeDistance(
+                this.decoder_state_.reference_order_hint[i],
+                this.frame_header_.order_hint,
+                this.sequence_header_.order_hint_shift_bits);
             shifted_order_hints[i] = current_frame_hint + relative_distance;
         }
         int last_order_hint = shifted_order_hints[lastFrameIdx];
@@ -546,8 +561,10 @@ class Obu {
             this.frame_header_.reference_frame_index[5] = ref;
             usedFrame[ref] = true;
         }
-        for (int ref_frame : kRefFrameList = new int[]{2, 3, 5, 6, 7}) {
-            if (this.frame_header_.reference_frame_index[ref_frame - 1] >= 0 || (ref = Obu.findLatestForwardReference(current_frame_hint, shifted_order_hints, usedFrame)) < 0) continue;
+        for (int ref_frame : kRefFrameList = new int[] { 2, 3, 5, 6, 7 }) {
+            if (this.frame_header_.reference_frame_index[ref_frame - 1] >= 0
+                || (ref = Obu.findLatestForwardReference(current_frame_hint, shifted_order_hints, usedFrame)) < 0)
+                continue;
             this.frame_header_.reference_frame_index[ref_frame - 1] = ref;
             usedFrame[ref] = true;
         }
@@ -576,16 +593,17 @@ class Obu {
         }
         for (i = 0; i < 2; ++i) {
             long scratch = this.bitReader.readLiteral(6);
-            loopFilter.level[i] = (int)scratch;
+            loopFilter.level[i] = (int) scratch;
         }
-        if (!(this.sequence_header_.color_config.is_monochrome || loopFilter.level[0] == 0 && loopFilter.level[1] == 0)) {
+        if (!(this.sequence_header_.color_config.is_monochrome
+            || loopFilter.level[0] == 0 && loopFilter.level[1] == 0)) {
             for (i = 2; i < 4; ++i) {
                 long scratch = this.bitReader.readLiteral(6);
-                loopFilter.level[i] = (int)scratch;
+                loopFilter.level[i] = (int) scratch;
             }
         }
         long scratch = this.bitReader.readLiteral(3);
-        loopFilter.sharpness = (int)scratch;
+        loopFilter.sharpness = (int) scratch;
         scratch = this.bitReader.readBit();
         boolean bl = loopFilter.delta_enabled = scratch != 0L;
         if (loopFilter.delta_enabled) {
@@ -640,7 +658,7 @@ class Obu {
     boolean parseQuantizerParameters() {
         D.QuantizerParameters quantizer = this.frame_header_.quantizer;
         long scratch = this.bitReader.readLiteral(8);
-        quantizer.base_index = (int)scratch;
+        quantizer.base_index = (int) scratch;
         if (!this.parseDeltaQuantizer(quantizer.delta_dc, 0)) {
             return false;
         }
@@ -654,7 +672,8 @@ class Obu {
                 return false;
             }
             if (diff_uv_delta) {
-                if (!this.parseDeltaQuantizer(quantizer.delta_dc, 2) || !this.parseDeltaQuantizer(quantizer.delta_ac, 2)) {
+                if (!this.parseDeltaQuantizer(quantizer.delta_dc, 2)
+                    || !this.parseDeltaQuantizer(quantizer.delta_ac, 2)) {
                     return false;
                 }
             } else {
@@ -662,15 +681,15 @@ class Obu {
                 quantizer.delta_ac[2] = quantizer.delta_ac[1];
             }
         }
-        boolean bl = quantizer.use_matrix = (scratch = (long)this.bitReader.readBit()) != 0L;
+        boolean bl = quantizer.use_matrix = (scratch = (long) this.bitReader.readBit()) != 0L;
         if (quantizer.use_matrix) {
             scratch = this.bitReader.readLiteral(4);
-            quantizer.matrix_level[0] = (int)scratch;
+            quantizer.matrix_level[0] = (int) scratch;
             scratch = this.bitReader.readLiteral(4);
-            quantizer.matrix_level[1] = (int)scratch;
+            quantizer.matrix_level[1] = (int) scratch;
             if (this.sequence_header_.color_config.separate_uv_delta_q) {
                 scratch = this.bitReader.readLiteral(4);
-                quantizer.matrix_level[2] = (int)scratch;
+                quantizer.matrix_level[2] = (int) scratch;
             } else {
                 quantizer.matrix_level[2] = quantizer.matrix_level[1];
             }
@@ -695,7 +714,7 @@ class Obu {
                 scratch = this.bitReader.readBit();
                 segmentation.temporal_update = scratch != 0L;
             }
-            boolean bl3 = segmentation.update_data = (scratch = (long)this.bitReader.readBit()) != 0L;
+            boolean bl3 = segmentation.update_data = (scratch = (long) this.bitReader.readBit()) != 0L;
             if (!segmentation.update_data) {
                 int prev_frame_index = this.frame_header_.reference_frame_index[this.frame_header_.primary_reference_frame];
                 this.decoder_state_.reference_frame[prev_frame_index].GetSegmentationParameters(segmentation);
@@ -712,10 +731,11 @@ class Obu {
                     if (scratch_int == 0) {
                         return false;
                     }
-                    segmentation.feature_data[i][j] = D.Clip3(scratch_int, D.kSegmentationFeatureMaxValues[j], D.kSegmentationFeatureMaxValues[j]);
+                    segmentation.feature_data[i][j] = D
+                        .Clip3(scratch_int, D.kSegmentationFeatureMaxValues[j], D.kSegmentationFeatureMaxValues[j]);
                 } else if (D.kSegmentationFeatureBits[j] > 0) {
                     scratch = this.bitReader.readLiteral(D.kSegmentationFeatureBits[j]);
-                    segmentation.feature_data[i][j] = D.Clip3((int)scratch, 0, D.kSegmentationFeatureMaxValues[j]);
+                    segmentation.feature_data[i][j] = D.Clip3((int) scratch, 0, D.kSegmentationFeatureMaxValues[j]);
                 } else {
                     segmentation.feature_data[i][j] = 0;
                 }
@@ -733,7 +753,7 @@ class Obu {
             boolean bl = this.frame_header_.delta_q.present = scratch != 0L;
             if (this.frame_header_.delta_q.present) {
                 scratch = this.bitReader.readLiteral(2);
-                this.frame_header_.delta_q.scale = (int)scratch;
+                this.frame_header_.delta_q.scale = (int) scratch;
             }
         }
         return true;
@@ -748,7 +768,7 @@ class Obu {
             }
             if (this.frame_header_.delta_lf.present) {
                 scratch = this.bitReader.readLiteral(2);
-                this.frame_header_.delta_lf.scale = (int)scratch;
+                this.frame_header_.delta_lf.scale = (int) scratch;
                 scratch = this.bitReader.readBit();
                 this.frame_header_.delta_lf.multi = scratch != 0L;
             }
@@ -762,29 +782,35 @@ class Obu {
         D.QuantizerParameters quantizer = this.frame_header_.quantizer;
         for (int i = 0; i < 8; ++i) {
             segmentation.qindex[i] = Quant.GetQIndex(segmentation, i, quantizer.base_index);
-            boolean bl = segmentation.lossless[i] = segmentation.qindex[i] == 0 && quantizer.delta_dc[0] == 0 && quantizer.delta_dc[1] == 0 && quantizer.delta_ac[1] == 0 && quantizer.delta_dc[2] == 0 && quantizer.delta_ac[2] == 0;
+            boolean bl = segmentation.lossless[i] = segmentation.qindex[i] == 0 && quantizer.delta_dc[0] == 0
+                && quantizer.delta_dc[1] == 0
+                && quantizer.delta_ac[1] == 0
+                && quantizer.delta_dc[2] == 0
+                && quantizer.delta_ac[2] == 0;
             if (segmentation.lossless[i]) continue;
             this.frame_header_.coded_lossless = false;
         }
-        this.frame_header_.upscaled_lossless = this.frame_header_.coded_lossless && this.frame_header_.width == this.frame_header_.upscaled_width;
+        this.frame_header_.upscaled_lossless = this.frame_header_.coded_lossless
+            && this.frame_header_.width == this.frame_header_.upscaled_width;
     }
 
     private boolean parseCdefParameters() {
         int coeff_shift = this.sequence_header_.color_config.bitdepth - 8;
-        if (this.frame_header_.coded_lossless || this.frame_header_.allow_intrabc || !this.sequence_header_.enable_cdef) {
+        if (this.frame_header_.coded_lossless || this.frame_header_.allow_intrabc
+            || !this.sequence_header_.enable_cdef) {
             this.frame_header_.cdef.damping = 3 + coeff_shift;
             return true;
         }
         D.Cdef cdef = this.frame_header_.cdef;
         long scratch = this.bitReader.readLiteral(2);
-        cdef.damping = (int)(scratch + 3L + (long)coeff_shift);
+        cdef.damping = (int) (scratch + 3L + (long) coeff_shift);
         scratch = this.bitReader.readLiteral(2);
-        cdef.bits = (int)scratch;
+        cdef.bits = (int) scratch;
         for (int i = 0; i < 1 << cdef.bits; ++i) {
             scratch = this.bitReader.readLiteral(4);
-            cdef.y_primary_strength[i] = (int)(scratch << coeff_shift);
+            cdef.y_primary_strength[i] = (int) (scratch << coeff_shift);
             scratch = this.bitReader.readLiteral(2);
-            cdef.y_secondary_strength[i] = (int)scratch;
+            cdef.y_secondary_strength[i] = (int) scratch;
             if (cdef.y_secondary_strength[i] == 3) {
                 int n = i;
                 cdef.y_secondary_strength[n] = cdef.y_secondary_strength[n] + 1;
@@ -793,9 +819,9 @@ class Obu {
             cdef.y_secondary_strength[n] = cdef.y_secondary_strength[n] << coeff_shift;
             if (this.sequence_header_.color_config.is_monochrome) continue;
             scratch = this.bitReader.readLiteral(4);
-            cdef.uv_primary_strength[i] = (int)(scratch << coeff_shift);
+            cdef.uv_primary_strength[i] = (int) (scratch << coeff_shift);
             scratch = this.bitReader.readLiteral(2);
-            cdef.uv_secondary_strength[i] = (int)scratch;
+            cdef.uv_secondary_strength[i] = (int) scratch;
             if (cdef.uv_secondary_strength[i] == 3) {
                 int n2 = i;
                 cdef.uv_secondary_strength[n2] = cdef.uv_secondary_strength[n2] + 1;
@@ -808,7 +834,8 @@ class Obu {
 
     private boolean parseLoopRestorationParameters() {
         long scratch;
-        if (this.frame_header_.upscaled_lossless || this.frame_header_.allow_intrabc || !this.sequence_header_.enable_restoration) {
+        if (this.frame_header_.upscaled_lossless || this.frame_header_.allow_intrabc
+            || !this.sequence_header_.enable_restoration) {
             return true;
         }
         boolean uses_loop_restoration = false;
@@ -817,7 +844,7 @@ class Obu {
         int num_planes = this.sequence_header_.color_config.is_monochrome ? 1 : 3;
         for (int i = 0; i < num_planes; ++i) {
             scratch = this.bitReader.readLiteral(2);
-            loop_restoration.type[i] = (int)scratch;
+            loop_restoration.type[i] = (int) scratch;
             if (loop_restoration.type[i] == 0) continue;
             uses_loop_restoration = true;
             if (i <= 0) continue;
@@ -827,23 +854,26 @@ class Obu {
             int unit_shift;
             if (this.sequence_header_.use_128x128_superblock) {
                 scratch = this.bitReader.readBit();
-                unit_shift = (int)(scratch + 1L);
+                unit_shift = (int) (scratch + 1L);
             } else {
                 scratch = this.bitReader.readBit();
-                unit_shift = (int)scratch;
+                unit_shift = (int) scratch;
                 if (unit_shift != 0) {
                     scratch = this.bitReader.readBit();
-                    int unitExtraShift = (int)scratch;
+                    int unitExtraShift = (int) scratch;
                     unit_shift += unitExtraShift;
                 }
             }
             loop_restoration.unit_size_log2[0] = 6 + unit_shift;
             int uv_shift = 0;
-            if (this.sequence_header_.color_config.subsampling_x != 0 && this.sequence_header_.color_config.subsampling_y != 0 && uses_chroma_loop_restoration) {
+            if (this.sequence_header_.color_config.subsampling_x != 0
+                && this.sequence_header_.color_config.subsampling_y != 0
+                && uses_chroma_loop_restoration) {
                 scratch = this.bitReader.readBit();
-                uv_shift = (int)scratch;
+                uv_shift = (int) scratch;
             }
-            loop_restoration.unit_size_log2[1] = loop_restoration.unit_size_log2[2] = loop_restoration.unit_size_log2[0] - uv_shift;
+            loop_restoration.unit_size_log2[1] = loop_restoration.unit_size_log2[2] = loop_restoration.unit_size_log2[0]
+                - uv_shift;
         }
         return true;
     }
@@ -867,7 +897,8 @@ class Obu {
     }
 
     private boolean isSkipModeAllowed() {
-        if (D.IsIntraFrame(this.frame_header_.frame_type) || !this.frame_header_.reference_mode_select || !this.sequence_header_.enable_order_hint) {
+        if (D.IsIntraFrame(this.frame_header_.frame_type) || !this.frame_header_.reference_mode_select
+            || !this.sequence_header_.enable_order_hint) {
             return false;
         }
         int forward_index = -1;
@@ -876,14 +907,23 @@ class Obu {
         int backward_hint = -1;
         for (int i = 0; i < 7; ++i) {
             int reference_hint = this.decoder_state_.reference_order_hint[this.frame_header_.reference_frame_index[i]];
-            int relative_distance = D.GetRelativeDistance(reference_hint, this.frame_header_.order_hint, this.sequence_header_.order_hint_shift_bits);
+            int relative_distance = D.GetRelativeDistance(
+                reference_hint,
+                this.frame_header_.order_hint,
+                this.sequence_header_.order_hint_shift_bits);
             if (relative_distance < 0) {
-                if (forward_index >= 0 && D.GetRelativeDistance(reference_hint, forward_hint, this.sequence_header_.order_hint_shift_bits) <= 0) continue;
+                if (forward_index >= 0
+                    && D.GetRelativeDistance(reference_hint, forward_hint, this.sequence_header_.order_hint_shift_bits)
+                        <= 0)
+                    continue;
                 forward_index = i;
                 forward_hint = reference_hint;
                 continue;
             }
-            if (relative_distance <= 0 || backward_index >= 0 && D.GetRelativeDistance(reference_hint, backward_hint, this.sequence_header_.order_hint_shift_bits) >= 0) continue;
+            if (relative_distance <= 0 || backward_index >= 0
+                && D.GetRelativeDistance(reference_hint, backward_hint, this.sequence_header_.order_hint_shift_bits)
+                    >= 0)
+                continue;
             backward_index = i;
             backward_hint = reference_hint;
         }
@@ -899,7 +939,12 @@ class Obu {
         int second_forward_hint = -1;
         for (int i = 0; i < 7; ++i) {
             int reference_hint = this.decoder_state_.reference_order_hint[this.frame_header_.reference_frame_index[i]];
-            if (D.GetRelativeDistance(reference_hint, forward_hint, this.sequence_header_.order_hint_shift_bits) >= 0 || second_forward_index >= 0 && D.GetRelativeDistance(reference_hint, second_forward_hint, this.sequence_header_.order_hint_shift_bits) <= 0) continue;
+            if (D.GetRelativeDistance(reference_hint, forward_hint, this.sequence_header_.order_hint_shift_bits) >= 0
+                || second_forward_index >= 0 && D.GetRelativeDistance(
+                    reference_hint,
+                    second_forward_hint,
+                    this.sequence_header_.order_hint_shift_bits) <= 0)
+                continue;
             second_forward_index = i;
             second_forward_hint = reference_hint;
         }
@@ -988,11 +1033,13 @@ class Obu {
                 global_motion.type = 0;
             }
             if (global_motion.type >= 2) {
-                if (!this.parseGlobalParamSyntax(ref, 2, prev_global_motions) || !this.parseGlobalParamSyntax(ref, 3, prev_global_motions)) {
+                if (!this.parseGlobalParamSyntax(ref, 2, prev_global_motions)
+                    || !this.parseGlobalParamSyntax(ref, 3, prev_global_motions)) {
                     return false;
                 }
                 if (global_motion.type == 3) {
-                    if (!this.parseGlobalParamSyntax(ref, 4, prev_global_motions) || !this.parseGlobalParamSyntax(ref, 5, prev_global_motions)) {
+                    if (!this.parseGlobalParamSyntax(ref, 4, prev_global_motions)
+                        || !this.parseGlobalParamSyntax(ref, 5, prev_global_motions)) {
                         return false;
                     }
                 } else {
@@ -1000,7 +1047,8 @@ class Obu {
                     global_motion.params[5] = global_motion.params[2];
                 }
             }
-            if (global_motion.type < 1 || this.parseGlobalParamSyntax(ref, 0, prev_global_motions) && this.parseGlobalParamSyntax(ref, 1, prev_global_motions)) continue;
+            if (global_motion.type < 1 || this.parseGlobalParamSyntax(ref, 0, prev_global_motions)
+                && this.parseGlobalParamSyntax(ref, 1, prev_global_motions)) continue;
             return false;
         }
         return true;
@@ -1010,7 +1058,8 @@ class Obu {
         int i;
         int num_pos_y;
         int i2;
-        if (!this.sequence_header_.film_grain_params_present || !this.frame_header_.show_frame && !this.frame_header_.showable_frame) {
+        if (!this.sequence_header_.film_grain_params_present
+            || !this.frame_header_.show_frame && !this.frame_header_.showable_frame) {
             return true;
         }
         D.FilmGrainParams film_grain_params = this.frame_header_.film_grain_params;
@@ -1020,7 +1069,7 @@ class Obu {
             return true;
         }
         scratch = this.bitReader.readLiteral(16);
-        film_grain_params.grain_seed = (int)scratch;
+        film_grain_params.grain_seed = (int) scratch;
         film_grain_params.update_grain = true;
         if (this.frame_header_.frame_type == 1) {
             scratch = this.bitReader.readBit();
@@ -1028,7 +1077,7 @@ class Obu {
         }
         if (!film_grain_params.update_grain) {
             scratch = this.bitReader.readLiteral(3);
-            film_grain_params.reference_index = (int)scratch;
+            film_grain_params.reference_index = (int) scratch;
             boolean found = false;
             for (int index : this.frame_header_.reference_frame_index) {
                 if (film_grain_params.reference_index != index) continue;
@@ -1052,18 +1101,18 @@ class Obu {
             return true;
         }
         scratch = this.bitReader.readLiteral(4);
-        film_grain_params.num_y_points = (int)scratch;
+        film_grain_params.num_y_points = (int) scratch;
         if (film_grain_params.num_y_points > 14) {
             return false;
         }
         for (i2 = 0; i2 < film_grain_params.num_y_points; ++i2) {
             scratch = this.bitReader.readLiteral(8);
-            film_grain_params.point_y_value[i2] = (int)scratch;
+            film_grain_params.point_y_value[i2] = (int) scratch;
             if (i2 != 0 && film_grain_params.point_y_value[i2 - 1] >= film_grain_params.point_y_value[i2]) {
                 return false;
             }
             scratch = this.bitReader.readLiteral(8);
-            film_grain_params.point_y_scaling[i2] = (int)scratch;
+            film_grain_params.point_y_scaling[i2] = (int) scratch;
         }
         if (this.sequence_header_.color_config.is_monochrome) {
             film_grain_params.chroma_scaling_from_luma = false;
@@ -1071,87 +1120,93 @@ class Obu {
             scratch = this.bitReader.readBit();
             boolean bl3 = film_grain_params.chroma_scaling_from_luma = scratch != 0L;
         }
-        if (this.sequence_header_.color_config.is_monochrome || film_grain_params.chroma_scaling_from_luma || this.sequence_header_.color_config.subsampling_x == 1 && this.sequence_header_.color_config.subsampling_y == 1 && film_grain_params.num_y_points == 0) {
+        if (this.sequence_header_.color_config.is_monochrome || film_grain_params.chroma_scaling_from_luma
+            || this.sequence_header_.color_config.subsampling_x == 1
+                && this.sequence_header_.color_config.subsampling_y == 1
+                && film_grain_params.num_y_points == 0) {
             film_grain_params.num_u_points = 0;
             film_grain_params.num_v_points = 0;
         } else {
             scratch = this.bitReader.readLiteral(4);
-            film_grain_params.num_u_points = (int)scratch;
+            film_grain_params.num_u_points = (int) scratch;
             if (film_grain_params.num_u_points > 10) {
                 return false;
             }
             for (i2 = 0; i2 < film_grain_params.num_u_points; ++i2) {
                 scratch = this.bitReader.readLiteral(8);
-                film_grain_params.point_u_value[i2] = (int)scratch;
+                film_grain_params.point_u_value[i2] = (int) scratch;
                 if (i2 != 0 && film_grain_params.point_u_value[i2 - 1] >= film_grain_params.point_u_value[i2]) {
                     return false;
                 }
                 scratch = this.bitReader.readLiteral(8);
-                film_grain_params.point_u_scaling[i2] = (int)scratch;
+                film_grain_params.point_u_scaling[i2] = (int) scratch;
             }
             scratch = this.bitReader.readLiteral(4);
-            film_grain_params.num_v_points = (int)scratch;
+            film_grain_params.num_v_points = (int) scratch;
             if (film_grain_params.num_v_points > 10) {
                 return false;
             }
-            if (this.sequence_header_.color_config.subsampling_x == 1 && this.sequence_header_.color_config.subsampling_y == 1 && film_grain_params.num_u_points == 0 != (film_grain_params.num_v_points == 0)) {
+            if (this.sequence_header_.color_config.subsampling_x == 1
+                && this.sequence_header_.color_config.subsampling_y == 1
+                && film_grain_params.num_u_points == 0 != (film_grain_params.num_v_points == 0)) {
                 return false;
             }
             for (i2 = 0; i2 < film_grain_params.num_v_points; ++i2) {
                 scratch = this.bitReader.readLiteral(8);
-                film_grain_params.point_v_value[i2] = (int)scratch;
+                film_grain_params.point_v_value[i2] = (int) scratch;
                 if (i2 != 0 && film_grain_params.point_v_value[i2 - 1] >= film_grain_params.point_v_value[i2]) {
                     return false;
                 }
                 scratch = this.bitReader.readLiteral(8);
-                film_grain_params.point_v_scaling[i2] = (int)scratch;
+                film_grain_params.point_v_scaling[i2] = (int) scratch;
             }
         }
         scratch = this.bitReader.readLiteral(2);
-        film_grain_params.chroma_scaling = (int)(scratch + 8L);
+        film_grain_params.chroma_scaling = (int) (scratch + 8L);
         scratch = this.bitReader.readLiteral(2);
-        film_grain_params.auto_regression_coeff_lag = (int)scratch;
-        int num_pos_uv = num_pos_y = film_grain_params.auto_regression_coeff_lag * 2 * (film_grain_params.auto_regression_coeff_lag + 1);
+        film_grain_params.auto_regression_coeff_lag = (int) scratch;
+        int num_pos_uv = num_pos_y = film_grain_params.auto_regression_coeff_lag * 2
+            * (film_grain_params.auto_regression_coeff_lag + 1);
         if (film_grain_params.num_y_points > 0) {
             ++num_pos_uv;
             for (i = 0; i < num_pos_y; ++i) {
                 scratch = this.bitReader.readLiteral(8);
-                film_grain_params.auto_regression_coeff_y[i] = (int)(scratch - 128L);
+                film_grain_params.auto_regression_coeff_y[i] = (int) (scratch - 128L);
             }
         }
         if (film_grain_params.chroma_scaling_from_luma || film_grain_params.num_u_points > 0) {
             for (i = 0; i < num_pos_uv; ++i) {
                 scratch = this.bitReader.readLiteral(8);
-                film_grain_params.auto_regression_coeff_u[i] = (int)(scratch - 128L);
+                film_grain_params.auto_regression_coeff_u[i] = (int) (scratch - 128L);
             }
         }
         if (film_grain_params.chroma_scaling_from_luma || film_grain_params.num_v_points > 0) {
             for (i = 0; i < num_pos_uv; ++i) {
                 scratch = this.bitReader.readLiteral(8);
-                film_grain_params.auto_regression_coeff_v[i] = (int)(scratch - 128L);
+                film_grain_params.auto_regression_coeff_v[i] = (int) (scratch - 128L);
             }
         }
         scratch = this.bitReader.readLiteral(2);
-        film_grain_params.auto_regression_shift = (int)(scratch + 6L);
+        film_grain_params.auto_regression_shift = (int) (scratch + 6L);
         scratch = this.bitReader.readLiteral(2);
-        film_grain_params.grain_scale_shift = (int)scratch;
+        film_grain_params.grain_scale_shift = (int) scratch;
         if (film_grain_params.num_u_points > 0) {
             scratch = this.bitReader.readLiteral(8);
-            film_grain_params.u_multiplier = (int)(scratch - 128L);
+            film_grain_params.u_multiplier = (int) (scratch - 128L);
             scratch = this.bitReader.readLiteral(8);
-            film_grain_params.u_luma_multiplier = (int)(scratch - 128L);
+            film_grain_params.u_luma_multiplier = (int) (scratch - 128L);
             scratch = this.bitReader.readLiteral(9);
-            film_grain_params.u_offset = (int)(scratch - 256L);
+            film_grain_params.u_offset = (int) (scratch - 256L);
         }
         if (film_grain_params.num_v_points > 0) {
             scratch = this.bitReader.readLiteral(8);
-            film_grain_params.v_multiplier = (int)(scratch - 128L);
+            film_grain_params.v_multiplier = (int) (scratch - 128L);
             scratch = this.bitReader.readLiteral(8);
-            film_grain_params.v_luma_multiplier = (int)(scratch - 128L);
+            film_grain_params.v_luma_multiplier = (int) (scratch - 128L);
             scratch = this.bitReader.readLiteral(9);
-            film_grain_params.v_offset = (int)(scratch - 256L);
+            film_grain_params.v_offset = (int) (scratch - 256L);
         }
-        film_grain_params.overlap_flag = (scratch = (long)this.bitReader.readBit()) != 0L;
+        film_grain_params.overlap_flag = (scratch = (long) this.bitReader.readBit()) != 0L;
         scratch = this.bitReader.readBit();
         film_grain_params.clip_to_restricted_range = scratch != 0L;
         return true;
@@ -1159,8 +1214,10 @@ class Obu {
 
     private boolean parseTileInfoSyntax() {
         D.TileInfo tile_info = this.frame_header_.tile_info;
-        int sb_columns = this.sequence_header_.use_128x128_superblock ? this.frame_header_.columns4x4 + 31 >> 5 : this.frame_header_.columns4x4 + 15 >> 4;
-        int sb_rows = this.sequence_header_.use_128x128_superblock ? this.frame_header_.rows4x4 + 31 >> 5 : this.frame_header_.rows4x4 + 15 >> 4;
+        int sb_columns = this.sequence_header_.use_128x128_superblock ? this.frame_header_.columns4x4 + 31 >> 5
+            : this.frame_header_.columns4x4 + 15 >> 4;
+        int sb_rows = this.sequence_header_.use_128x128_superblock ? this.frame_header_.rows4x4 + 31 >> 5
+            : this.frame_header_.rows4x4 + 15 >> 4;
         tile_info.sb_columns = sb_columns;
         tile_info.sb_rows = sb_rows;
         int sb_shift = this.sequence_header_.use_128x128_superblock ? 5 : 4;
@@ -1176,7 +1233,8 @@ class Obu {
         if (tile_info.uniform_spacing) {
             int minlog2_tile_rows;
             tile_info.tile_columns_log2 = minlog2_tile_columns;
-            while (tile_info.tile_columns_log2 < maxlog2_tile_columns && (scratch = (long)this.bitReader.readBit()) != 0L) {
+            while (tile_info.tile_columns_log2 < maxlog2_tile_columns
+                && (scratch = (long) this.bitReader.readBit()) != 0L) {
                 ++tile_info.tile_columns_log2;
             }
             int sb_tile_width = sb_columns + (1 << tile_info.tile_columns_log2) - 1 >> tile_info.tile_columns_log2;
@@ -1193,7 +1251,7 @@ class Obu {
             tile_info.tile_column_start[i] = this.frame_header_.columns4x4;
             tile_info.tile_columns = i;
             tile_info.tile_rows_log2 = minlog2_tile_rows = Math.max(min_log2_tiles - tile_info.tile_columns_log2, 0);
-            while (tile_info.tile_rows_log2 < maxlog2_tile_rows && (scratch = (long)this.bitReader.readBit()) != 0L) {
+            while (tile_info.tile_rows_log2 < maxlog2_tile_rows && (scratch = (long) this.bitReader.readBit()) != 0L) {
                 ++tile_info.tile_rows_log2;
             }
             int sb_tile_height = sb_rows + (1 << tile_info.tile_rows_log2) - 1 >> tile_info.tile_rows_log2;
@@ -1265,18 +1323,19 @@ class Obu {
         int tile_bits = tile_info.tile_columns_log2 + tile_info.tile_rows_log2;
         if (tile_bits != 0) {
             scratch = this.bitReader.readLiteral(tile_bits);
-            tile_info.context_update_id = (int)scratch;
+            tile_info.context_update_id = (int) scratch;
             if (tile_info.context_update_id >= tile_info.tile_count) {
                 return false;
             }
             scratch = this.bitReader.readLiteral(2);
-            tile_info.tile_size_bytes = (int)(1L + scratch);
+            tile_info.tile_size_bytes = (int) (1L + scratch);
         }
         return true;
     }
 
     private boolean readAllowWarpedMotion() {
-        if (D.IsIntraFrame(this.frame_header_.frame_type) || this.frame_header_.error_resilient_mode || !this.sequence_header_.enable_warped_motion) {
+        if (D.IsIntraFrame(this.frame_header_.frame_type) || this.frame_header_.error_resilient_mode
+            || !this.sequence_header_.enable_warped_motion) {
             return true;
         }
         long scratch = this.bitReader.readBit();
@@ -1297,15 +1356,18 @@ class Obu {
             boolean bl = this.frame_header_.show_existing_frame = scratch != 0L;
             if (this.frame_header_.show_existing_frame) {
                 scratch = this.bitReader.readLiteral(3);
-                this.frame_header_.frame_to_show = (int)scratch;
-                if (this.sequence_header_.decoder_model_info_present_flag && !this.sequence_header_.timing_info.equal_picture_interval) {
-                    scratch = this.bitReader.readLiteral(this.sequence_header_.decoder_model_info.frame_presentation_time_length);
-                    this.frame_header_.frame_presentation_time = (int)scratch;
+                this.frame_header_.frame_to_show = (int) scratch;
+                if (this.sequence_header_.decoder_model_info_present_flag
+                    && !this.sequence_header_.timing_info.equal_picture_interval) {
+                    scratch = this.bitReader
+                        .readLiteral(this.sequence_header_.decoder_model_info.frame_presentation_time_length);
+                    this.frame_header_.frame_presentation_time = (int) scratch;
                 }
                 if (this.sequence_header_.frame_id_numbers_present) {
                     scratch = this.bitReader.readLiteral(this.sequence_header_.frame_id_length_bits);
-                    this.frame_header_.display_frame_id = (int)(scratch & 0xFFFFL);
-                    if (this.frame_header_.display_frame_id != this.decoder_state_.reference_frame_id[this.frame_header_.frame_to_show]) {
+                    this.frame_header_.display_frame_id = (int) (scratch & 0xFFFFL);
+                    if (this.frame_header_.display_frame_id
+                        != this.decoder_state_.reference_frame_id[this.frame_header_.frame_to_show]) {
                         LogWriter.writeLog("OBU: parse frame parameters error");
                         return false;
                     }
@@ -1331,17 +1393,21 @@ class Obu {
                 return false;
             }
             scratch = this.bitReader.readLiteral(2);
-            this.frame_header_.frame_type = (int)scratch;
+            this.frame_header_.frame_type = (int) scratch;
             this.current_frame_.set_frame_type(this.frame_header_.frame_type);
             scratch = this.bitReader.readBit();
             boolean bl2 = this.frame_header_.show_frame = scratch != 0L;
-            if (this.frame_header_.show_frame && this.sequence_header_.decoder_model_info_present_flag && !this.sequence_header_.timing_info.equal_picture_interval) {
-                scratch = this.bitReader.readLiteral(this.sequence_header_.decoder_model_info.frame_presentation_time_length);
-                this.frame_header_.frame_presentation_time = (int)scratch;
+            if (this.frame_header_.show_frame && this.sequence_header_.decoder_model_info_present_flag
+                && !this.sequence_header_.timing_info.equal_picture_interval) {
+                scratch = this.bitReader
+                    .readLiteral(this.sequence_header_.decoder_model_info.frame_presentation_time_length);
+                this.frame_header_.frame_presentation_time = (int) scratch;
             }
-            this.frame_header_.showable_frame = this.frame_header_.show_frame ? this.frame_header_.frame_type != 0 : (scratch = (long)this.bitReader.readBit()) != 0L;
+            this.frame_header_.showable_frame = this.frame_header_.show_frame ? this.frame_header_.frame_type != 0
+                : (scratch = (long) this.bitReader.readBit()) != 0L;
             this.current_frame_.set_showable_frame(this.frame_header_.showable_frame);
-            if (this.frame_header_.frame_type == 3 || this.frame_header_.frame_type == 0 && this.frame_header_.show_frame) {
+            if (this.frame_header_.frame_type == 3
+                || this.frame_header_.frame_type == 0 && this.frame_header_.show_frame) {
                 this.frame_header_.error_resilient_mode = true;
             } else {
                 this.bitReader.readBit();
@@ -1352,17 +1418,18 @@ class Obu {
             Arrays.fill(this.decoder_state_.reference_order_hint, 0);
             Arrays.fill(this.decoder_state_.reference_frame, null);
         }
-        boolean bl = this.frame_header_.enable_cdf_update = (scratch = (long)this.bitReader.readBit()) == 0L;
+        boolean bl = this.frame_header_.enable_cdf_update = (scratch = (long) this.bitReader.readBit()) == 0L;
         if (this.sequence_header_.force_screen_content_tools == 2) {
             scratch = this.bitReader.readBit();
             this.frame_header_.allow_screen_content_tools = scratch != 0L;
         } else {
-            boolean bl4 = this.frame_header_.allow_screen_content_tools = this.sequence_header_.force_screen_content_tools != 0;
+            boolean bl4 = this.frame_header_.allow_screen_content_tools = this.sequence_header_.force_screen_content_tools
+                != 0;
         }
         if (this.frame_header_.allow_screen_content_tools) {
             if (this.sequence_header_.force_integer_mv == 2) {
                 scratch = this.bitReader.readBit();
-                this.frame_header_.force_integer_mv = (int)scratch;
+                this.frame_header_.force_integer_mv = (int) scratch;
             } else {
                 this.frame_header_.force_integer_mv = this.sequence_header_.force_integer_mv;
             }
@@ -1374,7 +1441,7 @@ class Obu {
         }
         if (this.sequence_header_.frame_id_numbers_present) {
             scratch = this.bitReader.readLiteral(this.sequence_header_.frame_id_length_bits);
-            this.frame_header_.current_frame_id = (int)(scratch & 0xFFFFL);
+            this.frame_header_.current_frame_id = (int) (scratch & 0xFFFFL);
             int previous_frame_id = this.decoder_state_.current_frame_id;
             this.decoder_state_.current_frame_id = this.frame_header_.current_frame_id;
             if (this.frame_header_.frame_type != 0 || !this.frame_header_.show_frame) {
@@ -1402,14 +1469,14 @@ class Obu {
         }
         if (this.sequence_header_.order_hint_bits > 0) {
             scratch = this.bitReader.readLiteral(this.sequence_header_.order_hint_bits);
-            this.frame_header_.order_hint = (int)scratch;
+            this.frame_header_.order_hint = (int) scratch;
         }
         this.decoder_state_.order_hint = this.frame_header_.order_hint;
         if (D.IsIntraFrame(this.frame_header_.frame_type) || this.frame_header_.error_resilient_mode) {
             this.frame_header_.primary_reference_frame = 7;
         } else {
             scratch = this.bitReader.readLiteral(3);
-            this.frame_header_.primary_reference_frame = (int)scratch;
+            this.frame_header_.primary_reference_frame = (int) scratch;
         }
         if (this.sequence_header_.decoder_model_info_present_flag) {
             boolean buffer_removal_time_present;
@@ -1420,9 +1487,11 @@ class Obu {
                     if (!this.sequence_header_.decoder_model_present_for_operating_point[i]) continue;
                     int index = this.sequence_header_.operating_point_idc[i];
                     int last = this.obu_headers_.size() - 1;
-                    if (index != 0 && (!Obu.inTemporalLayer(index, this.obu_headers_.get((int)last).temporal_id) || !Obu.inSpatialLayer(index, this.obu_headers_.get((int)last).spatial_id))) continue;
-                    scratch = this.bitReader.readLiteral(this.sequence_header_.decoder_model_info.buffer_removal_time_length);
-                    this.frame_header_.buffer_removal_time[i] = (int)scratch;
+                    if (index != 0 && (!Obu.inTemporalLayer(index, this.obu_headers_.get((int) last).temporal_id)
+                        || !Obu.inSpatialLayer(index, this.obu_headers_.get((int) last).spatial_id))) continue;
+                    scratch = this.bitReader
+                        .readLiteral(this.sequence_header_.decoder_model_info.buffer_removal_time_length);
+                    this.frame_header_.buffer_removal_time[i] = (int) scratch;
                 }
             }
         }
@@ -1430,13 +1499,14 @@ class Obu {
             this.frame_header_.refresh_frame_flags = 255;
         } else {
             scratch = this.bitReader.readLiteral(8);
-            this.frame_header_.refresh_frame_flags = (int)scratch;
+            this.frame_header_.refresh_frame_flags = (int) scratch;
             if (this.frame_header_.frame_type == 2 && this.frame_header_.refresh_frame_flags == 255) {
                 LogWriter.writeLog("OBU: parse frame parameters error frame type");
                 return false;
             }
         }
-        if (!(D.IsIntraFrame(this.frame_header_.frame_type) && this.frame_header_.refresh_frame_flags == 255 || this.parseReferenceOrderHint())) {
+        if (!(D.IsIntraFrame(this.frame_header_.frame_type) && this.frame_header_.refresh_frame_flags == 255
+            || this.parseReferenceOrderHint())) {
             LogWriter.writeLog("OBU: parse frame parameters error intra only frame");
             return false;
         }
@@ -1444,7 +1514,8 @@ class Obu {
             if (!this.parseFrameSizeAndRenderSize()) {
                 return false;
             }
-            if (this.frame_header_.allow_screen_content_tools && this.frame_header_.width == this.frame_header_.upscaled_width) {
+            if (this.frame_header_.allow_screen_content_tools
+                && this.frame_header_.width == this.frame_header_.upscaled_width) {
                 scratch = this.bitReader.readBit();
                 this.frame_header_.allow_intrabc = scratch != 0L;
             }
@@ -1457,8 +1528,8 @@ class Obu {
                 boolean bl7 = this.frame_header_.frame_refs_short_signaling = scratch != 0L;
                 if (this.frame_header_.frame_refs_short_signaling) {
                     scratch = this.bitReader.readLiteral(3);
-                    int last_frame_idx = (int)scratch;
-                    int gold_frame_idx = (int)(scratch = this.bitReader.readLiteral(3));
+                    int last_frame_idx = (int) scratch;
+                    int gold_frame_idx = (int) (scratch = this.bitReader.readLiteral(3));
                     if (!this.setFrameReferences(last_frame_idx, gold_frame_idx)) {
                         return false;
                     }
@@ -1468,18 +1539,21 @@ class Obu {
                 int reference_frame_index;
                 if (!this.frame_header_.frame_refs_short_signaling) {
                     scratch = this.bitReader.readLiteral(3);
-                    this.frame_header_.reference_frame_index[i2] = (int)scratch;
+                    this.frame_header_.reference_frame_index[i2] = (int) scratch;
                 }
-                if (this.decoder_state_.reference_frame[reference_frame_index = this.frame_header_.reference_frame_index[i2]] == null) {
+                if (this.decoder_state_.reference_frame[reference_frame_index = this.frame_header_.reference_frame_index[i2]]
+                    == null) {
                     LogWriter.writeLog("OBU: parse frame parameters error ref frame is null");
                     return false;
                 }
                 if (!this.sequence_header_.frame_id_numbers_present) continue;
                 scratch = this.bitReader.readLiteral(this.sequence_header_.delta_frame_id_length_bits);
-                int delta_frame_id = (int)(1L + scratch);
+                int delta_frame_id = (int) (1L + scratch);
                 int id_length_max_value = 1 << this.sequence_header_.frame_id_length_bits;
-                this.frame_header_.expected_frame_id[i2] = (this.frame_header_.current_frame_id + id_length_max_value - delta_frame_id) % id_length_max_value;
-                if (this.frame_header_.expected_frame_id[i2] == this.decoder_state_.reference_frame_id[reference_frame_index]) continue;
+                this.frame_header_.expected_frame_id[i2] = (this.frame_header_.current_frame_id + id_length_max_value
+                    - delta_frame_id) % id_length_max_value;
+                if (this.frame_header_.expected_frame_id[i2]
+                    == this.decoder_state_.reference_frame_id[reference_frame_index]) continue;
                 LogWriter.writeLog("OBU: parse frame parameters error reference buffer");
                 return false;
             }
@@ -1505,14 +1579,15 @@ class Obu {
             if (!this.validateInterFrameSize()) {
                 return false;
             }
-            this.frame_header_.allow_high_precision_mv = this.frame_header_.force_integer_mv != 0 ? false : (scratch = (long)this.bitReader.readBit()) != 0L;
+            this.frame_header_.allow_high_precision_mv = this.frame_header_.force_integer_mv != 0 ? false
+                : (scratch = (long) this.bitReader.readBit()) != 0L;
             scratch = this.bitReader.readBit();
             boolean bl9 = is_filter_switchable = scratch != 0L;
             if (is_filter_switchable) {
                 this.frame_header_.interpolation_filter = 4;
             } else {
                 scratch = this.bitReader.readLiteral(2);
-                this.frame_header_.interpolation_filter = (int)scratch;
+                this.frame_header_.interpolation_filter = (int) scratch;
             }
             scratch = this.bitReader.readBit();
             boolean bl10 = this.frame_header_.is_motion_mode_switchable = scratch != 0L;
@@ -1537,17 +1612,29 @@ class Obu {
             for (i = 1; i <= 7; ++i) {
                 int hint;
                 int reference_frame = i;
-                reference_info.order_hint[reference_frame] = hint = this.decoder_state_.reference_order_hint[this.frame_header_.reference_frame_index[i - 1]];
-                int relative_distance_from = D.GetRelativeDistance(hint, this.frame_header_.order_hint, this.sequence_header_.order_hint_shift_bits);
-                int relative_distance_to = D.GetRelativeDistance(this.frame_header_.order_hint, hint, this.sequence_header_.order_hint_shift_bits);
+                reference_info.order_hint[reference_frame] = hint = this.decoder_state_.reference_order_hint[this.frame_header_.reference_frame_index[i
+                    - 1]];
+                int relative_distance_from = D.GetRelativeDistance(
+                    hint,
+                    this.frame_header_.order_hint,
+                    this.sequence_header_.order_hint_shift_bits);
+                int relative_distance_to = D.GetRelativeDistance(
+                    this.frame_header_.order_hint,
+                    hint,
+                    this.sequence_header_.order_hint_shift_bits);
                 reference_info.relative_distance_from[reference_frame] = relative_distance_from;
                 reference_info.relative_distance_to[reference_frame] = relative_distance_to;
-                reference_info.skip_references[reference_frame] = relative_distance_to > 31 || relative_distance_to <= 0;
-                reference_info.projection_divisions[reference_frame] = reference_info.skip_references[reference_frame] ? 0 : D.kProjectionMvDivisionLookup[relative_distance_to];
+                reference_info.skip_references[reference_frame] = relative_distance_to > 31
+                    || relative_distance_to <= 0;
+                reference_info.projection_divisions[reference_frame] = reference_info.skip_references[reference_frame]
+                    ? 0
+                    : D.kProjectionMvDivisionLookup[relative_distance_to];
                 this.decoder_state_.reference_frame_sign_bias[reference_frame] = relative_distance_from > 0;
             }
         }
-        this.frame_header_.enable_frame_end_update_cdf = this.frame_header_.enable_cdf_update && !this.sequence_header_.reduced_still_picture_header ? (scratch = (long)this.bitReader.readBit()) == 0L : false;
+        this.frame_header_.enable_frame_end_update_cdf = this.frame_header_.enable_cdf_update
+            && !this.sequence_header_.reduced_still_picture_header ? (scratch = (long) this.bitReader.readBit()) == 0L
+                : false;
         return true;
     }
 
@@ -1563,9 +1650,10 @@ class Obu {
             return true;
         }
         int last = this.obu_headers_.size() - 1;
-        this.current_frame_.set_spatial_id(this.obu_headers_.get((int)last).spatial_id);
-        this.current_frame_.set_temporal_id(this.obu_headers_.get((int)last).temporal_id);
-        boolean bl = status = this.parseTileInfoSyntax() && this.parseQuantizerParameters() && this.parseSegmentationParameters();
+        this.current_frame_.set_spatial_id(this.obu_headers_.get((int) last).spatial_id);
+        this.current_frame_.set_temporal_id(this.obu_headers_.get((int) last).temporal_id);
+        boolean bl = status = this.parseTileInfoSyntax() && this.parseQuantizerParameters()
+            && this.parseSegmentationParameters();
         if (!status) {
             return false;
         }
@@ -1583,7 +1671,11 @@ class Obu {
             return false;
         }
         this.current_frame_.SetLoopFilterDeltas(this.frame_header_.loop_filter);
-        boolean bl3 = status = this.parseCdefParameters() && this.parseLoopRestorationParameters() && this.parseTxModeSyntax() && this.parseFrameReferenceModeSyntax() && this.parseSkipModeParameters() && this.readAllowWarpedMotion();
+        boolean bl3 = status = this.parseCdefParameters() && this.parseLoopRestorationParameters()
+            && this.parseTxModeSyntax()
+            && this.parseFrameReferenceModeSyntax()
+            && this.parseSkipModeParameters()
+            && this.readAllowWarpedMotion();
         if (!status) {
             return false;
         }
@@ -1622,11 +1714,11 @@ class Obu {
 
     boolean parseMetadataScalability() {
         long scratch = this.bitReader.readLiteral(8);
-        int scalability_mode_idc = (int)scratch;
+        int scalability_mode_idc = (int) scratch;
         if (scalability_mode_idc == 14) {
             int i;
             scratch = this.bitReader.readLiteral(2);
-            int spatial_layers_count = (int)(scratch + 1L);
+            int spatial_layers_count = (int) (scratch + 1L);
             scratch = this.bitReader.readBit();
             boolean spatial_layer_dimensions_present_flag = scratch != 0L;
             scratch = this.bitReader.readBit();
@@ -1650,13 +1742,13 @@ class Obu {
             }
             if (temporal_group_description_present_flag) {
                 scratch = this.bitReader.readLiteral(8);
-                int temporal_group_size = (int)scratch;
+                int temporal_group_size = (int) scratch;
                 for (int i2 = 0; i2 < temporal_group_size; ++i2) {
                     scratch = this.bitReader.readLiteral(3);
                     scratch = this.bitReader.readBit();
                     scratch = this.bitReader.readBit();
                     scratch = this.bitReader.readLiteral(3);
-                    int temporal_group_ref_count = (int)scratch;
+                    int temporal_group_ref_count = (int) scratch;
                     for (int j = 0; j < temporal_group_ref_count; ++j) {
                         scratch = this.bitReader.readLiteral(8);
                     }
@@ -1676,17 +1768,17 @@ class Obu {
         scratch = this.bitReader.readLiteral(9);
         if (full_timestamp_flag) {
             scratch = this.bitReader.readLiteral(6);
-            long seconds_value = (int)scratch;
+            long seconds_value = (int) scratch;
             if (seconds_value > 59L) {
                 return false;
             }
             scratch = this.bitReader.readLiteral(6);
-            long minutes_value = (int)scratch;
+            long minutes_value = (int) scratch;
             if (minutes_value > 59L) {
                 return false;
             }
             scratch = this.bitReader.readLiteral(5);
-            int hours_value = (int)scratch;
+            int hours_value = (int) scratch;
             if (hours_value > 23) {
                 return false;
             }
@@ -1697,7 +1789,7 @@ class Obu {
             if (seconds_flag) {
                 boolean minutes_flag;
                 scratch = this.bitReader.readLiteral(6);
-                int seconds_value = (int)scratch;
+                int seconds_value = (int) scratch;
                 if (seconds_value > 59) {
                     return false;
                 }
@@ -1707,19 +1799,19 @@ class Obu {
                     int hours_value;
                     boolean hours_flag;
                     scratch = this.bitReader.readLiteral(6);
-                    int minutes_value = (int)scratch;
+                    int minutes_value = (int) scratch;
                     if (minutes_value > 59) {
                         return false;
                     }
                     scratch = this.bitReader.readBit();
                     boolean bl3 = hours_flag = scratch != 0L;
-                    if (hours_flag && (hours_value = (int)(scratch = this.bitReader.readLiteral(5))) > 23) {
+                    if (hours_flag && (hours_value = (int) (scratch = this.bitReader.readLiteral(5))) > 23) {
                         return false;
                     }
                 }
             }
         }
-        if ((time_offset_length = (int)(scratch = this.bitReader.readLiteral(5))) > 0) {
+        if ((time_offset_length = (int) (scratch = this.bitReader.readLiteral(5))) > 0) {
             scratch = this.bitReader.readLiteral(time_offset_length);
         }
         return true;
@@ -1786,14 +1878,14 @@ class Obu {
             return this.addTileBuffers(0, tile_info.tile_count - 1, size, 1, bytesConsumedSoFar);
         }
         int last = this.obu_headers_.size() - 1;
-        if (this.obu_headers_.get((int)last).type == 6) {
+        if (this.obu_headers_.get((int) last).type == 6) {
             LogWriter.writeLog("OBU: parse tile group error");
             return false;
         }
         scratch = this.bitReader.readLiteral(tile_bits);
-        int start = (int)scratch;
+        int start = (int) scratch;
         scratch = this.bitReader.readLiteral(tile_bits);
-        int end = (int)scratch;
+        int end = (int) scratch;
         if (!this.bitReader.alignToNextByte()) {
             LogWriter.writeLog("OBU: parse tile group error");
             return false;
@@ -1806,7 +1898,7 @@ class Obu {
         D.ObuHeader obu_header = new D.ObuHeader();
         this.bitReader.readBit();
         long scratch = this.bitReader.readLiteral(4);
-        obu_header.type = (int)scratch;
+        obu_header.type = (int) scratch;
         scratch = this.bitReader.readBit();
         boolean extension_flag = scratch != 0L;
         scratch = this.bitReader.readBit();
@@ -1818,9 +1910,9 @@ class Obu {
                 return false;
             }
             scratch = this.bitReader.readLiteral(3);
-            obu_header.temporal_id = (int)scratch;
+            obu_header.temporal_id = (int) scratch;
             scratch = this.bitReader.readLiteral(2);
-            obu_header.spatial_id = (int)scratch;
+            obu_header.spatial_id = (int) scratch;
             scratch = this.bitReader.readLiteral(3);
         } else {
             obu_header.temporal_id = 0;
@@ -1872,13 +1964,22 @@ class Obu {
                 return -7;
             }
             int obu_header_size = this.bitReader.byte_offset();
-            int obu_size = (int)this.bitReader.readUnsignedLeb128();
+            int obu_size = (int) this.bitReader.readUnsignedLeb128();
             if (obu_size == 0 && obu_header.type != 2) {
                 return -9;
             }
             int obu_length_size = this.bitReader.byte_offset() - obu_header_size;
             int obu_type = obu_header.type;
-            if (obu_type != 1 && obu_type != 2 && this.has_sequence_header_ && this.sequence_header_.operating_point_idc[this.operating_point_] != 0 && obu_header.has_extension && (!Obu.inTemporalLayer(this.sequence_header_.operating_point_idc[this.operating_point_], obu_header.temporal_id) || !Obu.inSpatialLayer(this.sequence_header_.operating_point_idc[this.operating_point_], obu_header.spatial_id))) {
+            if (obu_type != 1 && obu_type != 2
+                && this.has_sequence_header_
+                && this.sequence_header_.operating_point_idc[this.operating_point_] != 0
+                && obu_header.has_extension
+                && (!Obu.inTemporalLayer(
+                    this.sequence_header_.operating_point_idc[this.operating_point_],
+                    obu_header.temporal_id)
+                    || !Obu.inSpatialLayer(
+                        this.sequence_header_.operating_point_idc[this.operating_point_],
+                        obu_header.spatial_id))) {
                 int ll = this.obu_headers_.size() - 1;
                 this.obu_headers_.remove(ll);
                 this.bitReader.skipBytes(obu_size);
@@ -2004,7 +2105,13 @@ class Obu {
         D.ObuSequenceHeader sequence_header = new D.ObuSequenceHeader();
         int[] sequence_header_offset = new int[1];
         int[] sequence_header_size = new int[1];
-        int status = this.parseBasicStreamInfo(data, dataOffset, size, sequence_header, sequence_header_offset, sequence_header_size);
+        int status = this.parseBasicStreamInfo(
+            data,
+            dataOffset,
+            size,
+            sequence_header,
+            sequence_header_offset,
+            sequence_header_size);
         if (status != 0) {
             av1CSize[0] = 0;
             return null;
@@ -2012,16 +2119,22 @@ class Obu {
         byte[] av1c = new byte[av1CSize[0]];
         av1c[0] = -127;
         int seq_level_idx_0 = sequence_header.level[0].major - 2 << 2 | sequence_header.level[0].minor;
-        av1c[1] = (byte)(sequence_header.profile << 5 | seq_level_idx_0);
+        av1c[1] = (byte) (sequence_header.profile << 5 | seq_level_idx_0);
         int high_bitdepth = sequence_header.color_config.bitdepth > 8 ? 1 : 0;
         int twelve_bit = sequence_header.color_config.bitdepth == 12 ? 1 : 0;
-        av1c[2] = (byte)(sequence_header.tier[0] << 7 | high_bitdepth << 6 | twelve_bit << 5 | (sequence_header.color_config.is_monochrome ? 1 : 0) << 4 | sequence_header.color_config.subsampling_x << 3 | sequence_header.color_config.subsampling_y << 2 | sequence_header.color_config.chroma_sample_position);
+        av1c[2] = (byte) (sequence_header.tier[0] << 7 | high_bitdepth << 6
+            | twelve_bit << 5
+            | (sequence_header.color_config.is_monochrome ? 1 : 0) << 4
+            | sequence_header.color_config.subsampling_x << 3
+            | sequence_header.color_config.subsampling_y << 2
+            | sequence_header.color_config.chroma_sample_position);
         av1c[3] = 0;
         Mem.cpy(av1c, 4, data, dataOffset + sequence_header_offset[0], sequence_header_size[0]);
         return av1c;
     }
 
-    private int parseBasicStreamInfo(byte[] data, int dataOffset, int size, D.ObuSequenceHeader sequence_header, int[] sequence_header_offset, int[] sequence_header_size) {
+    private int parseBasicStreamInfo(byte[] data, int dataOffset, int size, D.ObuSequenceHeader sequence_header,
+        int[] sequence_header_offset, int[] sequence_header_size) {
         D.DecoderState state = new D.DecoderState();
         Obu parser = new Obu(null, 0, 0, null, state);
         parser.bitReader = new RawBit(data, dataOffset, size);
@@ -2035,7 +2148,7 @@ class Obu {
             if (!obu_header.has_size_field) {
                 return -7;
             }
-            int obu_size = (int)parser.bitReader.readUnsignedLeb128();
+            int obu_size = (int) parser.bitReader.readUnsignedLeb128();
             if (obu_size == 0) {
                 return -9;
             }
@@ -2055,10 +2168,10 @@ class Obu {
             }
             long obu_size_in_bits = obu_size * 8;
             int parsed_obu_size_in_bits = parser.bitReader.bit_offset() - obu_start_position;
-            if (obu_size_in_bits < (long)parsed_obu_size_in_bits) {
+            if (obu_size_in_bits < (long) parsed_obu_size_in_bits) {
                 return -9;
             }
-            if (!parser.bitReader.skipTrailingBits((int)(obu_size_in_bits - (long)parsed_obu_size_in_bits))) {
+            if (!parser.bitReader.skipTrailingBits((int) (obu_size_in_bits - (long) parsed_obu_size_in_bits))) {
                 LogWriter.writeLog("OBU: parse streaming info skip error");
                 return -9;
             }

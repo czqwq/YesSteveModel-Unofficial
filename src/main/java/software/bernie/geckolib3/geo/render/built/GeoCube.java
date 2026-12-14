@@ -27,6 +27,15 @@ public class GeoCube implements Serializable {
     public Boolean mirror;
     public boolean mesh;
     public boolean hasNegSize;
+    /** Native resource views carry summaries only; no resident Java vertex graph. */
+    public transient long nativeGeometry;
+    public transient int nativeCubeIndex = -1;
+    public transient int nativeQuadCount;
+    public transient int nativeQuadSlots;
+
+    public int quadSlots() {
+        return nativeGeometry == 0 ? quads.length : nativeQuadSlots;
+    }
 
     private GeoCube(double[] size) {
         if (size.length >= 3) {
@@ -55,7 +64,8 @@ public class GeoCube implements Serializable {
         int quadCount = Math.min(positions.length / 12, uvs.length / 8);
         GeoQuad[] quads = new GeoQuad[quadCount];
         // A declared texture size of 0 means "not declared", exactly as upstream's bake treats it
-        // (tmp/YesSteveModel-dev-1.20/.../format/parser/GeoBuilder.java:118-119: `textureWidth != 0 ? textureWidth : 64f`).
+        // (tmp/YesSteveModel-dev-1.20/.../format/parser/GeoBuilder.java:118-119: `textureWidth != 0 ? textureWidth :
+        // 64f`).
         // Dividing by a declared 0 would produce infinite UVs instead of the 64-texel default every other missing-size
         // path in this engine uses.
         float textureWidth = properties == null || properties.getTextureWidth() == null
@@ -245,7 +255,8 @@ public class GeoCube implements Serializable {
 
         if (!isBoxUV) {
             // Upstream's bake skips a face whose uv data is missing rather than treating the cube as broken:
-            // `if (face == null || face.uv == null || face.uvSize == null || face.uv.length < 2 || face.uvSize.length < 2) return;`
+            // `if (face == null || face.uv == null || face.uvSize == null || face.uv.length < 2 || face.uvSize.length <
+            // 2) return;`
             // (tmp/YesSteveModel-dev-1.20/.../format/parser/GeoBuilder.java:186-193). These arrays are dereferenced by
             // GeoQuad, so a pack that declares only the face object (or a short array) used to fail the whole model.
             // The uv_rotation declaration is parsed but never applied: FaceUv#getRotationEnum answers NONE on purpose

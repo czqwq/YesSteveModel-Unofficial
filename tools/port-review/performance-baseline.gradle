@@ -1,0 +1,42 @@
+// Opt-in A/B comparison: compile only the three captured pre-edit files through normal Gradle resolution.
+// Source copies are generated from the recorded git revision below tmp; they never replace workspace sources.
+import org.gradle.api.tasks.SourceSetContainer
+import org.gradle.api.tasks.compile.JavaCompile
+
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    if (root.providers.gradleProperty('performanceBaseline').getOrElse('false') != 'true') return
+    def main = root.extensions.getByType(SourceSetContainer).getByName('main')
+    def normalClasses = root.files(main.output.classesDirs.files)
+    def normalRuntime = main.runtimeClasspath
+    def output = root.layout.buildDirectory.dir('performance-baseline-classes')
+    def compile = root.tasks.register('compilePerformanceBaseline', JavaCompile) {
+        dependsOn root.tasks.named('classes')
+        source = root.fileTree('tmp/perf-20261207/baseline-src') { include '**/*.java' }
+        classpath = root.files(normalClasses, main.output.resourcesDir, normalRuntime, main.compileClasspath)
+        destinationDirectory.set(output)
+        options.encoding = 'UTF-8'
+        doFirst { if (source.isEmpty()) throw new GradleException('Capture the pre-edit baseline sources first') }
+    }
+    // The client uses the shaded dev jar. Override before that jar's normal relocation/downgrade steps;
+    // unrelocated loose classes cannot interact with its relocated Pair/Jackson classes.
+    main.output.classesDirs.setFrom(output, normalClasses)
+    root.tasks.named('compilePortReview').configure { dependsOn compile }
+    root.tasks.named('jar').configure {
+        dependsOn compile
+        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    }
+    root.tasks.named('runClient25').configure { dependsOn compile }
+    root.tasks.named('shadowJar').configure {
+        dependsOn compile
+        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+        doFirst { logger.lifecycle('Packaging pre-edit performance classes through normal shadow relocation') }
+    }
+    root.tasks.named('animationPerformanceCheck').configure { task ->
+        dependsOn compile
+        doFirst {
+            task.classpath = root.files(output, task.classpath)
+            logger.lifecycle('Performance baseline classes precede main output: ' + output.get().asFile)
+        }
+    }
+}

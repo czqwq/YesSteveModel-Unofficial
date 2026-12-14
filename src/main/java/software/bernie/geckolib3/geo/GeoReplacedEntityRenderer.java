@@ -1,5 +1,7 @@
 package software.bernie.geckolib3.geo;
 
+import static com.eliotlash.mclib.utils.MathHelper.wrapDegrees;
+
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -35,8 +37,6 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.model.AnimatedGeoModel;
 import software.bernie.geckolib3.model.DummyVanilaModel;
 import software.bernie.geckolib3.model.provider.data.EntityModelData;
-
-import static com.eliotlash.mclib.utils.MathHelper.wrapDegrees;
 
 @SuppressWarnings({ "rawtypes", "unchecked" })
 public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends RendererLivingEntity
@@ -97,7 +97,10 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             float headPitch = -entityModelData.headPitch;
 
             float f7 = this.handleRotationFloat(entity, partialTicks);
-            this.applyRotations(entity, f7, this.resolveBodyYaw(entity, partialTicks, entityModelData.isSitting),
+            this.applyRotations(
+                entity,
+                f7,
+                this.resolveBodyYaw(entity, partialTicks, entityModelData.isSitting),
                 partialTicks);
 
             GeoModel model = modelProvider.getModel(modelProvider.getModelLocation(animatable));
@@ -113,9 +116,9 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                 Color renderColor = getRenderColor(entity, partialTicks);
                 boolean layersFirst = shouldRenderLayersFirst(animatable);
                 // Upstream computes bodyVisible here and hands it to getRenderType:
-                //   var bodyVisible = this.isBodyVisible(entity) && !entity.isInvisibleTo(mc.player);
-                //   var renderType = getRenderType(texture, bodyVisible, glowing, translucent);
-                //   if (renderType != null) { ... draw model and layers ... }
+                // var bodyVisible = this.isBodyVisible(entity) && !entity.isInvisibleTo(mc.player);
+                // var renderType = getRenderType(texture, bodyVisible, glowing, translucent);
+                // if (renderType != null) { ... draw model and layers ... }
                 // (com/elfmcys/ysm/geckolib3/geo/GeoReplacedEntityRenderer.java:86-128). 1.7.10's
                 // RendererLivingEntity#isBodyVisible(Entity) is simply !entity.isInvisible(), and this engine's
                 // getRenderType answers null for visible=false ("return glowing ? outline : null"; 1.7.10 has no
@@ -131,7 +134,15 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                     hasTranslucentVertices(animatable));
                 if (renderType != null) {
                     if (layersFirst) {
-                        renderLayers(model, entity, limbSwing, limbSwingAmount, partialTicks, f7, netHeadYaw, headPitch,
+                        renderLayers(
+                            model,
+                            entity,
+                            limbSwing,
+                            limbSwingAmount,
+                            partialTicks,
+                            f7,
+                            netHeadYaw,
+                            headPitch,
                             renderColor);
                     }
 
@@ -146,7 +157,15 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                         (float) renderColor.getAlpha() / 255);
 
                     if (!layersFirst) {
-                        renderLayers(model, entity, limbSwing, limbSwingAmount, partialTicks, f7, netHeadYaw, headPitch,
+                        renderLayers(
+                            model,
+                            entity,
+                            limbSwing,
+                            limbSwingAmount,
+                            partialTicks,
+                            f7,
+                            netHeadYaw,
+                            headPitch,
                             renderColor);
                     }
                     RenderHurtColor.render(this, model, entity, entity, partialTicks);
@@ -157,7 +176,6 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                         this.renderLeash((EntityLiving) entity, x, y, z, entityYaw, partialTicks);
                     }
                 }
-                RenderHurtColor.render(this, model, entity, entity, partialTicks);
             } catch (Exception e) {
                 // Report instead of swallowing: a failure here leaves the entity with no GeckoLib frame at all, and
                 // the debug flag alone used to make that indistinguishable from an empty model.
@@ -298,7 +316,14 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             return;
         }
         for (GeoLayerRenderer layerRenderer : this.layerRenderers) {
-            layerRenderer.render(entity, limbSwing, limbSwingAmount, partialTicks, ageInTicks, netHeadYaw, headPitch,
+            layerRenderer.render(
+                entity,
+                limbSwing,
+                limbSwingAmount,
+                partialTicks,
+                ageInTicks,
+                netHeadYaw,
+                headPitch,
                 renderColor);
         }
     }
@@ -340,8 +365,7 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             }
 
             GlStateManager.rotate(f * this.getDeathMaxRotation(entityLiving), 0, 0, 1);
-        }
-        else if (entityLiving.isPlayerSleeping()) {
+        } else if (entityLiving.isPlayerSleeping()) {
             float sleepRotation = 0.0F;
             if (entityLiving instanceof EntityPlayer player) {
                 if (player.playerLocation != null) {
@@ -349,14 +373,21 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                         int direction = player.worldObj.getBlockMetadata(
                             player.playerLocation.posX,
                             player.playerLocation.posY,
-                            player.playerLocation.posZ
-                        ) & 3;
+                            player.playerLocation.posZ) & 3;
                         // 床的方向
                         switch (direction) {
-                            case 0: sleepRotation = 180.0F; break;
-                            case 1: sleepRotation = 90.0F; break;
-                            case 2: sleepRotation = 0.0F; break;
-                            case 3: sleepRotation = 270.0F; break;
+                            case 0:
+                                sleepRotation = 180.0F;
+                                break;
+                            case 1:
+                                sleepRotation = 90.0F;
+                                break;
+                            case 2:
+                                sleepRotation = 0.0F;
+                                break;
+                            case 3:
+                                sleepRotation = 270.0F;
+                                break;
                         }
 
                     } catch (Exception e) {
@@ -366,10 +397,9 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             }
 
             GlStateManager.rotate(sleepRotation, 0, 1, 0);
-            GlStateManager.rotate(-90.0F, 1.0F, 0.0F, 0.0F);//旋转玩家
-            GlStateManager.translate(0.0F, -1.8F, 0.0F); //向后偏移1.8
-        }
-        else if ((entityLiving instanceof EntityLiving && ((EntityLiving) entityLiving).hasCustomNameTag())
+            GlStateManager.rotate(-90.0F, 1.0F, 0.0F, 0.0F);// 旋转玩家
+            GlStateManager.translate(0.0F, -1.8F, 0.0F); // 向后偏移1.8
+        } else if ((entityLiving instanceof EntityLiving && ((EntityLiving) entityLiving).hasCustomNameTag())
             || entityLiving instanceof EntityPlayer) {
                 String s = ChatFormatting.stripFormatting(entityLiving.getCommandSenderName());
                 if (("Dinnerbone".equals(s) || "Grumm".equals(s)) && (!(entityLiving instanceof EntityPlayer))) {

@@ -9,23 +9,26 @@ import java.util.function.Consumer;
  * (the same class name, the same single static {@link Cleaner} at {@code :8}, the same two call shapes at
  * {@code :10-12} and {@code :14-16}).
  *
- * <p>It is the whole reason {@link CustomTextureManager} needs no idle timer: {@link Cleaner#register(Object, Runnable)}
+ * <p>
+ * It is the whole reason {@link CustomTextureManager} needs no idle timer: {@link Cleaner#register(Object, Runnable)}
  * runs the callback once its referent becomes <b>unreachable</b>, which is how a texture holder that nobody needs any
  * more asks to be released.
  *
- * <p><b>Why this Java 9+ API is legitimate here.</b> The project does not compile Java 8 source: {@code
+ * <p>
+ * <b>Why this Java 9+ API is legitimate here.</b> The project does not compile Java 8 source: {@code
  * gradle.properties} sets {@code enableModernJavaSyntax = jvmDowngrader} with {@code downgradeTargetVersion = 8}, so
  * the source may use Java 9+ stdlib APIs and JVM Downgrader rewrites those calls onto its own stubs
  * ({@code xyz.wagyourtail.jvmdowngrader:jvmdowngrader-java-api}) so the produced jar still carries JVM 8 class files.
  * Two consequences worth stating rather than leaving implicit:
  * <ul>
- *   <li>The mod's normal runtime is a modern JVM, where {@link Cleaner} is native.</li>
- *   <li>On a Java 8 launcher the calls land on the downgrader's stubs, so the API needs those stubs to be present at
- *       runtime. {@code jvmDowngraderStubsProvider} is deliberately left empty in {@code gradle.properties} until a
- *       real Java 8 failure is reported; that decision is the owner's and is not changed here.</li>
+ * <li>The mod's normal runtime is a modern JVM, where {@link Cleaner} is native.</li>
+ * <li>On a Java 8 launcher the calls land on the downgrader's stubs, so the API needs those stubs to be present at
+ * runtime. {@code jvmDowngraderStubsProvider} is deliberately left empty in {@code gradle.properties} until a
+ * real Java 8 failure is reported; that decision is the owner's and is not changed here.</li>
  * </ul>
  *
- * <p>Package-private and in this package rather than upstream's {@code com.elfmcys.ysm.util}, because its only user is
+ * <p>
+ * Package-private and in this package rather than upstream's {@code com.elfmcys.ysm.util}, because its only user is
  * {@link CustomTextureManager} and the callback type it carries is that class's own cleanup event - the shape is
  * upstream's, the placement is this port's. See {@code .agent/phase34-texture-release.md}.
  */

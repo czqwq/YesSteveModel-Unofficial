@@ -24,16 +24,20 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * Dispatches the {@code timeline} instructions of a projectile's active animations - the {@code ysm.particle(...)} a
  * pack writes for a flight trail or an impact splash.
  *
- * <p>A player's timeline is driven by the engine's controller callback every frame
+ * <p>
+ * A player's timeline is driven by the engine's controller callback every frame
  * ({@code AnimationController.processCurrentAnimation}); a projectile never goes through a controller, so this path
- * had no timeline dispatch at all and a pack's projectile particles never once ran.</p>
+ * had no timeline dispatch at all and a pack's projectile particles never once ran.
+ * </p>
  *
- * <p><b>Clock.</b> Each animation's timeline starts when the state that owns it was entered, which is what makes a
+ * <p>
+ * <b>Clock.</b> Each animation's timeline starts when the state that owns it was entered, which is what makes a
  * {@code post_main} / {@code post_ground} instruction at t=0 fire on the entry frame instead of being skipped - the
  * entity's total age passed those 0.2-second clips long ago. A looping animation ({@code parallel1}, say) dispatches
  * on its own period throughout. The clock advances by the <em>entity-age delta</em>, so a second render inside one
  * tick contributes zero and cannot double-dispatch; a large jump after the projectile was out of frame is bounded by
- * {@link TimelineEventScheduler}'s catch-up limit.</p>
+ * {@link TimelineEventScheduler}'s catch-up limit.
+ * </p>
  */
 public final class ProjectileTimelineRuntime {
 
@@ -96,12 +100,12 @@ public final class ProjectileTimelineRuntime {
     /**
      * Dispatches this frame's timeline instructions.
      *
-     * @param entityId the projectile entity id (state isolation)
-     * @param animId the projectile's animation id, i.e. the {@code files.projectiles} entry
+     * @param entityId       the projectile entity id (state isolation)
+     * @param animId         the projectile's animation id, i.e. the {@code files.projectiles} entry
      * @param animationStore that animation set's own store, whose {@code get(name)} replaces the
-     *        {@code AnimationFile#animations} lookup this runtime used to receive a file for
-     * @param activeAnims the names active this frame; the order only affects dispatch order
-     * @param ageInTicks the entity's age including the partial tick
+     *                       {@code AnimationFile#animations} lookup this runtime used to receive a file for
+     * @param activeAnims    the names active this frame; the order only affects dispatch order
+     * @param ageInTicks     the entity's age including the partial tick
      */
     public static void dispatch(int entityId, ResourceLocation animId, AnimationStore animationStore,
         List<String> activeAnims, double ageInTicks) {
@@ -112,8 +116,7 @@ public final class ProjectileTimelineRuntime {
         State state = STATES.computeIfAbsent(stateKey, ignored -> new State());
 
         String namesKey = String.join(",", activeAnims);
-        Program program = namesKey.equals(state.namesKey) && state.program != null
-            ? state.program
+        Program program = namesKey.equals(state.namesKey) && state.program != null ? state.program
             : buildProgram(animationStore, activeAnims, GeckoLibCache.getInstance().parser);
         state.namesKey = namesKey;
         state.program = program;
@@ -123,11 +126,8 @@ public final class ProjectileTimelineRuntime {
             state.programKey = "";
             state.lastAge = ageInTicks;
             if (Config.DEBUG_ANIMATION && LOGGED_PROGRAM.add(stateKey + "|empty")) {
-                ysmu.LOG.info(
-                    "[YSMU-PROJ-TL] {} entity={}: no timeline instructions in {}",
-                    animId,
-                    entityId,
-                    activeAnims);
+                ysmu.LOG
+                    .info("[YSMU-PROJ-TL] {} entity={}: no timeline instructions in {}", animId, entityId, activeAnims);
             }
             return;
         }
@@ -227,8 +227,8 @@ public final class ProjectileTimelineRuntime {
                 }
                 Double tick = sourceFrame.getStartTick();
                 String text = sourceFrame.getEventData();
-                events.add(new TimelineEventScheduler.Event(tick == null ? 0.0d : tick, text,
-                    programFrame.getEventData()));
+                events.add(
+                    new TimelineEventScheduler.Event(tick == null ? 0.0d : tick, text, programFrame.getEventData()));
                 key.append(name)
                     .append('@')
                     .append(tick == null ? 0.0d : tick)

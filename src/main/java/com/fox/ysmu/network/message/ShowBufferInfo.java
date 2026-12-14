@@ -91,11 +91,12 @@ public class ShowBufferInfo implements IMessage {
                 String heapMaxMB = String.format(Locale.ROOT, "%.1f", heapMax / (1024.0 * 1024.0));
 
                 if (mc != null && mc.thePlayer != null) {
-                    mc.thePlayer.addChatMessage(new ChatComponentTranslation(
-                        "message.yes_steve_model.buffer.direct",
-                        directMB,
-                        directCount,
-                        directCapMB));
+                    mc.thePlayer.addChatMessage(
+                        new ChatComponentTranslation(
+                            "message.yes_steve_model.buffer.direct",
+                            directMB,
+                            directCount,
+                            directCapMB));
                     mc.thePlayer.addChatMessage(
                         new ChatComponentTranslation("message.yes_steve_model.buffer.mapped", mappedMB));
                     mc.thePlayer.addChatMessage(
@@ -114,9 +115,10 @@ public class ShowBufferInfo implements IMessage {
             } catch (Throwable e) {
                 ysmu.LOG.error("[YSM-BUFFER] Failed to read buffer info", e);
                 if (mc != null && mc.thePlayer != null) {
-                    mc.thePlayer.addChatMessage(new ChatComponentTranslation(
-                        "message.yes_steve_model.buffer.error",
-                        String.valueOf(e.getMessage())));
+                    mc.thePlayer.addChatMessage(
+                        new ChatComponentTranslation(
+                            "message.yes_steve_model.buffer.error",
+                            String.valueOf(e.getMessage())));
                 }
             }
         }

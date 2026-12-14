@@ -15,9 +15,11 @@ import software.bernie.geckolib3.geo.RenderContext;
  * are read off the frame's {@link AnimationEvent} (the animatable and the pass the renderer bracketed for it), so they
  * live together and are published per frame by {@code AnimationRegister#setParserValue}.
  *
- * <p>Upstream (the authority for every rule below):
+ * <p>
+ * Upstream (the authority for every rule below):
  * <ul>
- * <li>{@code playerVar("texture_name", new TextureNameVariable())} ({@code .../client/animation/molang/YSMBinding.java:151});
+ * <li>{@code playerVar("texture_name", new TextureNameVariable())}
+ * ({@code .../client/animation/molang/YSMBinding.java:151});
  * the variable answers {@code ctx.animatableEntity().getTextureName()}, or {@code null} for an animatable that is not
  * its {@code CustomPlayerEntity} ({@code .../variable/TextureNameVariable.java:10-15}), and that name is the model's
  * texture key - the file's base name without its extension, which is how the pack manifest names it
@@ -33,7 +35,8 @@ import software.bernie.geckolib3.geo.RenderContext;
  * doll ({@code mixin/client/InventoryScreenMixin.java:14-22}).</li>
  * </ul>
  *
- * <p><b>Where the two pass flags come from.</b> Both are read off the frame's
+ * <p>
+ * <b>Where the two pass flags come from.</b> Both are read off the frame's
  * {@link software.bernie.geckolib3.geo.RenderContext}, which the render path attaches to the event it hands the
  * engine. Upstream carries the same value on the same event ({@code ctx.animationEvent().getRenderContext()},
  * {@code .../client/animation/molang/YSMBinding.java:99-100}) and fills it from ambient flags. This port's equivalent
@@ -51,7 +54,8 @@ import software.bernie.geckolib3.geo.RenderContext;
  * {@link RenderContext#NONE}, which answers 0 for both queries exactly as the world pass did before.</li>
  * </ul>
  *
- * <p><b>Two residuals, both still open</b>, and both a consequence of that single entry point rather than of the
+ * <p>
+ * <b>Two residuals, both still open</b>, and both a consequence of that single entry point rather than of the
  * queries:
  * <ul>
  * <li>the HUD doll drawn while a non-covering screen is open (this port's animation roulette screen, which is
@@ -66,7 +70,8 @@ import software.bernie.geckolib3.geo.RenderContext;
  * Both are now visible in one place - the context attached at that entry point - instead of being re-derived from
  * {@code Minecraft.currentScreen} at read time.
  *
- * <p><b>Strings.</b> {@code ysm.texture_name} is a string comparison in packs
+ * <p>
+ * <b>Strings.</b> {@code ysm.texture_name} is a string comparison in packs
  * ({@code ysm.texture_name=='skin_pink'}, {@code tmp/YesSteveModel-dev-1.20 .../wine_fox/14_momo/animations/
  * main.animation.json}); this runtime compares strings as {@link MolangStringPool} ids, exactly like
  * {@code ysm.relative_block_name} - the parser interns the literal on the other side

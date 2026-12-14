@@ -21,11 +21,11 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.tuple.Pair;
+import org.joml.Quaternionf;
 
 import com.eliotlash.mclib.math.IValue;
 
 import software.bernie.geckolib3.core.AnimationState;
-import software.bernie.geckolib3.core.ConstantValue;
 import software.bernie.geckolib3.core.IAnimatable;
 import software.bernie.geckolib3.core.IAnimatableModel;
 import software.bernie.geckolib3.core.PlayState;
@@ -35,8 +35,6 @@ import software.bernie.geckolib3.core.builder.ILoopType;
 import software.bernie.geckolib3.core.builder.ILoopType.EDefaultLoopTypes;
 import software.bernie.geckolib3.core.builder.RawAnimation;
 import software.bernie.geckolib3.core.easing.EasingManager;
-import software.bernie.geckolib3.file.AnimationFile;
-import software.bernie.geckolib3.resource.GeckoLibCache;
 import software.bernie.geckolib3.core.easing.EasingType;
 import software.bernie.geckolib3.core.event.CustomInstructionKeyframeEvent;
 import software.bernie.geckolib3.core.event.ParticleKeyFrameEvent;
@@ -51,12 +49,14 @@ import software.bernie.geckolib3.core.keyframe.KeyFrame;
 import software.bernie.geckolib3.core.keyframe.KeyFrameLocation;
 import software.bernie.geckolib3.core.keyframe.ParticleEventKeyFrame;
 import software.bernie.geckolib3.core.keyframe.VectorKeyFrameList;
+import software.bernie.geckolib3.core.molang.MolangActionPermission;
 import software.bernie.geckolib3.core.molang.MolangParser;
 import software.bernie.geckolib3.core.molang.expressions.MolangExpression;
 import software.bernie.geckolib3.core.processor.IBone;
-import software.bernie.geckolib3.model.provider.IAnimatableModelProvider;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 import software.bernie.geckolib3.core.util.Axis;
+import software.bernie.geckolib3.core.util.MathUtil;
+import software.bernie.geckolib3.model.provider.IAnimatableModelProvider;
 
 /**
  * The type Animation controller.
@@ -106,12 +106,21 @@ public class AnimationController<T extends IAnimatable> {
     private double endingLength;
     private final Map<String, double[][]> endingOffsets = new HashMap<>();
 
-    public Object getPlaybackOwnerToken() { return playbackOwnerToken; }
-    public boolean allowsEmitting() { return emitting; }
+    public Object getPlaybackOwnerToken() {
+        return playbackOwnerToken;
+    }
+
+    public boolean allowsEmitting() {
+        return emitting;
+    }
+
     public void registerPlaybackStoppedListener(java.util.function.Consumer<Object> listener) {
         playbackStopped = listener == null ? token -> {} : listener;
     }
-    private void stopPlaybackScope() { playbackStopped.accept(playbackOwnerToken); }
+
+    private void stopPlaybackScope() {
+        playbackStopped.accept(playbackOwnerToken);
+    }
 
     private final List<ConcurrentPlayer<T>> concurrentPlayers = new ArrayList<>();
     private boolean concurrentMode;
@@ -126,6 +135,7 @@ public class AnimationController<T extends IAnimatable> {
         authoredCodedTransition = transition;
         if (transition != null) transitionLengthTicks = transition.length();
     }
+
     private final HashMap<String, BoneSnapshot> concurrentSnapshots = new HashMap<>();
 
     /**
@@ -133,11 +143,19 @@ public class AnimationController<T extends IAnimatable> {
      * fresh {@code HashMap} plus a fresh {@code double[3][4]} per bone per child per frame; the arrays are reset
      * instead of reallocated. Keys are model bone names, so the map is bounded by the model.
      */
-    private final HashMap<String, double[][]> concurrentFolded = new HashMap<>();
+    private final HashMap<String, FoldedBone> concurrentFolded = new HashMap<>();
     /** Bone names touched by the current {@link #processConcurrent} call, in first-seen order (emission order). */
     private final ArrayList<String> concurrentFoldedOrder = new ArrayList<>();
-    /** Guards {@link #concurrentFoldedOrder} against a bone touched by two concurrent children. */
-    private final HashSet<String> concurrentFoldedSeen = new HashSet<>();
+
+    /** Controller-owned scratch, matching upstream BedrockAnimationController.java:433-475 active blend queues. */
+    private static final class FoldedBone {
+
+        final double[][] values = newConcurrentAccumulator();
+        boolean active;
+    }
+
+    private final Quaternionf blendFrom = new Quaternionf();
+    private final Quaternionf blendTo = new Quaternionf();
     /** Scratch per-channel fold result, reused for every queue in {@link #processConcurrent}. */
     private final double[][] concurrentRaw = newConcurrentAccumulator();
     /** Scratch child event, rebuilt only when the pass' event shape changes; see {@link #processConcurrent}. */
@@ -166,17 +184,21 @@ public class AnimationController<T extends IAnimatable> {
 
     /** Authored entry descriptors contain activation, not a sequential playlist. */
     public static final class ConcurrentAnimation {
+
         public final String name;
         public final boolean applies;
+
         public ConcurrentAnimation(String name, boolean applies) {
             this.name = name;
             this.applies = applies;
         }
     }
+
     /**
      * 并发子控制器，以及它要解析的 clip 名和"上一次解析时模型给出的答案"；见 {@link #retryConcurrentAnimation}。
      *
-     * <p>上游的池化播放器由状态机每次状态变化重新发请求
+     * <p>
+     * 上游的池化播放器由状态机每次状态变化重新发请求
      * （{@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/geckolib3/core/controller/BedrockAnimationController.java:315-340}），
      * 并且 {@code process} 每次开头都重试一个"不稳定"的请求（{@code AnimationPlayer#retryAnimation}，
      * {@code .../geckolib3/core/controller/AnimationPlayer.java:181,599-602}）。是否不稳定由解析结果自己回答：
@@ -185,6 +207,7 @@ public class AnimationController<T extends IAnimatable> {
      * 所以解析失败的请求每帧都会被重新发起。这个类只保存重试所需的两个字段，没有宿主可见的新状态。
      */
     private static final class ConcurrentPlayer<A extends IAnimatable> {
+
         final AnimationController<A> controller;
         /** 该子控制器要解析的 clip 名（{@link #setConcurrentAnimations} 的条目名）。 */
         final String animationName;
@@ -193,6 +216,7 @@ public class AnimationController<T extends IAnimatable> {
         /** 模型不能命名动画文件（答案恒为 null）时剩下的重试次数；见 {@link #retryConcurrentAnimation}。 */
         int unnamedRetriesLeft = CONCURRENT_UNNAMED_RETRIES;
         boolean applies = true;
+
         ConcurrentPlayer(AnimationController<A> controller, String animationName) {
             this.controller = controller;
             this.animationName = animationName;
@@ -207,8 +231,8 @@ public class AnimationController<T extends IAnimatable> {
      */
     private static final int CONCURRENT_UNNAMED_RETRIES = 100;
 
-    public void setConcurrentAnimations(Object stateKey, List<ConcurrentAnimation> entries,
-        BlendTransition transition, double absoluteTick) {
+    public void setConcurrentAnimations(Object stateKey, List<ConcurrentAnimation> entries, BlendTransition transition,
+        double absoluteTick) {
         boolean changed = !concurrentMode || !Objects.equals(stateKey, concurrentStateKey);
         concurrentMode = true;
         if (changed) {
@@ -223,11 +247,13 @@ public class AnimationController<T extends IAnimatable> {
             // 它是 retryConcurrentAnimation 的基线：只有答案变了，这个名字才可能已经解析得出来。
             Object locationAtCreation = entries.isEmpty() ? null : animationFileLocation(getModel(animatable));
             for (ConcurrentAnimation entry : entries) {
-                ConcurrentPlayer<T> holder = new ConcurrentPlayer<>(new AnimationController<>(animatable, name, 0,
-                    event -> {
-                        event.getController().useBedrockCompletionBoundary(true);
+                ConcurrentPlayer<T> holder = new ConcurrentPlayer<>(
+                    new AnimationController<>(animatable, name, 0, event -> {
+                        event.getController()
+                            .useBedrockCompletionBoundary(true);
                         return PlayState.CONTINUE;
-                    }), entry.name);
+                    }),
+                    entry.name);
                 holder.resolvedLocation = locationAtCreation;
                 holder.controller.bedrockPlayer = true;
                 holder.controller.endingLength = transitionLengthTicks;
@@ -248,11 +274,14 @@ public class AnimationController<T extends IAnimatable> {
     }
 
     public boolean concurrentAnimationFinished(int index) {
-        return index < concurrentPlayers.size() && concurrentPlayers.get(index).controller.hasCurrentAnimationFinished();
+        return index < concurrentPlayers.size()
+            && concurrentPlayers.get(index).controller.hasCurrentAnimationFinished();
     }
+
     public double concurrentAnimationTick(int index) {
         return index < concurrentPlayers.size() ? concurrentPlayers.get(index).controller.getSyncTick() : 0;
     }
+
     public boolean concurrentAnimationApplies(int index) {
         return index < concurrentPlayers.size() && concurrentPlayers.get(index).applies;
     }
@@ -408,14 +437,14 @@ public class AnimationController<T extends IAnimatable> {
 
     private final HashMap<String, BoneAnimationQueue> boneAnimationQueues = new HashMap<>();
     private final List<BoneAnimationQueue> activeBoneAnimationQueues = new ArrayList<>();
-        // YSMU perf: Pre-built bone name → IBone map — populated once per process() call,
+    // YSMU perf: Pre-built bone name → IBone map — populated once per process() call,
     // reused by both the transition and running branches to avoid a second
     // HashMap build and to enable lazy BoneAnimationQueue creation.
     private Map<String, IBone> boneNameToBone = new HashMap<>();
-    // YSMU: wiki「并行动画」——`parallel` 族是"特殊的混合动画"，旋转与低优先级层**相加**
+    // YSMU: legacy coded `parallel` 片段的旋转与低优先级层相加；作者 Bedrock 状态机仍覆盖。
     // （"这个混合仅会混合旋转，不会混合位移和缩放"；OpenYSM 对 parallel 注册 deprecatedMode=true，
     // 走 `vector3f.add(value)`）。由 CustomPlayerEntity 在注册 parallel 族控制器时打开，
-    // AnimationProcessor 据此决定写回 rotation 时是累加还是覆盖。
+    // AnimationProcessor 通过 isAdditiveRotation 查询当前活动分支，决定累加还是覆盖。
     // 注意 pre_parallel 族**不是**叠加语义（它优先级最低、被主动画覆盖），不要一起打开。
     private boolean additiveRotation;
     // YSMU: tickOffset for animation frame time tracking
@@ -460,6 +489,7 @@ public class AnimationController<T extends IAnimatable> {
     public boolean hasCurrentAnimationFinished() {
         return currentAnimationFinished;
     }
+
     public AnimationBuilder currentAnimationBuilder = new AnimationBuilder();
     public boolean shouldResetTick = false;
     private final HashMap<String, BoneSnapshot> boneSnapshots = new HashMap<>();
@@ -486,11 +516,14 @@ public class AnimationController<T extends IAnimatable> {
     /** anim_time_update 表达式解析缓存（按表达式文本，全局共享）。 */
     private static final ConcurrentHashMap<String, MolangExpression> ANIM_TIME_UPDATE_CACHE = new ConcurrentHashMap<>();
 
-    /** 清理 anim_time_update 表达式解析缓存（模型重载/资源清空时调用），
-     *  避免模型反复重载后按表达式文本累积的解析结果无限增长。 */
+    /**
+     * 清理 anim_time_update 表达式解析缓存（模型重载/资源清空时调用），
+     * 避免模型反复重载后按表达式文本累积的解析结果无限增长。
+     */
     public static void clearAnimTimeUpdateCache() {
         ANIM_TIME_UPDATE_CACHE.clear();
     }
+
     private final Set<EventKeyFrame<?>> executedKeyFrames = new HashSet<>();
 
     /**
@@ -505,20 +538,24 @@ public class AnimationController<T extends IAnimatable> {
         // or restart LOOP when currentAnimation was lost (e.g. after cache clear).
         if (builder != null && !builder.getRawAnimationList()
             .isEmpty()) {
-            String animName = builder.getRawAnimationList().get(0).animationName;
+            String animName = builder.getRawAnimationList()
+                .get(0).animationName;
             boolean animChanged = !builder.getRawAnimationList()
                 .equals(this.currentAnimationBuilder.getRawAnimationList());
             if (builder.getRawAnimationList()
                 .equals(this.currentAnimationBuilder.getRawAnimationList()) && !this.needsAnimationReload) {
                 // Only re-arm the reload while Stopped (replay) or Running with a lost
-                // animation.  During an in-flight Transitioning the transition branch
+                // animation. During an in-flight Transitioning the transition branch
                 // will dequeue the queued animation itself; re-arming here would make
                 // every same-builder setAnimation call restart the transition forever.
-                if (animationState == AnimationState.Stopped
-                    || (animationState != AnimationState.Transitioning
-                        && builder.getRawAnimationList()
-                            .get(builder.getRawAnimationList().size() - 1).loopType
-                            == ILoopType.EDefaultLoopTypes.LOOP && currentAnimation == null)) {
+                // Upstream AnimationPlayer.java:139-153: unchanged stable requests preserve even finished playback.
+                // Explicit indicateReload/markNeedsReload still restarts a same-name swing or use request.
+                if (animationState == AnimationState.Stopped && !currentAnimationFinished
+                    || (animationState != AnimationState.Transitioning && builder.getRawAnimationList()
+                        .get(
+                            builder.getRawAnimationList()
+                                .size() - 1).loopType
+                        == ILoopType.EDefaultLoopTypes.LOOP && currentAnimation == null)) {
                     needsAnimationReload = true;
                 }
             }
@@ -567,7 +604,7 @@ public class AnimationController<T extends IAnimatable> {
                     currentAnimationBuilder = builder;
 
                     // Always clear stale currentAnimation when a new animation is queued,
-                    // so that process() can dequeue it.  Without this, a Running
+                    // so that process() can dequeue it. Without this, a Running
                     // controller (e.g. playing "idle") keeps the old currentAnimation
                     // when setAnimation queues the next animation, and the Transitioning
                     // branch skips dequeuing because tick != 0, leaving the new
@@ -595,8 +632,9 @@ public class AnimationController<T extends IAnimatable> {
 
     public boolean setAnimationPreservingTick(AnimationBuilder builder, double absoluteTick, double elapsedTick) {
         IAnimatableModel<T> model = getModel(this.animatable);
-        if (model == null || builder == null || builder.getRawAnimationList()
-            .isEmpty()) {
+        if (model == null || builder == null
+            || builder.getRawAnimationList()
+                .isEmpty()) {
             return false;
         }
         AtomicBoolean encounteredError = new AtomicBoolean(false);
@@ -620,8 +658,7 @@ public class AnimationController<T extends IAnimatable> {
         // swap. The incoming variant may only skip the sound keyframes the outgoing
         // animation really played (see carrySoundKeyFramesPassed).
         Animation outgoing = this.currentAnimation;
-        double outgoingPosition = this.animationSpeed == 0.0D
-            ? 0.0D
+        double outgoingPosition = this.animationSpeed == 0.0D ? 0.0D
             : this.animationSpeed * Math.max(0.0D, absoluteTick - this.tickOffset);
         this.animationQueue = animations;
         this.currentAnimationBuilder = builder;
@@ -636,9 +673,9 @@ public class AnimationController<T extends IAnimatable> {
         // Do NOT call resetEventKeyFrames() here — this method preserves the
         // animation tick position when switching between conditional animation
         // variants within the same state (e.g. sword_attack_01 → sword_attack_run1
-        // when the player starts/stops running while swinging).  Resetting would
+        // when the player starts/stops running while swinging). Resetting would
         // clear executedKeyFrames, causing sound keyframes at tick 0.0 to re-fire
-        // even though the playback position is already past them.  New Animation
+        // even though the playback position is already past them. New Animation
         // objects create distinct EventKeyFrame instances, so old keyframes in the
         // set do not prevent new ones from executing at their appropriate ticks.
         // Those fresh instances are the remaining hole: the incoming variant's own
@@ -656,14 +693,16 @@ public class AnimationController<T extends IAnimatable> {
     /**
      * YSMU: carries the "this sound already played" state across a preserved-tick
      * variant switch.
-     * <p>{@link #setAnimationPreservingTick} keeps the playback position when a
+     * <p>
+     * {@link #setAnimationPreservingTick} keeps the playback position when a
      * controller state swaps between its conditional animation entries — an attack
      * state moving from its standing entry to its walking or running entry
      * ({@code sword_idle_attack_01} → {@code sword_attack_run1}), all of which
      * author the swing sound at tick 0.0. The incoming animation owns fresh
      * {@code EventKeyFrame} instances, so nothing in {@code executedKeyFrames}
      * stops its tick-0 sound from firing again mid-swing.
-     * <p>Only sound keyframes the <em>outgoing</em> animation actually executed
+     * <p>
+     * Only sound keyframes the <em>outgoing</em> animation actually executed
      * behind the kept position are carried over. Two cases must not be suppressed:
      * the frame after a state entry, where the runtime re-enters this path because
      * its "active animation list" bookkeeping was not updated on the entry frame
@@ -672,7 +711,8 @@ public class AnimationController<T extends IAnimatable> {
      * heard yet and should play).
      */
     private void carrySoundKeyFramesPassed(Animation outgoing, double position) {
-        if (this.currentAnimation == null || outgoing == null || position <= 0.0D
+        if (this.currentAnimation == null || outgoing == null
+            || position <= 0.0D
             || this.currentAnimation.soundKeyFrames == null
             || this.currentAnimation.soundKeyFrames.isEmpty()
             || outgoing.soundKeyFrames == null) {
@@ -680,8 +720,7 @@ public class AnimationController<T extends IAnimatable> {
         }
         boolean outgoingSoundPlayed = false;
         for (EventKeyFrame<String> soundKeyFrame : outgoing.soundKeyFrames) {
-            if (soundKeyFrame.getStartTick() < position
-                && this.executedKeyFrames.contains(soundKeyFrame)) {
+            if (soundKeyFrame.getStartTick() < position && this.executedKeyFrames.contains(soundKeyFrame)) {
                 outgoingSoundPlayed = true;
                 break;
             }
@@ -794,9 +833,14 @@ public class AnimationController<T extends IAnimatable> {
         return this;
     }
 
-    /** YSMU: 该控制器的 rotation 是否与低优先级层相加（`parallel` 族）。 */
+    /**
+     * Upstream HybridAnimationController.java:30-36,112-113 delegates this to its active controller:
+     * Bedrock uses IAnimationController.java:86-87 (false), while CodedAnimationController.java:221-223
+     * enables the legacy parallel rotation addition only during RUNNING. The port's concurrent mode
+     * is that Bedrock branch; adding its full pose to the coded main pose doubles authored leg rotations.
+     */
     public boolean isAdditiveRotation() {
-        return this.additiveRotation;
+        return this.additiveRotation && !this.concurrentMode && this.animationState == AnimationState.Running;
     }
 
     /**
@@ -898,8 +942,7 @@ public class AnimationController<T extends IAnimatable> {
     private void refreshCurrentAnimation(IAnimatableModel<T> model) {
         Animation current = this.currentAnimation;
         Object location = animationFileLocation(model);
-        if (location != null && current == this.resolvedAnimation
-            && location.equals(this.resolvedAnimationLocation)) {
+        if (location != null && current == this.resolvedAnimation && location.equals(this.resolvedAnimationLocation)) {
             return;
         }
         Animation animation = model.getAnimation(current.animationName, this.animatable);
@@ -943,7 +986,8 @@ public class AnimationController<T extends IAnimatable> {
      * ({@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/geckolib3/core/builder/Animation.java:19}); a
      * play call stores {@code loopTypeOverride != null ? loopTypeOverride : animation.loop} in {@code nextAnim}
      * ({@code .../core/controller/AnimationPlayer.java:139-165}); {@code loadNextAnim} copies that first element into
-     * {@code currentLoopType} ({@code :461}); {@code process} branches on {@code currentLoopType} ({@code :195,240,249}).
+     * {@code currentLoopType} ({@code :461}); {@code process} branches on {@code currentLoopType}
+     * ({@code :195,240,249}).
      * This method is that state for the vendored controller: the controller's own request
      * ({@link #requestedLoopType}) wins, and the loop the file authored answers otherwise.
      *
@@ -999,8 +1043,8 @@ public class AnimationController<T extends IAnimatable> {
         if (concurrentMode && boneNameToBone != boneByName) clearConcurrentAnimations();
         if (concurrentMode) {
             event.setController(this);
-            PlayState concurrentResult = Double.compare(tick, lastConcurrentPredicateTick) == 0
-                ? PlayState.CONTINUE : testAnimationPredicate(event);
+            PlayState concurrentResult = Double.compare(tick, lastConcurrentPredicateTick) == 0 ? PlayState.CONTINUE
+                : testAnimationPredicate(event);
             lastConcurrentPredicateTick = tick;
             if (concurrentResult == PlayState.STOP) {
                 clearConcurrentAnimations();
@@ -1031,12 +1075,12 @@ public class AnimationController<T extends IAnimatable> {
         tick = afterReset;
         // Transition period has ended, reset the tick and set the animation to running.
         // NOTE: this must compare the ADJUSTED tick (elapsed since the transition
-        // started), not the raw `tick` argument.  The raw value is a global seek
+        // started), not the raw `tick` argument. The raw value is a global seek
         // counter (manager.tick + renderPartialTicks) that is almost always
         // >= transitionLengthTicks after the first few ticks of play, so the old
         // pre-adjustTick check fired on the very first transition frame and flipped
         // straight to Running — the Transitioning blend branch never ran and no
-        // transition was ever visible.  adjustTick() resets tickOffset to the
+        // transition was ever visible. adjustTick() resets tickOffset to the
         // current raw tick on the first transition frame (shouldResetTick=true)
         // and returns the elapsed time on later frames, which is exactly how long
         // the current transition has been running.
@@ -1053,7 +1097,7 @@ public class AnimationController<T extends IAnimatable> {
             tick = adjustTick(actualTick);
             // If the first adjustTick performed a reset (shouldResetTick was true),
             // the second adjustTick should not undo it — it returned the original
-            // actualTick because shouldResetTick was already cleared.  In that case,
+            // actualTick because shouldResetTick was already cleared. In that case,
             // honour the reset and keep tick at 0 so the animation starts from the
             // beginning (e.g. after a setAnimation triggered by a Stopped→Running
             // transition).
@@ -1081,8 +1125,21 @@ public class AnimationController<T extends IAnimatable> {
             processConcurrent(actualTick, event, boneByName, boneSnapshotCollection, parser, crashWhenCantFindBone);
             return;
         }
+        // Upstream AnimationPlayer.java:190-205 keeps an ended player idle until a new request/reload.
+        // CONTINUE from SwingPredicate lets the tail finish; it must not revive that finished clip and
+        // dispatch its already-drained timeline again (e.g. swing:sword's t=0 combo trigger).
+        if (animationState == AnimationState.Stopped && currentAnimationFinished
+            && animationQueue.isEmpty()
+            && !needsAnimationReload) {
+            discardPendingPoints();
+            return;
+        }
         if (playState == PlayState.STOP || (currentAnimation == null && animationQueue.size() == 0)) {
-            if (animationState != AnimationState.Stopped) stopPlaybackScope();
+            if (animationState != AnimationState.Stopped) {
+                stopPlaybackScope();
+                // Upstream CodedAnimationController.java:80-85 rearms an interrupted, active request.
+                needsAnimationReload = true;
+            }
             // The animation should transition to the model's initial state
             animationState = AnimationState.Stopped;
             justStopped = true;
@@ -1139,7 +1196,7 @@ public class AnimationController<T extends IAnimatable> {
             // Only dequeue when currentAnimation is actually missing: on later frames
             // tick can legitimately be 0 (a leftover shouldResetTick from the previous
             // setAnimation call), and re-polling an already-consumed queue here would
-            // null a valid currentAnimation.  A nulled currentAnimation then re-arms
+            // null a valid currentAnimation. A nulled currentAnimation then re-arms
             // setAnimation's needsAnimationReload loop, trapping the controller in a
             // perpetual Transitioning (tick stuck below transitionLengthTicks) with
             // bones frozen at the transition-start pose — the "HUD model has no
@@ -1278,14 +1335,16 @@ public class AnimationController<T extends IAnimatable> {
      * 并发子控制器在上一次解析缺席后重新发起同一个请求；{@link #processConcurrent} 每帧、每个未解析的子控制器
      * 执行一次（在 {@code child.process} 之前，所以同一帧就能开始播放）。
      *
-     * <p><b>为什么需要它。</b>{@link #setConcurrentAnimations} 只在状态变化时创建子控制器并 {@code setAnimation}
+     * <p>
+     * <b>为什么需要它。</b>{@link #setConcurrentAnimations} 只在状态变化时创建子控制器并 {@code setAnimation}
      * 一次；{@link #setAnimation} 在 clip 解析失败时提前返回（不发队列、不更新 {@code currentAnimationBuilder}），
      * 而 {@code process} 只在 {@code currentAnimation != null} 时刷新动画。于是宿主把模型动画 store 的安装推迟到
      * loader 线程（{@code ClientModelManager#ensureAnimations}）的那几帧里创建的子控制器会一直停在 IDLE，
      * {@code post_main} 不输出骨骼，可见结果就是包作者的待机/走路片段从未播放（站立 A-Pose、走路无动作，
      * 而 run 有编码主控制器的真片段兜底所以正常）。
      *
-     * <p><b>上游形状。</b>{@code AnimationPlayer#process} 每次开头调 {@code retryAnimation()}
+     * <p>
+     * <b>上游形状。</b>{@code AnimationPlayer#process} 每次开头调 {@code retryAnimation()}
      * （{@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/geckolib3/core/controller/AnimationPlayer.java:181,599-602}）：
      * 请求被记在 {@code lastSetAnim}（{@code :139-153}），只有"稳定"的请求才不重试——稳定与否由解析结果给出
      * （{@code stableRequest = resolution.cacheable()}，{@code :154}），而一次缺席会让它变回不稳定
@@ -1295,7 +1354,8 @@ public class AnimationController<T extends IAnimatable> {
      * null，那正是上游"稳定请求不重试"的含义。不能命名文件的模型没有可比的答案，按
      * {@link #CONCURRENT_UNNAMED_RETRIES} 的有界次数重试。
      *
-     * <p><b>失败时保持的契约。</b>仍解析不出来时子控制器保持 IDLE 且 {@code currentAnimationFinished = true}
+     * <p>
+     * <b>失败时保持的契约。</b>仍解析不出来时子控制器保持 IDLE 且 {@code currentAnimationFinished = true}
      * （{@code AnimationPlayer.java:481-498} 的 {@code resetToIdle}），与创建时一致。
      */
     private void retryConcurrentAnimation(ConcurrentPlayer<T> holder) {
@@ -1336,7 +1396,8 @@ public class AnimationController<T extends IAnimatable> {
             child.emitting = holder.applies && !beginning;
             child.beginningHold = beginning;
             double speed = getAnimationSpeed();
-            Animation speedAnimation = child.currentAnimation != null ? child.currentAnimation : child.animationQueue.peek();
+            Animation speedAnimation = child.currentAnimation != null ? child.currentAnimation
+                : child.animationQueue.peek();
             if (speedAnimation != null && speedAnimation.animSpeed != null) {
                 parser.setValue("query.anim_time", child.getSyncTick() / 20d);
                 // Parsed once per (animation, text) and cached on the animation: this used to be a full Molang
@@ -1344,14 +1405,21 @@ public class AnimationController<T extends IAnimatable> {
                 try {
                     MolangExpression speedExpression = speedAnimation.animSpeedExpression(parser);
                     speed = speedExpression == null ? 1 : speed * speedExpression.get();
-                } catch (Exception ignored) { speed = 1; }
+                } catch (Exception ignored) {
+                    speed = 1;
+                }
             }
             child.setAnimationSpeed(speed);
             // Reused child event; a fresh one per child per frame was an allocation on the animation hot path.
             AnimationEvent<T> childEvent = concurrentChildEvent;
             if (childEvent == null || !sameEventShape(childEvent, event)) {
-                childEvent = new AnimationEvent<>(animatable, event.getLimbSwing(), event.getLimbSwingAmount(),
-                    event.getPartialTick(), event.isMoving(), event.getExtraData());
+                childEvent = new AnimationEvent<>(
+                    animatable,
+                    event.getLimbSwing(),
+                    event.getLimbSwingAmount(),
+                    event.getPartialTick(),
+                    event.isMoving(),
+                    event.getExtraData());
                 concurrentChildEvent = childEvent;
             }
             childEvent.animationTick = event.animationTick;
@@ -1361,8 +1429,13 @@ public class AnimationController<T extends IAnimatable> {
             childEvent.setController(child);
             // Beginning blend holds all child playback clocks at zero, then advances them together.
             try {
-                child.process(beginning ? concurrentStartTick : tick - concurrentTransition.length(), childEvent,
-                    bones, snapshots, parser, crash);
+                child.process(
+                    beginning ? concurrentStartTick : tick - concurrentTransition.length(),
+                    childEvent,
+                    bones,
+                    snapshots,
+                    parser,
+                    crash);
             } finally {
                 event.setController(this);
             }
@@ -1373,7 +1446,9 @@ public class AnimationController<T extends IAnimatable> {
                 try {
                     MolangExpression weightExpression = animation.blendWeightExpression(parser);
                     weight = weightExpression == null ? 0 : weightExpression.get();
-                } catch (Exception ignored) { weight = 0; }
+                } catch (Exception ignored) {
+                    weight = 0;
+                }
             }
             boolean ending = !Double.isNaN(child.endingStarted);
             double fade = 1;
@@ -1384,30 +1459,45 @@ public class AnimationController<T extends IAnimatable> {
             for (BoneAnimationQueue queue : child.getActiveBoneAnimationQueues()) {
                 resetConcurrentAccumulator(concurrentRaw);
                 double[][] raw = concurrentRaw;
-                foldChannel(raw[0], queue.rotationXQueue, queue.rotationYQueue, queue.rotationZQueue,
-                    1, false, true, child);
-                foldChannel(raw[1], queue.positionXQueue, queue.positionYQueue, queue.positionZQueue,
-                    1, false, true, child);
-                foldChannel(raw[2], queue.scaleXQueue, queue.scaleYQueue, queue.scaleZQueue,
-                    1, true, true, child);
+                foldChannel(
+                    raw[0],
+                    queue.rotationXQueue,
+                    queue.rotationYQueue,
+                    queue.rotationZQueue,
+                    1,
+                    false,
+                    true,
+                    child);
+                foldChannel(
+                    raw[1],
+                    queue.positionXQueue,
+                    queue.positionYQueue,
+                    queue.positionZQueue,
+                    1,
+                    false,
+                    true,
+                    child);
+                foldChannel(raw[2], queue.scaleXQueue, queue.scaleYQueue, queue.scaleZQueue, 1, true, true, child);
                 String boneName = queue.bone.getName();
                 if (ending) {
                     raw = child.endingOffsets.getOrDefault(boneName, concurrentRaw);
                 } else {
                     // The scratch is overwritten by the next queue, so the offsets the ending blend will start from
                     // have to live in a per-bone array; computeIfAbsent allocates it once per bone, not per frame.
-                    double[][] stored = child.endingOffsets.computeIfAbsent(boneName,
-                        ignored -> newConcurrentAccumulator());
+                    double[][] stored = child.endingOffsets
+                        .computeIfAbsent(boneName, ignored -> newConcurrentAccumulator());
                     copyConcurrentAccumulator(stored, raw);
                 }
-                double[][] values = concurrentFolded.get(boneName);
-                if (values == null) {
-                    values = newConcurrentAccumulator();
-                    concurrentFolded.put(boneName, values);
+                FoldedBone folded = concurrentFolded.get(boneName);
+                if (folded == null) {
+                    folded = new FoldedBone();
+                    concurrentFolded.put(boneName, folded);
                 }
-                if (concurrentFoldedSeen.add(boneName)) {
+                if (!folded.active) {
+                    folded.active = true;
                     concurrentFoldedOrder.add(boneName);
                 }
+                double[][] values = folded.values;
                 // A child whose blend weight evaluates to zero contributes nothing: its pose must not be emitted at
                 // all, otherwise the fold would hand this controller an identity (rest) pose for every bone the clip
                 // touches and overwrite the pose the earlier controllers just produced. That is what a pack's
@@ -1435,7 +1525,7 @@ public class AnimationController<T extends IAnimatable> {
             if (bone == null) continue;
             BoneAnimationQueue queue = getOrCreateQueue(boneName);
             markActiveBoneAnimationQueue(queue);
-            double[][] v = concurrentFolded.get(boneName);
+            double[][] v = concurrentFolded.get(boneName).values;
             BoneSnapshot from = concurrentSnapshots.get(boneName);
             if (beginning && from != null) {
                 if (v[0][3] != 0) blendRotation(v[0], from, bone.getInitialSnapshot(), progress);
@@ -1482,11 +1572,13 @@ public class AnimationController<T extends IAnimatable> {
 
     /** Clears the reused {@link #processConcurrent} accumulators; see {@link #concurrentFolded}. */
     private void resetConcurrentFolded() {
-        for (double[][] values : concurrentFolded.values()) {
-            resetConcurrentAccumulator(values);
+        // Only last frame's touched bones can contain values. No HashSet nodes are recreated per frame.
+        for (int i = 0; i < concurrentFoldedOrder.size(); i++) {
+            FoldedBone folded = concurrentFolded.get(concurrentFoldedOrder.get(i));
+            resetConcurrentAccumulator(folded.values);
+            folded.active = false;
         }
         concurrentFoldedOrder.clear();
-        concurrentFoldedSeen.clear();
     }
 
     /**
@@ -1504,20 +1596,21 @@ public class AnimationController<T extends IAnimatable> {
 
     private static void foldChannel(double[] result, AnimationPointQueue x, AnimationPointQueue y,
         AnimationPointQueue z, double weight, boolean scale, boolean applies, AnimationController<?> child) {
-        AnimationPoint[] points = { x.poll(), y.poll(), z.poll() };
-        if (points[0] != null && points[1] != null && points[2] != null && applies) {
+        AnimationPoint px = x.poll(), py = y.poll(), pz = z.poll();
+        if (px != null && py != null && pz != null && applies) {
             for (int i = 0; i < 3; i++) {
-                double value = software.bernie.geckolib3.core.util.MathUtil.lerpValues(points[i],
-                    child.easingType, child.customEasingMethod);
+                double value = MathUtil
+                    .lerpValues(i == 0 ? px : i == 1 ? py : pz, child.easingType, child.customEasingMethod);
                 result[i] = scale ? result[i] * (1 + (value - 1) * weight) : result[i] + value * weight;
             }
             result[3] = 1;
         }
-        for (AnimationPoint point : points) if (point != null) point.recycle();
+        if (px != null) px.recycle();
+        if (py != null) py.recycle();
+        if (pz != null) pz.recycle();
     }
 
-    private static void emitFold(double[] values, AnimationPointQueue x, AnimationPointQueue y,
-        AnimationPointQueue z) {
+    private static void emitFold(double[] values, AnimationPointQueue x, AnimationPointQueue y, AnimationPointQueue z) {
         if (values[3] == 0) return;
         x.add(AnimationPoint.obtain(null, 0, 0, values[0], values[0]));
         y.add(AnimationPoint.obtain(null, 0, 0, values[1], values[1]));
@@ -1525,11 +1618,14 @@ public class AnimationController<T extends IAnimatable> {
     }
 
     /** Upstream MathUtil:26-46: quaternion nlerp once after summing rotation targets. */
-    private static void blendRotation(double[] target, BoneSnapshot from, BoneSnapshot initial, double progress) {
-        org.joml.Quaternionf a = new org.joml.Quaternionf().rotateZYX(from.rotationValueZ,
-            from.rotationValueY, from.rotationValueX);
-        org.joml.Quaternionf b = new org.joml.Quaternionf().rotateZYX((float) target[2] + initial.rotationValueZ,
-            (float) target[1] + initial.rotationValueY, (float) target[0] + initial.rotationValueX);
+    private void blendRotation(double[] target, BoneSnapshot from, BoneSnapshot initial, double progress) {
+        Quaternionf a = blendFrom.identity()
+            .rotateZYX(from.rotationValueZ, from.rotationValueY, from.rotationValueX);
+        Quaternionf b = blendTo.identity()
+            .rotateZYX(
+                (float) target[2] + initial.rotationValueZ,
+                (float) target[1] + initial.rotationValueY,
+                (float) target[0] + initial.rotationValueX);
         a.nlerp(b, (float) progress, b);
         target[0] = Math.atan2(b.y * b.z + b.w * b.x, 0.5 - b.x * b.x - b.y * b.y) - initial.rotationValueX;
         target[1] = Math.asin(Math.max(-1, Math.min(1, -2 * (b.x * b.z - b.w * b.y)))) - initial.rotationValueY;
@@ -1570,14 +1666,16 @@ public class AnimationController<T extends IAnimatable> {
             }
         }
         for (Pair<IBone, BoneSnapshot> snapshot : boneSnapshotCollection.values()) {
-            if (!animBoneNames.isEmpty() && animBoneNames.contains(snapshot.getLeft().getName())) {
-                    this.boneSnapshots.put(
-                        snapshot.getLeft()
-                            .getName(),
-                        new BoneSnapshot(snapshot.getRight()));
-                }
+            if (!animBoneNames.isEmpty() && animBoneNames.contains(
+                snapshot.getLeft()
+                    .getName())) {
+                this.boneSnapshots.put(
+                    snapshot.getLeft()
+                        .getName(),
+                    new BoneSnapshot(snapshot.getRight()));
             }
         }
+    }
 
     private void processCurrentAnimation(double tick, double actualTick, MolangParser parser,
         boolean crashWhenCantFindBone) {
@@ -1606,9 +1704,8 @@ public class AnimationController<T extends IAnimatable> {
             parser.setValue("query.anim_time", prevSeconds);
             parser.setValue("query.delta_time", deltaSeconds);
             try {
-                MolangExpression expr = ANIM_TIME_UPDATE_CACHE.computeIfAbsent(
-                    currentAnimation.animTimeUpdate.toLowerCase(Locale.ROOT),
-                    s -> {
+                MolangExpression expr = ANIM_TIME_UPDATE_CACHE
+                    .computeIfAbsent(currentAnimation.animTimeUpdate.toLowerCase(Locale.ROOT), s -> {
                         try {
                             return parser.parseExpression(s);
                         } catch (Exception e) {
@@ -1634,7 +1731,8 @@ public class AnimationController<T extends IAnimatable> {
         // Preserve the evaluated pre-wrap position: raw wall-time deltas are not
         // equivalent when anim_time_update or animationSpeed changes.
         double timelineUnwrappedTick = tick;
-        if (bedrockPlayer && !beginningHold && playedLoopType == EDefaultLoopTypes.PLAY_ONCE
+        if (bedrockPlayer && !beginningHold
+            && playedLoopType == EDefaultLoopTypes.PLAY_ONCE
             && tick >= currentAnimation.animationLength) {
             // AnimationPlayer:163-168,286-313: once enters ending at >= and immediately reports finished.
             currentAnimationFinished = true;
@@ -1666,6 +1764,7 @@ public class AnimationController<T extends IAnimatable> {
                 if (peek == null) {
                     // No more animations left, stop the animation controller
                     this.animationState = AnimationState.Stopped;
+                    this.currentAnimationFinished = true;
                     stopPlaybackScope();
                     this.lastSyncActualTick = -1.0d;
                     return;
@@ -1785,8 +1884,8 @@ public class AnimationController<T extends IAnimatable> {
                             soundKeyFrame.getEventData(),
                             this);
                         soundListener.playSound(event);
-                        this.executedKeyFrames.add(soundKeyFrame);
                     }
+                    this.executedKeyFrames.add(soundKeyFrame);
                 }
             }
         }
@@ -1822,7 +1921,9 @@ public class AnimationController<T extends IAnimatable> {
                         tick,
                         customInstructionKeyFrame.getEventData(),
                         this);
-                    if (emitting) customInstructionListener.executeInstruction(event);
+                    try (MolangActionPermission ignored = MolangActionPermission.push(emitting)) {
+                        customInstructionListener.executeInstruction(event);
+                    }
 
                     this.executedKeyFrames.add(customInstructionKeyFrame);
                 }
@@ -1918,9 +2019,11 @@ public class AnimationController<T extends IAnimatable> {
         }
     }
 
-    /** Ensures a BoneAnimationQueue exists for the given bone name, creating
-     *  one lazily if needed.  Returns the queue, or null if the bone name is
-     *  not in the current model renderer list. */
+    /**
+     * Ensures a BoneAnimationQueue exists for the given bone name, creating
+     * one lazily if needed. Returns the queue, or null if the bone name is
+     * not in the current model renderer list.
+     */
     private BoneAnimationQueue getOrCreateQueue(String boneName) {
         BoneAnimationQueue q = boneAnimationQueues.get(boneName);
         if (q == null) {
@@ -1980,9 +2083,9 @@ public class AnimationController<T extends IAnimatable> {
         // keyFrames[max(0,i-2)].post / [i-1].post / [i].pre / [min(size-1,i+1)].pre
         // (tmp/YesSteveModel-dev-1.20 .../core/keyframe/bone/EasingType.java:45-55). This engine's frame[i]
         // carries exactly that segment: its start is entry (i-1) and its end is entry i, so
-        //   begin = frame[i].startValue, end = frame[i].endValue   (already converted above)
-        //   left  = entry (i-2) = frames[i-1].startValue
-        //   right = entry (i+1) = frames[i+1].endValue
+        // begin = frame[i].startValue, end = frame[i].endValue (already converted above)
+        // left = entry (i-2) = frames[i-1].startValue
+        // right = entry (i+1) = frames[i+1].endValue
         // and upstream's max(0, i-2) / min(size-1, i+1) clamps are the two fallbacks below, which reuse the
         // already-converted begin/end instead of converting a clamped neighbour twice.
         if (currentFrame.easingType == EasingType.Catmullrom) {
@@ -2004,23 +2107,31 @@ public class AnimationController<T extends IAnimatable> {
                     controlRight = convertKeyFrameValue(controlRight, rightFrame.isEndPrimitive(), true, axis);
                 }
             }
-            return AnimationPoint.obtainWithControls(currentFrame, currentKeyFrameTick,
-                currentFrame.getLengthPrimitive(), startValue, endValue, controlLeft, controlRight);
+            return AnimationPoint.obtainWithControls(
+                currentFrame,
+                currentKeyFrameTick,
+                currentFrame.getLengthPrimitive(),
+                startValue,
+                endValue,
+                controlLeft,
+                controlRight);
         }
 
-        return AnimationPoint.obtain(currentFrame, currentKeyFrameTick, currentFrame.getLengthPrimitive(), startValue,
-            endValue);
+        return AnimationPoint
+            .obtain(currentFrame, currentKeyFrameTick, currentFrame.getLengthPrimitive(), startValue, endValue);
     }
 
     /**
      * The one value conversion a keyframe endpoint travels through, so a rotation's own degree&rarr;radian and
      * X/Y sign rule is applied once per value, with the flag belonging to the frame the value came from.
      *
-     * <p>{@code primitive} means {@code JsonKeyFrameUtils} already stored the value in engine units (radians,
+     * <p>
+     * {@code primitive} means {@code JsonKeyFrameUtils} already stored the value in engine units (radians,
      * with X and Y negated) - see the conversion in {@code JsonKeyFrameUtils.convertJson}: only
      * {@code ConstantValue} endpoints are pre-converted, a Molang expression stays in degrees and is converted
      * where it is evaluated. A control value read from a <em>different</em> keyframe therefore has to use that
-     * keyframe's flag, which is why this is a method taking the flag rather than an inline branch.</p>
+     * keyframe's flag, which is why this is a method taking the flag rather than an inline branch.
+     * </p>
      */
     private static double convertKeyFrameValue(double value, boolean primitive, boolean isRotation, Axis axis) {
         if (!isRotation || primitive) {
@@ -2033,28 +2144,37 @@ public class AnimationController<T extends IAnimatable> {
         return converted;
     }
 
-    /** Cache entry for {@link #getCurrentKeyFrameLocation} — remembers the last
-     *  returned keyframe index and its cumulative end time so that subsequent
-     *  calls (with monotonically increasing tick) can skip the linear scan from
-     *  index 0 and start from the cached position instead. */
+    /**
+     * Cache entry for {@link #getCurrentKeyFrameLocation} — remembers the last
+     * returned keyframe index and its cumulative end time so that subsequent
+     * calls (with monotonically increasing tick) can skip the linear scan from
+     * index 0 and start from the cached position instead.
+     */
     private static final class KfCacheEntry {
+
         int index;
         double cumulativeTime;
         double ageInTicks;
+
         KfCacheEntry() {}
+
         KfCacheEntry(int index, double cumulativeTime, double ageInTicks) {
             set(index, cumulativeTime, ageInTicks);
         }
+
         void set(int index, double cumulativeTime, double ageInTicks) {
             this.index = index;
             this.cumulativeTime = cumulativeTime;
             this.ageInTicks = ageInTicks;
         }
     }
+
     private java.util.IdentityHashMap<List<KeyFrame<IValue>>, KfCacheEntry> kfCache;
 
-    /** {@link #findCurrentKeyFrame} 的两个结果。写成字段而不是每帧 new 一个
-     *  {@code KeyFrameLocation} —— 堆快照里同时躺着 173 万个，全是这一处造的垃圾。 */
+    /**
+     * {@link #findCurrentKeyFrame} 的两个结果。写成字段而不是每帧 new 一个
+     * {@code KeyFrameLocation} —— 堆快照里同时躺着 173 万个，全是这一处造的垃圾。
+     */
     private KeyFrame<IValue> currentKeyFrame;
     private double currentKeyFrameTick;
     /**
@@ -2069,11 +2189,13 @@ public class AnimationController<T extends IAnimatable> {
      * 定位 {@code ageInTicks} 落在哪个关键帧，结果写进 {@link #currentKeyFrame} /
      * {@link #currentKeyFrameTick}（当前关键帧 + 该帧内已经过的时间）。
      *
-     * <p>用一份可变的"当前帧位置"而不是每次返回新对象：调用方
+     * <p>
+     * 用一份可变的"当前帧位置"而不是每次返回新对象：调用方
      * （{@link #getAnimationPointAtTick}）每帧每通道都要问一次，而且拿到后立刻就
      * 用掉，没有重入的可能。
      *
-     * <p>Uses a per-list index cache to avoid re-scanning from index 0 every call
+     * <p>
+     * Uses a per-list index cache to avoid re-scanning from index 0 every call
      * — tick increases monotonically within a running animation, so we can
      * start from the last known position and only scan forward.
      **/
@@ -2154,8 +2276,7 @@ public class AnimationController<T extends IAnimatable> {
     }
 
     /** 旧的"返回一个新对象"取法，保留给测试；生产路径见 {@link #findCurrentKeyFrame}。 */
-    KeyFrameLocation<KeyFrame<IValue>> getCurrentKeyFrameLocation(List<KeyFrame<IValue>> frames,
-        double ageInTicks) {
+    KeyFrameLocation<KeyFrame<IValue>> getCurrentKeyFrameLocation(List<KeyFrame<IValue>> frames, double ageInTicks) {
         findCurrentKeyFrame(frames, ageInTicks);
         return new KeyFrameLocation<>(currentKeyFrame, currentKeyFrameTick);
     }
@@ -2273,4 +2394,3 @@ public class AnimationController<T extends IAnimatable> {
     public interface ModelFetcher<T> extends Function<IAnimatable, IAnimatableModel<T>> {
     }
 }
-

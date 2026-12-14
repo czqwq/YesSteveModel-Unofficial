@@ -7,6 +7,12 @@ import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
+import com.eliotlash.mclib.math.Operation;
+import com.fox.ysmu.model.resource.ModelOriginVersion;
+
+import software.bernie.geckolib3.geo.render.built.GeoModel;
+import software.bernie.geckolib3.resource.GeckoLibCache;
+
 /**
  * Per-frame host context for the legacy MoLang evaluation path.
  *
@@ -78,6 +84,17 @@ public final class MolangFrameContext {
         }
         context.entity = entity;
         context.mainModelId = mainModelId;
+        GeoModel model = mainModelId == null ? null
+            : GeckoLibCache.getInstance()
+                .getGeoModels()
+                .get(mainModelId);
+        String release = model == null || model.properties == null ? null : model.properties.getOriginRelease();
+        if (release == null && model != null
+            && model.properties != null
+            && model.properties.getOriginVersion() != null) {
+            release = ModelOriginVersion.toModVersion(model.properties.getOriginVersion());
+        }
+        Operation.setDivZeroFallback(ModelOriginVersion.usesDivZeroFallback(release));
         context.deltaX = entity.posX - entity.prevPosX;
         context.deltaY = entity.posY - entity.prevPosY;
         context.deltaZ = entity.posZ - entity.prevPosZ;
@@ -147,6 +164,7 @@ public final class MolangFrameContext {
     }
 
     private void clear() {
+        Operation.setDivZeroFallback(false);
         this.entity = null;
         this.mainModelId = null;
         this.deltaX = 0.0D;

@@ -25,7 +25,8 @@ import io.netty.buffer.ByteBuf;
  * {@code VehicleModelState} message (id 27, {@code network/protocol/ProtocolMessages.java:71-72,183-186}, built by
  * {@code network/forge/MinecraftStateHandler.java:37-45} and applied by {@code applyVehicle:107-114}).
  *
- * <p>Why a channel of its own instead of the NPC one ({@code UpdateNpcDataMessage}, ids 95/96): {@code NPCData} stores
+ * <p>
+ * Why a channel of its own instead of the NPC one ({@code UpdateNpcDataMessage}, ids 95/96): {@code NPCData} stores
  * a {@code (modelId, textureId)} pair and rejects a null texture id ({@code data/NPCData.java:70-77}), because "render
  * this entity as an NPC" means the player renderer's model <em>and</em> one of that model's textures. A vehicle has no
  * per-entity texture choice at all - the texture comes from the pack's own {@code files.vehicles} entry, which the
@@ -34,7 +35,8 @@ import io.netty.buffer.ByteBuf;
  * ({@code capability/VehicleModelInfoCapability.java:7-16}), carrying the owner's model hash and the owner's
  * server-bound molang variables.
  *
- * <p>What is deliberately <b>not</b> carried: the owner's molang variables. Upstream puts them in the same capability
+ * <p>
+ * What is deliberately <b>not</b> carried: the owner's molang variables. Upstream puts them in the same capability
  * ({@code VehicleModelInfoCapability:10,12-16}) so a vehicle animation can read the owner's {@code v.roaming.*}. This
  * port's roaming channel is keyed by {@code (playerUUID, modelKey)} and already reaches every tracking client
  * ({@code S2CRoamingState.broadcast}, clientbound id 20), and this phase has no vehicle animation runtime that would
@@ -123,7 +125,8 @@ public class S2CVehicleModelState implements IMessage {
      * The owner just mounted {@code vehicle}: record the owner's model <em>at this moment</em> and tell everyone who
      * can see the vehicle. Server thread only.
      *
-     * <p>Upstream's shape: {@code mixin/ServerPlayerMixin.java:14-29} fires after {@code startRiding} places the
+     * <p>
+     * Upstream's shape: {@code mixin/ServerPlayerMixin.java:14-29} fires after {@code startRiding} places the
      * player, and {@code CapabilityEvent.onVehicleSetModel:244-258} copies the owner's model id into the vehicle's
      * capability and broadcasts it. A player whose model is not resolvable yet is discarded rather than stored, which
      * is upstream's "失败就丢弃" at its line 250.
@@ -186,8 +189,9 @@ public class S2CVehicleModelState implements IMessage {
         }
         VehicleModelStates.State state = VehicleModelStates.get(vehicle);
         // A vehicle whose owner is someone else is not this player's to rewrite (upstream's first-passenger test).
-        if (state != null && state.getOwnerId() != null && !state.getOwnerId()
-            .equals(owner.getUniqueID())) {
+        if (state != null && state.getOwnerId() != null
+            && !state.getOwnerId()
+                .equals(owner.getUniqueID())) {
             return;
         }
         onOwnerMounted(vehicle, owner);
@@ -201,10 +205,7 @@ public class S2CVehicleModelState implements IMessage {
             // concurrent map, so the packet thread may write it while the render thread reads.
             try {
                 if (ctx.side == Side.CLIENT && StringUtils.isNotBlank(message.modelId)) {
-                    VehicleModelStates.put(
-                        message.entityId,
-                        new ResourceLocation(message.modelId),
-                        message.ownerId);
+                    VehicleModelStates.put(message.entityId, new ResourceLocation(message.modelId), message.ownerId);
                 }
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to apply synced YSM vehicle model state", e);

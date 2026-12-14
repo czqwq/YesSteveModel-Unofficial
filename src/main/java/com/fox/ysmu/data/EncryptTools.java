@@ -18,6 +18,7 @@ import com.fox.ysmu.util.ByteInteger;
 import com.fox.ysmu.util.DeflateUtil;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.ysmu;
+
 import it.unimi.dsi.fastutil.bytes.ByteArrays;
 
 public final class EncryptTools {
@@ -50,15 +51,19 @@ public final class EncryptTools {
      * Version 6 appends the model's {@code metadata.links} - an ordered list of type/URL string pairs - as the last
      * section of the payload.
      *
-     * <p>It is a new trailing section rather than a field inside {@link WheelDeclarations}, even though that JSON blob
+     * <p>
+     * It is a new trailing section rather than a field inside {@link WheelDeclarations}, even though that JSON blob
      * would have tolerated an unknown key: the container is the thing whose layout is versioned, and the read below is
      * gated on this constant so a v5 payload simply comes back with no links (see {@code decryptModel}). This is the
-     * same shape version 4 used for the wheel declarations ({@code modelVersion >= WHEEL_MODEL_VERSION}).</p>
+     * same shape version 4 used for the wheel declarations ({@code modelVersion >= WHEEL_MODEL_VERSION}).
+     * </p>
      *
-     * <p>{@code ModelCacheWriter.OPEN_YSM_BAKE_VERSION} is <b>not</b> bumped for this:
+     * <p>
+     * {@code ModelCacheWriter.OPEN_YSM_BAKE_VERSION} is <b>not</b> bumped for this:
      * the OpenYSM baked payload already carries {@code metadata.links} - {@code YSMBinarySerializer:486-490} writes it
      * and {@code YSMBinaryDeserializer:605-608} reads it - so its bytes and their meaning are unchanged. Only the
-     * legacy container gained a field.</p>
+     * legacy container gained a field.
+     * </p>
      */
     public static final int LINKS_MODEL_VERSION = 0x00_00_00_06;
 
@@ -66,25 +71,31 @@ public final class EncryptTools {
      * Version 7 appends the model's GUI preview declaration - its {@code preview_animation} and
      * {@code disable_preview_rotation} - and its {@code lang/*.json} tables, as one more trailing section.
      *
-     * <p>Same shape and same reason as version 6's links section: the container is the thing whose layout is
+     * <p>
+     * Same shape and same reason as version 6's links section: the container is the thing whose layout is
      * versioned, so a new trailing section is written by the current writer and read only when the payload declares
      * this version ({@code modelVersion >= PREVIEW_MODEL_VERSION} below). A v6 payload simply comes back with no
-     * preview declaration and no language tables, which is what it is.</p>
+     * preview declaration and no language tables, which is what it is.
+     * </p>
      *
-     * <p>These three are not new data on the wire - the OpenYSM binary payload has always carried them:
+     * <p>
+     * These three are not new data on the wire - the OpenYSM binary payload has always carried them:
      * {@code YSMBinarySerializer:540} writes {@code preview_animation} unconditionally, {@code :548} writes
      * {@code disable_preview_rotation} for {@code format >= 15}, and {@code :64} calls
      * {@code writeLanguageFiles:437-449}. Only the legacy container lacked them, so a model that reaches the client
      * through this channel alone reached the selection screen with nothing declared and played {@code idle}, and with
-     * no language table to resolve a name against.</p>
+     * no language table to resolve a name against.
+     * </p>
      *
-     * <p>{@code ModelCacheWriter.OPEN_YSM_BAKE_VERSION} is <b>not</b> bumped for this, exactly as it was not for
+     * <p>
+     * {@code ModelCacheWriter.OPEN_YSM_BAKE_VERSION} is <b>not</b> bumped for this, exactly as it was not for
      * version 6: the OpenYSM baked payload's bytes and their meaning are unchanged, so bumping it would re-bake every
      * payload in the world - the built-in set alone is ~57 MiB - to produce identical bytes. What makes the server
      * re-bake instead is the legacy container's own identity: the cache file is named after the complete baked
      * container's MD5 ({@code ModelCacheWriter.write:81-86}), so a v7 container is a new name that clients miss, and
      * {@code ModelIndexCache:423} mixes the current container version into its index fingerprint so an index hit from
-     * a v6 build cannot serve the old payload.</p>
+     * a v6 build cannot serve the old payload.
+     * </p>
      */
     public static final int PREVIEW_MODEL_VERSION = 0x00_00_00_07;
 
@@ -197,7 +208,10 @@ public final class EncryptTools {
             ByteArrayOutputStream tmp = new ByteArrayOutputStream();
 
             writeString(tmp, data.getModelId());
-            writeString(tmp, data.getWheelDeclarations().encode());
+            writeString(
+                tmp,
+                data.getWheelDeclarations()
+                    .encode());
 
             writeMapDataInfo(tmp, data.getModel());
             writeMapDataInfo(tmp, data.getTexture());
@@ -209,11 +223,19 @@ public final class EncryptTools {
             writeMapData(tmp, data.getTexture());
             writeMapData(tmp, data.getAnimation());
             writeMapData(tmp, data.getGuiImages());
-            tmp.write(ByteInteger.int2Bytes(data.getPbrComponents().size()));
-            for (Map.Entry<String, Map<Integer, byte[]>> base : data.getPbrComponents().entrySet()) {
+            tmp.write(
+                ByteInteger.int2Bytes(
+                    data.getPbrComponents()
+                        .size()));
+            for (Map.Entry<String, Map<Integer, byte[]>> base : data.getPbrComponents()
+                .entrySet()) {
                 writeString(tmp, base.getKey());
-                tmp.write(ByteInteger.int2Bytes(base.getValue().size()));
-                for (Map.Entry<Integer, byte[]> component : base.getValue().entrySet()) {
+                tmp.write(
+                    ByteInteger.int2Bytes(
+                        base.getValue()
+                            .size()));
+                for (Map.Entry<Integer, byte[]> component : base.getValue()
+                    .entrySet()) {
                     tmp.write(ByteInteger.int2Bytes(component.getKey()));
                     tmp.write(ByteInteger.int2Bytes(component.getValue().length));
                     tmp.write(component.getValue());
@@ -228,7 +250,9 @@ public final class EncryptTools {
             tmp.write(ByteInteger.int2Bytes(data.isDisablePreviewRotation() ? 1 : 0));
             writeLanguageFiles(tmp, data.getLanguageFiles());
 
-            byte[] output = DeflateUtil.compressBytes(tmp.toByteArray());
+            // This legacy protocol is port-specific. Level 6 preserves zlib decoding while avoiding
+            // exhaustive level-9 search over generated JSON during cold catalog conversion.
+            byte[] output = DeflateUtil.compressBytes(tmp.toByteArray(), 6);
             return AESUtil.encrypt(SECRET_KEY, IV, output)
                 .toByteArray();
         } catch (Exception e) {
@@ -324,8 +348,10 @@ public final class EncryptTools {
             }
             int modelVersion = ByteInteger.bytes2Int(modelRawData, 4);
             if (modelVersion != VERSION && modelVersion != GUI_IMAGE_MODEL_VERSION
-                && modelVersion != WHEEL_MODEL_VERSION && modelVersion != MODEL_VERSION
-                && modelVersion != LINKS_MODEL_VERSION && modelVersion != PREVIEW_MODEL_VERSION) {
+                && modelVersion != WHEEL_MODEL_VERSION
+                && modelVersion != MODEL_VERSION
+                && modelVersion != LINKS_MODEL_VERSION
+                && modelVersion != PREVIEW_MODEL_VERSION) {
                 return null;
             }
 
@@ -335,11 +361,9 @@ public final class EncryptTools {
             if (!md5.equals(dataMd5)) {
                 // M-08:头部记录的 MD5 与实际载荷不一致 => 文件已损坏或被篡改,直接失败。
                 // (dev 基线这里只 warn 然后继续解密,配合 M-07 的共享 MessageDigest 会掩盖真正的问题;
-                //  M-07 修好后两边都是 per-call MD5,不一致只可能来自坏文件。)
-                ysmu.LOG.warn(
-                    "Refusing to decrypt model cache: header MD5 {} does not match payload MD5 {}",
-                    md5,
-                    dataMd5);
+                // M-07 修好后两边都是 per-call MD5,不一致只可能来自坏文件。)
+                ysmu.LOG
+                    .warn("Refusing to decrypt model cache: header MD5 {} does not match payload MD5 {}", md5, dataMd5);
                 return null;
             }
 
@@ -358,12 +382,13 @@ public final class EncryptTools {
 
             String modelId = readString(tmp);
             WheelDeclarations declarations = modelVersion >= WHEEL_MODEL_VERSION
-                ? WheelDeclarations.decode(readString(tmp)) : WheelDeclarations.empty();
+                ? WheelDeclarations.decode(readString(tmp))
+                : WheelDeclarations.empty();
             Map<String, Integer> modelMapDataInfo = readMapDataInfo(tmp);
             Map<String, Integer> textureMapDataInfo = readMapDataInfo(tmp);
             Map<String, Integer> animationMapDataInfo = readMapDataInfo(tmp);
-            Map<String, Integer> guiMapDataInfo = modelVersion >= GUI_IMAGE_MODEL_VERSION
-                ? readMapDataInfo(tmp) : java.util.Collections.emptyMap();
+            Map<String, Integer> guiMapDataInfo = modelVersion >= GUI_IMAGE_MODEL_VERSION ? readMapDataInfo(tmp)
+                : java.util.Collections.emptyMap();
 
             Map<String, byte[]> modelMapData = readMapData(tmp, modelMapDataInfo);
             Map<String, byte[]> textureMapData = readMapData(tmp, textureMapDataInfo);
@@ -410,8 +435,19 @@ public final class EncryptTools {
             if (tmp.available() != 0) {
                 throw new IOException("Unexpected trailing model payload bytes");
             }
-            return new ModelData(modelId, Type.UNKNOWN, modelMapData, textureMapData, animationMapData,
-                guiMapData, declarations, components, links, previewAnimation, disablePreviewRotation, languageFiles);
+            return new ModelData(
+                modelId,
+                Type.UNKNOWN,
+                modelMapData,
+                textureMapData,
+                animationMapData,
+                guiMapData,
+                declarations,
+                components,
+                links,
+                previewAnimation,
+                disablePreviewRotation,
+                languageFiles);
         } catch (Exception e) {
             // M-16:统一走日志,不再 printStackTrace。
             ysmu.LOG.warn("Failed to decrypt model cache payload", e);

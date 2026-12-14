@@ -251,7 +251,8 @@ final class ConditionNameDiagnostics {
         }
         for (String prefix : ID_PREFIXES) {
             if (name.startsWith(prefix)) {
-                // ConditionalHold/ConditionalUse/ConditionalSwing#addTest register a `$` suffix only when it contains ':'
+                // ConditionalHold/ConditionalUse/ConditionalSwing#addTest register a `$` suffix only when it contains
+                // ':'
                 return name.substring(prefix.length())
                     .contains(":");
             }

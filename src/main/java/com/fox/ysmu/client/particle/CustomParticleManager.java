@@ -16,15 +16,17 @@ import org.lwjgl.opengl.GL11;
 /**
  * 自定义粒子管理器（独立于 vanilla {@code EffectRenderer.fxLayers}）。
  *
- * <p>1.7.10 的 {@code EffectRenderer} 只渲染 layer 0/1/2，layer 3 不渲染；
+ * <p>
+ * 1.7.10 的 {@code EffectRenderer} 只渲染 layer 0/1/2，layer 3 不渲染；
  * 且其内部 {@code fxLayers} 字段在 SRG 环境下 mixin {@code @Shadow} 无法可靠
  * 映射（refmap 只生成方法映射）。因此自定义粒子不进 {@code EffectRenderer}，
- * 而是由本类维护独立列表：</p>
+ * 而是由本类维护独立列表：
+ * </p>
  * <ul>
- *   <li>{@link #add}：生成时加入（ParticleEffectUtil 调用，客户端主线程）</li>
- *   <li>{@link #tick}：每客户端 tick 更新（CommonEventHandler 的 ClientTickEvent）</li>
- *   <li>{@link #render}：由 {@code MixinEffectRenderer} 在 {@code renderParticles}
- *       尾部调用，按纹理分组批量渲染（vanilla 同款混合/亮度设置）</li>
+ * <li>{@link #add}：生成时加入（ParticleEffectUtil 调用，客户端主线程）</li>
+ * <li>{@link #tick}：每客户端 tick 更新（CommonEventHandler 的 ClientTickEvent）</li>
+ * <li>{@link #render}：由 {@code MixinEffectRenderer} 在 {@code renderParticles}
+ * 尾部调用，按纹理分组批量渲染（vanilla 同款混合/亮度设置）</li>
  * </ul>
  */
 public final class CustomParticleManager {
@@ -113,13 +115,15 @@ public final class CustomParticleManager {
         GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
         GL11.glAlphaFunc(GL11.GL_GREATER, 0.003921569F);
         for (Map.Entry<Integer, List<CustomParticleFX>> entry : groups.entrySet()) {
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, entry.getKey().intValue());
+            GL11.glBindTexture(
+                GL11.GL_TEXTURE_2D,
+                entry.getKey()
+                    .intValue());
             tessellator.startDrawingQuads();
             for (CustomParticleFX fx : entry.getValue()) {
                 tessellator.setBrightness(fx.getBrightnessForRender(partialTicks));
                 // 与 vanilla EffectRenderer 相同的传参顺序：rotX, rotXZ, rotZ, rotYZ, rotXY
-                fx.renderParticle(tessellator, partialTicks,
-                    rotationX, rotationXZ, rotationZ, rotationYZ, rotationXY);
+                fx.renderParticle(tessellator, partialTicks, rotationX, rotationXZ, rotationZ, rotationYZ, rotationXY);
             }
             tessellator.draw();
         }

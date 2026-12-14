@@ -23,8 +23,10 @@ import com.fox.ysmu.client.debug.MolangDebugSnapshot;
  * 通过 Ctrl+P 或 {@code S2CSetDebugOverlay}（{@code /ysm debug overlay [on|off|toggle]}）切换。
  * 渲染在 {@code RenderGameOverlayEvent.Post} 上，为半透明全屏表格。
  *
- * <p>整套功能挂在默认关闭的 {@link Config#DEBUG_MOLANG_OVERLAY} 之后：开关关闭时
- * {@link #toggle()} 不会打开它，也不会请求引擎捕获帧快照。</p>
+ * <p>
+ * 整套功能挂在默认关闭的 {@link Config#DEBUG_MOLANG_OVERLAY} 之后：开关关闭时
+ * {@link #toggle()} 不会打开它，也不会请求引擎捕获帧快照。
+ * </p>
  *
  * 功能：
  * - 显示所有 query.* / ysm.* / v.roaming.* 变量的实时值
@@ -110,8 +112,8 @@ public final class DebugOverlay {
             Minecraft mc = Minecraft.getMinecraft();
             if (mc != null && mc.thePlayer != null) {
                 // 前缀 + 可翻译消息（翻译在聊天框渲染时发生，构造时不碰客户端语言表）。
-                mc.thePlayer.addChatMessage(MolangDebugSnapshot
-                    .prefixed("message.yes_steve_model.debug.toggle_hint", "\u00a7eCtrl+P\u00a77"));
+                mc.thePlayer.addChatMessage(
+                    MolangDebugSnapshot.prefixed("message.yes_steve_model.debug.toggle_hint", "\u00a7eCtrl+P\u00a77"));
             }
         }
     }
@@ -174,6 +176,7 @@ public final class DebugOverlay {
 
     /**
      * 处理键盘输入。当 overlay 激活时，由 DebugOverlayKey 或 ClientEventHandler 调用。
+     *
      * @return true 如果按键被消费
      */
     public static boolean handleKeyInput() {
@@ -273,8 +276,7 @@ public final class DebugOverlay {
         String title = "\u00a7l" + I18n.format("gui.yes_steve_model.debug.title", countStr);
         font.drawStringWithShadow(title, MARGIN, 6, COLOR_TITLE);
         // 固定位置：以最大位数参考标题计算；若实际位数超过预留位数则退回实际宽度
-        String refTitle = countStr.length() > TITLE_COUNT_DIGITS
-            ? title
+        String refTitle = countStr.length() > TITLE_COUNT_DIGITS ? title
             : "\u00a7l" + I18n.format("gui.yes_steve_model.debug.title", repeatChar('9', TITLE_COUNT_DIGITS));
         int filterX = MARGIN + font.getStringWidth(refTitle) + 10;
 
@@ -282,21 +284,25 @@ public final class DebugOverlay {
         String filterDisplay;
         if (searchMode) {
             filterDisplay = filterText.isEmpty()
-                ? "\u00a7a" + I18n.format("gui.yes_steve_model.debug.search") + " \u00a77"
+                ? "\u00a7a" + I18n.format("gui.yes_steve_model.debug.search")
+                    + " \u00a77"
                     + I18n.format("gui.yes_steve_model.debug.search_hint")
                 : "\u00a7a" + I18n.format("gui.yes_steve_model.debug.search") + " \u00a7f" + filterText + "\u00a77_";
         } else {
-            filterDisplay = filterText.isEmpty()
-                ? "\u00a7e" + I18n.format("gui.yes_steve_model.debug.enter_search")
+            filterDisplay = filterText.isEmpty() ? "\u00a7e" + I18n.format("gui.yes_steve_model.debug.enter_search")
                 : "\u00a7e" + I18n.format("gui.yes_steve_model.debug.enter_search") + " \u00a7f" + filterText;
         }
 
         // 帮助信息（标题栏最右侧，右对齐）。
         // 去掉末尾 (已显示/总数) 括号：左上角标题已用紫色显示变量数量，避免重复。
-        String helpBar = "\u00a77[\u00a7f\u2191\u2193\u00a77 "
-            + I18n.format("gui.yes_steve_model.debug.help.scroll") + "]  "
-            + "[\u00a7f\u2190\u2192\u00a77 " + I18n.format("gui.yes_steve_model.debug.help.page") + "]  "
-            + "\u00a77[\u00a7fEsc\u00a77 " + I18n.format("gui.yes_steve_model.debug.help.close") + "]";
+        String helpBar = "\u00a77[\u00a7f\u2191\u2193\u00a77 " + I18n.format("gui.yes_steve_model.debug.help.scroll")
+            + "]  "
+            + "[\u00a7f\u2190\u2192\u00a77 "
+            + I18n.format("gui.yes_steve_model.debug.help.page")
+            + "]  "
+            + "\u00a77[\u00a7fEsc\u00a77 "
+            + I18n.format("gui.yes_steve_model.debug.help.close")
+            + "]";
         int helpX = w - font.getStringWidth(helpBar) - MARGIN;
 
         // 宽度自适应：有搜索内容时过滤框始终显示（搜索中或退出搜索后都显示）；
@@ -321,10 +327,16 @@ public final class DebugOverlay {
         // 3. 表头
         int headerY = HEADER_HEIGHT + HELP_HEIGHT;
         Gui.drawRect(0, headerY, w, headerY + ROW_HEIGHT + 2, 0xCC444466);
-        font.drawStringWithShadow("\u00a77" + I18n.format("gui.yes_steve_model.debug.name"), COL_NAME_X,
-            headerY + 1, 0xFFAAAAAA);
-        font.drawStringWithShadow("\u00a77" + I18n.format("gui.yes_steve_model.debug.value"), COL_VALUE_X,
-            headerY + 1, 0xFFAAAAAA);
+        font.drawStringWithShadow(
+            "\u00a77" + I18n.format("gui.yes_steve_model.debug.name"),
+            COL_NAME_X,
+            headerY + 1,
+            0xFFAAAAAA);
+        font.drawStringWithShadow(
+            "\u00a77" + I18n.format("gui.yes_steve_model.debug.value"),
+            COL_VALUE_X,
+            headerY + 1,
+            0xFFAAAAAA);
 
         // 4. 数据行
         int startY = headerY + ROW_HEIGHT + 4;
@@ -343,18 +355,17 @@ public final class DebugOverlay {
             String name = entry.getKey();
             // 高亮过滤匹配部分（q. 别名展开为 query. 后再匹配）
             if (!filterText.isEmpty()) {
-                String lowerMatch = MolangDebugSnapshot.expandSearchAlias(
-                    filterText.toLowerCase(java.util.Locale.ROOT));
-                int matchIdx = name.toLowerCase(java.util.Locale.ROOT).indexOf(lowerMatch);
+                String lowerMatch = MolangDebugSnapshot
+                    .expandSearchAlias(filterText.toLowerCase(java.util.Locale.ROOT));
+                int matchIdx = name.toLowerCase(java.util.Locale.ROOT)
+                    .indexOf(lowerMatch);
                 if (matchIdx >= 0) {
                     String before = name.substring(0, matchIdx);
                     String match = name.substring(matchIdx, matchIdx + lowerMatch.length());
                     String after = name.substring(matchIdx + lowerMatch.length());
                     font.drawStringWithShadow(before, COL_NAME_X, y, COLOR_NAME);
-                    font.drawStringWithShadow(match,
-                        COL_NAME_X + font.getStringWidth(before), y, 0xFFFFFFFF);
-                    font.drawStringWithShadow(after,
-                        COL_NAME_X + font.getStringWidth(before + match), y, COLOR_NAME);
+                    font.drawStringWithShadow(match, COL_NAME_X + font.getStringWidth(before), y, 0xFFFFFFFF);
+                    font.drawStringWithShadow(after, COL_NAME_X + font.getStringWidth(before + match), y, COLOR_NAME);
                 } else {
                     font.drawStringWithShadow(name, COL_NAME_X, y, COLOR_NAME);
                 }
@@ -376,8 +387,7 @@ public final class DebugOverlay {
                 if (srcText.length() > 20) {
                     srcText = srcText.substring(0, 20) + "\u2026";
                 }
-                font.drawStringWithShadow(srcText,
-                    w - font.getStringWidth(srcText) - 6, y, 0xFF88AAFF);
+                font.drawStringWithShadow(srcText, w - font.getStringWidth(srcText) - 6, y, 0xFF88AAFF);
             } else {
                 font.drawStringWithShadow(getTypeHint(name), w - 50, y, 0xFF666666);
             }
@@ -387,7 +397,9 @@ public final class DebugOverlay {
         if (searchMode) {
             font.drawStringWithShadow(
                 "\u00a7a" + I18n.format("gui.yes_steve_model.debug.search_mode_hint"),
-                MARGIN, h - font.FONT_HEIGHT - 4, COLOR_HELP);
+                MARGIN,
+                h - font.FONT_HEIGHT - 4,
+                COLOR_HELP);
         }
     }
 
@@ -413,8 +425,9 @@ public final class DebugOverlay {
         // 语法糖：q. → query.，过滤框可直接输 q.xxx 匹配 query.xxx
         String matchFilter = MolangDebugSnapshot.expandSearchAlias(lowerFilter);
         for (Map.Entry<String, Double> entry : currentSnapshot.entrySet()) {
-            if (matchFilter.isEmpty()
-                || entry.getKey().toLowerCase(java.util.Locale.ROOT).contains(matchFilter)) {
+            if (matchFilter.isEmpty() || entry.getKey()
+                .toLowerCase(java.util.Locale.ROOT)
+                .contains(matchFilter)) {
                 displayEntries.add(entry);
             }
         }
@@ -427,9 +440,9 @@ public final class DebugOverlay {
     private static String formatValue(double value) {
         if (Double.isNaN(value)) return I18n.format("message.yes_steve_model.debug.value.nan");
         if (Double.isInfinite(value)) {
-            return I18n.format(value > 0
-                ? "message.yes_steve_model.debug.value.pos_inf"
-                : "message.yes_steve_model.debug.value.neg_inf");
+            return I18n.format(
+                value > 0 ? "message.yes_steve_model.debug.value.pos_inf"
+                    : "message.yes_steve_model.debug.value.neg_inf");
         }
         if (Math.abs(value) < 0.000001) {
             return "0.0 (" + I18n.format("message.yes_steve_model.debug.value.false") + ")";

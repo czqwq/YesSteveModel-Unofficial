@@ -29,6 +29,9 @@ import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.nativebridge.NativeFaces;
+import com.fox.ysmu.nativebridge.NativeImages;
+import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.geo.material.BakedFace;
@@ -40,12 +43,20 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
 
     private final Map<Integer, BufferedImage> componentImages = new LinkedHashMap<>();
     private final Map<Integer, byte[]> componentData = new LinkedHashMap<>();
-    private final Map<GeoCube,
-        List<BakedFace>> materialCache = new IdentityHashMap<>();
-    private final Map<GeoCube,
-        List<BakedFace>> forcedMaterialCache = new IdentityHashMap<>();
+    private final Map<GeoCube, List<BakedFace>> materialCache = new IdentityHashMap<>();
+    private final Map<GeoCube, List<BakedFace>> forcedMaterialCache = new IdentityHashMap<>();
     private BufferedImage materialImage;
-    private final TextureGpuAccounting accounting = new TextureGpuAccounting(ModelTextureRegistry::onTextureGpuBytesChanged);
+    private NativeFaces.Pixels nativeMaterial;
+
+    @Override
+    public NativeFaces.Pixels nativeMaterial() {
+        if (nativeMaterial == null && materialImage != null && NativeLoader.isAvailable())
+            nativeMaterial = new NativeFaces.Pixels(materialImage);
+        return nativeMaterial;
+    }
+
+    private final TextureGpuAccounting accounting = new TextureGpuAccounting(
+        ModelTextureRegistry::onTextureGpuBytesChanged);
 
     public OuterFileTexture(BufferedImage image, Map<Integer, BufferedImage> components) {
         this(image);
@@ -102,13 +113,13 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
     }
 
     @Override
-    public boolean materialAvailable() { return materialImage != null; }
+    public boolean materialAvailable() {
+        return materialImage != null;
+    }
 
     @Override
-    public List<BakedFace> materialFaces(
-        GeoCube cube, boolean forceCulling) {
-        Map<GeoCube,
-            List<BakedFace>> cache = forceCulling ? forcedMaterialCache : materialCache;
+    public List<BakedFace> materialFaces(GeoCube cube, boolean forceCulling) {
+        Map<GeoCube, List<BakedFace>> cache = forceCulling ? forcedMaterialCache : materialCache;
         // Explicit get/put instead of computeIfAbsent: the mapping function captured the key and the flag, so the
         // lambda was allocated on every call, and this method is called once per cube per frame for a classified
         // model. The render thread is the only caller.
@@ -122,8 +133,14 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
 
     @Override
     public void deleteGlTexture() {
-        com.fox.ysmu.client.compat.PbrInvalidation.delete(this.glTextureId,
-            com.fox.ysmu.client.compat.AngelicaPbrCompat::invalidate, this::deleteBaseGlTexture);
+        if (nativeMaterial != null) {
+            nativeMaterial.close();
+            nativeMaterial = null;
+        }
+        com.fox.ysmu.client.compat.PbrInvalidation.delete(
+            this.glTextureId,
+            com.fox.ysmu.client.compat.AngelicaPbrCompat::invalidate,
+            this::deleteBaseGlTexture);
         this.uploaded = false;
         if (this.gpuBytes != 0) {
             accounting.base(0);
@@ -131,7 +148,9 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
         }
     }
 
-    private void deleteBaseGlTexture() { super.deleteGlTexture(); }
+    private void deleteBaseGlTexture() {
+        super.deleteGlTexture();
+    }
 
     /** 单个贴图负载的字节上限（第一道防线：解码前先拦掉超大/伪装成 PNG 的数据）。 */
     private static final int MAX_DATA_BYTES = 8 * 1024 * 1024;
@@ -178,7 +197,9 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
     private volatile boolean uploaded;
     /** VRAM footprint (bytes) of the uploaded copy: post-downscale {@code w * h * 4} for {@code GL_RGBA} level 0. */
     private volatile long gpuBytes;
-    /** Set when a lazy re-upload failed; suppresses a per-frame retry of a broken texture (reference {@code :48-53}). */
+    /**
+     * Set when a lazy re-upload failed; suppresses a per-frame retry of a broken texture (reference {@code :48-53}).
+     */
     private volatile boolean failed;
     private volatile long failedAt;
     /** Cooldown before a failed lazy re-upload is attempted again. */
@@ -210,9 +231,9 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
         this.uploaded = false;
 
         // 2. 上传。图已经解好的话就只做这一步；只有在这一步之前没解成功（或者走的是同步的 eager 路径）才在这里解码。
-        //    解码失败仍然抛 IOException（本仓原行为）：TextureManager.loadTexture 会捕获它、把该 id 指向全局
-        //    missing texture，于是表现为可见的缺失贴图。不要在这里吞掉异常改用「留空纹理」，那样绑定的是一张
-        //    不完整纹理（全黑），比缺失贴图更难诊断。
+        // 解码失败仍然抛 IOException（本仓原行为）：TextureManager.loadTexture 会捕获它、把该 id 指向全局
+        // missing texture，于是表现为可见的缺失贴图。不要在这里吞掉异常改用「留空纹理」，那样绑定的是一张
+        // 不完整纹理（全黑），比缺失贴图更难诊断。
         BufferedImage bufferedImage = this.image != null ? this.image : decode(this.data);
         uploadImage(bufferedImage);
     }
@@ -220,14 +241,16 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
     /**
      * 绑定/查询 GL 纹理名时的入口，同时也是 LRU 的「使用过」打点处与 VRAM 预算回收后的重上传点。
      *
-     * <p>1.7.10 的 {@code TextureManager.bindTexture} 每次绑定都会调用
+     * <p>
+     * 1.7.10 的 {@code TextureManager.bindTexture} 每次绑定都会调用
      * {@code ((ITextureObject) object).getGlTextureId()}（{@code build/rfg/minecraft-src/java/net/minecraft/client/
      * renderer/texture/TextureManager.java:38-49}），模型的每一条绑定路径（世界/预览 GUI/第一人称手/骨骼贴图
      * 覆盖 IGeoRenderer:193）都经由它，所以这里既是本仓唯一免费拿到的「纹理正在被使用」信号，也是
      * {@link #freeGlTexture()} 之后唯一必须补上重上传的关口——否则 {@code AbstractTexture.getGlTextureId()}
      * 只会懒分配一个新的空 GL 名，模型变纯黑。
      *
-     * <p>参考分支把同一件事做成 `upload()`（deferred upload）并在其中 touch
+     * <p>
+     * 参考分支把同一件事做成 `upload()`（deferred upload）并在其中 touch
      * （参考 {@code OuterFileTexture.java:70-85}）；本仓的上传路径是注册期 eager（见 {@link #loadTexture}），
      * 所以打点只放在真正的绑定处，不放在上传处，理由见 {@link ModelTextureRegistry#touch}。
      */
@@ -256,7 +279,8 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
      * 真正的一次上传：降采样（{@link Config#TEXTURE_TARGET_SIZE}，0 = 关闭，关闭时原图直传）→
      * {@code TextureUtil} 上传 → 记账 → 触发 VRAM 预算检查。
      *
-     * <p>这里用 {@code super.getGlTextureId()} 而不是 {@code this.getGlTextureId()}：后者会走
+     * <p>
+     * 这里用 {@code super.getGlTextureId()} 而不是 {@code this.getGlTextureId()}：后者会走
      * {@link #getGlTextureId()} 的重上传分支，形成递归。
      */
     private void uploadImage(BufferedImage source) {
@@ -330,7 +354,8 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
         TextureUtil.allocateTexture(glTextureId, width, height);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTextureId);
         applyTextureParameters(blur, clamp);
-        int[] pixels = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
+        int[] pixels = ((DataBufferInt) image.getRaster()
+            .getDataBuffer()).getData();
         IntBuffer buffer = uploadBuffer();
         int rowsPerChunk = Math.max(1, UPLOAD_CHUNK_INTS / width);
         for (int y = 0; y < height; y += rowsPerChunk) {
@@ -340,8 +365,16 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
             buffer.put(pixels, y * width, count);
             buffer.position(0)
                 .limit(count);
-            GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, y, width, rows, GL12.GL_BGRA,
-                GL12.GL_UNSIGNED_INT_8_8_8_8_REV, buffer);
+            GL11.glTexSubImage2D(
+                GL11.GL_TEXTURE_2D,
+                0,
+                0,
+                y,
+                width,
+                rows,
+                GL12.GL_BGRA,
+                GL12.GL_UNSIGNED_INT_8_8_8_8_REV,
+                buffer);
         }
     }
 
@@ -355,11 +388,11 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
     }
 
     private static boolean supportsDirectArgb(BufferedImage image) {
-        if (image.getType() != BufferedImage.TYPE_INT_ARGB
-            || Minecraft.getMinecraft().gameSettings.anaglyph) {
+        if (image.getType() != BufferedImage.TYPE_INT_ARGB || Minecraft.getMinecraft().gameSettings.anaglyph) {
             return false;
         }
-        if (!(image.getRaster().getDataBuffer() instanceof DataBufferInt buffer)) {
+        if (!(image.getRaster()
+            .getDataBuffer() instanceof DataBufferInt buffer)) {
             return false;
         }
         return buffer.getNumBanks() == 1 && buffer.getOffset() == 0
@@ -403,26 +436,31 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
     /**
      * 可选地把已解码的贴图按 {@link Config#TEXTURE_TARGET_SIZE} 降采样（0 = 关闭）以限制大模型库的显存占用。
      *
-     * <p>降采样倍率永远是 2 的幂（1/2、1/4……），所以结果落在 [target, 2*target)：target=512 时
+     * <p>
+     * 降采样倍率永远是 2 的幂（1/2、1/4……），所以结果落在 [target, 2*target)：target=512 时
      * 1024×1024 → 512×512、768×768 原样、1280×1280 → 640×640。YSM 贴图用 GL_NEAREST 采样，非整数倍率会让
      * 双线性重采样把相邻面的像素糊过面边界（像素画游戏里非常明显）；2 的幂倍率下每个输出像素正好对应
      * 2×2/4×4 的源像素块，nearest 采样下边缘保持干净。绝不放大。
      *
-     * <p>为什么对 UV 是安全的：GeckoLib 按模型自己声明的 texture_width/height 归一化 UV，每个 quad 都用
+     * <p>
+     * 为什么对 UV 是安全的：GeckoLib 按模型自己声明的 texture_width/height 归一化 UV，每个 quad 都用
      * [0,1] 相对坐标采样，等比缩放后这些坐标仍指向同一内容，只是分辨率下降。即使模型声明的尺寸与 PNG 实际
      * 尺寸不一致也成立——我们只改分辨率，不改映射。
      *
-     * <p>用精确的 box 平均（每个输出纹素 = 其 divisor×divisor 源块的均值）而不是 Graphics2D 双线性缩放：
+     * <p>
+     * 用精确的 box 平均（每个输出纹素 = 其 divisor×divisor 源块的均值）而不是 Graphics2D 双线性缩放：
      * {@code drawImage} 的 BILINEAR 是像素中心采样，会引入半个纹素的偏移，降采样后的纹素栅格不再与源对齐，
      * GL_NEAREST 采样就会落到邻居像素上，表现为「许多小 UV 面的模型上随机出现白色/偏色斑块」。box 平均让
      * 每个输出纹素严格对齐其源块，nearest 采样 1:1 正确。
      *
-     * <p>算法逐行取自参考分支 {@code client/texture/OuterFileTexture.java:175-251}，并逐条读过错：
+     * <p>
+     * 算法逐行取自参考分支 {@code client/texture/OuterFileTexture.java:175-251}，并逐条读过错：
      * divisor 循环退出时 {@code maxDim/divisor ∈ [target, 2*target)}（上一轮 ≥ 2*target，本轮 < 2*target，
      * 且整数除法下界是 target）；{@code divisor} 每轮翻倍必然终止，不会死循环；
      * {@code totalCount ≥ 1} 且 {@code opaqueCount == 0} 有分支保护，没有除零。
      *
-     * <p>包内可见而不是 private：这是纯 {@link BufferedImage} 进出的降采样（没有 GL、没有平台对象），
+     * <p>
+     * 包内可见而不是 private：这是纯 {@link BufferedImage} 进出的降采样（没有 GL、没有平台对象），
      * 是按 {@link Config#TEXTURE_TARGET_SIZE} 决定"上多少显存"的唯一一处决策，也是唯一能在单测里
      * 逐像素验证的部分（见 {@code OuterFileTextureDownscaleTest}）。放宽可见性不改行为。
      */
@@ -530,7 +568,8 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
      * Drops this texture's contribution to the VRAM counter and its registry ownership, for an object
      * {@link ModelTextureRegistry#register} replaced with a fresh one for the same id.
      *
-     * <p>{@code uploaded} deliberately stays as it is: the replaced object is still the platform map's entry until
+     * <p>
+     * {@code uploaded} deliberately stays as it is: the replaced object is still the platform map's entry until
      * the re-registration replaces it, and {@code CustomTextureManager.MinecraftHost.register} asks that entry for
      * its GL name in order to delete it. Clearing {@link #registryId} is what stops that read from re-uploading a
      * texture that is about to be thrown away (see {@link #getGlTextureId()}). The GL name itself is deleted by that
@@ -549,6 +588,11 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
     /**
      * 预检并解码贴图。纯 CPU，没有 GL 调用，所以可以在 loader 线程上做（见 {@link #OuterFileTexture(BufferedImage)}）。
      * <p>
+     * PNG 先走 Rust image 模块（{@link NativeImages#decodePng}）：它已完成与 {@code ImageIO.read} +
+     * {@link #toIntArgb} 相同的归一化，并直接给出本类上传器要的 {@code TYPE_INT_ARGB} 像素数组（见
+     * {@link #decodeNative}）。native 拒绝的输入（非 PNG、数据损坏、超限，或库不可用）原样落回下面的
+     * ImageIO 路径，日志与异常都由那条路径给出，行为与 native 层引入前一致。
+     * <p>
      * 违规时抛 {@link IOException}：
      * {@code TextureManager.loadTexture} 会捕获它、记录 "Failed to load texture" 并改用全局 missing
      * texture，因此表现为可见的缺失贴图，而不是 OOM / 客户端崩溃——调用方
@@ -560,11 +604,13 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
             throw new IOException("empty YSM texture data");
         }
         if (data.length > MAX_DATA_BYTES) {
-            ysmu.LOG.warn(
-                "YSM texture rejected: {} bytes exceeds the {} byte limit",
-                data.length,
-                MAX_DATA_BYTES);
+            ysmu.LOG.warn("YSM texture rejected: {} bytes exceeds the {} byte limit", data.length, MAX_DATA_BYTES);
             throw new IOException("YSM texture data too large (" + data.length + " bytes)");
+        }
+
+        BufferedImage decodedPng = decodeNative(data);
+        if (decodedPng != null) {
+            return decodedPng;
         }
 
         try (ImageInputStream imageInput = ImageIO.createImageInputStream(new ByteArrayInputStream(data))) {
@@ -574,9 +620,7 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
 
             Iterator<ImageReader> readers = ImageIO.getImageReaders(imageInput);
             if (!readers.hasNext()) {
-                ysmu.LOG.warn(
-                    "YSM texture rejected: no image reader accepts the {} byte payload",
-                    data.length);
+                ysmu.LOG.warn("YSM texture rejected: no image reader accepts the {} byte payload", data.length);
                 throw new IOException("no image reader for YSM texture data");
             }
 
@@ -607,9 +651,46 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
     }
 
     /**
+     * 用 Rust image 模块把 PNG 解成上传器要的 {@link BufferedImage#TYPE_INT_ARGB}；不可用时返回 {@code null}
+     * 让调用方继续走 ImageIO。
+     * <p>
+     * 解码结果与 {@code ImageIO.read} + {@link #toIntArgb} 逐像素一致（M2 parity harness 在内置贴图语料上
+     * 验证过全部 colour type / bit depth），所以这里只剩一次数组拷贝：不逐像素 {@code setRGB}，上传器的
+     * {@code DataBufferInt} 直传路径（{@link #supportsDirectArgb}）照常命中。
+     * <p>
+     * native 返回 {@code null} 不是错误：调用方走 ImageIO 路径，由它照旧报告损坏贴图。超限尺寸同样在这里
+     * 静默拒绝，理由相同——"too large" 的日志与 {@link IOException} 属于 ImageIO 路径，行为不变。
+     */
+    @Nullable
+    private static BufferedImage decodeNative(byte[] data) {
+        int[] decoded = NativeImages.decodePng(data);
+        if (decoded == null || decoded.length < 3) {
+            return null;
+        }
+        int width = decoded[0];
+        int height = decoded[1];
+        if (width <= 0 || height <= 0 || width > MAX_DIMENSION || height > MAX_DIMENSION) {
+            return null;
+        }
+        if (decoded.length != 2 + width * height) {
+            return null;
+        }
+        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        if (image.getRaster()
+            .getDataBuffer() instanceof DataBufferInt buffer && buffer.getNumBanks() == 1
+            && buffer.getOffset() == 0) {
+            System.arraycopy(decoded, 2, buffer.getData(), 0, width * height);
+        } else {
+            image.setRGB(0, 0, width, height, decoded, 2, width);
+        }
+        return image;
+    }
+
+    /**
      * Normalises a decoded texture to {@link BufferedImage#TYPE_INT_ARGB}.
      *
-     * <p><b>Why this is not cosmetic.</b> 1.7.10's generic upload
+     * <p>
+     * <b>Why this is not cosmetic.</b> 1.7.10's generic upload
      * ({@code TextureUtil.uploadTextureImageSubImpl:236-253}) converts the image with
      * {@code BufferedImage.getRGB(...)}. Every non-direct-colour-model image - and an RGBA PNG decodes as
      * {@code TYPE_4BYTE_ABGR}, a {@code ComponentColorModel} - pays a per-pixel {@code ColorModel.getRGB}
@@ -618,7 +699,8 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
      * {@code DirectColorModel} whose bulk {@code getRGB} is the cheap sample-model path, so converting once here
      * removes the per-pixel work from the client thread's upload.
      *
-     * <p>The conversion happens on the loader thread: {@code ClientModelManager#buildModel} already decodes texture
+     * <p>
+     * The conversion happens on the loader thread: {@code ClientModelManager#buildModel} already decodes texture
      * images off the render thread and only uploads them when the model publishes (upstream's
      * "worker prepares the images, render thread publishes them" split, see the constructor javadoc). Drawing the
      * source into an ARGB canvas keeps the conversion loop inside the JDK's blit instead of a per-pixel Java call;
@@ -632,8 +714,7 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
         if (source.getType() == BufferedImage.TYPE_INT_ARGB) {
             return source;
         }
-        BufferedImage converted = new BufferedImage(source.getWidth(), source.getHeight(),
-            BufferedImage.TYPE_INT_ARGB);
+        BufferedImage converted = new BufferedImage(source.getWidth(), source.getHeight(), BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = converted.createGraphics();
         try {
             graphics.setComposite(AlphaComposite.Src);

@@ -19,6 +19,7 @@ import net.minecraft.util.ResourceLocation;
 import com.fox.ysmu.client.roaming.ClientRoamingKeys;
 import com.fox.ysmu.client.roaming.ClientRoamingStore;
 import com.fox.ysmu.data.ConfigDeclarations;
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.eep.ExtendedRoamingVariables;
 import com.fox.ysmu.model.ServerModelManager;
@@ -45,18 +46,22 @@ import software.bernie.geckolib3.core.molang.RemoteAnimationVariables;
  * FULL，以及客户端上报被接受后的同 mode 回显），收件端是跟踪该玩家的客户端<b>加他自己</b>（
  * {@code NetworkHandler.sendToTrackingPlayers}，与上游 {@code CONTROL} 的 TRACKING_AND_SELF 同规则）。
  *
- * <p><b>布局（NETWORK_PROTOCOL 13 起）。</b>变量名是<b>后缀</b>（{@code car}），值 float32：</p>
+ * <p>
+ * <b>布局（NETWORK_PROTOCOL 13 起）。</b>变量名是<b>后缀</b>（{@code car}），值 float32：
+ * </p>
  *
  * <pre>
  * UUID playerId, int modelKey, byte mode(0=DELTA,1=FULL), unsigned short count,
  * count × [UTF8 suffix, float value]
  * </pre>
  *
- * <p><b>应用规则（上游 {@code PlayerStateHandler.applyClientUpdate}，{@code
+ * <p>
+ * <b>应用规则（上游 {@code PlayerStateHandler.applyClientUpdate}，{@code
  * network/forge/PlayerStateHandler.java:327-338,353-373}）。</b>FULL = 整命名空间替换（{@code count=0} 表示清空），
  * DELTA = 合并。收件端同时把值写进两处：{@link ClientRoamingStore}（按玩家+modelKey 分桶，内部键是完整
  * {@code v.roaming.x}）与引擎的 {@link RemoteAnimationVariables}（按实体作用域）。引擎那一处只在报文 modelKey
- * 等于该玩家<b>当前</b>模型的 roaming key 时写：否则一个旧命名空间的回包会把上一模型的值喂给新模型（audit RC-4）。</p>
+ * 等于该玩家<b>当前</b>模型的 roaming key 时写：否则一个旧命名空间的回包会把上一模型的值喂给新模型（audit RC-4）。
+ * </p>
  */
 public class S2CRoamingState implements IMessage {
 
@@ -101,12 +106,7 @@ public class S2CRoamingState implements IMessage {
 
     /** 构造一条状态报文；服务端生产路径用 {@link #broadcast}/{@link #broadcastFull}。 */
     public static S2CRoamingState of(UUID playerId, int modelKey, boolean full, @Nullable Map<String, Double> values) {
-        return new S2CRoamingState(
-            playerId,
-            modelKey,
-            full ? MODE_FULL : MODE_DELTA,
-            values,
-            true);
+        return new S2CRoamingState(playerId, modelKey, full ? MODE_FULL : MODE_DELTA, values, true);
     }
 
     public UUID getPlayerId() {
@@ -347,7 +347,9 @@ public class S2CRoamingState implements IMessage {
         buf.writeShort(written.size());
         for (Map.Entry<String, Double> entry : written.entrySet()) {
             ByteBufUtils.writeUTF8String(buf, entry.getKey());
-            buf.writeFloat(entry.getValue().floatValue());
+            buf.writeFloat(
+                entry.getValue()
+                    .floatValue());
         }
     }
 
@@ -381,6 +383,14 @@ public class S2CRoamingState implements IMessage {
          */
         @SideOnly(Side.CLIENT)
         private static void apply(UUID playerId, int modelKey, boolean full, Map<String, Double> suffixValues) {
+            EntityPlayer subject = findLocalPlayer(playerId);
+            ExtendedModelInfo selected = subject == null ? null : ExtendedModelInfo.get(subject);
+            // Upstream ClientPlayerStateOwner owns the local producer; server echoes cannot replace its input.
+            if (subject == Minecraft.getMinecraft().thePlayer && selected != null
+                && (ClientSelectionOwner.isLocal() || ClientSelectionOwner.get()
+                    .ownsRoaming(subject, selected.getModelId()))) {
+                return;
+            }
             Map<String, Double> fullNameValues = new HashMap<>();
             for (Map.Entry<String, Double> entry : suffixValues.entrySet()) {
                 if (ModelRoamingLimits.isAcceptableSuffix(entry.getKey()) && entry.getValue() != null) {

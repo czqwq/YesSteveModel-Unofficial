@@ -2,6 +2,7 @@ package com.fox.ysmu.model.resource;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -16,6 +17,7 @@ import java.util.TreeMap;
 import java.util.stream.Stream;
 
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
 import com.google.gson.JsonArray;
@@ -24,7 +26,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 
-import software.bernie.geckolib3.geo.raw.pojo.Converter;
+import software.bernie.geckolib3.geo.raw.pojo.FormatVersion;
 
 public class YSMFolderDeserializer implements AutoCloseable {
 
@@ -66,9 +68,12 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (!Files.isDirectory(sourcePath)) {
             throw new IllegalArgumentException("Expected an OpenYSM model directory: " + sourcePath);
         }
-        this.rootPath = sourcePath.toAbsolutePath().normalize();
+        this.rootPath = sourcePath.toAbsolutePath()
+            .normalize();
         this.model.formatVersion = 65535;
-        this.model.modelId = sourcePath.getFileName() == null ? "" : sourcePath.getFileName().toString();
+        this.model.modelId = sourcePath.getFileName() == null ? ""
+            : sourcePath.getFileName()
+                .toString();
     }
 
     public RawYsmModel deserialize() throws IOException {
@@ -104,7 +109,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return null;
         }
         String normalizedRelative = normalizeResourcePath(relativePath);
-        Path target = this.rootPath.resolve(normalizedRelative).normalize();
+        Path target = this.rootPath.resolve(normalizedRelative)
+            .normalize();
         if (!target.startsWith(this.rootPath) || !Files.isRegularFile(target)) {
             return null;
         }
@@ -124,6 +130,17 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private void parseYsmJson(JsonObject ysmJson) throws IOException {
+        // Upstream ModelManifest.java:25-43 / RawModelAssembler.java:143-145 (81509d78).
+        if (ysmJson.has("owner") || ysmJson.has("name") || ysmJson.has("version")) {
+            String identity = identityString(ysmJson, "owner") + "/" + identityString(ysmJson, "name");
+            if (ysmJson.has("version")) identity += "@" + identityString(ysmJson, "version");
+            try {
+                model.properties.stableModelId = ModelId.parse(identity)
+                    .toString();
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Invalid declared model identity", invalid);
+            }
+        }
         if (hasObject(ysmJson, "metadata")) {
             parseMetadata(ysmJson.getAsJsonObject("metadata"));
         }
@@ -148,7 +165,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     /**
-     * Reads the manifest's resource roots: {@code files.sound_path} (with the deprecated {@code files.player.sound_path}
+     * Reads the manifest's resource roots: {@code files.sound_path} (with the deprecated
+     * {@code files.player.sound_path}
      * as its fallback), {@code files.function_path} and {@code files.language_path}. All three are optional and default
      * to {@code sounds} / {@code functions} / {@code lang}, which is what upstream's
      * {@code RawModelAssembler.writeCommonAssets:294-306} does with the same keys.
@@ -182,7 +200,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
         while (normalized.endsWith("/")) {
             normalized = normalized.substring(0, normalized.length() - 1);
         }
-        if (normalized.isEmpty() || normalized.equals("..") || normalized.startsWith("../")
+        if (normalized.isEmpty() || normalized.equals("..")
+            || normalized.startsWith("../")
             || normalized.contains("/../")) {
             return defaultPath;
         }
@@ -227,7 +246,19 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
     }
 
+    private static String identityString(JsonObject root, String field) throws IOException {
+        JsonElement value = root.get(field);
+        if (value == null || !value.isJsonPrimitive()
+            || !value.getAsJsonPrimitive()
+                .isString()) {
+            throw new IOException("Model identity field must be a string: " + field);
+        }
+        return value.getAsString();
+    }
+
     private void parseProperties(JsonObject propsObj) throws IOException {
+        String originVer = getStr(propsObj, "origin_ver", getStr(propsObj, "originVer", ""));
+        if (!originVer.isBlank()) this.model.properties.originVer = originVer;
         this.model.properties.widthScale = (float) getDouble(propsObj, "width_scale", 0.7d);
         this.model.properties.heightScale = (float) getDouble(propsObj, "height_scale", 0.7d);
         this.model.properties.defaultTexture = getStr(propsObj, "default_texture", "default");
@@ -323,15 +354,27 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
         JsonObject modelObj = playerObj.getAsJsonObject("model");
         if (modelObj.has("main")) {
-            byte[] data = readResource(modelObj.get("main").getAsString());
+            byte[] data = readResource(
+                modelObj.get("main")
+                    .getAsString());
             if (data != null) {
-                this.model.mainEntity.mainModel = parseGeometry(data, 1, modelObj.get("main").getAsString());
+                this.model.mainEntity.mainModel = parseGeometry(
+                    data,
+                    1,
+                    modelObj.get("main")
+                        .getAsString());
             }
         }
         if (modelObj.has("arm")) {
-            byte[] data = readResource(modelObj.get("arm").getAsString());
+            byte[] data = readResource(
+                modelObj.get("arm")
+                    .getAsString());
             if (data != null) {
-                this.model.mainEntity.armModel = parseGeometry(data, 2, modelObj.get("arm").getAsString());
+                this.model.mainEntity.armModel = parseGeometry(
+                    data,
+                    2,
+                    modelObj.get("arm")
+                        .getAsString());
             }
         }
 
@@ -345,10 +388,13 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (hasObject(playerObj, "animation")) {
             JsonObject animObj = playerObj.getAsJsonObject("animation");
             for (Map.Entry<String, JsonElement> entry : animObj.entrySet()) {
-                if (!entry.getValue().isJsonPrimitive()) {
+                if (!entry.getValue()
+                    .isJsonPrimitive()) {
                     continue;
                 }
-                byte[] animData = readResource(entry.getValue().getAsString());
+                byte[] animData = readResource(
+                    entry.getValue()
+                        .getAsString());
                 if (animData != null) {
                     RawYsmModel.RawAnimationFile animationFile = parseAnimations(animData);
                     animationFile.sourceJson = animData;
@@ -383,9 +429,12 @@ public class YSMFolderDeserializer implements AutoCloseable {
         String texturePath = null;
         if (elem.isJsonPrimitive()) {
             texturePath = elem.getAsString();
-        } else if (elem.isJsonObject() && elem.getAsJsonObject().has("uv")) {
-            texturePath = elem.getAsJsonObject().get("uv").getAsString();
-        }
+        } else if (elem.isJsonObject() && elem.getAsJsonObject()
+            .has("uv")) {
+                texturePath = elem.getAsJsonObject()
+                    .get("uv")
+                    .getAsString();
+            }
         if (texturePath == null || texturePath.isEmpty()) {
             return;
         }
@@ -398,10 +447,18 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (elem.isJsonObject()) {
             JsonObject obj = elem.getAsJsonObject();
             if (obj.has("normal")) {
-                addSubTexture(texture, obj.get("normal").getAsString(), 1);
+                addSubTexture(
+                    texture,
+                    obj.get("normal")
+                        .getAsString(),
+                    1);
             }
             if (obj.has("specular")) {
-                addSubTexture(texture, obj.get("specular").getAsString(), 2);
+                addSubTexture(
+                    texture,
+                    obj.get("specular")
+                        .getAsString(),
+                    2);
             }
         }
         textures.put(texture.name, texture);
@@ -453,8 +510,10 @@ public class YSMFolderDeserializer implements AutoCloseable {
         } else {
             JsonObject object = sectionElem.getAsJsonObject();
             for (Map.Entry<String, JsonElement> entry : object.entrySet()) {
-                if (entry.getValue().isJsonObject()) {
-                    JsonObject item = entry.getValue().getAsJsonObject();
+                if (entry.getValue()
+                    .isJsonObject()) {
+                    JsonObject item = entry.getValue()
+                        .getAsJsonObject();
                     if (!item.has("match")) {
                         item.addProperty("__temp_identifier", entry.getKey());
                     }
@@ -475,9 +534,15 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     sub.matchIds = readStringArray(item.get("match"));
                 }
                 if (item.has("model")) {
-                    byte[] modelData = readResource(item.get("model").getAsString());
+                    byte[] modelData = readResource(
+                        item.get("model")
+                            .getAsString());
                     if (modelData != null) {
-                        sub.model = parseGeometry(modelData, 0, item.get("model").getAsString());
+                        sub.model = parseGeometry(
+                            modelData,
+                            0,
+                            item.get("model")
+                                .getAsString());
                     }
                 }
                 if (item.has("texture")) {
@@ -507,15 +572,34 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
     }
 
+    /**
+     * Parses one geometry JSON file into the bone/cube tree the binary serializer understands.
+     * <p>
+     * The old implementation ran {@code Converter.fromJsonString} first and discarded the bound POJOs, only to build
+     * the same document as a Gson tree right after. The round-2 JFR sample put Jackson at about 10.8% of cold
+     * processing, and this call's result is thrown away, so the gate is now a structure check over the tree this
+     * method already needs
+     * ({@link #validateGeometryDocument}); it mirrors the POJO fields the old bind checked, so malformed documents
+     * keep being refused without paying for a second object graph. The gate keeps Jackson's acceptance range for
+     * Boolean fields, but the values baked here stay Gson's (see {@link #getBool}), because cache version 16 was
+     * written with that reading and must not change meaning under the same cache name.
+     * {@code ModelFileValidator} still runs the full Jackson bind on upload, and the client still runs it when it
+     * builds the geometry, so neither of those gates loses its answer.
+     */
     private RawYsmModel.RawGeometry parseGeometry(byte[] data, int modelType, String sourcePath) throws IOException {
-        String json = new String(data, StandardCharsets.UTF_8);
-        Converter.fromJsonString(json);
+        JsonObject root;
+        try {
+            root = parseObject(data, sourcePath);
+        } catch (RuntimeException malformed) {
+            // The removed Jackson bind used to report syntax errors as IOException before this point.
+            throw new IOException("Invalid geometry JSON " + sourcePath, malformed);
+        }
+        validateGeometryDocument(root, sourcePath);
 
         RawYsmModel.RawGeometry geometry = new RawYsmModel.RawGeometry();
         geometry.modelType = modelType;
         geometry.sha256 = sha256Hex(data);
         geometry.sourceJson = data;
-        JsonObject root = parseObject(data, sourcePath);
         JsonObject description = findGeometryDescription(root);
         if (description != null) {
             geometry.identifier = getStr(description, "identifier", "");
@@ -545,6 +629,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     (float) -Math.toRadians(rotation[1]), (float) Math.toRadians(rotation[2]) };
 
                 float boneInflate = (float) getDouble(boneObj, "inflate", 0d);
+                // Bake with Gson's reading, not Jackson's: bake version 16's caches were written that way, and
+                // getJacksonBool only decides whether the validation gate accepts the token (see its javadoc).
                 boolean boneMirror = getBool(boneObj, "mirror", false);
                 if (hasArray(boneObj, "cubes")) {
                     for (JsonElement cubeElem : boneObj.getAsJsonArray("cubes")) {
@@ -567,7 +653,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
      * 把 ysm.json/main.json 里的一个 cube 烘焙成二进制格式使用的四边面列表。
      * 坐标约定与 {@code OpenYSM} 参考实现一致(位置除以 16，X 轴取反)。
      *
-     * <p>{@code mirror} 在上游是<b>两个</b>不同的东西，不能合成一个布尔值
+     * <p>
+     * {@code mirror} 在上游是<b>两个</b>不同的东西，不能合成一个布尔值
      * （{@code tmp/YesSteveModel-dev-1.20/format/parser/GeoBuilder.java}）：
      * <ul>
      * <li><b>布局</b>：{@code mirroredLayout = boneMirror || cube.mirror}（{@code GeoBuilder.java:120}），决定每个方向
@@ -585,9 +672,11 @@ public class YSMFolderDeserializer implements AutoCloseable {
         float boneInflate, boolean boneMirror) {
         RawYsmModel.RawCube cube = new RawYsmModel.RawCube();
 
-        float inflate = cubeObj.has("inflate") ? cubeObj.get("inflate").getAsFloat() : boneInflate;
+        float inflate = cubeObj.has("inflate") ? cubeObj.get("inflate")
+            .getAsFloat() : boneInflate;
         // Upstream's Bone.mirror and Cube.mirror both default to false and are OR-ed for the layout switch, while the
-        // uv/normal half reads only the cube's own flag (see this method's javadoc).
+        // uv/normal half reads only the cube's own flag (see this method's javadoc). Gson's reading keeps the baked
+        // result byte-compatible with cache version 16; the validation gate still accepts Jackson's wider token set.
         boolean cubeMirror = getBool(cubeObj, "mirror", false);
         boolean mirroredLayout = boneMirror || cubeMirror;
 
@@ -614,9 +703,15 @@ public class YSMFolderDeserializer implements AutoCloseable {
         boolean boxUv;
         if (uvElem.isJsonArray()) {
             JsonArray uvArray = uvElem.getAsJsonArray();
-            float uvX = uvArray.size() > 0 ? uvArray.get(0).getAsFloat() : 0f;
-            float uvY = uvArray.size() > 1 ? uvArray.get(1).getAsFloat() : 0f;
-            faceUvs = createBoxUv(uvX, uvY, (float) Math.floor(size[0]), (float) Math.floor(size[1]),
+            float uvX = uvArray.size() > 0 ? uvArray.get(0)
+                .getAsFloat() : 0f;
+            float uvY = uvArray.size() > 1 ? uvArray.get(1)
+                .getAsFloat() : 0f;
+            faceUvs = createBoxUv(
+                uvX,
+                uvY,
+                (float) Math.floor(size[0]),
+                (float) Math.floor(size[1]),
                 (float) Math.floor(size[2]));
             boxUv = true;
         } else if (uvElem.isJsonObject()) {
@@ -627,17 +722,81 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
 
         // Every face keeps its own uv data; the layout switch moves which corner group that direction is drawn on.
-        bakeFace(cube, faceUvs, "north", boxUv, mirroredLayout, cubeMirror, x, y, z, width, height, depth, geometry,
+        bakeFace(
+            cube,
+            faceUvs,
+            "north",
+            boxUv,
+            mirroredLayout,
+            cubeMirror,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            geometry,
             bake);
-        bakeFace(cube, faceUvs, "south", boxUv, mirroredLayout, cubeMirror, x, y, z, width, height, depth, geometry,
+        bakeFace(
+            cube,
+            faceUvs,
+            "south",
+            boxUv,
+            mirroredLayout,
+            cubeMirror,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            geometry,
             bake);
-        bakeFace(cube, faceUvs, "east", boxUv, mirroredLayout, cubeMirror, x, y, z, width, height, depth, geometry,
+        bakeFace(
+            cube,
+            faceUvs,
+            "east",
+            boxUv,
+            mirroredLayout,
+            cubeMirror,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            geometry,
             bake);
-        bakeFace(cube, faceUvs, "west", boxUv, mirroredLayout, cubeMirror, x, y, z, width, height, depth, geometry,
+        bakeFace(
+            cube,
+            faceUvs,
+            "west",
+            boxUv,
+            mirroredLayout,
+            cubeMirror,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            geometry,
             bake);
-        bakeFace(cube, faceUvs, "up", boxUv, mirroredLayout, cubeMirror, x, y, z, width, height, depth, geometry,
-            bake);
-        bakeFace(cube, faceUvs, "down", boxUv, mirroredLayout, cubeMirror, x, y, z, width, height, depth, geometry,
+        bakeFace(cube, faceUvs, "up", boxUv, mirroredLayout, cubeMirror, x, y, z, width, height, depth, geometry, bake);
+        bakeFace(
+            cube,
+            faceUvs,
+            "down",
+            boxUv,
+            mirroredLayout,
+            cubeMirror,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            geometry,
             bake);
         return cube;
     }
@@ -796,7 +955,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
         // t41:JsonArray.add 只接受 JsonElement,float 不会隐式转换(dev 树曾因此 BUILD FAILED)。
         // 这里用 box 成 Number 的 JsonPrimitive 显式构造,与仓库既有写法一致
         // (RawYsmModelAdapter.java:650 的 new JsonPrimitive((Number) value)、:467 的
-        //  new JsonPrimitive((double) value));写进去的仍是原来的四个 float 值。
+        // new JsonPrimitive((double) value));写进去的仍是原来的四个 float 值。
         uv.add(new JsonPrimitive(Float.valueOf(u)));
         uv.add(new JsonPrimitive(Float.valueOf(v)));
         JsonArray size = new JsonArray();
@@ -817,8 +976,10 @@ public class YSMFolderDeserializer implements AutoCloseable {
         for (Map.Entry<String, JsonElement> entry : animations.entrySet()) {
             RawYsmModel.RawAnimation animation = new RawYsmModel.RawAnimation();
             animation.name = entry.getKey();
-            if (entry.getValue().isJsonObject()) {
-                JsonObject animObj = entry.getValue().getAsJsonObject();
+            if (entry.getValue()
+                .isJsonObject()) {
+                JsonObject animObj = entry.getValue()
+                    .getAsJsonObject();
                 // M-20（非目标）：`animation_length` 缺失时的默认值仍按 dev 保持 0d，
                 // 与参考实现的 Float.POSITIVE_INFINITY 不同，本阶段不改。
                 animation.length = (float) getDouble(animObj, "animation_length", 0d);
@@ -830,20 +991,25 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 // whole OpenYSM binary channel. See RawYsmModel.RawAnimation#animSpeed.
                 animation.animSpeed = getPrimitiveText(animObj, "anim_speed");
                 animation.animTimeUpdate = getPrimitiveText(animObj, "anim_time_update");
-                if (animObj.has("blend_weight") && !animObj.get("blend_weight").isJsonNull()) {
+                if (animObj.has("blend_weight") && !animObj.get("blend_weight")
+                    .isJsonNull()) {
                     JsonElement blend = animObj.get("blend_weight");
-                    if (blend.isJsonPrimitive() && blend.getAsJsonPrimitive().isNumber()) {
+                    if (blend.isJsonPrimitive() && blend.getAsJsonPrimitive()
+                        .isNumber()) {
                         animation.blendWeight = blend.getAsFloat();
                     } else {
                         animation.blendWeight = blend.getAsString();
                     }
                 }
                 if (hasObject(animObj, "bones")) {
-                    for (Map.Entry<String, JsonElement> boneEntry : animObj.getAsJsonObject("bones").entrySet()) {
-                        if (!boneEntry.getValue().isJsonObject()) {
+                    for (Map.Entry<String, JsonElement> boneEntry : animObj.getAsJsonObject("bones")
+                        .entrySet()) {
+                        if (!boneEntry.getValue()
+                            .isJsonObject()) {
                             continue;
                         }
-                        JsonObject boneObj = boneEntry.getValue().getAsJsonObject();
+                        JsonObject boneObj = boneEntry.getValue()
+                            .getAsJsonObject();
                         RawYsmModel.RawBoneAnimation bone = new RawYsmModel.RawBoneAnimation();
                         bone.boneName = boneEntry.getKey();
                         // M-02:关键帧必须真的落进 RawKeyframe，否则二进制载荷只有骨名没有轨道。
@@ -878,7 +1044,9 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return;
         }
 
-        List<Map.Entry<String, JsonElement>> entries = new ArrayList<>(channelElem.getAsJsonObject().entrySet());
+        List<Map.Entry<String, JsonElement>> entries = new ArrayList<>(
+            channelElem.getAsJsonObject()
+                .entrySet());
         entries.sort((left, right) -> Float.compare(parseTimestamp(left.getKey()), parseTimestamp(right.getKey())));
         for (Map.Entry<String, JsonElement> entry : entries) {
             float timestamp = parseTimestamp(entry.getKey());
@@ -891,7 +1059,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
             JsonElement value = entry.getValue();
             if (value != null && value.isJsonObject()) {
                 JsonObject valueObj = value.getAsJsonObject();
-                if (valueObj.has("lerp_mode") && !valueObj.get("lerp_mode").isJsonNull()) {
+                if (valueObj.has("lerp_mode") && !valueObj.get("lerp_mode")
+                    .isJsonNull()) {
                     String lerpMode = valueObj.get("lerp_mode")
                         .getAsString();
                     if ("catmullrom".equals(lerpMode)) {
@@ -938,12 +1107,15 @@ public class YSMFolderDeserializer implements AutoCloseable {
             if (value != null && value.isJsonArray()) {
                 StringBuilder merged = mergeLines ? new StringBuilder() : null;
                 for (JsonElement line : value.getAsJsonArray()) {
-                    if (line == null || line.isJsonNull() || !line.isJsonPrimitive()
-                        || !line.getAsJsonPrimitive().isString()) {
+                    if (line == null || line.isJsonNull()
+                        || !line.isJsonPrimitive()
+                        || !line.getAsJsonPrimitive()
+                            .isString()) {
                         continue;
                     }
                     if (mergeLines) {
-                        merged.append(line.getAsString()).append('\n');
+                        merged.append(line.getAsString())
+                            .append('\n');
                     } else {
                         event.events.add(line.getAsString());
                     }
@@ -951,9 +1123,11 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 if (mergeLines) {
                     event.events.add(merged.toString());
                 }
-            } else if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
-                event.events.add(value.getAsString());
-            }
+            } else if (value != null && value.isJsonPrimitive()
+                && value.getAsJsonPrimitive()
+                    .isString()) {
+                        event.events.add(value.getAsString());
+                    }
             animation.timelineEvents.add(event);
         }
         animation.timelineEvents.sort((left, right) -> Float.compare(left.timestamp, right.timestamp));
@@ -972,7 +1146,11 @@ public class YSMFolderDeserializer implements AutoCloseable {
             }
             RawYsmModel.RawSoundEffect effect = new RawYsmModel.RawSoundEffect();
             effect.timestamp = timestamp;
-            effect.effectName = getStr(entry.getValue().getAsJsonObject(), "effect", "");
+            effect.effectName = getStr(
+                entry.getValue()
+                    .getAsJsonObject(),
+                "effect",
+                "");
             animation.soundEffects.add(effect);
         }
     }
@@ -1037,28 +1215,34 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return 0;
     }
 
-    private void parseAnimationControllers(byte[] data,
-        Map<String, RawYsmModel.RawAnimationController> targetMap) {
+    private void parseAnimationControllers(byte[] data, Map<String, RawYsmModel.RawAnimationController> targetMap) {
         JsonObject root = parseObject(data, "animation_controller");
         if (!hasObject(root, "animation_controllers")) {
             return;
         }
         JsonObject controllers = root.getAsJsonObject("animation_controllers");
         for (Map.Entry<String, JsonElement> entry : controllers.entrySet()) {
-            if (!entry.getValue().isJsonObject()) {
+            if (!entry.getValue()
+                .isJsonObject()) {
                 continue;
             }
-            JsonObject controllerObj = entry.getValue().getAsJsonObject();
+            JsonObject controllerObj = entry.getValue()
+                .getAsJsonObject();
             RawYsmModel.RawAnimationController controller = new RawYsmModel.RawAnimationController();
             controller.animationName = entry.getKey();
             controller.initialState = getStr(controllerObj, "initial_state", "");
             if (hasObject(controllerObj, "states")) {
                 JsonObject states = controllerObj.getAsJsonObject("states");
                 for (Map.Entry<String, JsonElement> stateEntry : states.entrySet()) {
-                    if (!stateEntry.getValue().isJsonObject()) {
+                    if (!stateEntry.getValue()
+                        .isJsonObject()) {
                         continue;
                     }
-                    controller.states.add(parseControllerState(stateEntry.getKey(), stateEntry.getValue().getAsJsonObject()));
+                    controller.states.add(
+                        parseControllerState(
+                            stateEntry.getKey(),
+                            stateEntry.getValue()
+                                .getAsJsonObject()));
                 }
             }
             targetMap.put(controller.animationName, controller);
@@ -1101,11 +1285,16 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
         if (stateObj.has("blend_transition")) {
             JsonElement blend = stateObj.get("blend_transition");
-            if (blend.isJsonPrimitive() && blend.getAsJsonPrimitive().isNumber()) {
+            if (blend.isJsonPrimitive() && blend.getAsJsonPrimitive()
+                .isNumber()) {
                 state.blendTransitionValue = blend.getAsFloat();
             } else if (blend.isJsonObject()) {
-                for (Map.Entry<String, JsonElement> entry : blend.getAsJsonObject().entrySet()) {
-                    state.blendTransitions.put(Float.parseFloat(entry.getKey()), entry.getValue().getAsFloat());
+                for (Map.Entry<String, JsonElement> entry : blend.getAsJsonObject()
+                    .entrySet()) {
+                    state.blendTransitions.put(
+                        Float.parseFloat(entry.getKey()),
+                        entry.getValue()
+                            .getAsFloat());
                 }
             }
         }
@@ -1119,7 +1308,9 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 if (!Files.isRegularFile(path)) {
                     continue;
                 }
-                String relative = normalizeResourcePath(this.rootPath.relativize(path).toString());
+                String relative = normalizeResourcePath(
+                    this.rootPath.relativize(path)
+                        .toString());
                 // Upstream collects each kind from its declared root only (RawModelSource.collectFiles is given that
                 // root and is recursive), so a file outside every root is not part of the model's resources. The entry
                 // name is the path under the root without its extension (RawModelSource.collectFileNames:98-100), which
@@ -1128,9 +1319,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 if (sound != null) {
                     byte[] data = readResource(relative);
                     if (data != null) {
-                        this.model.soundFiles.put(
-                            stripExtension(sound),
-                            new RawYsmModel.RawDataFile(sha256Hex(data), data));
+                        this.model.soundFiles
+                            .put(stripExtension(sound), new RawYsmModel.RawDataFile(sha256Hex(data), data));
                     }
                     continue;
                 }
@@ -1138,9 +1328,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 if (function != null && function.endsWith(".molang")) {
                     byte[] data = readResource(relative);
                     if (data != null) {
-                        this.model.functionFiles.put(
-                            stripExtension(function),
-                            new RawYsmModel.RawDataFile(sha256Hex(data), data));
+                        this.model.functionFiles
+                            .put(stripExtension(function), new RawYsmModel.RawDataFile(sha256Hex(data), data));
                     }
                     continue;
                 }
@@ -1156,8 +1345,10 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     /**
-     * {@code relative} as a path under {@code root}, or {@code null} when it is not inside that root. Both arguments are
-     * {@code /}-separated and already normalised. {@code root} itself is never a file, so the result is always non-empty
+     * {@code relative} as a path under {@code root}, or {@code null} when it is not inside that root. Both arguments
+     * are
+     * {@code /}-separated and already normalised. {@code root} itself is never a file, so the result is always
+     * non-empty
      * for a hit.
      */
     private static String resourceUnderRoot(String relative, String root) {
@@ -1196,6 +1387,25 @@ public class YSMFolderDeserializer implements AutoCloseable {
         this.model.mainEntity.mainModel = parseGeometry(mainData, 1, MAIN_JSON);
         this.model.mainEntity.armModel = parseGeometry(armData, 2, ARM_JSON);
 
+        byte[] arrowModel = readResource(LegacyArrow.MODEL_FILE);
+        byte[] arrowTexture = readResource(LegacyArrow.TEXTURE_FILE);
+        if (LegacyArrow.validatePair(arrowModel, arrowTexture)) {
+            RawYsmModel.RawSubEntity arrow = new RawYsmModel.RawSubEntity();
+            arrow.identifier = "arrow";
+            arrow.matchIds = new String[] { "arrow" };
+            arrow.model = parseGeometry(arrowModel, 0, LegacyArrow.MODEL_FILE);
+            RawYsmModel.RawTexture texture = parseTexture(LegacyArrow.TEXTURE_FILE, arrowTexture);
+            arrow.textures.put(texture.name, texture);
+            byte[] arrowAnimation = readResource(LegacyArrow.ANIMATION_FILE);
+            if (arrowAnimation != null) {
+                RawYsmModel.RawAnimationFile animation = parseAnimations(arrowAnimation);
+                animation.sourceJson = arrowAnimation;
+                animation.fileHash = sha256Hex(arrowAnimation);
+                arrow.animationFiles.put("arrow", animation);
+            }
+            this.model.projectiles.put("arrow", arrow);
+        }
+
         // The flat model's manifest: upstream's LegacyManifestBuilder reads info.json (name/tips/license/author names,
         // the extra_animation_names wheel slots and free) when there is no ysm.json, and it is the only metadata source
         // on that path (format/parser/LegacyManifestBuilder.java:18,72-93). Filling it here keeps a RawYsmModel built
@@ -1212,7 +1422,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 if (!Files.isRegularFile(path)) {
                     continue;
                 }
-                String fileName = path.getFileName().toString();
+                String fileName = path.getFileName()
+                    .toString();
                 if (fileName.endsWith(".png")) {
                     if (ServerModelManager.ARROW_TEXTURE_FILE_NAME.equals(fileName)) {
                         // A flat model's arrow.png is the arrow sub-entity's texture, never one of the player's skins
@@ -1235,7 +1446,9 @@ public class YSMFolderDeserializer implements AutoCloseable {
         readLegacyAnimation(ARM_ANIMATION_JSON, "arm");
         readLegacyAnimation(EXTRA_ANIMATION_JSON, "extra");
         if (!this.model.mainEntity.textures.isEmpty()) {
-            this.model.properties.defaultTexture = this.model.mainEntity.textures.keySet().iterator().next();
+            this.model.properties.defaultTexture = this.model.mainEntity.textures.keySet()
+                .iterator()
+                .next();
         }
     }
 
@@ -1292,15 +1505,20 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (data.length >= 2 && data[0] == 0x42 && data[1] == 0x4D) {
             return 1;
         }
-        if (data.length >= 8 && (data[0] & 0xFF) == 0x89 && data[1] == 0x50 && data[2] == 0x4E
-            && data[3] == 0x47) {
+        if (data.length >= 8 && (data[0] & 0xFF) == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) {
             return 2;
         }
         if ((data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xD8) {
             return 3;
         }
-        if (data.length >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
-            && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
+        if (data.length >= 12 && data[0] == 'R'
+            && data[1] == 'I'
+            && data[2] == 'F'
+            && data[3] == 'F'
+            && data[8] == 'W'
+            && data[9] == 'E'
+            && data[10] == 'B'
+            && data[11] == 'P') {
             return 4;
         }
         if (data.length >= 12 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p') {
@@ -1330,6 +1548,10 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
         if ("parcool".equals(key)) {
             return 7;
+        }
+        // Native conversion/projector.cc:486-515 names the SWEM domain as type 8.
+        if ("swem".equals(key)) {
+            return 8;
         }
         if ("slashblade".equals(key)) {
             return 9;
@@ -1365,6 +1587,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 return "carryon";
             case 7:
                 return "parcool";
+            case 8:
+                return "swem";
             case 9:
                 return "slashblade";
             case 10:
@@ -1426,12 +1650,491 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return element.getAsJsonObject();
     }
 
+    /*
+     * Structure gate for geometry files. `Converter.fromJsonString` used to bind the whole Jackson POJO graph only to
+     * have its result thrown away; the equivalent acceptance rules are mirrored here over the tree parseGeometry
+     * already needs. Missing fields stay legal because the POJOs declare no required properties, and a JSON null is
+     * legal wherever the POJO field is a wrapper/array/object - matching the old bind rather than inventing a stricter
+     * schema. Unknown fields were ignored by the old mapper too (FAIL_ON_UNKNOWN_PROPERTIES=false), so they are not
+     * inspected. Keep the field groups in sync with the POJOs they mirror.
+     * <p>
+     * Known narrow difference: Gson's tree keeps the last duplicate key, while the old stream bind validated the
+     * first value before overwriting it. A duplicate key whose first value has the wrong type is therefore accepted
+     * here instead of rejected; valid JSON and the full shipped/real corpus are unaffected. Upload validation still
+     * runs the complete Jackson bind in {@code ModelFileValidator}.
+     */
+
+    private static final String[] BONE_STRING_FIELDS = { "name", "parent" };
+    private static final String[] BONE_NUMBER_FIELDS = { "inflate" };
+    private static final String[] BONE_BOOLEAN_FIELDS = { "debug", "mirror", "neverRender", "reset" };
+    private static final String[] BONE_DOUBLE_ARRAY_FIELDS = { "bind_pose_rotation", "pivot", "rotation" };
+    private static final String[] CUBE_DOUBLE_ARRAY_FIELDS = { "origin", "pivot", "rotation", "size" };
+    private static final String[] FACE_UV_DOUBLE_ARRAY_FIELDS = { "uv", "uv_size" };
+    private static final String[] UV_FACE_NAMES = { "down", "east", "north", "south", "up", "west" };
+    private static final String[] MODEL_PROPERTY_STRING_FIELDS = { "identifier", "ysm_default_texture", "ysm_model_id",
+        "ysm_origin_release" };
+    private static final String[] MODEL_PROPERTY_NUMBER_FIELDS = { "texture_height", "texture_width",
+        "visible_bounds_height", "visible_bounds_width", "ysm_height_scale", "ysm_width_scale" };
+    private static final String[] MODEL_PROPERTY_BOOLEAN_FIELDS = { "animationArmsDown", "animationArmsOutFront",
+        "animationDontShowArmor", "animationInvertedCrouch", "animationNoHeadBob", "animationSingleArmAnimation",
+        "animationSingleLegAnimation", "animationStationaryLegs", "animationStatueOfLibertyArms", "animationUpsideDown",
+        "preserve_model_pose", "ysm_all_cutout", "ysm_render_layers_first" };
+    private static final String[] MODEL_PROPERTY_DOUBLE_ARRAY_FIELDS = { "visible_bounds_offset" };
+    private static final String[] EXTRA_INFO_STRING_FIELDS = { "license", "name", "tips" };
+    private static final String[] EXTRA_INFO_STRING_ARRAY_FIELDS = { "authors", "extra_animation_names" };
+    private static final String[] TEXTURE_MESH_STRING_FIELDS = { "texture" };
+    private static final String[] TEXTURE_MESH_DOUBLE_ARRAY_FIELDS = { "local_pivot", "position", "rotation", "scale" };
+    private static final String[] LOCATOR_CLASS_DOUBLE_ARRAY_FIELDS = { "offset", "rotation" };
+    private static final String[] POLY_MESH_DOUBLE_ARRAY_FIELDS = { "normals", "positions", "uvs" };
+
+    private interface GeometryObjectValidator {
+
+        void validate(JsonObject object, String sourceName, String path) throws IOException;
+    }
+
+    private static void validateGeometryDocument(JsonObject root, String sourceName) throws IOException {
+        // FolderFormat.isGeometryObject() stays the cheap scan gate for flat folders (root object + the key present).
+        // This parse-time gate mirrors the old POJO bind instead, which accepted a missing key (a flat-root geometry
+        // and an empty object both bind without error), so tightening it here would also change the flat-root fallback
+        // in findFirstGeometry(). Keep the two roles separate unless FolderFormat's behavior is being revisited.
+        validateOptionalFormatVersion(root, sourceName);
+        validateObjectArray(
+            root,
+            "minecraft:geometry",
+            sourceName,
+            "minecraft:geometry",
+            YSMFolderDeserializer::validateGeometryObject);
+    }
+
+    /**
+     * {@code format_version} was the one field the old bind validated before the tree parser ever looked at a bone.
+     * Reusing {@link FormatVersion#forValue} keeps the accepted strings identical instead of forking a second list.
+     */
+    private static void validateOptionalFormatVersion(JsonObject root, String sourceName) throws IOException {
+        JsonElement version = root.get("format_version");
+        if (version == null || version.isJsonNull()) {
+            return;
+        }
+        if (!version.isJsonPrimitive() || !version.getAsJsonPrimitive()
+            .isString()) {
+            throw invalidGeometry(sourceName, "format_version", "must be a string");
+        }
+        String value = version.getAsString();
+        try {
+            FormatVersion.forValue(value);
+        } catch (IOException unsupported) {
+            throw invalidGeometry(sourceName, "format_version", "has an unsupported value: " + value);
+        }
+    }
+
+    private static void validateGeometryObject(JsonObject geometry, String sourceName, String path) throws IOException {
+        validateOptionalString(geometry, "cape", sourceName, path);
+        validateOptionalObject(
+            geometry,
+            "description",
+            sourceName,
+            path,
+            YSMFolderDeserializer::validateModelProperties);
+        validateObjectArray(geometry, "bones", sourceName, path + ".bones", YSMFolderDeserializer::validateBone);
+    }
+
+    private static void validateBone(JsonObject bone, String sourceName, String path) throws IOException {
+        validateOptionalStringFields(bone, BONE_STRING_FIELDS, sourceName, path);
+        validateOptionalNumberFields(bone, BONE_NUMBER_FIELDS, sourceName, path);
+        validateOptionalBooleanFields(bone, BONE_BOOLEAN_FIELDS, sourceName, path);
+        validateOptionalDoubleArrayFields(bone, BONE_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        validateOptionalInteger(bone, "render_group_id", sourceName, path, Long.MIN_VALUE, Long.MAX_VALUE);
+        validateObjectArray(bone, "cubes", sourceName, path + ".cubes", YSMFolderDeserializer::validateCube);
+        validateObjectArray(
+            bone,
+            "texture_meshes",
+            sourceName,
+            path + ".texture_meshes",
+            YSMFolderDeserializer::validateTextureMesh);
+        validateOptionalObject(bone, "poly_mesh", sourceName, path, YSMFolderDeserializer::validatePolyMesh);
+        validateOptionalObject(bone, "__ysm_neg_mesh", sourceName, path, YSMFolderDeserializer::validatePolyMesh);
+        validateLocators(bone, sourceName, path);
+    }
+
+    private static void validateCube(JsonObject cube, String sourceName, String path) throws IOException {
+        validateOptionalNumber(cube, "inflate", sourceName, path);
+        validateOptionalBoolean(cube, "mirror", sourceName, path);
+        validateOptionalDoubleArrayFields(cube, CUBE_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        JsonElement uv = cube.get("uv");
+        if (uv == null || uv.isJsonNull()) {
+            return;
+        }
+        if (uv.isJsonArray()) {
+            validateDoubleArray(uv, sourceName, path + ".uv");
+        } else if (uv.isJsonObject()) {
+            validateUvFaces(uv.getAsJsonObject(), sourceName, path + ".uv");
+        } else {
+            throw invalidGeometry(sourceName, path + ".uv", "must be an array or object");
+        }
+    }
+
+    private static void validateUvFaces(JsonObject faces, String sourceName, String path) throws IOException {
+        for (String face : UV_FACE_NAMES) {
+            validateOptionalObject(faces, face, sourceName, path, YSMFolderDeserializer::validateFaceUv);
+        }
+    }
+
+    private static void validateFaceUv(JsonObject face, String sourceName, String path) throws IOException {
+        validateOptionalString(face, "material_instance", sourceName, path);
+        validateOptionalDoubleArrayFields(face, FACE_UV_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        validateOptionalInteger(face, "uv_rotation", sourceName, path, Integer.MIN_VALUE, Integer.MAX_VALUE);
+    }
+
+    private static void validateModelProperties(JsonObject properties, String sourceName, String path)
+        throws IOException {
+        validateOptionalInteger(
+            properties,
+            "ysm_origin_version",
+            sourceName,
+            path,
+            Integer.MIN_VALUE,
+            Integer.MAX_VALUE);
+        validateOptionalStringFields(properties, MODEL_PROPERTY_STRING_FIELDS, sourceName, path);
+        validateOptionalNumberFields(properties, MODEL_PROPERTY_NUMBER_FIELDS, sourceName, path);
+        validateOptionalBooleanFields(properties, MODEL_PROPERTY_BOOLEAN_FIELDS, sourceName, path);
+        validateOptionalDoubleArrayFields(properties, MODEL_PROPERTY_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        validateOptionalObject(
+            properties,
+            "ysm_extra_info",
+            sourceName,
+            path,
+            YSMFolderDeserializer::validateExtraInfo);
+    }
+
+    private static void validateExtraInfo(JsonObject extra, String sourceName, String path) throws IOException {
+        validateOptionalStringFields(extra, EXTRA_INFO_STRING_FIELDS, sourceName, path);
+        for (String key : EXTRA_INFO_STRING_ARRAY_FIELDS) {
+            validateOptionalStringArray(extra, key, sourceName, path);
+        }
+    }
+
+    /**
+     * {@code locators} is a map of union values: an array of numbers or a locator object. A JSON null map value was
+     * accepted by the old bind without invoking the union creator, so it stays accepted here.
+     */
+    private static void validateLocators(JsonObject bone, String sourceName, String path) throws IOException {
+        JsonElement locators = bone.get("locators");
+        if (locators == null || locators.isJsonNull()) {
+            return;
+        }
+        if (!locators.isJsonObject()) {
+            throw invalidGeometry(sourceName, path + ".locators", "must be an object");
+        }
+        for (Map.Entry<String, JsonElement> entry : locators.getAsJsonObject()
+            .entrySet()) {
+            JsonElement value = entry.getValue();
+            if (value.isJsonNull()) {
+                continue;
+            }
+            String valuePath = path + ".locators." + entry.getKey();
+            if (value.isJsonArray()) {
+                validateDoubleArray(value, sourceName, valuePath);
+            } else if (value.isJsonObject()) {
+                validateLocatorClass(value.getAsJsonObject(), sourceName, valuePath);
+            } else {
+                throw invalidGeometry(sourceName, valuePath, "must be an array or object");
+            }
+        }
+    }
+
+    private static void validateLocatorClass(JsonObject locator, String sourceName, String path) throws IOException {
+        validateOptionalBoolean(locator, "ignore_inherited_scale", sourceName, path);
+        validateOptionalDoubleArrayFields(locator, LOCATOR_CLASS_DOUBLE_ARRAY_FIELDS, sourceName, path);
+    }
+
+    private static void validatePolyMesh(JsonObject mesh, String sourceName, String path) throws IOException {
+        validateOptionalBoolean(mesh, "normalized_uvs", sourceName, path);
+        validateOptionalDoubleArrayFields(mesh, POLY_MESH_DOUBLE_ARRAY_FIELDS, sourceName, path);
+        JsonElement polys = mesh.get("polys");
+        if (polys == null || polys.isJsonNull()) {
+            return;
+        }
+        if (polys.isJsonPrimitive()) {
+            // PolysUnion swallows an unknown enum string and leaves the field null, so any string is accepted.
+            if (polys.getAsJsonPrimitive()
+                .isString()) {
+                return;
+            }
+            throw invalidGeometry(sourceName, path + ".polys", "must be a string or array");
+        }
+        if (!polys.isJsonArray()) {
+            throw invalidGeometry(sourceName, path + ".polys", "must be a string or array");
+        }
+        validateNestedDoubleArray(polys, 3, sourceName, path + ".polys");
+    }
+
+    private static void validateTextureMesh(JsonObject mesh, String sourceName, String path) throws IOException {
+        validateOptionalStringFields(mesh, TEXTURE_MESH_STRING_FIELDS, sourceName, path);
+        validateOptionalDoubleArrayFields(mesh, TEXTURE_MESH_DOUBLE_ARRAY_FIELDS, sourceName, path);
+    }
+
+    private static void validateObjectArray(JsonObject parent, String key, String sourceName, String path,
+        GeometryObjectValidator validator) throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!element.isJsonArray()) {
+            throw invalidGeometry(sourceName, path, "must be an array");
+        }
+        JsonArray array = element.getAsJsonArray();
+        for (int i = 0; i < array.size(); i++) {
+            JsonElement item = array.get(i);
+            if (item.isJsonNull()) {
+                // An object-array element may be null without failing the old bind; the tree parser skips it.
+                continue;
+            }
+            if (!item.isJsonObject()) {
+                throw invalidGeometry(sourceName, path + "[" + i + "]", "must be an object");
+            }
+            validator.validate(item.getAsJsonObject(), sourceName, path + "[" + i + "]");
+        }
+    }
+
+    private static void validateOptionalObject(JsonObject parent, String key, String sourceName, String path,
+        GeometryObjectValidator validator) throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!element.isJsonObject()) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be an object");
+        }
+        validator.validate(element.getAsJsonObject(), sourceName, path + "." + key);
+    }
+
+    private static void validateOptionalStringFields(JsonObject parent, String[] keys, String sourceName, String path)
+        throws IOException {
+        for (String key : keys) {
+            validateOptionalString(parent, key, sourceName, path);
+        }
+    }
+
+    private static void validateOptionalNumberFields(JsonObject parent, String[] keys, String sourceName, String path)
+        throws IOException {
+        for (String key : keys) {
+            validateOptionalNumber(parent, key, sourceName, path);
+        }
+    }
+
+    private static void validateOptionalBooleanFields(JsonObject parent, String[] keys, String sourceName, String path)
+        throws IOException {
+        for (String key : keys) {
+            validateOptionalBoolean(parent, key, sourceName, path);
+        }
+    }
+
+    private static void validateOptionalDoubleArrayFields(JsonObject parent, String[] keys, String sourceName,
+        String path) throws IOException {
+        for (String key : keys) {
+            validateOptionalDoubleArray(parent, key, sourceName, path);
+        }
+    }
+
+    private static void validateOptionalString(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        // Jackson's StringDeserializer coerces numbers/booleans through getText(), so `"name": 1` was accepted too.
+        if (!element.isJsonPrimitive()) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be a string");
+        }
+    }
+
+    private static void validateOptionalNumber(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!isJsonDouble(element)) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be a number");
+        }
+    }
+
+    private static void validateOptionalBoolean(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        try {
+            // Validation-only use of Jackson's BooleanDeserializer: it decides the accepted token range. The value
+            // it returns is deliberately not used by the bake (see parseGeometry and getBool).
+            getJacksonBool(parent, key, false);
+        } catch (IllegalArgumentException rejected) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be a boolean");
+        }
+    }
+
+    private static void validateOptionalInteger(JsonObject parent, String key, String sourceName, String path,
+        long minimum, long maximum) throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!isJsonInteger(element, minimum, maximum)) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be an integer");
+        }
+    }
+
+    private static void validateOptionalDoubleArray(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        validateDoubleArray(element, sourceName, path + "." + key);
+    }
+
+    private static void validateDoubleArray(JsonElement element, String sourceName, String path) throws IOException {
+        if (!element.isJsonArray()) {
+            throw invalidGeometry(sourceName, path, "must be an array of numbers");
+        }
+        JsonArray array = element.getAsJsonArray();
+        for (int i = 0; i < array.size(); i++) {
+            JsonElement item = array.get(i);
+            if (item.isJsonNull()) {
+                // Primitive array elements: the old bind coerces a null element to 0.
+                continue;
+            }
+            if (!isJsonDouble(item)) {
+                throw invalidGeometry(sourceName, path + "[" + i + "]", "must be a number");
+            }
+        }
+    }
+
+    private static void validateOptionalStringArray(JsonObject parent, String key, String sourceName, String path)
+        throws IOException {
+        JsonElement element = parent.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (!element.isJsonArray()) {
+            throw invalidGeometry(sourceName, path + "." + key, "must be an array of strings");
+        }
+        JsonArray array = element.getAsJsonArray();
+        for (int i = 0; i < array.size(); i++) {
+            JsonElement item = array.get(i);
+            if (item.isJsonNull()) {
+                continue;
+            }
+            if (!item.isJsonPrimitive()) {
+                throw invalidGeometry(sourceName, path + "." + key + "[" + i + "]", "must be a string");
+            }
+        }
+    }
+
+    private static void validateNestedDoubleArray(JsonElement element, int depth, String sourceName, String path)
+        throws IOException {
+        if (depth == 0) {
+            if (!isJsonDouble(element)) {
+                throw invalidGeometry(sourceName, path, "must be a number");
+            }
+            return;
+        }
+        if (!element.isJsonArray()) {
+            throw invalidGeometry(sourceName, path, "must be a nested array");
+        }
+        JsonArray array = element.getAsJsonArray();
+        for (int i = 0; i < array.size(); i++) {
+            JsonElement item = array.get(i);
+            if (item.isJsonNull()) {
+                continue;
+            }
+            validateNestedDoubleArray(item, depth - 1, sourceName, path + "[" + i + "]");
+        }
+    }
+
+    private static boolean isJsonDouble(JsonElement element) {
+        if (!element.isJsonPrimitive()) {
+            return false;
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        if (primitive.isNumber()) {
+            return true;
+        }
+        if (!primitive.isString()) {
+            return false;
+        }
+        String text = primitive.getAsString();
+        if (text.isEmpty()) {
+            // Jackson reads an empty String property as 0.
+            return true;
+        }
+        try {
+            Double.parseDouble(text);
+            return true;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean isJsonInteger(JsonElement element, long minimum, long maximum) {
+        if (!element.isJsonPrimitive()) {
+            return false;
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        String text;
+        if (primitive.isNumber()) {
+            text = primitive.getAsString();
+        } else if (primitive.isString()) {
+            text = primitive.getAsString()
+                .trim();
+            // A String property had to be integral ("2"), while a number token could be fractional and truncated.
+            if (!text.isEmpty() && !isIntegerText(text)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if (text.isEmpty()) {
+            return true;
+        }
+        try {
+            BigDecimal value = new BigDecimal(text);
+            return value.compareTo(BigDecimal.valueOf(minimum)) >= 0
+                && value.compareTo(BigDecimal.valueOf(maximum)) <= 0;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean isIntegerText(String text) {
+        if (text.isEmpty()) {
+            return false;
+        }
+        int start = text.charAt(0) == '-' ? 1 : 0;
+        if (start == text.length()) {
+            return false;
+        }
+        for (int i = start; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static IOException invalidGeometry(String sourceName, String path, String problem) {
+        return new IOException("Invalid geometry JSON " + sourceName + ": " + path + " " + problem);
+    }
+
     private static String[] readStringArray(JsonElement elem) {
         if (elem.isJsonArray()) {
             JsonArray array = elem.getAsJsonArray();
             String[] values = new String[array.size()];
             for (int i = 0; i < array.size(); i++) {
-                values[i] = array.get(i).getAsString();
+                values[i] = array.get(i)
+                    .getAsString();
             }
             return values;
         }
@@ -1454,8 +2157,12 @@ public class YSMFolderDeserializer implements AutoCloseable {
 
     private static void copyStringMap(JsonObject source, Map<String, String> target) {
         for (Map.Entry<String, JsonElement> entry : source.entrySet()) {
-            if (!entry.getValue().isJsonNull()) {
-                target.put(entry.getKey(), entry.getValue().getAsString());
+            if (!entry.getValue()
+                .isJsonNull()) {
+                target.put(
+                    entry.getKey(),
+                    entry.getValue()
+                        .getAsString());
             }
         }
     }
@@ -1473,7 +2180,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (hasArray(obj, key)) {
             JsonArray array = obj.getAsJsonArray(key);
             for (int i = 0; i < Math.min(size, array.size()); i++) {
-                values[i] = array.get(i).getAsFloat();
+                values[i] = array.get(i)
+                    .getAsFloat();
             }
         }
         return values;
@@ -1492,15 +2200,19 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private static boolean hasObject(JsonObject obj, String key) {
-        return obj.has(key) && obj.get(key).isJsonObject();
+        return obj.has(key) && obj.get(key)
+            .isJsonObject();
     }
 
     private static boolean hasArray(JsonObject obj, String key) {
-        return obj.has(key) && obj.get(key).isJsonArray();
+        return obj.has(key) && obj.get(key)
+            .isJsonArray();
     }
 
     private static String getStr(JsonObject obj, String key, String def) {
-        return obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsString() : def;
+        return obj.has(key) && !obj.get(key)
+            .isJsonNull() ? obj.get(key)
+                .getAsString() : def;
     }
 
     /**
@@ -1518,12 +2230,72 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return element.isJsonPrimitive() ? element.getAsString() : null;
     }
 
+    /**
+     * Gson's boolean read for model JSON that was never bound by Jackson (ysm.json properties, controller states) and
+     * for the folder bake's {@code mirror} flags.
+     * <p>
+     * The geometry bake deliberately keeps this Gson reading instead of {@link #getJacksonBool}'s value: cache version
+     * 16 was written while the mirror flags went through here, and Jackson and Gson disagree on accepted spellings
+     * such as {@code " true "}, {@code 1} and {@code -1}. Switching the bake would change face order, normals and UVs
+     * while the cache hash still matches and old files keep being served.
+     */
     private static boolean getBool(JsonObject obj, String key, boolean def) {
-        return obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsBoolean() : def;
+        return obj.has(key) && !obj.get(key)
+            .isJsonNull() ? obj.get(key)
+                .getAsBoolean() : def;
+    }
+
+    /**
+     * Validation-only replay of the removed Jackson bind's Boolean field (2.9
+     * {@code NumberDeserializers.BooleanDeserializer}). It returns the value the bind would have stored and throws
+     * {@link IllegalArgumentException} for a token the bind rejected; {@link #validateOptionalBoolean} turns that into
+     * the geometry diagnostic. The bake never calls this method: it uses {@link #getBool} to stay byte-compatible with
+     * the caches written under version 16.
+     */
+    private static boolean getJacksonBool(JsonObject obj, String key, boolean def) {
+        if (!obj.has(key)) {
+            return def;
+        }
+        JsonElement element = obj.get(key);
+        if (element.isJsonNull()) {
+            return def;
+        }
+        if (!element.isJsonPrimitive()) {
+            throw new IllegalArgumentException(key + " is not a primitive");
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        if (primitive.isBoolean()) {
+            return primitive.getAsBoolean();
+        }
+        if (primitive.isNumber()) {
+            // StdDeserializer._parseBooleanFromInt: only an integer token reaches this branch, and it is false only
+            // when its text is exactly "0". A fractional token was a Jackson mismatch.
+            String token = primitive.getAsString();
+            if (!isIntegerText(token)) {
+                throw new IllegalArgumentException(key + " is not an integer token");
+            }
+            return !"0".equals(token);
+        }
+        String text = primitive.getAsString()
+            .trim();
+        if ("true".equals(text) || "True".equals(text)) {
+            return true;
+        }
+        if ("false".equals(text) || "False".equals(text)) {
+            return false;
+        }
+        if (text.isEmpty() || "null".equals(text)) {
+            // Jackson's textual-null coercions; the wrapper field stays null.
+            return def;
+        }
+        // The bind trims but does not fold case, so "TRUE" and "1" were rejected.
+        throw new IllegalArgumentException(key + " is not a boolean");
     }
 
     private static double getDouble(JsonObject obj, String key, double def) {
-        return obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsDouble() : def;
+        return obj.has(key) && !obj.get(key)
+            .isJsonNull() ? obj.get(key)
+                .getAsDouble() : def;
     }
 
     /**
@@ -1536,8 +2308,12 @@ public class YSMFolderDeserializer implements AutoCloseable {
         try {
             MessageDigest digest = MessageDigest.getInstance("MD5");
             for (Map.Entry<String, String> entry : this.readFilesMd5Map.entrySet()) {
-                digest.update(entry.getKey().getBytes(StandardCharsets.UTF_8));
-                digest.update(entry.getValue().getBytes(StandardCharsets.UTF_8));
+                digest.update(
+                    entry.getKey()
+                        .getBytes(StandardCharsets.UTF_8));
+                digest.update(
+                    entry.getValue()
+                        .getBytes(StandardCharsets.UTF_8));
             }
             return toHex(digest.digest());
         } catch (NoSuchAlgorithmException e) {

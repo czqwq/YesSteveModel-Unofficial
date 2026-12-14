@@ -65,7 +65,8 @@ public final class ModelIdUtil {
         if (StringUtils.isEmpty(modelName)) {
             return "unnamed";
         }
-        if (SAFE_MODEL_ID.matcher(modelName).matches() && !modelName.startsWith(ENCODED_MODEL_PREFIX)) {
+        if (SAFE_MODEL_ID.matcher(modelName)
+            .matches() && !modelName.startsWith(ENCODED_MODEL_PREFIX)) {
             return modelName;
         }
         return ENCODED_MODEL_PREFIX + encodeHex(modelName.getBytes(StandardCharsets.UTF_8));

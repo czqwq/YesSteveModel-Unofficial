@@ -4,10 +4,10 @@ import software.bernie.geckolib3.molang.runtime.ExecutionContext;
 import software.bernie.geckolib3.molang.runtime.Function;
 
 public class Pow implements Function {
+
     @Override
     public Object evaluate(ExecutionContext<?> context, ArgumentCollection arguments) {
-        return Math.pow(arguments.getAsDouble(context, 0),
-                arguments.getAsDouble(context, 1));
+        return Math.pow(arguments.getAsDouble(context, 0), arguments.getAsDouble(context, 1));
     }
 
     @Override

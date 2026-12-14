@@ -8,6 +8,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.util.ResourceLocation;
 
 import org.apache.commons.io.FileUtils;
 
@@ -144,26 +145,27 @@ public class RequestLoadModel implements IMessage {
         // 1.7.10 Minecraft.java:2993-2997 executes a callback inline on the client thread: recursion does not wait.
         final long generation = ClientModelManager.currentGeneration();
         final long deadline = System.currentTimeMillis() + PASSWORD_WAIT_TICKS * 50L;
-        passwordWaiter = com.fox.ysmu.util.TickScheduler.client().scheduleEvery(50L, () -> {
-            synchronized (RequestLoadModel.class) {
-                if (!waitingForPassword) {
-                    return;
+        passwordWaiter = com.fox.ysmu.util.TickScheduler.client()
+            .scheduleEvery(50L, () -> {
+                synchronized (RequestLoadModel.class) {
+                    if (!waitingForPassword) {
+                        return;
+                    }
+                    if (generation != ClientModelManager.currentGeneration()) {
+                        cancelPasswordWait();
+                        dropPendingLoads("a new model sync round started");
+                    } else if (passwordAvailable()) {
+                        cancelPasswordWait();
+                        drainPendingLoads();
+                    } else if (Minecraft.getMinecraft().thePlayer == null) {
+                        cancelPasswordWait();
+                        dropPendingLoads("the client left the world");
+                    } else if (System.currentTimeMillis() >= deadline) {
+                        cancelPasswordWait();
+                        dropPendingLoads("timed out waiting for the YSM model password");
+                    }
                 }
-                if (generation != ClientModelManager.currentGeneration()) {
-                    cancelPasswordWait();
-                    dropPendingLoads("a new model sync round started");
-                } else if (passwordAvailable()) {
-                    cancelPasswordWait();
-                    drainPendingLoads();
-                } else if (Minecraft.getMinecraft().thePlayer == null) {
-                    cancelPasswordWait();
-                    dropPendingLoads("the client left the world");
-                } else if (System.currentTimeMillis() >= deadline) {
-                    cancelPasswordWait();
-                    dropPendingLoads("timed out waiting for the YSM model password");
-                }
-            }
-        });
+            });
     }
 
     private static void cancelPasswordWait() {
@@ -205,8 +207,8 @@ public class RequestLoadModel implements IMessage {
             ModelData data = EncryptTools.decryptModel(UuidUtils.asBytes(passwordUuid), password, fileBytes);
             if (data != null) {
                 if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SYNC) {
-                    ysmu.LOG.info("[YSMU-MODEL] Decrypted model {} (id={}), registering...",
-                        fileName, data.getModelId());
+                    ysmu.LOG
+                        .info("[YSMU-MODEL] Decrypted model {} (id={}), registering...", fileName, data.getModelId());
                 }
                 // Resource registration always returns to the client thread. The generation this work started on
                 // travels with it: reading and decrypting a cache file takes long enough to outlive a disconnect and
@@ -222,6 +224,9 @@ public class RequestLoadModel implements IMessage {
                         // so it can replace the whole-payload hash this funnel would otherwise compute, and it keys
                         // the client's baked-geometry cache.
                         ClientModelManager.registerAll(data, "l:" + fileName);
+                        ClientModelManager
+                            .rememberLegacyModelCache(new ResourceLocation(ysmu.MODID, data.getModelId()), fileName);
+                        ClientModelManager.markCatalogContentReloadable(data);
                     });
             } else {
                 ysmu.LOG.warn("Failed to decrypt YSM model cache file {}", fileName);

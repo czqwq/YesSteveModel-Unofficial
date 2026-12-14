@@ -25,7 +25,10 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel;
  */
 public final class AnimationPayload {
 
-    private static final AnimationPayload EMPTY = new AnimationPayload(null, Collections.emptyMap(), Collections.emptyMap());
+    private static final AnimationPayload EMPTY = new AnimationPayload(
+        null,
+        Collections.emptyMap(),
+        Collections.emptyMap());
 
     private final String identity;
     private final Map<String, byte[]> files;
@@ -59,7 +62,9 @@ public final class AnimationPayload {
         if (noFiles && noStructured) {
             return EMPTY;
         }
-        return new AnimationPayload(data.getBakeIdentity(), noFiles ? Collections.emptyMap() : files,
+        return new AnimationPayload(
+            data.getBakeIdentity(),
+            noFiles ? Collections.emptyMap() : files,
             noStructured ? Collections.emptyMap() : structured);
     }
 

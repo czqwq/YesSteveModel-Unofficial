@@ -1,5 +1,8 @@
 package com.fox.ysmu.model.roaming;
 
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 
 import javax.annotation.Nullable;
@@ -41,8 +44,8 @@ public final class ModelRoamingLimits {
     /** The bound YSMU applies to the full variable name. */
     public static final int MAX_NAME_LENGTH = PREFIX.length() + MAX_SUFFIX_LENGTH;
 
-    /** Upstream's bound on the variable count of one model ({@code LocalRoamingStruct.MAX_SIZE}). */
-    public static final int MAX_VARIABLES_PER_MODEL = 64;
+    /** Upstream dev/1.20 ProtocolLimits.java:10 (81509d78): one selection has at most 128 fields. */
+    public static final int MAX_VARIABLES_PER_MODEL = 128;
 
     /** Upstream's bound on the number of models one player may keep settings for. */
     public static final int MAX_MODELS_PER_PLAYER = 64;
@@ -71,7 +74,14 @@ public final class ModelRoamingLimits {
         if (suffix == null || suffix.isEmpty()) {
             return false;
         }
-        if (suffix.getBytes(StandardCharsets.UTF_8).length > MAX_SUFFIX_BYTES) {
+        try {
+            if (StandardCharsets.UTF_8.newEncoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .encode(CharBuffer.wrap(suffix))
+                .remaining() > MAX_SUFFIX_BYTES) {
+                return false;
+            }
+        } catch (CharacterCodingException invalid) {
             return false;
         }
         for (int i = 0; i < suffix.length(); i++) {
@@ -82,7 +92,9 @@ public final class ModelRoamingLimits {
         return true;
     }
 
-    /** The full MoLang name of a suffix; the caller is expected to have accepted it with {@link #isAcceptableSuffix}. */
+    /**
+     * The full MoLang name of a suffix; the caller is expected to have accepted it with {@link #isAcceptableSuffix}.
+     */
     public static String fullName(String suffix) {
         return PREFIX + suffix;
     }

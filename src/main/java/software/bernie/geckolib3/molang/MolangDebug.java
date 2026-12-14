@@ -1,10 +1,10 @@
 package software.bernie.geckolib3.molang;
 
-import org.jetbrains.annotations.Nullable;
-
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.IChatComponent;
+
+import org.jetbrains.annotations.Nullable;
 
 import software.bernie.geckolib3.GeckoLib;
 import software.bernie.geckolib3.molang.context.DebugSource;
@@ -36,13 +36,14 @@ public final class MolangDebug {
 
     /** Reports an expression the parser rejected, keeping the original error/expression pair together. */
     public static void logParseFailure(String molangExpression, Throwable error) {
-        String expression = molangExpression == null ? "" : molangExpression.replace("\r\n", "\n")
-            .replace("\r", "\n");
+        String expression = molangExpression == null ? ""
+            : molangExpression.replace("\r\n", "\n")
+                .replace("\r", "\n");
         DebugSource source = globalSource;
         if (source != null) {
             GeckoLib.LOG.error("Failed to parse molang expression: {}\n{}", error.getMessage(), molangExpression);
-            IChatComponent message = new ChatComponentTranslation(PARSE_ERROR_KEY).appendText(
-                String.valueOf(error.getMessage()))
+            IChatComponent message = new ChatComponentTranslation(PARSE_ERROR_KEY)
+                .appendText(String.valueOf(error.getMessage()))
                 .appendText("\n----------------------\n")
                 .appendText(expression)
                 .appendText("\n----------------------");

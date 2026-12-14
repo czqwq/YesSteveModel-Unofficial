@@ -23,7 +23,10 @@ public class ConditionManager {
     // pack's per-vehicle and per-passenger clips could never play.
     public static Map<ResourceLocation, ConditionalVehicle> VEHICLE = Maps.newHashMap();
     public static Map<ResourceLocation, ConditionalPassenger> PASSENGER = Maps.newHashMap();
-    /** Upstream keeps one {@code ConditionTAC} per entity's manager ({@code ConditionManager.java:13} there); here one per animation file id. */
+    /**
+     * Upstream keeps one {@code ConditionTAC} per entity's manager ({@code ConditionManager.java:13} there); here one
+     * per animation file id.
+     */
     public static Map<ResourceLocation, ConditionTAC> TAC = Maps.newHashMap();
 
     /**
@@ -156,7 +159,8 @@ public class ConditionManager {
 
     /**
      * The TacZ per-gun override classifier for one animation file, or {@code null} before the model registers any
-     * name. Upstream keeps the instance on the entity's {@code ConditionManager} ({@code ConditionManager.java:13,58-60}
+     * name. Upstream keeps the instance on the entity's {@code ConditionManager}
+     * ({@code ConditionManager.java:13,58-60}
      * there); this port keys it by the same animation-file id as every other classifier here.
      */
     public static ConditionTAC tacFor(ResourceLocation animationFileId) {

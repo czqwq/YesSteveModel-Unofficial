@@ -18,12 +18,12 @@ import org.apache.commons.lang3.StringUtils;
  * <p>
  * 模型包里 {@code functions/} 下的文件名决定它是什么：
  * <ul>
- *   <li>{@code 名字.molang} —— 一个脚本函数，只能由 {@code fn.名字(...)} 调用；</li>
- *   <li>{@code 名字@事件.molang} —— 既是名为 {@code 名字} 的函数，又订阅了 {@code 事件}
- *       （{@code player_init} / {@code player_update} / {@code sync}）；</li>
- *   <li>{@code @player_ctrl_main.molang} —— **动画控制脚本**，名字为空。它不是函数，
- *       正文按槽位登记（{@link #controlScript}），每帧由动画控制求值器执行；
- *       同时仍由 {@link MolangFunctionParser} 静态提取状态→动画映射，作为求值器不可用时的兜底。</li>
+ * <li>{@code 名字.molang} —— 一个脚本函数，只能由 {@code fn.名字(...)} 调用；</li>
+ * <li>{@code 名字@事件.molang} —— 既是名为 {@code 名字} 的函数，又订阅了 {@code 事件}
+ * （{@code player_init} / {@code player_update} / {@code sync}）；</li>
+ * <li>{@code @player_ctrl_main.molang} —— **动画控制脚本**，名字为空。它不是函数，
+ * 正文按槽位登记（{@link #controlScript}），每帧由动画控制求值器执行；
+ * 同时仍由 {@link MolangFunctionParser} 静态提取状态→动画映射，作为求值器不可用时的兜底。</li>
  * </ul>
  * 名字不区分大小写（wiki），所以表里统一按小写存放。
  * <p>
@@ -58,8 +58,7 @@ public final class MolangScriptRegistry {
      * 脚本可以先于/晚于控制器登记。这里给出一个全局单调版本号，缓存带上算出的版本，
      * 版本不匹配就重算。假阳性（脚本变了但槽位没变）只是多算一次，不会读错。
      */
-    private static final java.util.concurrent.atomic.AtomicLong GENERATION =
-        new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong GENERATION = new java.util.concurrent.atomic.AtomicLong();
 
     private MolangScriptRegistry() {}
 
@@ -69,19 +68,23 @@ public final class MolangScriptRegistry {
      * 该 {@code .molang} 文件是否允许做**静态**"状态→动画"提取（写入
      * {@code AnimationManager.MOLANG_STATE_MAP} / {@code MOLANG_CONDITIONAL_MAP}）。
      *
-     * <p>这两张表的唯一消费者是 legacy 主状态机 {@code AnimationManager.predicateMain}，键是
+     * <p>
+     * 这两张表的唯一消费者是 legacy 主状态机 {@code AnimationManager.predicateMain}，键是
      * {@code walk}/{@code run}/{@code idle}/{@code sneak}… 这类**主身体状态**（提取用的
      * {@code extractCtrlStateName} 取的是守卫里**最后一个** {@code ctrl.<名字>}）。所以只有"身体层"
      * 槽位可以写：{@code main}（玩家主动画）与 {@code pre_main}（OpenYSM 的身体底层；1.7.10 侧没有
-     * {@code pre_main} 控制器，模型没有 JSON 控制器时它只能靠这两张表生效，所以必须保留）。</p>
+     * {@code pre_main} 控制器，模型没有 JSON 控制器时它只能靠这两张表生效，所以必须保留）。
+     * </p>
      *
-     * <p>覆盖层槽位（{@code parallel_N}/{@code pre_parallel_N}/{@code use}/{@code swing}/
+     * <p>
+     * 覆盖层槽位（{@code parallel_N}/{@code pre_parallel_N}/{@code use}/{@code swing}/
      * {@code hold_*}/护甲…）绝不能写：它们由 {@code applyControlScript(event, 槽位)} 每帧在**自己的
      * 控制器**上求值，动画通常只动手臂/眼睛。一旦被当成本状态的替代动画，主状态机就会被别的槽位劫持 ——
      * 实测某内置子模型的 {@code @player_ctrl_parallel_5}（碰墙抬手，守卫 {@code ctrl.run || ctrl.walk}
      * 被取成 {@code walk} 状态）把走路替换成了只有 4 根骨骼的贴墙防御姿势 {@code defWall}，
      * 表现就是"向前走路腿不动、角色直立"。普通函数 / 事件订阅文件（没有 {@code @player_ctrl_} 槽位）
-     * 保持历史行为，不做限制。</p>
+     * 保持历史行为，不做限制。
+     * </p>
      */
     public static boolean allowsStaticStateMapping(String fileName) {
         String slot = controlSlotOf(fileName);
@@ -144,13 +147,17 @@ public final class MolangScriptRegistry {
     /**
      * 这个文件名是不是**动画控制脚本**；是的话返回它控制的**槽位名**（小写），否则返回 null。
      *
-     * <p>wiki: molang/script「动画控制」—— 文件名即控制器名把 {@code .} 换成 {@code _ctrl_}，
+     * <p>
+     * wiki: molang/script「动画控制」—— 文件名即控制器名把 {@code .} 换成 {@code _ctrl_}，
      * 所以控制器 {@code player.main} → {@code player_ctrl_main}、{@code player.parallel_6} →
      * {@code player_ctrl_parallel_6}。带描述前缀的写法（{@code car_stuff@player_ctrl_parallel_6}）
-     * 同样合法，取最后一个 {@code @} 之后的部分。</p>
+     * 同样合法，取最后一个 {@code @} 之后的部分。
+     * </p>
      *
-     * <p>事件订阅（{@code 名字@player_init}）不是控制脚本：它的后缀不满足
-     * {@code player_ctrl_} 前缀。</p>
+     * <p>
+     * 事件订阅（{@code 名字@player_init}）不是控制脚本：它的后缀不满足
+     * {@code player_ctrl_} 前缀。
+     * </p>
      */
     public static String controlSlotOf(String fileName) {
         String base = baseName(fileName);
@@ -195,8 +202,8 @@ public final class MolangScriptRegistry {
      */
     public static void register(ResourceLocation modelId, Map<String, String> functions,
         Map<String, List<String>> events, Map<String, String> controlScripts) {
-        if (modelId == null || (functions.isEmpty() && events.isEmpty()
-            && (controlScripts == null || controlScripts.isEmpty()))) {
+        if (modelId == null
+            || (functions.isEmpty() && events.isEmpty() && (controlScripts == null || controlScripts.isEmpty()))) {
             return;
         }
         Entry entry = new Entry();
@@ -207,8 +214,10 @@ public final class MolangScriptRegistry {
         if (controlScripts != null) {
             for (Map.Entry<String, String> control : controlScripts.entrySet()) {
                 if (control.getKey() != null && control.getValue() != null) {
-                    entry.controlScripts.put(control.getKey()
-                        .toLowerCase(Locale.ROOT), control.getValue());
+                    entry.controlScripts.put(
+                        control.getKey()
+                            .toLowerCase(Locale.ROOT),
+                        control.getValue());
                 }
             }
         }
@@ -222,9 +231,7 @@ public final class MolangScriptRegistry {
             return null;
         }
         Entry entry = MODELS.get(modelId);
-        return entry == null ? null
-            : entry.controlScripts.get(
-                slot.toLowerCase(Locale.ROOT));
+        return entry == null ? null : entry.controlScripts.get(slot.toLowerCase(Locale.ROOT));
     }
 
     /** 该模型声明了动画控制脚本的槽位名（小写，按文件顺序）。 */
@@ -245,9 +252,7 @@ public final class MolangScriptRegistry {
             return null;
         }
         Entry entry = MODELS.get(modelId);
-        return entry == null ? null
-            : entry.functions.get(
-                name.toLowerCase(Locale.ROOT));
+        return entry == null ? null : entry.functions.get(name.toLowerCase(Locale.ROOT));
     }
 
     /** 某个事件下要执行的函数体（按文件顺序）。 */

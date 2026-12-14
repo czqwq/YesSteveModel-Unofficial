@@ -77,7 +77,7 @@ public final class PackFormat {
             return;
         }
         try {
-            Files.walkFileTree(rootPath, new SimpleFileVisitor<Path>() {
+            ModelScanWork.walkTree(rootPath, new SimpleFileVisitor<Path>() {
 
                 @Override
                 public FileVisitResult preVisitDirectory(@NotNull Path dir, @NotNull BasicFileAttributes attrs) {
@@ -138,7 +138,7 @@ public final class PackFormat {
         int iconHeight = 0;
         int iconFormat = 0;
         Path cover = dir.resolve(ServerModelManager.PACK_ICON_FILE_NAME);
-        if (Files.isRegularFile(cover)) {
+        if (ModelScanWork.isRegularFile(cover)) {
             icon = Files.readAllBytes(cover);
             iconFormat = YSMFolderDeserializer.detectFormat(icon);
             int[] size = readImageSize(icon);
@@ -152,7 +152,8 @@ public final class PackFormat {
      * Cover dimensions. They are decoration on the wire (the client uploads the bytes as a texture and lets OpenGL
      * scale the tile), so an unreadable image degrades to 0x0 instead of failing the pack.
      *
-     * <p>The cover is always {@link ServerModelManager#PACK_ICON_FILE_NAME}, a PNG, so its {@code IHDR} is read
+     * <p>
+     * The cover is always {@link ServerModelManager#PACK_ICON_FILE_NAME}, a PNG, so its {@code IHDR} is read
      * directly. That is not only cheaper: {@code ImageIO} initialises AWT's whole {@code IIORegistry}, whose
      * {@code ServiceLoader} pass runs on the <em>system</em> class loader and therefore cannot see the ImageStream
      * providers shipped with this mod - FML loads this jar through its own loader, and Forge 1.7.10's ASM cannot read
@@ -181,7 +182,9 @@ public final class PackFormat {
         return new int[] { 0, 0 };
     }
 
-    /** The cover's own {@code IHDR} is read only for a real PNG; {@link ModelImageConverter#pngSize} owns that parse. */
+    /**
+     * The cover's own {@code IHDR} is read only for a real PNG; {@link ModelImageConverter#pngSize} owns that parse.
+     */
     private static boolean isPng(byte[] data) {
         return data != null && data.length >= 24
             && (data[0] & 0xFF) == 0x89

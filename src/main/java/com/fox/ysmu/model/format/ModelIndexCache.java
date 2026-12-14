@@ -25,6 +25,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
 import javax.annotation.Nullable;
@@ -42,7 +43,8 @@ import com.fox.ysmu.ysmu;
  * 让下一次 reload 在<b>解密/解析/烘焙/加密之前</b>就判定某个源是否已经烘过，命中则直接重放当时的
  * {@link ServerModelInfo}/{@link OpenYsmSyncInfo}。
  *
- * <p>形状照抄上游的 {@code model/storage/ConvertedSourceIndex.java} 与
+ * <p>
+ * 形状照抄上游的 {@code model/storage/ConvertedSourceIndex.java} 与
  * {@code ConvertedSourceIndexStore.java}（上游是权威，参考分支只作形状参考）：
  * <ul>
  * <li>键是源在<b>扫描根内的相对路径</b>加命名空间前缀，即上游 {@code ModelSourceResolver:63-64} 的
@@ -56,17 +58,17 @@ import com.fox.ysmu.ysmu;
  * 连文件都删掉）；版本或密钥对不上 → 保留文件、全部未命中（上游 {@code :59-64}）。</li>
  * </ul>
  *
- * <p><b>索引是加速，不是唯一路径。</b>本类任何一步失败（源读不到、指纹算不出、索引文件坏了、缓存文件
+ * <p>
+ * <b>索引是加速，不是唯一路径。</b>本类任何一步失败（源读不到、指纹算不出、索引文件坏了、缓存文件
  * 没了或内容不符、JSON 字段缺失）都只是"这一次未命中"：调用方照旧走原来的完整路径，服务端不会因为一个
  * 缓存文件起不来，也不会产出不同的载荷。命中时用的也是 {@link ModelCacheWriter} 自己那套"磁盘缓存还能不能
  * 用"的判定（{@code ModelCacheWriter:133-162}，本类调用的是同一份方法而不是抄一遍），所以"命中"等价于
  * "完整路径在同一份源上也会复用这个缓存文件"，而不是另一套推理。
  *
- * <p>线程模型：{@link #beginReload()}/{@link #commitReload()} 由
- * {@code ServerModelManager.rebuildModelCaches} 在 reload 线程上成对调用，各扫描根 × 各扫描器的 cache step 都是同一
- * 线程上的顺序调用（模型缓存这条路径上没有任何 {@code ThreadTools.THREAD_POOL} 用法），所以这里的容器都是普通
- * {@code LinkedHashMap}/{@code TreeSet}，不引入新的锁。网络线程读的是
- * {@code CACHE_NAME_INFO}/{@code OPEN_YSM_SYNC_INFO}（本来就是并发容器），本类不改变它们的并发语义。
+ * <p>
+ * 线程模型：beginReload/commitReload 由协调线程成对调用，扫描阶段的独立源由有界工作线程处理。
+ * hit/record 同步保护普通有序容器；阶段完成和索引落盘仅在全部工作线程交回后执行。
+ * 网络仍只读取已发布的目录，不读取本轮构建中的索引。
  */
 public final class ModelIndexCache {
 
@@ -115,11 +117,14 @@ public final class ModelIndexCache {
     private final Map<String, Entry> recorded = new LinkedHashMap<>();
     /** 本轮完整跑完的 (扫描器, 命名空间) 对：只有它们的旧条目才允许在 {@link #save()} 时被丢弃。 */
     private final Set<String> completedScans = new TreeSet<>();
-    /** 本轮算过的指纹，避免 lookup 与 remember 各算一遍。 */
-    private final Map<String, String> fingerprints = new LinkedHashMap<>();
+    /** 本轮算过的指纹，避免 lookup 与 remember 各算一遍。并发 worker 可同时读写。 */
+    private final Map<String, String> fingerprints = new ConcurrentHashMap<>();
 
     private int restored;
-    private String cachedDefaultAnimationsFingerprint;
+    private boolean allowRestore = true;
+    private volatile String cachedDefaultAnimationsFingerprint;
+    /** 本实例 load() 读到的原始索引文本；save() 用它判断内容/作用域未变时跳过重写。 */
+    private String loadedText;
 
     /**
      * @param cacheServerDir       缓存目录（生产是 {@link ServerModelManager#CACHE_SERVER}，测试用临时目录）
@@ -146,6 +151,10 @@ public final class ModelIndexCache {
      * 于是这一轮所有源都走完整路径 —— 与没有这个类时一致。
      */
     public static void beginReload() {
+        beginReload(true);
+    }
+
+    public static void beginReload(boolean allowRestore) {
         String serverKey = sha256OfBytes(OPEN_YSM_SERVER_KEY);
         String password = sha256OfFile(PASSWORD_FILE);
         if (serverKey == null || password == null) {
@@ -154,6 +163,7 @@ public final class ModelIndexCache {
         }
         ModelIndexCache cache = new ModelIndexCache(CACHE_SERVER, Tags.VERSION, serverKey, password);
         cache.load();
+        cache.allowRestore = allowRestore;
         install(cache);
     }
 
@@ -192,9 +202,11 @@ public final class ModelIndexCache {
      * 命中则把当时登记的两份信息重新放进 {@code CACHE_NAME_INFO}/{@code OPEN_YSM_SYNC_INFO} 并返回 true，
      * 调用方直接跳过该模型的解密/解析/烘焙/加密。未命中或索引不可用返回 false，调用方走原路。
      *
-     * <p>第 6 项：重放也走 {@code ServerModelManager#registerModel} 这个唯一入口，否则"索引命中"与"完整路径"
+     * <p>
+     * 第 6 项：重放也走 {@code ServerModelManager#registerModel} 这个唯一入口，否则"索引命中"与"完整路径"
      * 会有两套同名裁决规则。来源就是索引条目记下的 (扫描器, 扫描根, 相对路径)，与当初完整路径登记时同一份，
-     * 所以优先级一致（{@link Source#getRoot()} 就是为此保留的扫描根）。</p>
+     * 所以优先级一致（{@link Source#getRoot()} 就是为此保留的扫描根）。
+     * </p>
      */
     public static boolean restoreIfHit(Source source, String modelId) {
         ModelIndexCache cache = active;
@@ -203,11 +215,18 @@ public final class ModelIndexCache {
         }
         Optional<Entry> hit = cache.hit(source, modelId);
         if (!hit.isPresent()) {
+            LoadingPerf.indexMiss();
             return false;
         }
         Entry entry = hit.get();
-        ServerModelManager.registerModel(modelId, entry.toServerModelInfo(), entry.toOpenYsmSyncInfo(),
-            source.getAbsolute(), source.getRoot(), entry.toConfigDeclarations());
+        ServerModelManager.registerModel(
+            modelId,
+            entry.toServerModelInfo(),
+            entry.toOpenYsmSyncInfo(),
+            source.getAbsolute(),
+            source.getRoot(),
+            entry.toConfigDeclarations());
+        ModelScanWork.reused();
         return true;
     }
 
@@ -244,6 +263,7 @@ public final class ModelIndexCache {
         fingerprints.clear();
         restored = 0;
         cachedDefaultAnimationsFingerprint = null;
+        loadedText = null;
         if (serverKeyFingerprint == null || passwordFingerprint == null || !Files.isRegularFile(indexFile)) {
             return;
         }
@@ -251,21 +271,26 @@ public final class ModelIndexCache {
         try {
             text = new String(Files.readAllBytes(indexFile), StandardCharsets.UTF_8);
         } catch (Exception | LinkageError unreadable) {
-            ysmu.LOG.warn("Model index cache {} is unreadable; rebuilding every model this reload", indexFile,
-                unreadable);
+            ysmu.LOG
+                .warn("Model index cache {} is unreadable; rebuilding every model this reload", indexFile, unreadable);
             return;
         }
+        loadedText = text;
         try {
             StoredIndex stored = ysmu.GSON.fromJson(text, StoredIndex.class);
-            if (stored == null || !SCHEMA.equals(stored.schema) || stored.version != INDEX_VERSION
-                || !modVersion.equals(stored.modVersion) || !serverKeyFingerprint.equals(stored.serverKeyFp)
+            if (stored == null || !SCHEMA.equals(stored.schema)
+                || stored.version != INDEX_VERSION
+                || !modVersion.equals(stored.modVersion)
+                || !serverKeyFingerprint.equals(stored.serverKeyFp)
                 || !passwordFingerprint.equals(stored.passwordFp)) {
                 // 不是损坏，只是这一代（版本/密钥）的索引不适用：保留文件，全部按未命中处理。
                 return;
             }
             entries.putAll(parse(stored));
         } catch (Exception | LinkageError malformed) {
-            ysmu.LOG.warn("Model index cache {} is malformed ({}); discarding it and rebuilding every model", indexFile,
+            ysmu.LOG.warn(
+                "Model index cache {} is malformed ({}); discarding it and rebuilding every model",
+                indexFile,
                 malformed.getMessage());
             discard();
         }
@@ -274,7 +299,8 @@ public final class ModelIndexCache {
     /**
      * 查一次命中：指纹一致，且磁盘上的缓存文件仍然通过了 {@link ModelCacheWriter} 那套判定。
      *
-     * <p>指纹在<b>看条目之前</b>就算：同一次 reload 里 {@link #record} 会复用它，于是索引里记的永远是
+     * <p>
+     * 指纹在<b>看条目之前</b>就算：同一次 reload 里 {@link #record} 会复用它，于是索引里记的永远是
      * "解析之前那一刻读到的源"。万一源在解析/烘焙期间被改写，这一轮烘出的载荷与记下的指纹就不再对应，
      * 下一次 reload 会正确地未命中并重烘，而不是把旧载荷当命中发出去。
      *
@@ -286,26 +312,43 @@ public final class ModelIndexCache {
             return Optional.empty();
         }
         try {
+            // 评审 05：源指纹要整读文件，缓存校验要整读缓存文件，两者都不能放在索引的对象锁里。
+            // 先冻结本轮策略与条目身份，再做 I/O，最后回到锁内只合并命中计数和复用表。
+            if (!allowRestore) {
+                return Optional.empty();
+            }
             String fingerprint = fingerprint(source, modelId);
             if (fingerprint == null) {
                 return Optional.empty();
             }
-            Entry entry = entries.get(source.key());
+            Entry entry;
+            synchronized (this) {
+                entry = entries.get(source.key());
+            }
             if (entry == null || !modelId.equals(entry.getModelId())) {
                 return Optional.empty();
             }
             if (!fingerprint.equals(entry.getFingerprint())) {
                 return Optional.empty();
             }
-            // 与完整路径同一份判定：能复用磁盘缓存才叫命中。缓存文件被 prune、被截断、被改动，
-            // 或者 OpenYSM 的签名对不上，都退回完整路径重烘。
-            if (!ModelCacheWriter.isStoredLegacyCacheValid(
-                cacheServerDir.resolve(entry.getMd5())
-                    .toFile(),
-                entry.getMd5())) {
+            OpenYsm openYsm = entry.getOpenYsm();
+            // Older sidecars recorded both cache files. Re-scan those once after upgrading so the current
+            // single-channel owner can replace the legacy half instead of preserving the cold-scan JSON bake.
+            if (Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL && openYsm != null && entry.getMd5() != null) {
                 return Optional.empty();
             }
-            OpenYsm openYsm = entry.getOpenYsm();
+            // A model can be owned by either channel. Modern OpenYSM entries intentionally have no legacy cache;
+            // they are reusable only while that channel is enabled and its signed cache is still valid.
+            if (entry.getMd5() != null) {
+                if (!ModelCacheWriter.isStoredLegacyCacheValid(
+                    cacheServerDir.resolve(entry.getMd5())
+                        .toFile(),
+                    entry.getMd5())) {
+                    return Optional.empty();
+                }
+            } else if (!Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL || openYsm == null) {
+                return Optional.empty();
+            }
             if (openYsm != null && !ModelCacheWriter.isStoredOpenYsmCacheValid(
                 cacheServerDir.resolve(openYsm.getCacheFileName())
                     .toFile(),
@@ -313,7 +356,15 @@ public final class ModelIndexCache {
                 openYsm.getHash2())) {
                 return Optional.empty();
             }
-            restored++;
+            synchronized (this) {
+                if (!allowRestore) {
+                    return Optional.empty();
+                }
+                restored++;
+                // A hit must survive scope replacement too, otherwise every second fast reload misses it.
+                recorded.put(source.key(), entry);
+            }
+            LoadingPerf.indexHit();
             return Optional.of(entry);
         } catch (Exception | LinkageError failure) {
             ysmu.LOG.warn("Model index lookup failed for {}; rebuilding it", source.getAbsolute(), failure);
@@ -328,18 +379,28 @@ public final class ModelIndexCache {
             return;
         }
         try {
+            // 评审 05：与 hit 一样，指纹的整读在锁外完成；锁内只合并本轮记录。
             String fingerprint = fingerprint(source, modelId);
             if (fingerprint == null) {
                 return;
             }
-            recorded.put(source.key(),
-                new Entry(source.getScanner(), source.getNamespace(), source.getRelativePath(), fingerprint, modelId,
-                    legacy.getType(), new ArrayList<>(legacy.getTextures()), legacy.getMd5(),
-                    syncInfo == null ? null : new OpenYsm(syncInfo),
-                    declarations == null ? null : declarations.encode()));
+            Entry entry = new Entry(
+                source.getScanner(),
+                source.getNamespace(),
+                source.getRelativePath(),
+                fingerprint,
+                modelId,
+                legacy.getType(),
+                new ArrayList<>(legacy.getTextures()),
+                legacy.getMd5(),
+                syncInfo == null ? null : new OpenYsm(syncInfo),
+                declarations == null ? null : declarations.encode());
+            synchronized (this) {
+                recorded.put(source.key(), entry);
+            }
         } catch (Exception | LinkageError failure) {
-            ysmu.LOG.warn("Cannot index model cache for {}; the next reload rebuilds it", source.getAbsolute(),
-                failure);
+            ysmu.LOG
+                .warn("Cannot index model cache for {}; the next reload rebuilds it", source.getAbsolute(), failure);
         }
     }
 
@@ -349,7 +410,7 @@ public final class ModelIndexCache {
     }
 
     /** 标记某个 (扫描器, 命名空间) 本轮完整扫过。 */
-    public void complete(Scanner scanner, String namespace) {
+    public synchronized void complete(Scanner scanner, String namespace) {
         if (scanner != null && namespace != null && !namespace.isEmpty()) {
             completedScans.add(scanKey(scanner, namespace));
         }
@@ -377,17 +438,26 @@ public final class ModelIndexCache {
                 }
             }
             merged.putAll(recorded);
-            writeAtomically(ysmu.GSON.toJson(toStored(merged)));
+            String text = ysmu.GSON.toJson(toStored(merged));
+            if (text.equals(loadedText)) {
+                // 评审 13：本轮内容/作用域未变，侧车不需要再写一遍。旧路径每轮都临时文件+回读+原子替换。
+                ysmu.LOG.info("[YSMU-PERF] reload index unchanged; skipped rewrite of {}", indexFile);
+            } else {
+                writeAtomically(text);
+                loadedText = text;
+            }
             entries.clear();
             entries.putAll(merged);
             if (restored > 0) {
-                ysmu.LOG.info("Model index cache: restored {} model cache registration(s) from {}", restored,
-                    indexFile);
+                ysmu.LOG
+                    .info("Model index cache: restored {} model cache registration(s) from {}", restored, indexFile);
             }
+            LoadingPerf.Snapshot perf = LoadingPerf.snapshotAndReset();
+            ysmu.LOG.info("[YSMU-PERF] reload {} indexEntries={} restored={}", perf, merged.size(), restored);
             return true;
         } catch (Exception | LinkageError failure) {
-            ysmu.LOG.warn("Failed to save model index cache {}; the next reload rebuilds every model", indexFile,
-                failure);
+            ysmu.LOG
+                .warn("Failed to save model index cache {}; the next reload rebuilds every model", indexFile, failure);
             return false;
         }
     }
@@ -409,7 +479,8 @@ public final class ModelIndexCache {
     /**
      * 源指纹：只要源的字节变了，指纹就变；只要所有输入都一模一样，指纹就一样。
      *
-     * <p>输入清单（每项都能改变最终载荷，逐项说明理由）：
+     * <p>
+     * 输入清单（每项都能改变最终载荷，逐项说明理由）：
      * <ol>
      * <li>源自己的全部文件内容（目录递归，单文件是整个文件），每段带长度前缀、按相对路径排序。
      * <b>只比 mtime/大小是不安全的</b> —— 解压、{@code git checkout}、复制粘贴、图片重压缩都能在不改
@@ -455,8 +526,8 @@ public final class ModelIndexCache {
             updateText(digest, source.key());
             updateSourceTree(digest, source.getAbsolute());
             String fingerprint = Md5Utils.toHexString(digest.digest());
-            fingerprints.put(cacheKey, fingerprint);
-            return fingerprint;
+            String previous = fingerprints.putIfAbsent(cacheKey, fingerprint);
+            return previous == null ? fingerprint : previous;
         } catch (Exception | LinkageError failure) {
             ysmu.LOG.warn("Cannot fingerprint model source {}; it is rebuilt instead", source.getAbsolute(), failure);
             return null;
@@ -503,11 +574,19 @@ public final class ModelIndexCache {
             files.sort((left, right) -> relativeName(source, left).compareTo(relativeName(source, right)));
             for (Path file : files) {
                 updateText(digest, relativeName(source, file));
-                updateBytes(digest, Files.readAllBytes(file));
+                updateBytes(digest, readFingerprintBytes(file));
             }
             return;
         }
-        updateBytes(digest, Files.readAllBytes(source));
+        updateBytes(digest, readFingerprintBytes(source));
+    }
+
+    /** 源指纹的整读入口：只在这里统一计数，测试才能按文件统计逻辑读取量（评审 00/04）。 */
+    private static byte[] readFingerprintBytes(Path file) throws IOException {
+        byte[] bytes = Files.readAllBytes(file);
+        LoadingPerf.sourceFullRead(bytes.length);
+        LoadingPerf.indexSourceRead(bytes.length);
+        return bytes;
     }
 
     private static String relativeName(Path root, Path file) {
@@ -574,8 +653,11 @@ public final class ModelIndexCache {
             throw new IOException("Model index " + indexFile + " has no parent directory");
         }
         Files.createDirectories(parent);
-        Path temporary = Files.createTempFile(parent, indexFile.getFileName()
-            .toString(), TEMP_FILE_SUFFIX);
+        Path temporary = Files.createTempFile(
+            parent,
+            indexFile.getFileName()
+                .toString(),
+            TEMP_FILE_SUFFIX);
         try {
             Files.write(temporary, text.getBytes(StandardCharsets.UTF_8));
             String readBack = new String(Files.readAllBytes(temporary), StandardCharsets.UTF_8);
@@ -723,7 +805,10 @@ public final class ModelIndexCache {
             if (relativePath.isEmpty() || relativePath.startsWith("../")) {
                 return null;
             }
-            return new Source(scanner, namespace, relativePath,
+            return new Source(
+                scanner,
+                namespace,
+                relativePath,
                 source.toAbsolutePath()
                     .normalize(),
                 root.toAbsolutePath()
@@ -781,7 +866,12 @@ public final class ModelIndexCache {
         private final boolean customSkinModel;
 
         public OpenYsm(OpenYsmSyncInfo info) {
-            this(modelIdOf(info), cacheFileNameOf(info), info.getHash1(), info.getHash2(), info.getFormat(),
+            this(
+                modelIdOf(info),
+                cacheFileNameOf(info),
+                info.getHash1(),
+                info.getHash2(),
+                info.getFormat(),
                 info.isCustomSkinModel());
         }
 
@@ -848,6 +938,7 @@ public final class ModelIndexCache {
         private final String modelId;
         private final Type type;
         private final List<String> textures;
+        @Nullable
         private final String md5;
         private final OpenYsm openYsm;
         @Nullable
@@ -867,7 +958,10 @@ public final class ModelIndexCache {
             this.fingerprint = requireText(fingerprint, "fingerprint");
             this.modelId = requireText(modelId, "modelId");
             this.type = require(type, "type");
-            this.md5 = requireText(md5, "md5");
+            if (md5 == null && openYsm == null) {
+                throw new MalformedIndexException("entry has no reusable cache");
+            }
+            this.md5 = md5 == null ? null : requireText(md5, "md5");
             List<String> copy = new ArrayList<>();
             for (String texture : require(textures, "textures")) {
                 copy.add(requireText(texture, "texture"));
@@ -921,8 +1015,13 @@ public final class ModelIndexCache {
             if (openYsm == null) {
                 return null;
             }
-            return new OpenYsmSyncInfo(openYsm.getModelId(), openYsm.getCacheFileName(), openYsm.getHash1(),
-                openYsm.getHash2(), openYsm.getFormat(), openYsm.isCustomSkinModel());
+            return new OpenYsmSyncInfo(
+                openYsm.getModelId(),
+                openYsm.getCacheFileName(),
+                openYsm.getHash1(),
+                openYsm.getHash2(),
+                openYsm.getFormat(),
+                openYsm.isCustomSkinModel());
         }
 
         public Scanner getScanner() {
@@ -953,6 +1052,7 @@ public final class ModelIndexCache {
             return textures;
         }
 
+        @Nullable
         public String getMd5() {
             return md5;
         }
@@ -987,6 +1087,7 @@ public final class ModelIndexCache {
         String modelId;
         String type;
         List<String> textures;
+        @Nullable
         String md5;
         StoredOpenYsm openYsm;
         /** phase78：{@link ConfigDeclarations#encode()} 的 JSON；旧签名写入的条目为 {@code null}。 */
@@ -1017,8 +1118,17 @@ public final class ModelIndexCache {
             if (type == null) {
                 throw new MalformedIndexException("missing type");
             }
-            return new Entry(byId, namespace, source, fingerprint, modelId, Type.valueOf(type), textures, md5,
-                openYsm == null ? null : openYsm.toOpenYsm(), configDeclarations);
+            return new Entry(
+                byId,
+                namespace,
+                source,
+                fingerprint,
+                modelId,
+                Type.valueOf(type),
+                textures,
+                md5,
+                openYsm == null ? null : openYsm.toOpenYsm(),
+                configDeclarations);
         }
     }
 
@@ -1043,9 +1153,12 @@ public final class ModelIndexCache {
         }
 
         OpenYsm toOpenYsm() {
-            return new OpenYsm(requireText(modelId, "openYsm.modelId"),
-                requireText(cacheFileName, "openYsm.cacheFileName"), require(hash1, "openYsm.hash1"),
-                require(hash2, "openYsm.hash2"), require(format, "openYsm.format"),
+            return new OpenYsm(
+                requireText(modelId, "openYsm.modelId"),
+                requireText(cacheFileName, "openYsm.cacheFileName"),
+                require(hash1, "openYsm.hash1"),
+                require(hash2, "openYsm.hash2"),
+                require(format, "openYsm.format"),
                 customSkinModel != null && customSkinModel);
         }
     }

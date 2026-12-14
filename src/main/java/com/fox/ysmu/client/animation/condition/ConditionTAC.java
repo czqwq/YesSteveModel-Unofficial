@@ -24,7 +24,8 @@ import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
  * <p>
  * One 1.7.10 substitution: upstream validates the id with {@code ResourceLocation.isValidResourceLocation}
  * (1.20-only helper); this port uses the same 1.20 rule inline because 1.7.10's {@code ResourceLocation} accepts
- * anything (see the vanilla constructor at {@code build/rfg/minecraft-src/java/net/minecraft/util/ResourceLocation.java:29}).
+ * anything (see the vanilla constructor at
+ * {@code build/rfg/minecraft-src/java/net/minecraft/util/ResourceLocation.java:29}).
  */
 public final class ConditionTAC {
 

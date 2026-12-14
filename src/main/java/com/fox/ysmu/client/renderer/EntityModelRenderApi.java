@@ -32,7 +32,7 @@ public final class EntityModelRenderApi {
     /** Whether this client can actually draw the entity's registered override. */
     public static boolean isModelLoaded(EntityLivingBase entity) {
         CustomPlayerRenderer renderer = ClientProxy.getInstance();
-        return renderer != null && entity != null && renderer.hasModelFor(entity);
+        return renderer != null && renderer.canDrawModelFor(entity);
     }
 
     /** Registers a client-side override, for example from a packet the companion mod handles itself. */

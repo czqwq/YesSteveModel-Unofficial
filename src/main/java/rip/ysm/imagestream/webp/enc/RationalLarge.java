@@ -1,54 +1,55 @@
 package rip.ysm.imagestream.webp.enc;
 
 final class RationalLarge {
-   final long num;
-   final long den;
 
-   RationalLarge(long num, long den) {
-      this.num = num;
-      this.den = den;
-   }
+    final long num;
+    final long den;
 
-   long getNum() {
-      return this.num;
-   }
+    RationalLarge(long num, long den) {
+        this.num = num;
+        this.den = den;
+    }
 
-   long getDen() {
-      return this.den;
-   }
+    long getNum() {
+        return this.num;
+    }
 
-   @Override
-   public int hashCode() {
-      int prime = 31;
-      int result = 1;
-      result = 31 * result + (int)(this.den ^ this.den >>> 32);
-      return 31 * result + (int)(this.num ^ this.num >>> 32);
-   }
+    long getDen() {
+        return this.den;
+    }
 
-   @Override
-   public boolean equals(Object obj) {
-      if (this == obj) {
-         return true;
-      } else if (obj == null) {
-         return false;
-      } else if (this.getClass() != obj.getClass()) {
-         return false;
-      } else {
-         RationalLarge other = (RationalLarge)obj;
-         return this.den == other.den && this.num == other.num;
-      }
-   }
+    @Override
+    public int hashCode() {
+        int prime = 31;
+        int result = 1;
+        result = 31 * result + (int) (this.den ^ this.den >>> 32);
+        return 31 * result + (int) (this.num ^ this.num >>> 32);
+    }
 
-   double scalar() {
-      return (double)this.num / this.den;
-   }
+    @Override
+    public boolean equals(Object obj) {
+        if (this == obj) {
+            return true;
+        } else if (obj == null) {
+            return false;
+        } else if (this.getClass() != obj.getClass()) {
+            return false;
+        } else {
+            RationalLarge other = (RationalLarge) obj;
+            return this.den == other.den && this.num == other.num;
+        }
+    }
 
-   static RationalLarge reduceLong(long num, long den) {
-      long gcd = gcdLong(num, den);
-      return new RationalLarge(num / gcd, den / gcd);
-   }
+    double scalar() {
+        return (double) this.num / this.den;
+    }
 
-   private static long gcdLong(long a, long b) {
-      return b != 0L ? gcdLong(b, a % b) : a;
-   }
+    static RationalLarge reduceLong(long num, long den) {
+        long gcd = gcdLong(num, den);
+        return new RationalLarge(num / gcd, den / gcd);
+    }
+
+    private static long gcdLong(long a, long b) {
+        return b != 0L ? gcdLong(b, a % b) : a;
+    }
 }

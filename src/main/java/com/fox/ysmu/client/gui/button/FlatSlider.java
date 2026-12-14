@@ -4,6 +4,7 @@ import java.text.DecimalFormat;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiButton;
+
 import org.lwjgl.opengl.GL11;
 
 /**
@@ -22,7 +23,8 @@ import org.lwjgl.opengl.GL11;
  * ({@code AnimationRouletteScreen.java:379}); {@code ForgeSlider} handles them by clamping into
  * {@code [maxValue, minValue]} and mapping the normalised position back through both ends ({@code :174-179}). Both the
  * drag handling and the knob drawing here use the sorted pair, so the knob position is right for either order.</li>
- * <li><b>The displayed number follows the step's precision.</b> {@code ForgeSlider:58-74,115-117} formats the value with
+ * <li><b>The displayed number follows the step's precision.</b> {@code ForgeSlider:58-74,115-117} formats the value
+ * with
  * a {@code DecimalFormat} derived from the step: {@code "0"} for an integral step, otherwise the step's own decimal
  * places ({@code step 0.1} -> one decimal, {@code 0.05} -> two). The old display was always {@code %.2f}, so an
  * integral step read "2.00" where upstream reads "2".</li>
@@ -51,7 +53,8 @@ public class FlatSlider extends GuiButton {
      * ({@code tmp/YesSteveModel-dev-1.20} builds a {@code FlatSlider extends ForgeSlider} at
      * {@code client/gui/AnimationRouletteScreen.java:369-386}; the 1.20 Forge source is
      * {@code net.minecraftforge.client.gui.widget.ForgeSlider}, whose {@code onDrag} only moves the knob and
-     * {@code applyValue} is reached from {@code onRelease}). Our callback is the equivalent of {@code applyValue}, so it
+     * {@code applyValue} is reached from {@code onRelease}). Our callback is the equivalent of {@code applyValue}, so
+     * it
      * fires once on release; firing it on every drag step sent one {@code C2SConfigAction} per quantised pixel.
      */
     private boolean changedDuringDrag;
@@ -89,7 +92,9 @@ public class FlatSlider extends GuiButton {
         if (magnitude == (float) Math.floor(magnitude)) {
             return new DecimalFormat("0");
         }
-        return new DecimalFormat(Float.toString(magnitude).replaceAll("\\d", "0"));
+        return new DecimalFormat(
+            Float.toString(magnitude)
+                .replaceAll("\\d", "0"));
     }
 
     public float getValue() {
@@ -197,7 +202,11 @@ public class FlatSlider extends GuiButton {
         drawRect(knobX, this.yPosition + 5, knobX + 4, this.yPosition + 15, 0xFFF3EFE0);
         // Label and value, centred like the other flat widgets.
         GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
-        drawCenteredString(mc.fontRenderer, this.displayString, this.xPosition + this.width / 2, this.yPosition - 10,
+        drawCenteredString(
+            mc.fontRenderer,
+            this.displayString,
+            this.xPosition + this.width / 2,
+            this.yPosition - 10,
             0xF3EFE0);
     }
 }

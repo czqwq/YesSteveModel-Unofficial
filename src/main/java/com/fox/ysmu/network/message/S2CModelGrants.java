@@ -119,10 +119,8 @@ public class S2CModelGrants implements IMessage {
         }
         int count = buf.readInt();
         if (count < 0 || count > buf.readableBytes()) {
-            ysmu.LOG.warn(
-                "Ignoring malformed YSM model-grant list: size={}, readableBytes={}",
-                count,
-                buf.readableBytes());
+            ysmu.LOG
+                .warn("Ignoring malformed YSM model-grant list: size={}, readableBytes={}", count, buf.readableBytes());
             return null;
         }
         List<String> parsed = new ArrayList<>(count);

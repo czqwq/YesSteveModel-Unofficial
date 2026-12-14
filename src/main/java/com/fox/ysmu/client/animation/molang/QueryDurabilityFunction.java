@@ -6,7 +6,6 @@ import net.minecraft.item.ItemStack;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
-
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 
 import software.bernie.geckolib3.core.molang.MolangStringPool;
@@ -15,13 +14,17 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
  * {@code query.max_durability(slotType)} / {@code query.remaining_durability(slotType)} 的
  * mclib 实现（同一个类按注册名区分，两个名字的语义只差最后一步）。
  *
- * <p>YSM-wiki: molang/ref（2.2.1）—— 返回指定槽位物品的最大耐久 / 剩余耐久。槽位取值见
+ * <p>
+ * YSM-wiki: molang/ref（2.2.1）—— 返回指定槽位物品的最大耐久 / 剩余耐久。槽位取值见
  * {@link MolangEquipmentSlots}。OpenYSM 的实现是
  * {@code max = stack.getMaxDamage()}、{@code remaining = stack.getMaxDamage() - stack.getDamageValue()}，
- * 因此非耐久物品（最大耐久 0）两者都返回 0。</p>
+ * 因此非耐久物品（最大耐久 0）两者都返回 0。
+ * </p>
  *
- * <p>1.7.10 用 {@link ItemStack#getMaxDamage()} 与 {@link ItemStack#getItemDamageForDisplay()}
- * （即耐久条显示的那个损坏值，模组物品可能重写显示值）。</p>
+ * <p>
+ * 1.7.10 用 {@link ItemStack#getMaxDamage()} 与 {@link ItemStack#getItemDamageForDisplay()}
+ * （即耐久条显示的那个损坏值，模组物品可能重写显示值）。
+ * </p>
  */
 public class QueryDurabilityFunction extends Function {
 
@@ -46,8 +49,7 @@ public class QueryDurabilityFunction extends Function {
             if (stack == null || stack.getItem() == null) {
                 return 0.0d;
             }
-            return durability(isRemainingDurability(this.name), stack.getMaxDamage(),
-                stack.getItemDamageForDisplay());
+            return durability(isRemainingDurability(this.name), stack.getMaxDamage(), stack.getItemDamageForDisplay());
         } catch (Exception e) {
             return 0.0d;
         }

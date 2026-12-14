@@ -7,8 +7,11 @@ import java.util.function.Supplier;
 
 /** Upstream SoundInstanceManager:47-108: named instances replace only on request; id 0 is anonymous. */
 final class SoundInstanceRegistry {
+
     interface Instance {
+
         boolean isStopped();
+
         void stop();
     }
 
@@ -37,16 +40,20 @@ final class SoundInstanceRegistry {
     }
 
     void stopAll() {
-        named.values().forEach(Instance::stop);
+        named.values()
+            .forEach(Instance::stop);
         unnamed.forEach(Instance::stop);
         named.clear();
         unnamed.clear();
     }
 
-    boolean isEmpty() { return named.isEmpty() && unnamed.isEmpty(); }
+    boolean isEmpty() {
+        return named.isEmpty() && unnamed.isEmpty();
+    }
 
     void trim() {
-        named.values().removeIf(Instance::isStopped);
+        named.values()
+            .removeIf(Instance::isStopped);
         unnamed.removeIf(Instance::isStopped);
     }
 }

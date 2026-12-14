@@ -25,7 +25,14 @@ import org.jetbrains.annotations.Nullable;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
-import com.fox.ysmu.client.animation.condition.*;
+import com.fox.ysmu.client.animation.condition.ConditionArmor;
+import com.fox.ysmu.client.animation.condition.ConditionManager;
+import com.fox.ysmu.client.animation.condition.ConditionalHold;
+import com.fox.ysmu.client.animation.condition.ConditionalPassenger;
+import com.fox.ysmu.client.animation.condition.ConditionalSwing;
+import com.fox.ysmu.client.animation.condition.ConditionalUse;
+import com.fox.ysmu.client.animation.condition.ConditionalVehicle;
+import com.fox.ysmu.client.animation.condition.InnerClassify;
 import com.fox.ysmu.client.animation.controller.OpenYsmPlayerControllerRuntime;
 import com.fox.ysmu.client.animation.molang.CtrlScriptBinding;
 import com.fox.ysmu.client.animation.molang.MolangFrameContext;
@@ -34,12 +41,12 @@ import com.fox.ysmu.client.animation.molang.PackUserFunctions;
 import com.fox.ysmu.client.animation.store.AnimationResolution;
 import com.fox.ysmu.client.animation.store.AnimationStore;
 import com.fox.ysmu.client.compat.tacz.TACZCompat;
-import com.fox.ysmu.ysmu;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.compat.BackhandCompat;
 import com.fox.ysmu.data.EntityClips;
 import com.fox.ysmu.eep.ExtendedModelInfo;
-import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.model.resource.ModelOriginVersion;
+import com.fox.ysmu.ysmu;
 import com.google.common.collect.Lists;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
@@ -50,6 +57,7 @@ import software.bernie.geckolib3.core.builder.AnimationBuilder;
 import software.bernie.geckolib3.core.builder.ILoopType;
 import software.bernie.geckolib3.core.controller.AnimationController;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
+import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
 public final class AnimationManager {
@@ -137,7 +145,8 @@ public final class AnimationManager {
      * be told apart from one that plays the wrong clip, one that resolves through the built-in default fallback, and
      * one whose tick never advances. Gated by {@code Config.DEBUG_CONTROLLER} (same switch as {@code [YSMU-CTRL]}).
      */
-    private static void logPlaybackDecision(AnimationEvent<?> event, String animationName, @Nullable ILoopType loopType) {
+    private static void logPlaybackDecision(AnimationEvent<?> event, String animationName,
+        @Nullable ILoopType loopType) {
         if (!Config.DEBUG_CONTROLLER || event == null || event.getController() == null) {
             return;
         }
@@ -199,8 +208,7 @@ public final class AnimationManager {
         if (!MovementSpeedMatcher.isEnabled()) {
             return;
         }
-        if (event == null || event.getController() == null
-            || !(event.getAnimatable() instanceof CustomPlayerEntity)) {
+        if (event == null || event.getController() == null || !(event.getAnimatable() instanceof CustomPlayerEntity)) {
             return;
         }
         CustomPlayerEntity animatable = (CustomPlayerEntity) event.getAnimatable();
@@ -211,8 +219,14 @@ public final class AnimationManager {
         ClientModelManager.ensureAnimations(animatable.getMainModel());
         ResourceLocation animId = animatable.getAnimation();
         AnimationStore store = animId == null ? null : ClientModelManager.animationStoreFor(animId);
-        MovementSpeedMatcher.applyPlaybackSpeed(event.getController(), player, animationName,
-            com.fox.ysmu.util.ControllerUtils.MAIN_CONTROLLER.equals(event.getController().getName()), store);
+        MovementSpeedMatcher.applyPlaybackSpeed(
+            event.getController(),
+            player,
+            animationName,
+            com.fox.ysmu.util.ControllerUtils.MAIN_CONTROLLER.equals(
+                event.getController()
+                    .getName()),
+            store);
     }
 
     public void register(AnimationState state) {
@@ -296,7 +310,10 @@ public final class AnimationManager {
         if (player == null) {
             // GUI preview entity: upstream's CapPredicate plays the tile's preview channel (see
             // ModelPreviewAnimationState). Before this, nothing ever set the name and the tile stayed a frozen pose.
-            return playPreviewChannel(event, animatable.getPreviewInfo().getPreview());
+            return playPreviewChannel(
+                event,
+                animatable.getPreviewInfo()
+                    .getPreview());
         }
 
         ExtendedModelInfo eep = ExtendedModelInfo.get(player);
@@ -327,12 +344,20 @@ public final class AnimationManager {
 
     /** The GUI preview's hover channel (upstream {@code HoverPredicate}). */
     public PlayState predicateHover(AnimationEvent<CustomPlayerEntity> event) {
-        return playPreviewChannel(event, event.getAnimatable().getPreviewInfo().getHover());
+        return playPreviewChannel(
+            event,
+            event.getAnimatable()
+                .getPreviewInfo()
+                .getHover());
     }
 
     /** The GUI preview's focus channel (upstream {@code FocusPredicate}). */
     public PlayState predicateFocus(AnimationEvent<CustomPlayerEntity> event) {
-        return playPreviewChannel(event, event.getAnimatable().getPreviewInfo().getFocus());
+        return playPreviewChannel(
+            event,
+            event.getAnimatable()
+                .getPreviewInfo()
+                .getFocus());
     }
 
     /**
@@ -406,6 +431,11 @@ public final class AnimationManager {
             // locomotion states from the animatable's own entity instead.
             return predicateEntityLocomotion(event);
         }
+        // The vehicle controller owns the riding pose, including the clip's leg and skirt bones.
+        if (player.ridingEntity != null && player.ridingEntity.isEntityAlive()) {
+            rememberMainState(player, "");
+            return PlayState.STOP;
+        }
         PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
         if (controllerState != null) {
             rememberMainState(player, "");
@@ -417,7 +447,8 @@ public final class AnimationManager {
             }
             LinkedList<AnimationState> states = data.get(i);
             for (AnimationState state : states) {
-                if (state.getPredicate().test(player, event)) {
+                if (state.getPredicate()
+                    .test(player, event)) {
                     String animationName = state.getAnimationName();
                     if (!definesAnimation(event, animationName)) {
                         // The model does not define this state's animation. Handing it over anyway drives
@@ -503,12 +534,14 @@ public final class AnimationManager {
     /**
      * GeckoLib 控制器名 → wiki 的槽位名（{@code @player_ctrl_<槽位>.molang} 里那个槽位）。
      *
-     * <p>两种命名都要认：OpenYSM 槽位形如 {@code player.pre_main} / {@code player.parallel_6}
+     * <p>
+     * 两种命名都要认：OpenYSM 槽位形如 {@code player.pre_main} / {@code player.parallel_6}
      * （wiki 的控制器名把 {@code .} 换成 {@code _ctrl_}），legacy 控制器形如
      * {@code main_controller} / {@code use_controller} / {@code parallel_6_controller}。
      * 认不出（例如具名并行备用池 {@code pre_parallel_extra_0_controller}）返回 null ——
      * 它的槽位名要问运行时路由结果，这里不猜；{@link #controlSlotFor} 会用
-     * {@link OpenYsmPlayerControllerRuntime#namedParallelControlSlot} 把这块补上。</p>
+     * {@link OpenYsmPlayerControllerRuntime#namedParallelControlSlot} 把这块补上。
+     * </p>
      */
     @Nullable
     static String controlSlotName(@Nullable String geckoControllerName) {
@@ -549,7 +582,8 @@ public final class AnimationManager {
         if (event == null || event.getController() == null) {
             return null;
         }
-        String name = event.getController().getName();
+        String name = event.getController()
+            .getName();
         String slot = controlSlotName(name);
         if (slot != null) {
             return slot;
@@ -561,8 +595,7 @@ public final class AnimationManager {
         }
         CustomPlayerEntity animatable = event.getAnimatable();
         ResourceLocation animId = animatable == null ? null : animatable.getAnimation();
-        if (animId == null
-            || !com.fox.ysmu.client.animation.molang.MolangScriptRegistry.hasScripts(animId)) {
+        if (animId == null || !com.fox.ysmu.client.animation.molang.MolangScriptRegistry.hasScripts(animId)) {
             return null;
         }
         // 槽位后缀备用池：名字里没有槽位名，按当前模型路由到 player.<slot>_<后缀> 对应的脚本槽位。
@@ -575,8 +608,10 @@ public final class AnimationManager {
     /**
      * 某个槽位的动画控制脚本本帧的决定 → {@code PlayState}；没有脚本/交回内置逻辑返回 null。
      *
-     * <p>有决定时在这里就把动画播出去（走 {@link #playAnimation}，所以过渡时长、播放倍速、
-     * 脚本里的循环类型都会生效），调用方直接返回该 {@code PlayState}。</p>
+     * <p>
+     * 有决定时在这里就把动画播出去（走 {@link #playAnimation}，所以过渡时长、播放倍速、
+     * 脚本里的循环类型都会生效），调用方直接返回该 {@code PlayState}。
+     * </p>
      */
     @Nullable
     static PlayState applyControlScript(AnimationEvent<CustomPlayerEntity> event, @Nullable String slot) {
@@ -585,8 +620,7 @@ public final class AnimationManager {
         }
         CustomPlayerEntity animatable = event.getAnimatable();
         ResourceLocation animId = animatable.getAnimation();
-        if (animId == null
-            || !com.fox.ysmu.client.animation.molang.MolangScriptRegistry.hasScripts(animId)) {
+        if (animId == null || !com.fox.ysmu.client.animation.molang.MolangScriptRegistry.hasScripts(animId)) {
             // 绝大多数模型没有任何 .molang 脚本：一次 map 查询就退出，不做后面的动画表查询。
             return null;
         }
@@ -594,11 +628,15 @@ public final class AnimationManager {
         // held, asked through the store the rest of the animation path now reads (see
         // AnimationManager#ensureAnimationStore).
         AnimationStore store = ClientModelManager.animationStoreFor(animId);
-        com.fox.ysmu.client.animation.molang.AnimationControlResult result =
-            com.fox.ysmu.client.animation.molang.AnimationControlScripts.evaluate(animId, slot, () -> {
+        com.fox.ysmu.client.animation.molang.AnimationControlResult result = com.fox.ysmu.client.animation.molang.AnimationControlScripts
+            .evaluate(animId, slot, () -> {
                 EntityPlayer player = animatable.getPlayer();
-                return player == null ? null : new com.fox.ysmu.client.animation.controller.OpenYsmScriptScope(
-                    player, event, animId, java.util.Collections.emptyList());
+                return player == null ? null
+                    : new com.fox.ysmu.client.animation.controller.OpenYsmScriptScope(
+                        player,
+                        event,
+                        animId,
+                        java.util.Collections.emptyList());
             });
         if (result == null) {
             return null;
@@ -631,8 +669,7 @@ public final class AnimationManager {
             : playAnimation(event, decision.animationName, loopType);
         // 过渡时长放在 playAnimation 之后：applyMolangPlaybackHints 可能用静态提取的 map 设过它，
         // 而脚本本帧真正执行出来的值更权威。
-        if (decision.transitionSeconds != null && decision.transitionSeconds >= 0.0d
-            && event.getController() != null) {
+        if (decision.transitionSeconds != null && decision.transitionSeconds >= 0.0d && event.getController() != null) {
             event.getController().transitionLengthTicks = decision.transitionSeconds * 20.0d;
         }
         return state;
@@ -640,7 +677,8 @@ public final class AnimationManager {
 
     /** 脚本给出的循环类型 → GeckoLib 的 loop 类型；没写（null）返回 null（用动画自带的）。 */
     @Nullable
-    private static ILoopType loopTypeOf(@Nullable com.fox.ysmu.client.animation.molang.AnimationControlResult.LoopType type) {
+    private static ILoopType loopTypeOf(
+        @Nullable com.fox.ysmu.client.animation.molang.AnimationControlResult.LoopType type) {
         if (type == null) {
             return null;
         }
@@ -667,7 +705,8 @@ public final class AnimationManager {
         final boolean reset;
         /**
          * 脚本**本帧**给的过渡时长（秒，{@code ctrl.set_beginning_transition_length}）；null = 没给。
-         * <p>注册期静态提取的 {@code MOLANG_TRANSITION_MAP} 只能绑定字面量动画名，动态算出来的
+         * <p>
+         * 注册期静态提取的 {@code MOLANG_TRANSITION_MAP} 只能绑定字面量动画名，动态算出来的
          * 名字绑不上 —— 这个字段是那条路径的补充。
          */
         @Nullable
@@ -697,14 +736,15 @@ public final class AnimationManager {
      * 控制脚本结果 → 本帧决定（纯逻辑，便于单测）；副作用只在
      * {@link #applyControlScriptStop} 里做。
      *
-     * <p>规则：只在**明确的 {@code state_continue} + 具体动画名 + 该动画确实存在于模型里**时
+     * <p>
+     * 规则：只在**明确的 {@code state_continue} + 具体动画名 + 该动画确实存在于模型里**时
      * 覆盖调用方的目标；{@code state_bypass}/{@code NONE}/脚本报错/动画不存在一律返回 null，
-     * 让调用方沿用内置逻辑与静态映射 —— 开启这个功能不会把本来能动的模型弄坏。</p>
+     * 让调用方沿用内置逻辑与静态映射 —— 开启这个功能不会把本来能动的模型弄坏。
+     * </p>
      */
     @Nullable
-    static ControlScriptDecision decideControlScript(
-        com.fox.ysmu.client.animation.molang.AnimationControlResult result, @Nullable AnimationStore store,
-        @Nullable String fallbackName, ResourceLocation animId, String slot) {
+    static ControlScriptDecision decideControlScript(com.fox.ysmu.client.animation.molang.AnimationControlResult result,
+        @Nullable AnimationStore store, @Nullable String fallbackName, ResourceLocation animId, String slot) {
         if (result == null) {
             return null;
         }
@@ -715,7 +755,10 @@ public final class AnimationManager {
             if (Config.DEBUG_CONTROLLER && LOGGED_CONTROL_SCRIPT.add(animId + "|" + slot + "|missing")) {
                 com.fox.ysmu.ysmu.LOG.info(
                     "[YSMU-CTRLSCRIPT] {} slot '{}' set_animation('{}') but that animation is not in the file; keeping '{}'",
-                    animId, slot, name, fallbackName);
+                    animId,
+                    slot,
+                    name,
+                    fallbackName);
             }
             return null;
         }
@@ -726,7 +769,8 @@ public final class AnimationManager {
                 com.fox.ysmu.ysmu.LOG.info(
                     "[YSMU-CTRLSCRIPT] {} slot '{}' requested state_pause - GeckoLib has no pause-without-stopping-clock "
                         + "primitive, keeping the built-in logic",
-                    animId, slot);
+                    animId,
+                    slot);
             }
             return null;
         }
@@ -736,7 +780,8 @@ public final class AnimationManager {
                 com.fox.ysmu.ysmu.LOG.info(
                     "[YSMU-CTRLSCRIPT] {} slot '{}' ctrl.reset -> aborting the current animation and resetting the "
                         + "controller state",
-                    animId, slot);
+                    animId,
+                    slot);
             }
             return new ControlScriptDecision(null, true, true);
         }
@@ -749,7 +794,8 @@ public final class AnimationManager {
                 com.fox.ysmu.ysmu.LOG.info(
                     "[YSMU-CTRLSCRIPT] {} slot '{}' state_stop -> aborting the current animation (smooth fade-out "
                         + "not implemented)",
-                    animId, slot);
+                    animId,
+                    slot);
             }
             return new ControlScriptDecision(null, true, false);
         }
@@ -763,12 +809,14 @@ public final class AnimationManager {
                 com.fox.ysmu.ysmu.LOG.info("[YSMU-CTRLSCRIPT] {} slot '{}' -> '{}'", animId, slot, name);
             } else {
                 com.fox.ysmu.ysmu.LOG.info(
-                    "[YSMU-CTRLSCRIPT] {} slot '{}' -> '{}' (script overrides static mapping '{}')", animId, slot,
-                    name, fallbackName);
+                    "[YSMU-CTRLSCRIPT] {} slot '{}' -> '{}' (script overrides static mapping '{}')",
+                    animId,
+                    slot,
+                    name,
+                    fallbackName);
             }
         }
-        return new ControlScriptDecision(name, false, false, result.transitionSeconds(),
-            result.indicateReload());
+        return new ControlScriptDecision(name, false, false, result.transitionSeconds(), result.indicateReload());
     }
 
     /**
@@ -786,14 +834,15 @@ public final class AnimationManager {
         if (!reset || animId == null || event == null) {
             return;
         }
-        EntityPlayer player = event.getAnimatable() == null ? null : event.getAnimatable()
-            .getPlayer();
+        EntityPlayer player = event.getAnimatable() == null ? null
+            : event.getAnimatable()
+                .getPlayer();
         if (player != null) {
             // 这里只给得出 wiki 槽位名（如 parallel_6）；clearControllerState 内部会把
             // player. 前缀 / _controller 后缀归一化后再匹配，因此具名并行备用池承载的
             // 槽位（运行时键是 player.parallel_6 或短名）也能被 reset 到。
-            com.fox.ysmu.client.animation.controller.OpenYsmPlayerControllerRuntime.clearControllerState(
-                player.getUniqueID(), animId, "player." + slot);
+            com.fox.ysmu.client.animation.controller.OpenYsmPlayerControllerRuntime
+                .clearControllerState(player.getUniqueID(), animId, "player." + slot);
         }
     }
 
@@ -825,7 +874,9 @@ public final class AnimationManager {
         if (player == null || event.getController() == null) {
             return fallback.apply(event);
         }
-        PackFunctionScript script = PackUserFunctions.scriptForController(event.getController().getName());
+        PackFunctionScript script = PackUserFunctions.scriptForController(
+            event.getController()
+                .getName());
         if (script == null) {
             return fallback.apply(event);
         }
@@ -844,8 +895,8 @@ public final class AnimationManager {
     }
 
     /** States already reported as missing, so a state evaluated every frame warns once per model. */
-    private static final java.util.Set<String> REPORTED_MISSING_STATES =
-        java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final java.util.Set<String> REPORTED_MISSING_STATES = java.util.concurrent.ConcurrentHashMap
+        .newKeySet();
 
     /**
      * Whether the model defines an animation, answering {@code true} when its animation file is unknown.
@@ -896,14 +947,16 @@ public final class AnimationManager {
      * sets {@code isPlayingExtraAnimation} when {@code getAnimation(animationName) != null}, and clears the flag
      * otherwise.
      *
-     * <p>The caller is {@code OpenYsmControllerExpressionEvaluator#isPlayingExtraAnimation}, i.e. the source of
+     * <p>
+     * The caller is {@code OpenYsmControllerExpressionEvaluator#isPlayingExtraAnimation}, i.e. the source of
      * {@code ctrl.playing_extra_animation}. That flag is written by the <em>server</em> ({@code SetPlayAnimation},
      * {@code /ysm play}) and is never cleared when the client switches models, so it can accompany a name the current
      * model does not declare. Answering the flag alone then claimed an extra animation was playing for ever, which shut
      * the packs' {@code 空闲 -> 待机} gate ({@code 待机} holds the idle pose, {@code 空闲} is a 0-bone clip) and left the
      * model in its bind pose.
      *
-     * <p>Answering through {@link #hasAnimation} - the same existence test {@link #playParallelIfPresent} and
+     * <p>
+     * Answering through {@link #hasAnimation} - the same existence test {@link #playParallelIfPresent} and
      * {@code playIfPresent} use, so the condition and the hand-over answer alike - makes "no answer available yet" a
      * conservative {@code false}: while the model's animations are still parked nothing is claimed, and the answer
      * turns true by itself on the frame the store is installed, so this can never be wrong for longer than the model
@@ -957,40 +1010,46 @@ public final class AnimationManager {
         // EntityPlayer), so this is where the per-frame MoLang context - current entity plus per-axis movement -
         // is published. The player branch publishes the same context in setParserValue, which runs before any
         // controller is evaluated. The model id travels with it so ysm.play_sound resolves against the right pack.
-        MolangFrameContext.begin(entity, event.getAnimatable() == null ? null : event.getAnimatable().getMainModel());
+        MolangFrameContext.begin(
+            entity,
+            event.getAnimatable() == null ? null
+                : event.getAnimatable()
+                    .getMainModel());
         // The pack's own scripts resolve fn.<name> against the frame's model; a non-player animatable never reaches
         // AnimationRegister#setParserValue, so this is its publish point.
-        PackUserFunctions.begin(event.getAnimatable() == null ? null : event.getAnimatable().getMainModel());
+        PackUserFunctions.begin(
+            event.getAnimatable() == null ? null
+                : event.getAnimatable()
+                    .getMainModel());
         // Already resolved by whoever owns the animation logic for this entity; replay it verbatim.
         EntityClips.Clip pushed = EntityClips.get(entity);
+        String animationName;
+        ILoopType loopType = ILoopType.EDefaultLoopTypes.LOOP;
         if (pushed != null && hasAnimation(event, pushed.getName())) {
-            return playAnimation(event, pushed.getName(), pushed.getLoopType());
-        }
-        // What she is holding, before what she is doing. The condition names are the ones the player path asks
-        // through ConditionalHold (hold_mainhand$<registry name>), and both paths now build them with the shared
-        // InnerClassify#holdConditionName helper (D-A3) - before that, a maid holding a sword fell back to walk or
-        // idle instead of playing the model's own held-item animation.
-        String heldAnimation = findEntityHoldAnimation(event, entity);
-        if (heldAnimation != null) {
-            return playLoopAnimation(event, heldAnimation);
-        }
-        // A sitting tameable - a vanilla cat or wolf, or a companion another mod hands us - is neither walking nor
-        // idle, so it plays the model's own seat animation while the flag is set. The ending holds the last frame
-        // rather than looping, because a seat animation is usually a transition into a pose and looping that
-        // transition stands the entity up and sits it back down again every cycle. The flag is read through vanilla's
-        // EntityTameable API, so this stays a general rule rather than knowledge of one mod's entity.
-        if (entity instanceof EntityTameable && ((EntityTameable) entity).isSitting() && hasAnimation(event, "sit")) {
-            return playAnimation(event, "sit", ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME);
-        }
-        if (entity.onGround) {
-            if (entity.isSprinting() && hasAnimation(event, "run")) {
-                return playLoopAnimation(event, "run");
+            animationName = pushed.getName();
+            loopType = pushed.getLoopType();
+        } else {
+            String heldAnimation = findEntityHoldAnimation(event, entity);
+            if (heldAnimation != null) {
+                return playLoopAnimation(event, heldAnimation);
             }
-            if (Math.abs(event.getLimbSwingAmount()) > 0.05F && hasAnimation(event, "walk")) {
-                return playLoopAnimation(event, "walk");
+            if (entity instanceof EntityTameable && ((EntityTameable) entity).isSitting()
+                && hasAnimation(event, "sit")) {
+                animationName = "sit";
+                loopType = ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME;
+            } else if (entity.onGround && entity.isSprinting() && hasAnimation(event, "run")) {
+                animationName = "run";
+            } else if (entity.onGround && Math.abs(event.getLimbSwingAmount()) > 0.05F && hasAnimation(event, "walk")) {
+                animationName = "walk";
+            } else if (hasAnimation(event, "idle")) {
+                animationName = "idle";
+            } else {
+                return PlayState.STOP;
             }
         }
-        return hasAnimation(event, "idle") ? playLoopAnimation(event, "idle") : PlayState.STOP;
+        // Upstream YsmMaidMainPredicate lets the held gun override the selected main clip.
+        PlayState gunMainAnimation = TACZCompat.playGunMainAnimation(event, animationName, loopType);
+        return gunMainAnimation == null ? playAnimation(event, animationName, loopType) : gunMainAnimation;
     }
 
     public PlayState predicateOffhandHold(AnimationEvent<CustomPlayerEntity> event) {
@@ -1014,9 +1073,8 @@ public final class AnimationManager {
         if (checkSwingAndUse(player, false)) {
             // TiCon 十字弩已装填 → 显示副手蓄能待机动画（参考库同一分支：
             // reference branch AnimationManager.java:1258-1264）。
-            if (com.fox.ysmu.compat.TinkersCrossbowCompat
-                .isCrossbowLoaded(BackhandCompat.getOffhandItem(player))) {
-                PlayState charged = playIfPresent(
+            if (com.fox.ysmu.compat.TinkersCrossbowCompat.isCrossbowLoaded(BackhandCompat.getOffhandItem(player))) {
+                PlayState charged = playCompatIfPresent(
                     event,
                     "hold_offhand:charged_crossbow",
                     ILoopType.EDefaultLoopTypes.LOOP);
@@ -1024,7 +1082,10 @@ public final class AnimationManager {
                     return charged;
                 }
             }
-            return playIfPresent(event, findHoldAnimation(event, player, false));
+            return playCompatIfPresent(
+                event,
+                findHoldAnimation(event, player, false),
+                ILoopType.EDefaultLoopTypes.LOOP);
         }
         // A-07: upstream answers PAUSE here, not STOP (client/animation/predicate/OffhandPredicate.java:27-29).
         // Stopping made the off-hand clip reload mid-swing; pausing holds the pose the player had instead.
@@ -1035,7 +1096,16 @@ public final class AnimationManager {
         EntityPlayer player = event.getAnimatable()
             .getPlayer();
         if (player == null) {
-            return PlayState.STOP;
+            EntityLivingBase entity = event.getAnimatable()
+                .getEntity();
+            if (entity == null || !TACZCompat.isMainhandHoldingGun(entity)) {
+                return PlayState.STOP;
+            }
+            if (entity.isSwingInProgress) {
+                return PlayState.PAUSE;
+            }
+            PlayState gunHoldAnimation = TACZCompat.playGunHoldAnimation(entity.getHeldItem(), event);
+            return gunHoldAnimation == null ? PlayState.STOP : gunHoldAnimation;
         }
         PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
         if (controllerState != null) {
@@ -1059,7 +1129,7 @@ public final class AnimationManager {
         // TinkersCrossbowCompat 读它。所以蓄能待机分支不是"不可能命中"，而是走 TiCon 这一路。
         // (reference branch AnimationManager.java:1313-1319；参考库把这条判断放在同一位置)
         if (com.fox.ysmu.compat.TinkersCrossbowCompat.isCrossbowLoaded(player.getHeldItem())) {
-            PlayState charged = playIfPresent(
+            PlayState charged = playCompatIfPresent(
                 event,
                 "hold_mainhand:charged_crossbow",
                 ILoopType.EDefaultLoopTypes.LOOP);
@@ -1070,12 +1140,12 @@ public final class AnimationManager {
         if (player.fishEntity != null) {
             // D-A5: exist-checked, so a model without `hold_mainhand:fishing` gets STOP instead of driving
             // AnimationController#setAnimation into its "Could not load animation" branch every frame.
-            return playIfPresent(event, "hold_mainhand:fishing", ILoopType.EDefaultLoopTypes.LOOP);
+            return playCompatIfPresent(event, "hold_mainhand:fishing", ILoopType.EDefaultLoopTypes.LOOP);
         }
 
         // A-01: the "main hand must hold something" precondition is gone - an empty hand now reaches
         // ConditionalHold#doTest, which answers `hold_mainhand:empty` (1.20.1 MainHandHoldPredicate does the same).
-        return playIfPresent(event, findHoldAnimation(event, player, true));
+        return playCompatIfPresent(event, findHoldAnimation(event, player, true), ILoopType.EDefaultLoopTypes.LOOP);
     }
 
     /**
@@ -1086,13 +1156,13 @@ public final class AnimationManager {
      */
     @NotNull
     public PlayState predicateGunFire(AnimationEvent<CustomPlayerEntity> event) {
-        EntityPlayer player = event.getAnimatable()
-            .getPlayer();
-        if (player == null) {
+        EntityLivingBase entity = event.getAnimatable()
+            .getEntity();
+        if (entity == null) {
             return PlayState.STOP;
         }
-        if (!player.isSwingInProgress && !player.isUsingItem()) {
-            PlayState result = TACZCompat.playGunOnceAnimation(player.getHeldItem(), event);
+        if (!entity.isSwingInProgress && !(entity instanceof EntityPlayer && ((EntityPlayer) entity).isUsingItem())) {
+            PlayState result = TACZCompat.playGunOnceAnimation(entity.getHeldItem(), event);
             return result == null ? PlayState.STOP : result;
         }
         return PlayState.STOP;
@@ -1121,12 +1191,14 @@ public final class AnimationManager {
         }
         if (!player.isSwingInProgress) {
             swingProgressByPlayer.remove(player.getUniqueID());
-            return PlayState.STOP;
+            // Upstream SwingPredicate.java:50-70: keep the current one-shot running through its authored tail.
+            return PlayState.CONTINUE;
         }
         if (!player.isPlayerSleeping()) {
             if (markSwingStart(player)) {
                 event.getController().shouldResetTick = true;
-                event.getController().markNeedsReload();
+                event.getController()
+                    .markNeedsReload();
                 event.getController()
                     .adjustTick(0);
                 if (Config.DEBUG_CONTROLLER) {
@@ -1139,8 +1211,7 @@ public final class AnimationManager {
                         "[YSMU-SWING-VARS] qh={} qh2={} random={} jump={} swing_sword={}",
                         software.bernie.geckolib3.core.molang.MolangPhysicsRuntime.getVariable("v.qh", Double.NaN),
                         software.bernie.geckolib3.core.molang.MolangPhysicsRuntime.getVariable("v.qh2", Double.NaN),
-                        software.bernie.geckolib3.core.molang.MolangPhysicsRuntime
-                            .getVariable("v.random", Double.NaN),
+                        software.bernie.geckolib3.core.molang.MolangPhysicsRuntime.getVariable("v.random", Double.NaN),
                         software.bernie.geckolib3.core.molang.MolangPhysicsRuntime.getVariable("v.jump", Double.NaN),
                         software.bernie.geckolib3.core.molang.MolangPhysicsRuntime
                             .getVariable("v.swing_sword", Double.NaN));
@@ -1165,13 +1236,13 @@ public final class AnimationManager {
                 }
             }
             if (StringUtils.isNoneBlank(conditionalAnimation)) {
-                return playAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.PLAY_ONCE);
+                return playCompatAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.PLAY_ONCE);
             }
             // A-02: the offhand fallback name is `swing_offhand` (1.20.1 ItemHoldAnimationPredicate), and both
             // fallbacks go through the exist-check so a model without them stops instead of spamming the log.
-            return playIfPresent(event, fallbackAnimation, ILoopType.EDefaultLoopTypes.PLAY_ONCE);
+            return playCompatIfPresent(event, fallbackAnimation, ILoopType.EDefaultLoopTypes.PLAY_ONCE);
         }
-        return PlayState.STOP;
+        return PlayState.CONTINUE;
     }
 
     /**
@@ -1226,8 +1297,7 @@ public final class AnimationManager {
      * 分支并留下一个没有回退的控制器。名字缺失时这里返回 {@link PlayState#STOP} 并顺手清掉本帧
      * 状态，让尾迹计数器当帧就归零 —— 与"动画结束"是同一个结尾，而不是又起一段 5 tick 空转。
      * <p>
-     * 循环类型与 SOURCE 一致：条件动画与格挡回退是 {@code HOLD_ON_LAST_FRAME}（格挡是一个姿态），
-     * 非格挡回退保持原来的 {@code LOOP}。
+     * 格挡保留宿主适配的 HOLD_ON_LAST_FRAME；普通使用走上游 UsePredicate.java:35-47 的来源版本兼容规则。
      */
     public PlayState predicateUse(AnimationEvent<CustomPlayerEntity> event) {
         EntityPlayer player = event.getAnimatable()
@@ -1252,10 +1322,11 @@ public final class AnimationManager {
             blockingTailTicks.put(playerId, BLOCKING_TAIL_TICKS);
 
             boolean needReset = isUsingItem && markUseStart(player);
-            if (needReset || event.getController()
+            if (needReset || isBlocking && event.getController()
                 .getAnimationState() == software.bernie.geckolib3.core.AnimationState.Stopped) {
                 event.getController().shouldResetTick = true;
-                event.getController().markNeedsReload();
+                event.getController()
+                    .markNeedsReload();
                 event.getController()
                     .adjustTick(0);
             }
@@ -1265,12 +1336,14 @@ public final class AnimationManager {
             boolean isMainHand = !isBlocking || isUsingItem ? BackhandCompat.getUsedItemHand(player) : false;
             String conditionalAnimation = findUseAnimation(event, player, isMainHand);
             if (StringUtils.isNoneBlank(conditionalAnimation)) {
-                return playAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME);
+                return isBlocking
+                    ? playAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.HOLD_ON_LAST_FRAME)
+                    : playCompatAnimation(event, conditionalAnimation, ILoopType.EDefaultLoopTypes.LOOP);
             }
             String fallbackAnim = isMainHand ? "use_mainhand" : "use_offhand";
             if (hasAnimation(event, fallbackAnim)) {
                 return isBlocking ? playBlockingAnimation(event, fallbackAnim)
-                    : playAnimation(event, fallbackAnim, ILoopType.EDefaultLoopTypes.LOOP);
+                    : playCompatAnimation(event, fallbackAnim, ILoopType.EDefaultLoopTypes.LOOP);
             }
             // 模型既没有条件名也没有回退名：没有姿态可播，当帧结束（见方法说明第①条）。
             blockingTailTicks.remove(playerId);
@@ -1415,6 +1488,29 @@ public final class AnimationManager {
     private static ResourceLocation getAnimationId(AnimationEvent<CustomPlayerEntity> event) {
         return event.getAnimatable()
             .getAnimation();
+    }
+
+    /** Upstream IAnimationPredicate.java:26-33. Read the drawn target, and resolve in this animatable's own domain. */
+    private static PlayState playCompatAnimation(AnimationEvent<CustomPlayerEntity> event, String animationName,
+        ILoopType legacyLoop) {
+        GeoModel model = GeckoLibCache.getInstance()
+            .getGeoModels()
+            .get(
+                event.getAnimatable()
+                    .getMainModel());
+        Integer declared = model == null || model.properties == null ? null : model.properties.getOriginVersion();
+        int origin = declared == null ? ModelOriginVersion.CURRENT : declared;
+        AnimationStore store = origin < ModelOriginVersion.FILE_HAND_LOOP ? ensureAnimationStore(event) : null;
+        AnimationResolution resolution = store == null ? null : store.resolve(animationName);
+        return ModelOriginVersion.usesFileHandLoop(origin, resolution != null && resolution.fallback())
+            ? playAnimation(event, animationName)
+            : playAnimation(event, animationName, legacyLoop);
+    }
+
+    private static PlayState playCompatIfPresent(AnimationEvent<CustomPlayerEntity> event, String animationName,
+        ILoopType legacyLoop) {
+        return StringUtils.isBlank(animationName) || !hasAnimation(event, animationName) ? PlayState.STOP
+            : playCompatAnimation(event, animationName, legacyLoop);
     }
 
     private static PlayState playIfPresent(AnimationEvent<CustomPlayerEntity> event, String animationName) {

@@ -14,7 +14,8 @@ import net.minecraft.util.ResourceLocation;
  * right now, plus the texture that was bound with it.
  *
  * <h3>Why this exists (and what upstream's equivalent is)</h3>
- * <p>Upstream keeps this per entity in the entity's own resource binding: {@code EntityModelBinding#resourceHolder}
+ * <p>
+ * Upstream keeps this per entity in the entity's own resource binding: {@code EntityModelBinding#resourceHolder}
  * is the installed ("applied") render target, and a new request replaces it <b>only once it is loaded</b>
  * ({@code EntityModelBinding#synchronize:145-167} - {@code installReady} on {@code AcquireResult.Ready}, and the
  * fallback installed only {@code if (resourceHolder == null)}), while {@code CustomEntity#applyBoundResource:133-145}
@@ -26,7 +27,8 @@ import net.minecraft.util.ResourceLocation;
  * is Pending or Failed; the humanoid uses the intrinsic default only when it has <b>no</b> old lease"
  * ({@code docs/architecture/model-management/failure-and-recovery.md:36}).
  *
- * <p>This port has no per-entity binding: one {@code CustomPlayerEntity} animatable and one renderer are shared by
+ * <p>
+ * This port has no per-entity binding: one {@code CustomPlayerEntity} animatable and one renderer are shared by
  * every entity in the frame, so "what this entity is currently shown with" has nowhere to live on the render side and
  * the animatable is deliberately re-seeded from the entity on every draw (otherwise one entity would be drawn with
  * another's model - the regression {@code CustomPlayerRenderer#applyEntityModel} exists to prevent). This registry is
@@ -34,12 +36,14 @@ import net.minecraft.util.ResourceLocation;
  * the next draw of the same entity so a Pending or Failed request can keep the applied model instead of dropping to
  * the built-in default.
  *
- * <p>Keyed by the tracked entity id, like {@link com.fox.ysmu.data.NPCData} and for the same 1.7.10 reason: ids are
+ * <p>
+ * Keyed by the tracked entity id, like {@link com.fox.ysmu.data.NPCData} and for the same 1.7.10 reason: ids are
  * synced with the spawn packet, never reused, and identical on both sides, whereas a non-player entity's UUID is
  * generated per side and never synced. The backing map is concurrent because a packet thread may write the overrides
  * the render thread reads, exactly as that registry's map is.
  *
- * <p>Lifetime: per connection. {@code ClientModelManager#clearRuntimeModelCaches} drops it with the model list it
+ * <p>
+ * Lifetime: per connection. {@code ClientModelManager#clearRuntimeModelCaches} drops it with the model list it
  * describes (that is also upstream's rule - a catalog that no longer has the applied model's content releases it,
  * {@code EntityModelBinding:297-302} - and the port's clear is the whole catalog), and the disconnect cleanup drops
  * it with the entities themselves.
@@ -60,21 +64,20 @@ public final class AppliedModelRegistry {
      * cannot link Minecraft, so the renderer itself cannot be constructed there):
      *
      * <ul>
-     *   <li>the requested model is a ready target ({@link com.fox.ysmu.client.ClientModelManager#isModelReady}:
-     *       geometry, textures and animations installed): no - that is the frame the swap happens on;</li>
-     *   <li>the requested model is <i>Pending</i> (this connection has its payload, the target is still being
-     *       published) or <i>Failed</i> (refused), and something is applied and still ready: yes - upstream keeps the
-     *       old lease for both ({@code EntityModelBinding#synchronize:145-167}, {@code failure-and-recovery.md:36});</li>
-     *   <li>anything else - nothing applied yet, or an id this connection has no content for at all
-     *       ({@code EntityModelBinding:106-112}): no, the built-in default stands in.</li>
+     * <li>the requested model is a ready target ({@link com.fox.ysmu.client.ClientModelManager#isModelReady}:
+     * geometry, textures and animations installed): no - that is the frame the swap happens on;</li>
+     * <li>the requested model is <i>Pending</i> (this connection has its payload, the target is still being
+     * published) or <i>Failed</i> (refused), and something is applied and still ready: yes - upstream keeps the
+     * old lease for both ({@code EntityModelBinding#synchronize:145-167}, {@code failure-and-recovery.md:36});</li>
+     * <li>anything else - nothing applied yet, or an id this connection has no content for at all
+     * ({@code EntityModelBinding:106-112}): no, the built-in default stands in.</li>
      * </ul>
      *
-     * @param requestedReady whether {@code ClientModelManager.isModelReady(requestedMainId)}
+     * @param requestedReady      whether {@code ClientModelManager.isModelReady(requestedMainId)}
      * @param requestedHasContent whether {@code ClientModelManager.hasModelContent(requestedMainId)}
-     * @param appliedReady whether an applied record exists and its model is still a ready target
+     * @param appliedReady        whether an applied record exists and its model is still a ready target
      */
-    public static boolean keepsAppliedModel(boolean requestedReady, boolean requestedHasContent,
-        boolean appliedReady) {
+    public static boolean keepsAppliedModel(boolean requestedReady, boolean requestedHasContent, boolean appliedReady) {
         return !requestedReady && requestedHasContent && appliedReady;
     }
 

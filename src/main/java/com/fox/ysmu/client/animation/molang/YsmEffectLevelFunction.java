@@ -11,7 +11,6 @@ import net.minecraft.potion.PotionEffect;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
-
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 
 import software.bernie.geckolib3.core.molang.MolangStringPool;
@@ -19,17 +18,23 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
 /**
  * {@code ysm.effect_level(id1, id2...)} 的 mclib 实现。
  *
- * <p>YSM-wiki: molang/ref（1.2.0，2.5.0 起支持多个 id 并把等级**求和**）—— 返回渲染实体身上的
+ * <p>
+ * YSM-wiki: molang/ref（1.2.0，2.5.0 起支持多个 id 并把等级**求和**）—— 返回渲染实体身上的
  * 状态效果等级。OpenYSM 的 {@code EffectLevel} 用的是
- * {@code mobEffectInstance.getAmplifier() + 1}，即 <b>1 级为 1</b>（不是 0），这里保持同一语义。</p>
+ * {@code mobEffectInstance.getAmplifier() + 1}，即 <b>1 级为 1</b>（不是 0），这里保持同一语义。
+ * </p>
  *
- * <p>1.7.10 没有 {@code ForgeRegistries.MOB_EFFECTS}，用 1.19+ 的 snake_case 药水名 →
+ * <p>
+ * 1.7.10 没有 {@code ForgeRegistries.MOB_EFFECTS}，用 1.19+ 的 snake_case 药水名 →
  * 1.7.10 {@link Potion#id}（1.7.10 的 id 是 1..23，0 号是空位）的映射表，
- * 再经 {@link EntityLivingBase#getActivePotionEffect(Potion)} 取效果。</p>
+ * 再经 {@link EntityLivingBase#getActivePotionEffect(Potion)} 取效果。
+ * </p>
  *
- * <p>已知限制：wiki 里 {@code effect_level} 也能读**箭矢**上的效果（药水箭）。箭矢渲染走
+ * <p>
+ * 已知限制：wiki 里 {@code effect_level} 也能读**箭矢**上的效果（药水箭）。箭矢渲染走
  * {@code ProjectileControllerRuntime}，其 {@code ysm.*} 变量只从 {@code MolangParser.VARIABLES}
- * 里读，没有药水上下文，因此这里只覆盖玩家/生物渲染路径。</p>
+ * 里读，没有药水上下文，因此这里只覆盖玩家/生物渲染路径。
+ * </p>
  */
 public class YsmEffectLevelFunction extends Function {
 
@@ -113,7 +118,9 @@ public class YsmEffectLevelFunction extends Function {
         if (effectName == null) {
             return null;
         }
-        String name = MolangEquipmentSlots.stripNamespace(effectName).trim().toLowerCase(Locale.ROOT);
+        String name = MolangEquipmentSlots.stripNamespace(effectName)
+            .trim()
+            .toLowerCase(Locale.ROOT);
         return name.isEmpty() ? null : EFFECT_IDS.get(name);
     }
 }

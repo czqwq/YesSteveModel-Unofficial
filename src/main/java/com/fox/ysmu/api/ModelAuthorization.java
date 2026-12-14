@@ -21,7 +21,8 @@ import com.fox.ysmu.ysmu;
  * ({@code canSelect}: public, or granted) and {@code :205-221} ({@code canRequest}: what may still be transferred
  * when {@code RestrictedAuth} is on). Upstream's {@code select} answers
  * {@code NOT_FOUND}/{@code UNAUTHORIZED}/{@code INVALID_REQUEST} and resets the selection to the intrinsic
- * default ({@code :147-180}); the port's single decision point is {@link com.fox.ysmu.network.message.SetModelAndTexture}'s
+ * default ({@code :147-180}); the port's single decision point is
+ * {@link com.fox.ysmu.network.message.SetModelAndTexture}'s
  * handler, which produces the same observable outcome (reject + reset + tell the player).
  * <p>
  * <b>Not to be confused with {@link ModelGuiApi}.</b> That class hands out a five-minute (viewer, target) grant for
@@ -52,13 +53,15 @@ import com.fox.ysmu.ysmu;
  * <li><b>Catalog membership.</b> Upstream rejects a selection of an unknown model ({@code NOT_FOUND},
  * {@code ServerModelSession.java:158-162}). A server-side existence check is not safe in this port: a client may
  * legitimately hold models the server does not have - {@code /ysmclient load} registers locally scanned models "visible
- * only to you" ({@code command/CommandYsmClient}, {@code ClientModelManager}'s local loader) and selecting one sends its
+ * only to you" ({@code command/CommandYsmClient}, {@code ClientModelManager}'s local loader) and selecting one sends
+ * its
  * id to the server, which stores it as that player's choice. Rejecting unknown ids would regress that documented
  * client-local path (the same failure shape {@code AGENTS.md} records for a texture id set that rejected a player's own
  * skin). An unknown id also has no source record, so {@link ServerModelManager#accessOf} answers PUBLIC for it and the
  * grant half cannot be used to reject it either.</li>
  * <li><b>Texture validation.</b> Upstream also answers {@code INVALID_REQUEST} when the requested texture is not one of
- * the model's textures ({@code :168-171}, {@code hasTexture} {@code :324-330}). The port has no server-side texture list
+ * the model's textures ({@code :168-171}, {@code hasTexture} {@code :324-330}). The port has no server-side texture
+ * list
  * for a model ({@code ServerModelInfo} carries only a texture-name set used for cache plumbing), and the client's own
  * texture ladder already falls back. Not ported.</li>
  * <li><b>The presentation-only access level.</b> Upstream's {@code canRequest} lets an unauthorized player still fetch
@@ -70,7 +73,8 @@ import com.fox.ysmu.ysmu;
  * {@code .agent/phase53-model-authorization.md}.</li>
  * <li><b>Forced-selection memory of the mandatory flag.</b> Upstream's {@code ModelInfoCapability} also carries
  * {@code mandatory}, which makes its sync reach a client without the mod channel
- * ({@code event/CapabilityEvent.java:138,169,200}; {@code client/compat/top/TopPlugin.java:46}). This port's sync has no
+ * ({@code event/CapabilityEvent.java:138,169,200}; {@code client/compat/top/TopPlugin.java:46}). This port's sync has
+ * no
  * such gate, so the flag would be dead state; only {@code ignoreGrants} is ported (see
  * {@link ExtendedModelInfo#setCommandSelection}).</li>
  * </ul>
@@ -82,21 +86,26 @@ public final class ModelAuthorization {
     /**
      * The whole selection decision, as a pure function so a unit JVM can pin it (no player, no server).
      *
-     * <p>Upstream's rule is
+     * <p>
+     * Upstream's rule is
      * {@code record != null && (record.entry().access() == CatalogAccess.PUBLIC || grants.contains(modelId))}
      * ({@code ServerModelSession.java:317-322}). The two extra {@code true}s below are upstream's too, just handled at
      * its call site instead of inside that method: {@code select} accepts {@code Selection.IntrinsicDefault}
      * unconditionally ({@code :153-156}, resolved without a grant check by
      * {@code capability/ModelSelectionService.java:15-31}), and a selection of "no model" is not a grant decision at
-     * all. Folding them in here keeps this class the single choke point no caller can forget.</p>
+     * all. Folding them in here keeps this class the single choke point no caller can forget.
+     * </p>
      *
-     * @param grants the player's granted model ids, or {@code null} when the table is <em>absent</em>. Absent is not
-     *        the same as empty: an absent table means this build did not attach it (it is registered from
-     *        {@code EntityEvent.EntityConstructing}, see {@link ExtendedAuthModels#register}), and answering "deny"
-     *        there would lock every player out of every restricted model because of a wiring fault. A correct build
-     *        always has a table.
+     * @param grants  the player's granted model ids, or {@code null} when the table is <em>absent</em>. Absent is not
+     *                the same as empty: an absent table means this build did not attach it (it is registered from
+     *                {@code EntityEvent.EntityConstructing}, see {@link ExtendedAuthModels#register}), and answering
+     *                "deny"
+     *                there would lock every player out of every restricted model because of a wiring fault. A correct
+     *                build
+     *                always has a table.
      * @param modelId the model about to be applied; {@code null} means "no model", which is not a grant decision
-     * @param access whether that model is public or needs a grant ({@link ServerModelManager#accessOf(ResourceLocation)})
+     * @param access  whether that model is public or needs a grant
+     *                ({@link ServerModelManager#accessOf(ResourceLocation)})
      * @return whether the model may be applied
      */
     public static boolean canSelect(@Nullable Set<ResourceLocation> grants, @Nullable ResourceLocation modelId,
@@ -122,17 +131,19 @@ public final class ModelAuthorization {
      * {@code ServerModelSession.canRequest(modelId, kind, restrictedAuth)} ({@code :205-221}), reduced to this port's
      * two asset kinds.
      *
-     * <p>Upstream's shape is: everything is allowed while {@code RestrictedAuth} is off, and while it is on,
+     * <p>
+     * Upstream's shape is: everything is allowed while {@code RestrictedAuth} is off, and while it is on,
      * {@code PUBLIC || granted} is allowed, and otherwise only {@code PREVIEW}/{@code ICON} - plus
      * {@code CHUNK} for a model an operator force-set on this player ({@code ignoresGrantsFor}). The port has no
      * separate preview/icon transfer (its previews ride inside the model payload - see the class javadoc), so the
-     * kinds collapse: the payload itself is the {@code CHUNK} case, and the forced-selection exception stays.</p>
+     * kinds collapse: the payload itself is the {@code CHUNK} case, and the forced-selection exception stays.
+     * </p>
      *
      * @param restrictedAuth the server's {@code RestrictedAuth} switch ({@link com.fox.ysmu.Config#RESTRICTED_AUTH})
-     * @param grants the player's granted ids, or {@code null} for "table not attached" (see {@link #canSelect})
-     * @param modelId the model whose bytes are about to be sent
-     * @param ignoresGrants whether this player's current selection was force-set by an operator
-     *        ({@link ExtendedModelInfo#ignoresGrantsFor(ResourceLocation)})
+     * @param grants         the player's granted ids, or {@code null} for "table not attached" (see {@link #canSelect})
+     * @param modelId        the model whose bytes are about to be sent
+     * @param ignoresGrants  whether this player's current selection was force-set by an operator
+     *                       ({@link ExtendedModelInfo#ignoresGrantsFor(ResourceLocation)})
      * @return whether the bytes may be sent
      */
     public static boolean canRequest(boolean restrictedAuth, @Nullable Set<ResourceLocation> grants,
@@ -154,7 +165,9 @@ public final class ModelAuthorization {
         return auth == null ? null : auth.getAuthModels();
     }
 
-    /** Whether {@code modelId} needs a grant at all ({@link ServerModelManager#accessOf}); what the lock display asks. */
+    /**
+     * Whether {@code modelId} needs a grant at all ({@link ServerModelManager#accessOf}); what the lock display asks.
+     */
     public static boolean requiresAuth(@Nullable ResourceLocation modelId) {
         return ServerModelManager.accessOf(modelId) == CatalogAccess.AUTHORIZED;
     }

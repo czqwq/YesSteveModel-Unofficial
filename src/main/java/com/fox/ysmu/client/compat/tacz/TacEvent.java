@@ -1,11 +1,12 @@
 package com.fox.ysmu.client.compat.tacz;
 
+import net.minecraft.entity.EntityLivingBase;
+
 import com.tacz.guns.api.event.common.GunFireEvent;
 import com.tacz.guns.api.event.common.GunMeleeEvent;
 import com.tacz.guns.api.event.common.GunReloadEvent;
 
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
-import net.minecraft.entity.EntityLivingBase;
 
 /**
  * Port of upstream {@code client/compat/tacz/TacEvent.java}: firing (including the empty-magazine click), melee and

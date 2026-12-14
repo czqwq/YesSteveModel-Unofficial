@@ -16,6 +16,7 @@ import org.jetbrains.annotations.NotNull;
 
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.resource.LegacyArrow;
 import com.fox.ysmu.model.resource.LegacyInfo;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.YesModelUtils;
@@ -39,50 +40,22 @@ public final class YsmFormat {
             return;
         }
         try {
-            Files.walkFileTree(rootPath, new SimpleFileVisitor<Path>() {
+            ModelScanWork.walkTree(rootPath, new SimpleFileVisitor<Path>() {
 
                 @Override
                 public FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attrs) {
-                    if (!Files.isRegularFile(file) || !file.getFileName()
+                    // 评审 17：regular/目录项判定直接用本次遍历已读到的属性；符号链接节点回退到跟随链接的旧判定。
+                    if (!ModelScanWork.isRegularFile(file, attrs) || !file.getFileName()
                         .toString()
                         .endsWith(".ysm")) {
                         return FileVisitResult.CONTINUE;
                     }
-                    String modelId = ModelIdUtil.getInternalModelId(
-                        removeExtension(OpenYsmFormat.toModelName(rootPath, file)));
-                    ModelIndexCache.Source source = ModelIndexCache
-                        .Source.of(ModelIndexCache.Scanner.LEGACY_YSM, rootPath, file);
-                    // 命中索引则跳过这个 .ysm：不解包、不解密、不烘 ModelData、不加密。
-                    if (ModelIndexCache.restoreIfHit(source, modelId)) {
+                    // 评审 04：同一份小写现代 .ysm 也会走到这里。先读短头识别，现代容器/MXC 已由
+                    // OpenYsmFormat 负责，legacy 扫描器不再为它算一次完整源指纹、再整读一次才发现不是 YSGP。
+                    if (OpenYsmFormat.isModernBinaryFile(file)) {
                         return FileVisitResult.CONTINUE;
                     }
-                    try {
-                        Map<String, byte[]> data = YesModelUtils.input(file.toFile());
-                        if (data.isEmpty()) {
-                            return FileVisitResult.CONTINUE;
-                        }
-                        if (!data.containsKey(MAIN_MODEL_FILE_NAME)) {
-                            return FileVisitResult.CONTINUE;
-                        }
-                        if (!data.containsKey(ARM_MODEL_FILE_NAME)) {
-                            return FileVisitResult.CONTINUE;
-                        }
-                        if (data.keySet()
-                            .stream()
-                            .noneMatch(fileName -> fileName.endsWith(".png"))) {
-                            return FileVisitResult.CONTINUE;
-                        }
-
-                        BakedModel baked = cacheModel(data, modelId);
-                        if (baked != null) {
-                            // 第 6 项：唯一登记入口（显式来源优先级 + 同名冲突日志），不再是裸 put。
-                            // phase78：设置声明快照与登记一起交出。
-                            registerModel(modelId, baked.info, null, file, rootPath, baked.declarations);
-                            ModelIndexCache.remember(source, modelId, baked.info, null, baked.declarations);
-                        }
-                    } catch (Exception | LinkageError e) {
-                        ysmu.LOG.warn("Failed to cache legacy .ysm model {}", file, e);
-                    }
+                    ModelScanWork.submit(file, () -> cacheFile(rootPath, file));
                     return FileVisitResult.CONTINUE;
                 }
             });
@@ -91,12 +64,53 @@ public final class YsmFormat {
         }
     }
 
+    private static void cacheFile(Path rootPath, Path file) {
+        String modelId = ModelIdUtil.getInternalModelId(removeExtension(OpenYsmFormat.toModelName(rootPath, file)));
+        ModelIndexCache.Source source = ModelIndexCache.Source.of(ModelIndexCache.Scanner.LEGACY_YSM, rootPath, file);
+        // 命中索引则跳过这个 .ysm：不解包、不解密、不烘 ModelData、不加密。
+        if (ModelIndexCache.restoreIfHit(source, modelId)) {
+            return;
+        }
+        try {
+            LoadingPerf.sourceFullRead(Files.size(file));
+            Map<String, byte[]> data = YesModelUtils.input(file.toFile());
+            if (data.isEmpty()) {
+                return;
+            }
+            if (!data.containsKey(MAIN_MODEL_FILE_NAME)) {
+                return;
+            }
+            if (!data.containsKey(ARM_MODEL_FILE_NAME)) {
+                return;
+            }
+            if (data.keySet()
+                .stream()
+                .noneMatch(fileName -> fileName.endsWith(".png"))) {
+                return;
+            }
+
+            BakedModel baked = cacheModel(data, modelId);
+            if (baked != null) {
+                // 第 6 项：唯一登记入口（显式来源优先级 + 同名冲突日志），不再是裸 put。
+                // phase78：设置声明快照与登记一起交出。
+                registerModel(modelId, baked.info, null, file, rootPath, baked.declarations);
+                ModelIndexCache.remember(source, modelId, baked.info, null, baked.declarations);
+            }
+        } catch (Exception | LinkageError e) {
+            ysmu.LOG.warn("Failed to cache legacy .ysm model {}", file, e);
+        }
+    }
+
     private static BakedModel cacheModel(Map<String, byte[]> input, String modelId) {
         try {
             ModelData data = getModelData(input, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
             // 声明快照与登记来自同一个 ModelData（.ysm 容器没有 ysm.json 声明段，通常是空声明）。
-            return new BakedModel(info, ConfigDeclarations.from(data.getWheelDeclarations().values()));
+            return new BakedModel(
+                info,
+                ConfigDeclarations.from(
+                    data.getWheelDeclarations()
+                        .values()));
         } catch (Exception | LinkageError e) {
             // M-16/M-18:统一日志,单个模型失败不影响其余模型。
             ysmu.LOG.warn("Failed to cache .ysm model {}", modelId, e);
@@ -131,6 +145,14 @@ public final class YsmFormat {
         animation.put("main", getBytes(data, MAIN_ANIMATION_FILE_NAME));
         animation.put("arm", getBytes(data, ARM_ANIMATION_FILE_NAME));
         animation.put("extra", getBytes(data, EXTRA_ANIMATION_FILE_NAME));
+
+        LegacyArrow.append(
+            model,
+            texture,
+            animation,
+            data.get(LegacyArrow.MODEL_FILE),
+            data.get(LegacyArrow.TEXTURE_FILE),
+            data.get(LegacyArrow.ANIMATION_FILE));
 
         return new ModelData(modelId, Type.YSM, model, texture, animation);
     }

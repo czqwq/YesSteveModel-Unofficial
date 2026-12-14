@@ -61,9 +61,10 @@ public final class PackUserFunctions {
      * ({@code 碰墙抬手初始化@player_init.molang} and {@code 随机眨眼初始化@player_init.molang}), so a single-slot map
      * would silently drop one of them.
      */
-    private static final Map<ResourceLocation, Map<String, List<PackFunctionScript>>> HOOKS_BY_MODEL =
-        Maps.newConcurrentMap();
+    private static final Map<ResourceLocation, Map<String, List<PackFunctionScript>>> HOOKS_BY_MODEL = Maps
+        .newConcurrentMap();
     private static final ThreadLocal<Map<String, PackFunctionScript>> CURRENT = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> CALL_DEPTH = ThreadLocal.withInitial(() -> 0);
     private static final ThreadLocal<Map<String, List<PackFunctionScript>>> CURRENT_HOOKS = new ThreadLocal<>();
     private static final Set<String> WARNED = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     /**
@@ -112,8 +113,10 @@ public final class PackUserFunctions {
                         .add(script);
                 }
             } catch (Exception | LinkageError e) {
-                warnOnce(fileName, e.getClass()
-                    .getSimpleName());
+                warnOnce(
+                    fileName,
+                    e.getClass()
+                        .getSimpleName());
             }
         }
         if (!scripts.isEmpty()) {
@@ -163,6 +166,8 @@ public final class PackUserFunctions {
         CURRENT.remove();
         CURRENT_HOOKS.remove();
         INITIALIZED.clear();
+        LAST_TICK.clear();
+        CALL_DEPTH.remove();
     }
 
     /**
@@ -266,8 +271,7 @@ public final class PackUserFunctions {
     }
 
     private static String stripExtension(String fileName) {
-        return fileName.endsWith(EXTENSION) ? fileName.substring(0, fileName.length() - EXTENSION.length())
-            : fileName;
+        return fileName.endsWith(EXTENSION) ? fileName.substring(0, fileName.length() - EXTENSION.length()) : fileName;
     }
 
     private static void warnOnce(String key, String reason) {
@@ -299,11 +303,18 @@ public final class PackUserFunctions {
                 warnOnce(PREFIX + this.name, "no pack function with this name was loaded for the rendered model");
                 return 0;
             }
-            UserFunctionArguments.push(this.arguments);
+            // Upstream ExpressionPolicy.java:14: at most 32 active user functions per top-level invocation.
+            int depth = CALL_DEPTH.get();
+            if (depth >= MolangScriptInterpreter.MAX_CALL_DEPTH) return 0;
+            CALL_DEPTH.set(depth + 1);
+            boolean pushed = false;
             try {
+                UserFunctionArguments.push(this.arguments);
+                pushed = true;
                 return script.evaluate(GeckoLibCache.getInstance().parser);
             } finally {
-                UserFunctionArguments.pop();
+                if (pushed) UserFunctionArguments.pop();
+                CALL_DEPTH.set(depth);
             }
         }
     }

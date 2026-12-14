@@ -18,18 +18,22 @@ import software.bernie.geckolib3.core.molang.expressions.MolangExpression;
  * because the position wraps at the animation length and would otherwise turn a loop
  * into a negative jump. The position is used in exactly three places:
  * <ul>
- *   <li>a first attachment far from 0 ({@code > MAX_CATCH_UP_TICKS}) aligns without
- *       enumerating the missed cycles;</li>
- *   <li>a first attachment at a small non-zero phase (a late join) aligns to that
- *       phase without replaying the events that already passed;</li>
- *   <li>a zero-delta report at a <em>different</em> position is a re-anchor (custom
- *       seek, restart, resume): the cursors rebase to the new phase without replaying
- *       the skipped interval. A zero delta at the <em>same</em> position is a stalled
- *       clock (e.g. HOLD clamped at the last frame) and changes nothing.</li>
+ * <li>a first attachment far from 0 ({@code > MAX_CATCH_UP_TICKS}) aligns without
+ * enumerating the missed cycles;</li>
+ * <li>a first attachment at a small non-zero phase (a late join) aligns to that
+ * phase without replaying the events that already passed;</li>
+ * <li>a zero-delta report at a <em>different</em> position is a re-anchor (custom
+ * seek, restart, resume): the cursors rebase to the new phase without replaying
+ * the skipped interval. A zero delta at the <em>same</em> position is a stalled
+ * clock (e.g. HOLD clamped at the last frame) and changes nothing.</li>
  * </ul>
  */
 public final class TimelineEventScheduler {
-    public interface Sink { void dispatch(MolangExpression program, String source); }
+
+    public interface Sink {
+
+        void dispatch(MolangExpression program, String source);
+    }
 
     public static final int MAX_CONTRIBUTORS = 128;
     public static final int MAX_EVENTS_PER_CONTRIBUTOR = 16384;
@@ -41,33 +45,52 @@ public final class TimelineEventScheduler {
     private static final double CLOCK_REBASE = 4294967296.0d;
 
     public static final class Event {
+
         final double time;
         /** Source text; kept for identity/equality and diagnostics, never parsed. */
         final String data;
         /** Parsed program of this instruction, evaluated on dispatch (see Animation#instructionKeyframes). */
         final MolangExpression program;
+
         public Event(double time, String data, MolangExpression program) {
             this.time = Double.isFinite(time) && time > 0 ? time : 0;
             this.data = data == null ? "" : data;
             this.program = program;
         }
-        public double getTime() { return time; }
-        public String getData() { return data; }
-        public MolangExpression getProgram() { return program; }
-        @Override public boolean equals(Object o) {
+
+        public double getTime() {
+            return time;
+        }
+
+        public String getData() {
+            return data;
+        }
+
+        public MolangExpression getProgram() {
+            return program;
+        }
+
+        @Override
+        public boolean equals(Object o) {
             if (!(o instanceof Event)) return false;
             Event e = (Event) o;
             return Double.compare(time, e.time) == 0 && data.equals(e.data);
         }
-        @Override public int hashCode() { return Objects.hash(time, data); }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(time, data);
+        }
     }
 
     public static final class Contributor {
+
         final String id;
         final double period;
         final boolean loops;
         final Event[] events;
         final int contentHash;
+
         Contributor(String id, double period, boolean loops, Event[] events) {
             this.id = id == null ? "" : id;
             this.period = Double.isFinite(period) && period > 0 ? period : 0;
@@ -75,16 +98,32 @@ public final class TimelineEventScheduler {
             this.events = events;
             this.contentHash = Objects.hash(this.id, this.period, this.loops, java.util.Arrays.hashCode(events));
         }
-        public String getId() { return id; }
-        public double getPeriod() { return period; }
-        public boolean isLooping() { return loops; }
-        public int getEventCount() { return events.length; }
+
+        public String getId() {
+            return id;
+        }
+
+        public double getPeriod() {
+            return period;
+        }
+
+        public boolean isLooping() {
+            return loops;
+        }
+
+        public int getEventCount() {
+            return events.length;
+        }
+
         Contributor truncated(int n) {
             return n >= events.length ? this : new Contributor(id, period, loops, java.util.Arrays.copyOf(events, n));
         }
+
         boolean contentEquals(Contributor other) {
-            return other != null && contentHash == other.contentHash && id.equals(other.id)
-                && Double.compare(period, other.period) == 0 && loops == other.loops
+            return other != null && contentHash == other.contentHash
+                && id.equals(other.id)
+                && Double.compare(period, other.period) == 0
+                && loops == other.loops
                 && java.util.Arrays.equals(events, other.events);
         }
     }
@@ -97,6 +136,7 @@ public final class TimelineEventScheduler {
     }
 
     private static final class Cursor {
+
         final Contributor source;
         int index;
         int emitted;
@@ -104,12 +144,18 @@ public final class TimelineEventScheduler {
         double targetPhase;
         double next;
         boolean fresh = true;
-        /** Set when this cursor used up its per-frame budget and was realigned to the
-         *  current phase: it must not be reconsidered in the same advance, otherwise the
-         *  realign would reset {@code next} and the due-event test would match forever
-         *  (a livelock that froze the render thread for minutes). */
+        /**
+         * Set when this cursor used up its per-frame budget and was realigned to the
+         * current phase: it must not be reconsidered in the same advance, otherwise the
+         * realign would reset {@code next} and the due-event test would match forever
+         * (a livelock that froze the render thread for minutes).
+         */
         boolean skippedThisAdvance;
-        Cursor(Contributor source) { this.source = source; }
+
+        Cursor(Contributor source) {
+            this.source = source;
+        }
+
         void atStart() {
             phase = 0;
             index = 0;
@@ -117,20 +163,26 @@ public final class TimelineEventScheduler {
             fresh = false;
             checkEnd();
         }
+
         void checkEnd() {
             if (index >= source.events.length || (source.period > 0 && source.events[index].time > source.period + EPS))
                 next = Double.POSITIVE_INFINITY;
         }
+
         void step() {
             double old = source.events[index].time;
             index++;
             if (index == source.events.length) {
-                if (!source.loops) { next = Double.POSITIVE_INFINITY; return; }
+                if (!source.loops) {
+                    next = Double.POSITIVE_INFINITY;
+                    return;
+                }
                 index = 0;
                 next += source.period - old + source.events[0].time;
             } else next += source.events[index].time - old;
             checkEnd();
         }
+
         void align(double time) {
             phase = source.loops ? time % source.period : time;
             index = firstAfter(source, phase);
@@ -151,13 +203,17 @@ public final class TimelineEventScheduler {
     private long skippedEvents;
     private long skippedAdvances;
     private long seeks;
-    /** Last playback position handed to {@link #advanceFrame}. Tells a zero-delta
-     *  re-anchor (seek/restart/resume) from a genuinely stalled clock: only a position
-     *  change together with delta 0 rebases the cursors. */
+    /**
+     * Last playback position handed to {@link #advanceFrame}. Tells a zero-delta
+     * re-anchor (seek/restart/resume) from a genuinely stalled clock: only a position
+     * change together with delta 0 rebases the cursors.
+     */
     private double lastPosition = Double.NaN;
-    /** Implicit rebases applied from the position+delta stream (see
-     *  {@link #advanceFrame}); explicit {@link #seekTo} calls are counted by
-     *  {@link #getSeekCount()}. */
+    /**
+     * Implicit rebases applied from the position+delta stream (see
+     * {@link #advanceFrame}); explicit {@link #seekTo} calls are counted by
+     * {@link #getSeekCount()}.
+     */
     private long rebases;
     private int truncatedContributors;
     private int truncatedEvents;
@@ -172,16 +228,22 @@ public final class TimelineEventScheduler {
         for (Contributor raw : program) {
             if (raw == null || raw.events.length == 0) continue;
             if (cursors.size() >= MAX_CONTRIBUTORS || total >= MAX_TOTAL_EVENTS) {
-                truncatedContributors++; continue;
+                truncatedContributors++;
+                continue;
             }
             int allowed = Math.min(raw.events.length, Math.min(MAX_EVENTS_PER_CONTRIBUTOR, MAX_TOTAL_EVENTS - total));
             truncatedEvents += raw.events.length - allowed;
             Contributor source = raw.truncated(allowed);
             total += allowed;
             Cursor reused = null;
-            for (Cursor old : previous) if (old.source.contentEquals(source)) { reused = old; break; }
-            if (reused != null) { previous.remove(reused); cursors.add(reused); }
-            else cursors.add(new Cursor(source));
+            for (Cursor old : previous) if (old.source.contentEquals(source)) {
+                reused = old;
+                break;
+            }
+            if (reused != null) {
+                previous.remove(reused);
+                cursors.add(reused);
+            } else cursors.add(new Cursor(source));
         }
     }
 
@@ -209,19 +271,20 @@ public final class TimelineEventScheduler {
                 lastPosition = position;
                 return 0;
             }
-        } else if (delta == 0.0d && Double.isFinite(position) && Double.isFinite(lastPosition)
+        } else if (delta == 0.0d && Double.isFinite(position)
+            && Double.isFinite(lastPosition)
             && Math.abs(position - lastPosition) > EPS) {
-            // A zero-delta report at a different position is a re-anchor (custom seek,
-            // restart or resume), not a stalled clock: rebase every cursor to the new
-            // phase without replaying the skipped interval. The schedule stays
-            // delta-driven afterwards, so this only moves where the next events are
-            // measured from.
-            clock = Math.max(0.0d, position);
-            for (Cursor c : cursors) c.align(clock);
-            lastPosition = clock;
-            rebases++;
-            return 0;
-        }
+                // A zero-delta report at a different position is a re-anchor (custom seek,
+                // restart or resume), not a stalled clock: rebase every cursor to the new
+                // phase without replaying the skipped interval. The schedule stays
+                // delta-driven afterwards, so this only moves where the next events are
+                // measured from.
+                clock = Math.max(0.0d, position);
+                for (Cursor c : cursors) c.align(clock);
+                lastPosition = clock;
+                rebases++;
+                return 0;
+            }
         for (Cursor c : cursors) {
             c.emitted = 0;
             c.skippedThisAdvance = false;
@@ -274,7 +337,8 @@ public final class TimelineEventScheduler {
                 skipped = true;
                 continue;
             }
-            if (sink != null) sink.dispatch(best.source.events[best.index].program, best.source.events[best.index].data);
+            if (sink != null)
+                sink.dispatch(best.source.events[best.index].program, best.source.events[best.index].data);
             count++;
             best.emitted++;
             best.step();
@@ -297,6 +361,7 @@ public final class TimelineEventScheduler {
         if (c.source.loops) return (c.phase + delta % c.source.period) % c.source.period;
         return Math.min(Double.MAX_VALUE, c.phase + delta);
     }
+
     private void advanceClock(double delta) {
         clock += delta;
         if (!Double.isFinite(clock) || clock >= CLOCK_REBASE) {
@@ -305,8 +370,15 @@ public final class TimelineEventScheduler {
             clock = 0;
         }
     }
-    public int advance(double delta, Sink sink) { return advanceFrame(clock + delta, delta, sink); }
-    public void start(Sink sink) { if (!started) advance(0, sink); }
+
+    public int advance(double delta, Sink sink) {
+        return advanceFrame(clock + delta, delta, sink);
+    }
+
+    public void start(Sink sink) {
+        if (!started) advance(0, sink);
+    }
+
     public void seekTo(double position) {
         if (!Double.isFinite(position)) return;
         clock = Math.max(0, position);
@@ -315,32 +387,75 @@ public final class TimelineEventScheduler {
         lastPosition = clock;
         seeks++;
     }
+
     private static int firstAfter(Contributor c, double phase) {
         int low = 0, high = c.events.length;
         while (low < high) {
             int mid = (low + high) >>> 1;
-            if (c.events[mid].time <= phase + EPS) low = mid + 1; else high = mid;
+            if (c.events[mid].time <= phase + EPS) low = mid + 1;
+            else high = mid;
         }
         return low;
     }
-    private static long saturatingIncrement(long n) { return n == Long.MAX_VALUE ? n : n + 1; }
+
+    private static long saturatingIncrement(long n) {
+        return n == Long.MAX_VALUE ? n : n + 1;
+    }
+
     public void reset() {
-        cursors.clear(); started = false; clock = 0;
+        cursors.clear();
+        started = false;
+        clock = 0;
         skippedEvents = skippedAdvances = seeks = rebases = 0;
         lastPosition = Double.NaN;
         truncatedEvents = truncatedContributors = 0;
     }
-    public boolean isStarted() { return started; }
-    public double getClock() { return clock; }
-    public int getContributorCount() { return cursors.size(); }
-    public int getCursorCount() { return cursors.size(); }
-    public int getTrackedEventCount() { int n = 0; for (Cursor c : cursors) n += c.source.events.length; return n; }
+
+    public boolean isStarted() {
+        return started;
+    }
+
+    public double getClock() {
+        return clock;
+    }
+
+    public int getContributorCount() {
+        return cursors.size();
+    }
+
+    public int getCursorCount() {
+        return cursors.size();
+    }
+
+    public int getTrackedEventCount() {
+        int n = 0;
+        for (Cursor c : cursors) n += c.source.events.length;
+        return n;
+    }
+
     /** Lower bound of dropped event batches; never enumerates missed cycles to count them. */
-    public long getSkippedEvents() { return skippedEvents; }
-    public long getSkippedAdvances() { return skippedAdvances; }
-    public long getSeekCount() { return seeks; }
+    public long getSkippedEvents() {
+        return skippedEvents;
+    }
+
+    public long getSkippedAdvances() {
+        return skippedAdvances;
+    }
+
+    public long getSeekCount() {
+        return seeks;
+    }
+
     /** Implicit rebases applied because a zero-delta report carried a new position. */
-    public long getRebaseCount() { return rebases; }
-    public int getTruncatedContributors() { return truncatedContributors; }
-    public int getTruncatedEvents() { return truncatedEvents; }
+    public long getRebaseCount() {
+        return rebases;
+    }
+
+    public int getTruncatedContributors() {
+        return truncatedContributors;
+    }
+
+    public int getTruncatedEvents() {
+        return truncatedEvents;
+    }
 }

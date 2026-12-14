@@ -2,6 +2,7 @@ package software.bernie.geckolib3.core.molang.functions;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
+
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 
 public class FirstOrder extends Function {

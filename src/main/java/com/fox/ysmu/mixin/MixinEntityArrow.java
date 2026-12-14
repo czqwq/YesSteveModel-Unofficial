@@ -79,8 +79,10 @@ public abstract class MixinEntityArrow implements IProjectileModelArrow {
             ExtendedModelInfo eep = ExtendedModelInfo.get(player);
             if (eep != null && eep.getModelId() != null) {
                 ((Entity) (Object) this).getDataWatcher()
-                    .updateObject(ysmu$DW_MODEL_ID, eep.getModelId()
-                        .toString());
+                    .updateObject(
+                        ysmu$DW_MODEL_ID,
+                        eep.getModelId()
+                            .toString());
                 if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_RENDER) {
                     ysmu.LOG.info("[YSMU-ARROW] set model id {} on the arrow entity", eep.getModelId());
                 }
@@ -98,8 +100,8 @@ public abstract class MixinEntityArrow implements IProjectileModelArrow {
     @Inject(
         method = "<init>(Lnet/minecraft/world/World;Lnet/minecraft/entity/EntityLivingBase;Lnet/minecraft/entity/EntityLivingBase;FF)V",
         at = @At("TAIL"))
-    private void ysmu$onConstructTargeted(World world, EntityLivingBase shooter, EntityLivingBase target, float velocity,
-        float inaccuracy, CallbackInfo ci) {
+    private void ysmu$onConstructTargeted(World world, EntityLivingBase shooter, EntityLivingBase target,
+        float velocity, float inaccuracy, CallbackInfo ci) {
         ysmu$captureShootItem(shooter);
         ysmu$captureOwner(shooter);
     }

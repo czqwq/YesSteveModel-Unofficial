@@ -117,8 +117,12 @@ public final class BakedAnimationCache {
 
     /** Writes one parsed animation file; a failed write only means the next session parses again. */
     public static void store(String identity, String animationKey, String inputDigest, AnimationFile file) {
-        if (!isEnabled() || identity == null || identity.isEmpty() || animationKey == null || inputDigest == null
-            || file == null || file.animations.isEmpty()) {
+        if (!isEnabled() || identity == null
+            || identity.isEmpty()
+            || animationKey == null
+            || inputDigest == null
+            || file == null
+            || file.animations.isEmpty()) {
             return;
         }
         prepareAsync();
@@ -170,15 +174,19 @@ public final class BakedAnimationCache {
         StringBuilder name = new StringBuilder(Math.min(animationKey.length(), MAX_KEY_NAME));
         for (int index = 0; index < animationKey.length() && name.length() < MAX_KEY_NAME; index++) {
             char character = Character.toLowerCase(animationKey.charAt(index));
-            name.append((character >= 'a' && character <= 'z') || (character >= '0' && character <= '9')
-                || character == '.' || character == '_' || character == '-' ? character : '_');
+            name.append(
+                (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9')
+                    || character == '.'
+                    || character == '_'
+                    || character == '-' ? character : '_');
         }
         String sanitized = name.toString();
         if (sanitized.equals(animationKey)) {
             return sanitized;
         }
-        return sanitized + "-" + Md5Utils.md5Hex(animationKey.getBytes(StandardCharsets.UTF_8))
-            .substring(0, 8);
+        return sanitized + "-"
+            + Md5Utils.md5Hex(animationKey.getBytes(StandardCharsets.UTF_8))
+                .substring(0, 8);
     }
 
     private static byte[] serialize(AnimationFile file) {
@@ -194,10 +202,9 @@ public final class BakedAnimationCache {
         return buffer.toByteArray();
     }
 
-    private static void writeFile(Path target, String identity, String animationKey, String inputDigest,
-        byte[] payload) throws IOException {
-        try (DataOutputStream out = new DataOutputStream(
-            Files.newOutputStream(target))) {
+    private static void writeFile(Path target, String identity, String animationKey, String inputDigest, byte[] payload)
+        throws IOException {
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(target))) {
             out.writeUTF(MAGIC);
             out.writeInt(BAKE_FORMAT);
             out.writeUTF(abiTag());
@@ -213,8 +220,7 @@ public final class BakedAnimationCache {
 
     @Nullable
     private static AnimationFile read(Path file, String identity, String animationKey, String inputDigest) {
-        try (DataInputStream in = new DataInputStream(
-            Files.newInputStream(file))) {
+        try (DataInputStream in = new DataInputStream(Files.newInputStream(file))) {
             if (!MAGIC.equals(in.readUTF())) {
                 return discard(file, "bad magic");
             }
@@ -250,8 +256,10 @@ public final class BakedAnimationCache {
             }
             return (AnimationFile) value;
         } catch (IOException | ClassNotFoundException | RuntimeException e) {
-            return discard(file, e.getClass()
-                .getSimpleName());
+            return discard(
+                file,
+                e.getClass()
+                    .getSimpleName());
         }
     }
 
@@ -300,8 +308,7 @@ public final class BakedAnimationCache {
             if (className.length() == 1) {
                 return true;
             }
-            return className.startsWith("software.bernie.geckolib3.")
-                || className.startsWith("com.eliotlash.mclib.")
+            return className.startsWith("software.bernie.geckolib3.") || className.startsWith("com.eliotlash.mclib.")
                 || className.startsWith("it.unimi.dsi.fastutil.")
                 || className.startsWith("java.lang.")
                 || className.startsWith("java.util.");

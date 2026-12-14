@@ -171,18 +171,22 @@ public class JsonKeyFrameUtils {
     /**
      * Reads a keyframe's easing mode.
      *
-     * <p>Upstream's answer, copied: {@code EasingType.fromJson}
+     * <p>
+     * Upstream's answer, copied: {@code EasingType.fromJson}
      * ({@code tmp/YesSteveModel-dev-1.20 .../geckolib3/core/keyframe/bone/EasingType.java:11-27}) recognises
-     * exactly two spellings, {@code linear} and {@code catmullrom}, and maps <b>everything else to LINEAR</b>.</p>
+     * exactly two spellings, {@code linear} and {@code catmullrom}, and maps <b>everything else to LINEAR</b>.
+     * </p>
      *
-     * <p>This method used to spell the value as an {@link EasingType} constant and {@code throw} when that
+     * <p>
+     * This method used to spell the value as an {@link EasingType} constant and {@code throw} when that
      * failed - and a throw here aborts the whole animation's assembly, so one unexpected word in one keyframe
      * cost the entire clip. {@code "step"} is the concrete case: this engine has an {@code EasingType.Step}, but
      * upstream has no such mode and a pack that writes it would be interpolated linearly by upstream. It is
      * therefore mapped to LINEAR here too, deliberately, together with every other spelling this engine has an
      * enum constant for - those constants remain reachable from the Java API
      * ({@code new AnimationController(..., EasingType, ...)}), they are just not a JSON vocabulary. The
-     * alternatives are documented per enum constant in {@link EasingType}.</p>
+     * alternatives are documented per enum constant in {@link EasingType}.
+     * </p>
      */
     private static EasingType getEasingType(JsonElement element) {
         final String easingString;
@@ -219,14 +223,16 @@ public class JsonKeyFrameUtils {
      * Reads {@code easingArgs} as the {@code List<Double>} that {@link KeyFrame#easingArgs} declares and that
      * {@code EasingManager.ease} consumes as {@code Double}.
      *
-     * <p>It used to answer {@code JsonAnimationUtils.convertJsonArrayToList}'s raw {@code Gson}-built
+     * <p>
+     * It used to answer {@code JsonAnimationUtils.convertJsonArrayToList}'s raw {@code Gson}-built
      * {@code ArrayList} while declaring {@code List<IValue>}: numeric entries were {@code Double}, but a string
      * entry stayed a {@code String}, and {@code EasingManager.ease}'s {@code easingArgs.get(0)} assigns straight
      * into a {@code Double} - i.e. any pack writing a non-numeric argument threw {@code ClassCastException} at
      * animation-evaluation time, every frame. Easing arguments are numeric by definition (they are the step
      * count / overshoot factor / bounciness of the curve), so each entry is converted here, once, at parse time;
      * a text entry is evaluated as a Molang expression exactly once, which is the only timing consistent with the
-     * {@code List<Double>} contract the evaluator has.</p>
+     * {@code List<Double>} contract the evaluator has.
+     * </p>
      */
     private static List<Double> getEasingArgs(JsonElement element, MolangParser parser) {
         JsonElement easingArgs = element.getAsJsonObject()

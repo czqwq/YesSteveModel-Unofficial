@@ -11,7 +11,7 @@ This living ExecPlan follows .agent/PLANS.md. Players can play one asset under m
 - [x] Connect existing tick and reload/disconnect clear through YSMSoundManager.
 - [x] Coordinate actual custom instruction/keyframe/holder lifecycle hooks with audit and player hooks with verify; implement sync hook locally.
 - [x] Read integrated custom-instruction/sound listeners, player hooks, form drain and GUI close; request and receive NPC UI classification correction.
-- [ ] Have Lead compile/test after all concurrent edits stop.
+- [x] 2026-12-06: Integrated Opus playback compiles; independent codec checks 29 PASS and model regression checks 58 PASS. Earlier JUnit suites below were not rerun by this task.
 
 ## Authority and discoveries
 
@@ -39,9 +39,9 @@ No Gradle, classpath assembly, commits or proxy startup is allowed for this cont
 ## Decision Log
 
 
-Do not copy the reference branch's id loss: the requested id never becomes soundName. Reuse existing MolangStringPool, do not add another pool. Keep G09 deferred: the parser accepts only Vorbis identification headers and uses CodecJOrbis, whereas upstream CustomSoundInstance.java:30-50 acquires managed Vorbis/Opus streams. Supporting Opus requires a real decoder/provider plus ownership cleanup; changing the validation predicate alone would feed unsupported bytes to the codec. No codec dependency was added.
+Do not copy the reference branch's id loss: the requested id never becomes soundName. Reuse existing MolangStringPool, do not add another pool. Historical G09 decision: the old parser admitted only Vorbis because CodecJOrbis could not decode Opus. This was superseded on 2026-12-06 by bundled Concentus + CodecOpus, not by relaxing the old header predicate. Both direct playback entries now use ModelAudio encoding admission and routing; ownership cleanup remains in this plan's original managers.
 
 ## Outcomes & Retrospective
 
 
-Implementation is source-reviewed but not compiled or runtime-verified. Required engine/host hooks are coordinated, not assumed complete merely because API classes exist. Remaining verification and any lifecycle corrections belong to the final integrated review and Lead build. G09 remains an explicit gap.
+Implementation is source-reviewed but not compiled or runtime-verified. Required engine/host hooks are coordinated, not assumed complete merely because API classes exist. This historical review was superseded for G09 by the 2026-12-06 decoder implementation. See docs/OPUS_VALIDATION.md for current evidence and limits; the earlier complete ownership scenario list is not implied by a codec compile alone.

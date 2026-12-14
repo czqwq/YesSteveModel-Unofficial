@@ -8,7 +8,6 @@ import java.util.Map;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.math.NumberUtils;
 
-import com.eliotlash.mclib.math.Constant;
 import com.eliotlash.mclib.math.IValue;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
@@ -44,16 +43,16 @@ import software.bernie.geckolib3.util.AnimationUtils;
  * {@code JsonAnimationUtils.deserializeJsonToAnimation} / {@code JsonKeyFrameUtils} (JSON -> Animation), including the
  * choices that only make sense when both halves are read together:
  * <ul>
- *   <li>a single zero-time keyframe without pre-data is written as a bare vector, which also drops its
- *       {@code lerp_mode};</li>
- *   <li>{@code pre}/{@code post} are expanded into two keyframes {@code 1e-7} seconds apart, and each keyframe's
- *       {@code time} is the difference from the previous one, multiplied by 20;</li>
- *   <li>rotation degrees become radians with X and Y negated, but <b>only</b> for literal numbers: a MoLang string is
- *       left alone, which is what {@code xValue instanceof ConstantValue} does on the JSON side;</li>
- *   <li>timeline events sharing a timestamp are merged into one instruction string joined by {@code ";\n"}, and sound
- *       effects sharing one keep the last;</li>
- *   <li>{@code animation_length} comes from the payload when positive, and is then raised to at least the keyframe span
- *       (a step {@code post} on the last frame would otherwise never be reachable).</li>
+ * <li>a single zero-time keyframe without pre-data is written as a bare vector, which also drops its
+ * {@code lerp_mode};</li>
+ * <li>{@code pre}/{@code post} are expanded into two keyframes {@code 1e-7} seconds apart, and each keyframe's
+ * {@code time} is the difference from the previous one, multiplied by 20;</li>
+ * <li>rotation degrees become radians with X and Y negated, but <b>only</b> for literal numbers: a MoLang string is
+ * left alone, which is what {@code xValue instanceof ConstantValue} does on the JSON side;</li>
+ * <li>timeline events sharing a timestamp are merged into one instruction string joined by {@code ";\n"}, and sound
+ * effects sharing one keep the last;</li>
+ * <li>{@code animation_length} comes from the payload when positive, and is then raised to at least the keyframe span
+ * (a step {@code post} on the last frame would otherwise never be reachable).</li>
  * </ul>
  * The {@code AnimEquivProbe} under {@code tmp/_analysis/probe-bake} compares this builder's output field by field
  * against the JSON path for every animation of the built-in packs; a change to either side must keep that probe
@@ -114,7 +113,8 @@ public final class RawAnimationBuilder {
             soundEffects.put(timeKey(effect.timestamp), effect.effectName);
         }
         for (Map.Entry<String, String> entry : soundEffects.entrySet()) {
-            animation.soundKeyFrames.add(new EventKeyFrame<>(Double.parseDouble(entry.getKey()) * 20, entry.getValue()));
+            animation.soundKeyFrames
+                .add(new EventKeyFrame<>(Double.parseDouble(entry.getKey()) * 20, entry.getValue()));
         }
 
         Map<String, List<String>> timeline = new LinkedHashMap<>();
@@ -128,8 +128,8 @@ public final class RawAnimationBuilder {
         for (Map.Entry<String, List<String>> entry : timeline.entrySet()) {
             List<String> instructions = entry.getValue();
             String text = instructions.size() == 1 ? instructions.get(0) : String.join(";\n", instructions);
-            animation.customInstructionKeyframes.add(
-                new EventKeyFrame<>(Double.parseDouble(entry.getKey()) * 20, text));
+            animation.customInstructionKeyframes
+                .add(new EventKeyFrame<>(Double.parseDouble(entry.getKey()) * 20, text));
         }
 
         for (RawYsmModel.RawBoneAnimation bone : source.boneAnimations) {
@@ -255,8 +255,7 @@ public final class RawAnimationBuilder {
         }
     }
 
-    private static void updateKeyframes(java.security.MessageDigest digest,
-        List<RawYsmModel.RawKeyframe> keyframes) {
+    private static void updateKeyframes(java.security.MessageDigest digest, List<RawYsmModel.RawKeyframe> keyframes) {
         updateInt(digest, keyframes.size());
         for (RawYsmModel.RawKeyframe keyframe : keyframes) {
             updateInt(digest, Float.floatToRawIntBits(keyframe.timestamp));
@@ -294,6 +293,7 @@ public final class RawAnimationBuilder {
         digest.update((byte) (value >>> 8));
         digest.update((byte) value);
     }
+
     private static void appendChannel(StringBuilder text, List<RawYsmModel.RawKeyframe> keyframes) {
         for (RawYsmModel.RawKeyframe keyframe : keyframes) {
             appendValues(text, keyframe.preData);

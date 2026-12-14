@@ -29,7 +29,10 @@ public final class PersonView {
     public static int getPersonView(IContext<? extends Entity> ctx) {
         Minecraft mc = ctx.mc();
         Entity entity = ctx.entity();
-        if (mc != null && entity != null && entity == mc.thePlayer && ctx.animationEvent().isRenderingInLevel()) {
+        if (mc != null && entity != null
+            && entity == mc.thePlayer
+            && ctx.animationEvent()
+                .isRenderingInLevel()) {
             return mc.gameSettings.thirdPersonView;
         }
         return THIRD_PERSON_FRONT;

@@ -97,10 +97,12 @@ public final class OpenYsmAnimationControllerRegistry {
         return CONTROLLERS.get(animationId);
     }
 
-    /** {@code pre_parallelN} / {@code parallelN} — OpenYSM's ParallelProcessor
-     *  animation-name matcher ({@code ^(pre_)?parallel[0-7]$}). */
-    private static final java.util.regex.Pattern IMPLICIT_PARALLEL_ANIMATION =
-        java.util.regex.Pattern.compile("^(pre_parallel|parallel)([0-7])$");
+    /**
+     * {@code pre_parallelN} / {@code parallelN} — OpenYSM's ParallelProcessor
+     * animation-name matcher ({@code ^(pre_)?parallel[0-7]$}).
+     */
+    private static final java.util.regex.Pattern IMPLICIT_PARALLEL_ANIMATION = java.util.regex.Pattern
+        .compile("^(pre_parallel|parallel)([0-7])$");
 
     /**
      * Creates {@code player.pre_parallel_N} / {@code player.parallel_N} controllers
@@ -142,7 +144,8 @@ public final class OpenYsmAnimationControllerRegistry {
             String controllerName = "player." + matcher.group(1) + "_" + matcher.group(2);
             String shortName = matcher.group(1) + "_" + matcher.group(2);
             if (set.controllers.containsKey(controllerName) || set.controllers.containsKey(shortName)
-                || set.declaredNames.contains(controllerName) || set.declaredNames.contains(shortName)) {
+                || set.declaredNames.contains(controllerName)
+                || set.declaredNames.contains(shortName)) {
                 continue;
             }
             State state = new State();
@@ -160,8 +163,7 @@ public final class OpenYsmAnimationControllerRegistry {
             controller.states.put(state.name, state);
             set.controllers.put(controllerName, controller);
             if (com.fox.ysmu.Config.DEBUG_CONTROLLER) {
-                ysmu.LOG.info("[YSMU-CTRL] implicit parallel controller {} -> '{}'",
-                    controllerName, animationName);
+                ysmu.LOG.info("[YSMU-CTRL] implicit parallel controller {} -> '{}'", controllerName, animationName);
             }
         }
     }
@@ -183,13 +185,10 @@ public final class OpenYsmAnimationControllerRegistry {
         if (controllerName == null) {
             return null;
         }
-        String name = controllerName.startsWith("player.")
-            ? controllerName.substring("player.".length())
+        String name = controllerName.startsWith("player.") ? controllerName.substring("player.".length())
             : controllerName;
         for (String slot : com.fox.ysmu.util.ControllerUtils.OPENYSM_SLOTS) {
-            if (name.length() > slot.length() + 1
-                && name.startsWith(slot)
-                && name.charAt(slot.length()) == '_') {
+            if (name.length() > slot.length() + 1 && name.startsWith(slot) && name.charAt(slot.length()) == '_') {
                 return slot;
             }
         }
@@ -255,26 +254,26 @@ public final class OpenYsmAnimationControllerRegistry {
             int suffixStart = (name.startsWith("player.") ? "player.".length() : 0) + family.length() + 1;
             String suffix = name.substring(suffixStart);
             String controlSlot = family + "_" + suffix;
-            ordered.putIfAbsent(
-                controlSlot.toLowerCase(java.util.Locale.ROOT),
-                new SlotExtra(family, controlSlot, name));
+            ordered
+                .putIfAbsent(controlSlot.toLowerCase(java.util.Locale.ROOT), new SlotExtra(family, controlSlot, name));
         }
-        List<SlotExtra> list = ordered.isEmpty()
-            ? Collections.emptyList()
-            : new ArrayList<>(ordered.values());
+        List<SlotExtra> list = ordered.isEmpty() ? Collections.emptyList() : new ArrayList<>(ordered.values());
         set.slotExtraCache = list;
         return list;
     }
 
-    /** True when the model declares any parallel controller
-     *  ({@code player.pre_parallel_*} / {@code player.parallel_*}).
-     *  <p>A model that ships parallel controllers owns those animations: it
-     *  commonly merges several raw {@code pre_parallelN} animations into one
-     *  state (one {@code player.pre_parallel_0} plays {@code pre_parallel1..7}),
-     *  so the legacy per-slot controllers must not replay them as well. Every
-     *  {@code pre_parallelN}/{@code parallelN} animation the model actually defines
-     *  gets its own controller from {@link #synthesizeImplicitParallelControllers},
-     *  so nothing is lost by suppressing the raw per-slot fallback. */
+    /**
+     * True when the model declares any parallel controller
+     * ({@code player.pre_parallel_*} / {@code player.parallel_*}).
+     * <p>
+     * A model that ships parallel controllers owns those animations: it
+     * commonly merges several raw {@code pre_parallelN} animations into one
+     * state (one {@code player.pre_parallel_0} plays {@code pre_parallel1..7}),
+     * so the legacy per-slot controllers must not replay them as well. Every
+     * {@code pre_parallelN}/{@code parallelN} animation the model actually defines
+     * gets its own controller from {@link #synthesizeImplicitParallelControllers},
+     * so nothing is lost by suppressing the raw per-slot fallback.
+     */
     public static boolean hasParallelController(ResourceLocation animationId) {
         ControllerSet set = CONTROLLERS.get(animationId);
         if (set == null) {
@@ -297,12 +296,12 @@ public final class OpenYsmAnimationControllerRegistry {
      * <p>
      * 列表取自 {@code controllers ∪ declaredNames ∪ 控制脚本槽位}，按槽位名**小写形式**排序：
      * <ul>
-     *   <li>用 declaredNames 是为了**索引稳定** —— 只声明了空 states 的占位槽位也必须占一个
-     *       位置，否则它后面的槽位会整体前移、错播别人的动画；</li>
-     *   <li>把 {@code @player_ctrl_<槽位>.molang} 里声明的具名并行槽位也算进来，是为了支持
-     *       **只有脚本、没有 JSON 控制器**的槽位（它同样需要一个池控制器承载）；</li>
-     *   <li>{@code player.} 前缀与短名视为同一个槽位（按槽位名去重），前缀写法优先；</li>
-     *   <li>JSON 声明与控制脚本共用同一次排序，所以一个槽位无论来自哪边都落在同一个下标。</li>
+     * <li>用 declaredNames 是为了**索引稳定** —— 只声明了空 states 的占位槽位也必须占一个
+     * 位置，否则它后面的槽位会整体前移、错播别人的动画；</li>
+     * <li>把 {@code @player_ctrl_<槽位>.molang} 里声明的具名并行槽位也算进来，是为了支持
+     * **只有脚本、没有 JSON 控制器**的槽位（它同样需要一个池控制器承载）；</li>
+     * <li>{@code player.} 前缀与短名视为同一个槽位（按槽位名去重），前缀写法优先；</li>
+     * <li>JSON 声明与控制脚本共用同一次排序，所以一个槽位无论来自哪边都落在同一个下标。</li>
      * </ul>
      *
      * @param animationId 模型的动画 id
@@ -354,8 +353,10 @@ public final class OpenYsmAnimationControllerRegistry {
         return slots.isEmpty() ? Collections.emptyList() : new ArrayList<>(slots.values());
     }
 
-    /** 收集形如 {@code (player.)?<family>_<非数字开头>} 的槽位名（取 {@code <family>_} 之后的部分）。
-     *  key 用小写形式去重，value 保留首次见到的拼写。 */
+    /**
+     * 收集形如 {@code (player.)?<family>_<非数字开头>} 的槽位名（取 {@code <family>_} 之后的部分）。
+     * key 用小写形式去重，value 保留首次见到的拼写。
+     */
     private static void collectNamedParallelSlots(Iterable<String> controllerNames, String family,
         java.util.Map<String, String> out) {
         java.util.regex.Pattern pattern = java.util.regex.Pattern
@@ -372,8 +373,10 @@ public final class OpenYsmAnimationControllerRegistry {
         }
     }
 
-    /** 控制脚本（{@code @player_ctrl_<槽位>.molang}）里声明的具名并行槽位。
-     *  脚本槽位名在登记时已统一为小写（见 {@link MolangScriptRegistry}），这里只按族筛选。 */
+    /**
+     * 控制脚本（{@code @player_ctrl_<槽位>.molang}）里声明的具名并行槽位。
+     * 脚本槽位名在登记时已统一为小写（见 {@link MolangScriptRegistry}），这里只按族筛选。
+     */
     private static void collectScriptNamedParallelSlots(ResourceLocation animationId, String family,
         java.util.Map<String, String> out) {
         if (animationId == null) {
@@ -409,7 +412,7 @@ public final class OpenYsmAnimationControllerRegistry {
     /**
      * Returns true if any of the given OpenYSM controllers actually handles sneak,
      * i.e. references sneak in its state animations, transition/animation
-     * conditions or entry/exit statements.  Used to decide whether the legacy
+     * conditions or entry/exit statements. Used to decide whether the legacy
      * sneak/sneaking states on the main_controller should be skipped: only models
      * whose own body controller drives sneak (e.g. a player.pre_main with
      * Start_Sneak/Sneak/Sneaking states) should suppress the legacy fallback.
@@ -453,7 +456,8 @@ public final class OpenYsmAnimationControllerRegistry {
     }
 
     private static boolean containsSneak(String text) {
-        return text != null && text.toLowerCase(java.util.Locale.ROOT).contains("sneak");
+        return text != null && text.toLowerCase(java.util.Locale.ROOT)
+            .contains("sneak");
     }
 
     /**
@@ -463,8 +467,8 @@ public final class OpenYsmAnimationControllerRegistry {
      * don't reference the mod, but the animation keyframes it plays do
      * (e.g. pre_parallel_5 playing parallel7 which has ctrl.tac_hold_gun).
      *
-     * @param animationId   the model's main animation ID
-     * @param animToModIds  map of animation name → set of matching modIds
+     * @param animationId  the model's main animation ID
+     * @param animToModIds map of animation name → set of matching modIds
      */
     public static void scanAnimKeyframesForDeps(ResourceLocation animationId,
         java.util.Map<String, java.util.Set<String>> animToModIds) {
@@ -483,8 +487,11 @@ public final class OpenYsmAnimationControllerRegistry {
                         if (mods != null && !mods.isEmpty()) {
                             ctrl.modDependencies.addAll(mods);
                             if (com.fox.ysmu.Config.DEBUG_CONTROLLER) {
-                                ysmu.LOG.info("[YSMU-CTRL] Dep scan: {} now depends on {} (via animation '{}')",
-                                    ctrl.name, mods, ae.animationName);
+                                ysmu.LOG.info(
+                                    "[YSMU-CTRL] Dep scan: {} now depends on {} (via animation '{}')",
+                                    ctrl.name,
+                                    mods,
+                                    ae.animationName);
                             }
                         }
                     }
@@ -541,10 +548,14 @@ public final class OpenYsmAnimationControllerRegistry {
         }
         JsonObject controllers = root.getAsJsonObject("animation_controllers");
         for (Map.Entry<String, JsonElement> entry : controllers.entrySet()) {
-            if (!entry.getValue().isJsonObject()) {
+            if (!entry.getValue()
+                .isJsonObject()) {
                 continue;
             }
-            Controller controller = parseController(entry.getKey(), entry.getValue().getAsJsonObject());
+            Controller controller = parseController(
+                entry.getKey(),
+                entry.getValue()
+                    .getAsJsonObject());
             // Every declared name is recorded, including entries whose "states" is empty or absent: such an entry
             // still declares the controller, and OpenYSM's CompositeAnimationController prefers a declared animation
             // entry over the implicit named-animation predicate, so it has to shadow
@@ -573,10 +584,14 @@ public final class OpenYsmAnimationControllerRegistry {
         if (hasObject(json, "states")) {
             JsonObject states = json.getAsJsonObject("states");
             for (Map.Entry<String, JsonElement> entry : states.entrySet()) {
-                if (!entry.getValue().isJsonObject()) {
+                if (!entry.getValue()
+                    .isJsonObject()) {
                     continue;
                 }
-                State state = parseState(entry.getKey(), entry.getValue().getAsJsonObject());
+                State state = parseState(
+                    entry.getKey(),
+                    entry.getValue()
+                        .getAsJsonObject());
                 controller.states.put(state.name, state);
             }
         }
@@ -631,7 +646,8 @@ public final class OpenYsmAnimationControllerRegistry {
         if (element.isJsonPrimitive()) {
             state.animations.add(new AnimationEntry(element.getAsString(), ""));
         } else if (element.isJsonObject()) {
-            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject().entrySet()) {
+            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject()
+                .entrySet()) {
                 state.animations.add(new AnimationEntry(entry.getKey(), getElementString(entry.getValue())));
             }
         }
@@ -648,7 +664,8 @@ public final class OpenYsmAnimationControllerRegistry {
             if (!entry.isJsonObject()) {
                 continue;
             }
-            for (Map.Entry<String, JsonElement> transition : entry.getAsJsonObject().entrySet()) {
+            for (Map.Entry<String, JsonElement> transition : entry.getAsJsonObject()
+                .entrySet()) {
                 state.transitions.add(new Transition(transition.getKey(), getElementString(transition.getValue())));
             }
         }
@@ -700,13 +717,18 @@ public final class OpenYsmAnimationControllerRegistry {
         if (element == null || element.isJsonNull()) {
             return;
         }
-        if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber()) {
+        if (element.isJsonPrimitive() && element.getAsJsonPrimitive()
+            .isNumber()) {
             state.blendTransitionTicks = Math.max(0f, element.getAsFloat() * 20f);
         } else if (element.isJsonObject()) {
             java.util.SortedMap<Double, Double> points = new java.util.TreeMap<>();
-            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject().entrySet()) {
+            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject()
+                .entrySet()) {
                 try {
-                    points.put(Double.parseDouble(entry.getKey()) * 20d, entry.getValue().getAsDouble());
+                    points.put(
+                        Double.parseDouble(entry.getKey()) * 20d,
+                        entry.getValue()
+                            .getAsDouble());
                 } catch (NumberFormatException ignored) {}
             }
             if (!points.isEmpty()) {
@@ -724,15 +746,20 @@ public final class OpenYsmAnimationControllerRegistry {
     }
 
     private static boolean hasObject(JsonObject json, String name) {
-        return json.has(name) && json.get(name).isJsonObject();
+        return json.has(name) && json.get(name)
+            .isJsonObject();
     }
 
     private static String getString(JsonObject json, String name, String defaultValue) {
-        return json.has(name) && !json.get(name).isJsonNull() ? json.get(name).getAsString() : defaultValue;
+        return json.has(name) && !json.get(name)
+            .isJsonNull() ? json.get(name)
+                .getAsString() : defaultValue;
     }
 
     private static boolean getBoolean(JsonObject json, String name, boolean defaultValue) {
-        return json.has(name) && !json.get(name).isJsonNull() ? json.get(name).getAsBoolean() : defaultValue;
+        return json.has(name) && !json.get(name)
+            .isJsonNull() ? json.get(name)
+                .getAsBoolean() : defaultValue;
     }
 
     private static String getElementString(JsonElement element) {

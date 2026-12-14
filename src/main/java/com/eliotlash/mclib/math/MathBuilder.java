@@ -7,7 +7,18 @@ import java.util.List;
 import java.util.Map;
 
 import com.eliotlash.mclib.math.functions.Function;
-import com.eliotlash.mclib.math.functions.classic.*;
+import com.eliotlash.mclib.math.functions.classic.ACos;
+import com.eliotlash.mclib.math.functions.classic.ASin;
+import com.eliotlash.mclib.math.functions.classic.ATan;
+import com.eliotlash.mclib.math.functions.classic.ATan2;
+import com.eliotlash.mclib.math.functions.classic.Abs;
+import com.eliotlash.mclib.math.functions.classic.Cos;
+import com.eliotlash.mclib.math.functions.classic.Exp;
+import com.eliotlash.mclib.math.functions.classic.Ln;
+import com.eliotlash.mclib.math.functions.classic.Mod;
+import com.eliotlash.mclib.math.functions.classic.Pow;
+import com.eliotlash.mclib.math.functions.classic.Sin;
+import com.eliotlash.mclib.math.functions.classic.Sqrt;
 import com.eliotlash.mclib.math.functions.limit.Clamp;
 import com.eliotlash.mclib.math.functions.limit.Max;
 import com.eliotlash.mclib.math.functions.limit.Min;
@@ -15,7 +26,13 @@ import com.eliotlash.mclib.math.functions.rounding.Ceil;
 import com.eliotlash.mclib.math.functions.rounding.Floor;
 import com.eliotlash.mclib.math.functions.rounding.Round;
 import com.eliotlash.mclib.math.functions.rounding.Trunc;
-import com.eliotlash.mclib.math.functions.utility.*;
+import com.eliotlash.mclib.math.functions.utility.DieRoll;
+import com.eliotlash.mclib.math.functions.utility.DieRollInteger;
+import com.eliotlash.mclib.math.functions.utility.HermiteBlend;
+import com.eliotlash.mclib.math.functions.utility.Lerp;
+import com.eliotlash.mclib.math.functions.utility.LerpRotate;
+import com.eliotlash.mclib.math.functions.utility.Random;
+import com.eliotlash.mclib.math.functions.utility.RandomInteger;
 
 import software.bernie.geckolib3.core.molang.MolangException;
 
@@ -167,9 +184,10 @@ public class MathBuilder {
                     // 不存在字符级合并；所以这里只做最小修正——让两条清理互斥。
                     if (buffer.length() > 0) {
                         buffer = buffer.substring(0, buffer.length() - 1);
-                    } else if (!symbols.isEmpty() && symbols.get(symbols.size() - 1).equals(chars[i - 1])) {
-                        symbols.remove(symbols.size() - 1);
-                    }
+                    } else if (!symbols.isEmpty() && symbols.get(symbols.size() - 1)
+                        .equals(chars[i - 1])) {
+                            symbols.remove(symbols.size() - 1);
+                        }
                 }
                 // 推送 buffer 和操作符
                 if (!buffer.isEmpty()) {
@@ -215,7 +233,11 @@ public class MathBuilder {
                         counter--;
                     }
                     if (counter == 0) {
-                        symbols.add(new IndexValue.Access(this.breakdownChars(inner.toString().split("(?!^)"))));
+                        symbols.add(
+                            new IndexValue.Access(
+                                this.breakdownChars(
+                                    inner.toString()
+                                        .split("(?!^)"))));
                         i = j;
                         inner.setLength(0);
                         break;
@@ -257,8 +279,7 @@ public class MathBuilder {
             if (!"-".equals(symbols.get(i))) {
                 continue;
             }
-            boolean operandPosition = i == 0
-                || (this.isOperator(symbols.get(i - 1)) || ",".equals(symbols.get(i - 1)));
+            boolean operandPosition = i == 0 || (this.isOperator(symbols.get(i - 1)) || ",".equals(symbols.get(i - 1)));
             if (!operandPosition || i + 1 >= size) {
                 return null;
             }
@@ -304,8 +325,7 @@ public class MathBuilder {
             if (!"+".equals(symbols.get(i))) {
                 continue;
             }
-            boolean operandPosition = i == 0
-                || (this.isOperator(symbols.get(i - 1)) || ",".equals(symbols.get(i - 1)));
+            boolean operandPosition = i == 0 || (this.isOperator(symbols.get(i - 1)) || ",".equals(symbols.get(i - 1)));
             if (!operandPosition || i + 1 >= size) {
                 continue;
             }
@@ -353,6 +373,7 @@ public class MathBuilder {
         // 而 operationForOperator(":") 会抛异常并把整条表达式判死，所以仍兜底为 0。
         if (symbols.contains(":")) {
             return new IValue() {
+
                 @Override
                 public double get() {
                     return 0;
@@ -430,7 +451,8 @@ public class MathBuilder {
      * 宿主 mod 对 {@code a -> b}（{@link Operation#ARROW}）的实现入口。由 mod 安装，反向控制：
      * 本文件不引用 mod 类，与 {@code MolangParser.ysmFunctionRegistrar} 同一形状。
      *
-     * <p>之所以需要宿主而不是在 {@link Operation} 里直接实现：本引擎的值只有 {@code double}，而箭头表达式要
+     * <p>
+     * 之所以需要宿主而不是在 {@link Operation} 里直接实现：本引擎的值只有 {@code double}，而箭头表达式要
      * "把右边放进左边指出的上下文里求值"（上游 {@code ExpressionEvaluatorImpl.java:58-69} 是子求值器，
      * {@code YSMBinding.java:193} 的 {@code projectile_owner} 就是一个 context）。宿主负责把左侧 double 解释成
      * 上下文、在右侧求值期间换掉 subject、再还原。
@@ -455,7 +477,8 @@ public class MathBuilder {
     /**
      * 构造一个二元值：普通的运算符走 {@link Operator}，箭头走宿主。
      *
-     * <p>没有这一层时 {@code ->} 只能落到 {@link Operation#ARROW#calculate}（一个会抛的纯函数），因为这张表
+     * <p>
+     * 没有这一层时 {@code ->} 只能落到 {@link Operation#ARROW#calculate}（一个会抛的纯函数），因为这张表
      * 的契约就是"两个 double 进、一个 double 出"，而箭头的语义是副作用（换 subject）而不是算术。
      */
     protected IValue binary(Operation operation, IValue left, IValue right) throws Exception {
@@ -476,7 +499,8 @@ public class MathBuilder {
     /**
      * {@code &&} / {@code ||} / 无冒号三元 {@code cond?value} 的**惰性**求值。
      *
-     * <p>上游这三个运算符收的是 Supplier：{@code ExpressionEvaluatorImpl.java:154-159} 的
+     * <p>
+     * 上游这三个运算符收的是 Supplier：{@code ExpressionEvaluatorImpl.java:154-159} 的
      * {@code BooleanOperator.operate(() -> asBoolean(a.visit(…)), () -> asBoolean(b.visit(…)))}，Java 的
      * {@code &&}/{@code ||} 于是短路；无冒号三元在 {@code :105-111} 里也只在条件为真时访问右侧。
      * mclib 的 {@link Operator} 先把两侧都求出来再进 {@code calculate}，所以 {@code a&&(v.x=1)} 在 a 为假时
@@ -664,8 +688,7 @@ public class MathBuilder {
                     // The ! has higher precedence than unary - per Bedrock
                     // Molang spec, so -!v.x ≡ Negative(Negate(v.x)).
                     if (symbol.startsWith("!")) {
-                        return new Negative(
-                            new Negate(this.valueFromObject(symbol.substring(1))));
+                        return new Negative(new Negate(this.valueFromObject(symbol.substring(1))));
                     }
                     Variable value = this.getVariable(symbol);
 

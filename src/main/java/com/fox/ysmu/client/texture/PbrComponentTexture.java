@@ -1,11 +1,13 @@
 package com.fox.ysmu.client.texture;
 
 import java.awt.image.BufferedImage;
+
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.resources.IResourceManager;
 
 /** Angelica holder-owned component, never registered as a skin. Upstream CustomPBRTextureSet:160-166. */
 public final class PbrComponentTexture extends AbstractTexture implements AutoCloseable {
+
     private final BufferedImage image;
     private final OuterFileTexture owner;
     private long bytes;
@@ -34,5 +36,7 @@ public final class PbrComponentTexture extends AbstractTexture implements AutoCl
     }
 
     @Override
-    public void close() { deleteGlTexture(); }
+    public void close() {
+        deleteGlTexture();
+    }
 }

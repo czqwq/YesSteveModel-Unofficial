@@ -3,34 +3,22 @@ package com.eliotlash.mclib.math.functions.utility;
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 
-public class Random extends Function {
+import software.bernie.geckolib3.core.molang.MolangRandom;
 
-    public java.util.Random random;
+/** Upstream expression/host/builtin/RandomBuiltins.java:24-135. */
+public class Random extends Function {
 
     public Random(IValue[] values, String name) throws Exception {
         super(values, name);
-        this.random = new java.util.Random();
     }
 
     @Override
+    public int getRequiredArguments() {
+        return 2;
+    }
 
+    @Override
     public double get() {
-        double random = 0;
-        if (this.args.length >= 3) {
-            this.random.setSeed((long) this.getArg(2));
-            random = this.random.nextDouble();
-        } else {
-            random = Math.random();
-        }
-        if (this.args.length >= 2) {
-            double a = this.getArg(0);
-            double b = this.getArg(1);
-            double min = Math.min(a, b);
-            double max = Math.max(a, b);
-            random = random * (max - min) + min;
-        } else if (this.args.length >= 1) {
-            random = random * this.getArg(0);
-        }
-        return random;
+        return MolangRandom.random(getArg(0), getArg(1));
     }
 }

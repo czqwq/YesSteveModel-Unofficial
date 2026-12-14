@@ -1,0 +1,260 @@
+# PR creation follows GTNH-Actions-Workflows/scripts/spotless_fix_pr:27-38:
+# push a separate fixes branch and open a PR whose base is the original PR branch.
+# Platform/toolchain/build settings follow tmp/YSMU-Native/.github/workflows/native-build.yml:47-113.
+# As in spotless-pr, automatic PR creation is limited to same-repository PRs.
+# Enable Settings > Actions > General > Allow GitHub Actions to create and approve pull requests.
+name: Native libraries for PR
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+# A later Java-only commit must not cancel a native build it will not replace.
+concurrency:
+  group: native-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect native changes
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.changes.outputs.native }}
+    steps:
+      - name: Checkout the PR commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the new commits
+        id: changes
+        shell: bash
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SAME_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          set -euo pipefail
+          comparison="$BASE_SHA...$HEAD_SHA"
+          if [[ "$EVENT_ACTION" == synchronize && -n "$BEFORE_SHA" ]] &&
+             git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+            comparison="$BEFORE_SHA..$HEAD_SHA"
+          fi
+
+          # Include JNI declarations as well as Rust sources, manifests and Cargo config.
+          # Deliberately exclude native/: merging the binaries must not start another build.
+          git diff --name-only --no-renames "$comparison" -- \
+            rust/ src/main/java/com/fox/ysmu/nativebridge/ > "$RUNNER_TEMP/native-changes.txt"
+          if [[ -s "$RUNNER_TEMP/native-changes.txt" ]]; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            cat "$RUNNER_TEMP/native-changes.txt"
+            if [[ "$SAME_REPOSITORY" != true ]]; then
+              echo "Fork PR: all six libraries will be uploaded as artifacts; automatic update PRs require a same-repository branch, as in GTNH spotless-pr." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            library: ysmu_native.dll
+            artifact_file: ysmu_native-windows-x86_64.dll
+          - platform: windows-aarch64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            library: ysmu_native.dll
+            artifact_file: ysmu_native-windows-aarch64.dll
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            library: libysmu_native.so
+            artifact_file: libysmu_native-linux-x86_64.so
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            library: libysmu_native.so
+            artifact_file: libysmu_native-linux-aarch64.so
+          - platform: macos-x86_64
+            runner: macos-26-intel
+            target: x86_64-apple-darwin
+            library: libysmu_native.dylib
+            artifact_file: libysmu_native-macos-x86_64.dylib
+          - platform: macos-aarch64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            library: libysmu_native.dylib
+            artifact_file: libysmu_native-macos-aarch64.dylib
+    steps:
+      - name: Checkout the PR commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build the shared library
+        working-directory: rust
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Stage the produced library
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          LIBRARY: ${{ matrix.library }}
+          ARTIFACT_FILE: ${{ matrix.artifact_file }}
+        run: |
+          set -euo pipefail
+          library="rust/target/$TARGET/release/$LIBRARY"
+          if [[ ! -s "$library" ]]; then
+            echo "::error::$library was not produced"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$library" "dist/$ARTIFACT_FILE"
+
+      - name: Upload ${{ matrix.platform }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ matrix.artifact_file }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+  native-pr:
+    name: Propose the six native libraries
+    needs: [changes, build]
+    if: >-
+      needs.changes.outputs.native == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # This job only copies build outputs and runs git/gh; it never executes PR code.
+      - name: Checkout the built PR commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Download all six libraries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: '*ysmu_native-*'
+          path: ${{ runner.temp }}/native-artifacts
+          merge-multiple: true
+
+      - name: Create or update the native dependency PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+          BUILT_SHA: ${{ github.event.pull_request.head.sha }}
+          FIXED_BRANCH: codex/native-pr-${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          current_sha=$(gh pr view "$PR_NUMBER" --json state,headRefOid \
+            --jq 'select(.state == "OPEN") | .headRefOid')
+          if [[ -z "$current_sha" ]]; then
+            echo "Original PR is closed; skipping publication."
+            exit 0
+          fi
+          git fetch --no-tags origin "$current_sha"
+          if ! git diff --quiet "$BUILT_SHA" "$current_sha" -- \
+            rust/ src/main/java/com/fox/ysmu/nativebridge/; then
+            echo "Native sources changed after this build started; skipping stale libraries."
+            exit 0
+          fi
+          # Java-only commits may have arrived during the build. Use the current PR
+          # head when its native inputs still match, preserving those newer commits.
+          git checkout --detach "$current_sha"
+
+          for platform in windows-x86_64 windows-aarch64 linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64; do
+            case "$platform" in
+              windows-*) library=ysmu_native.dll; artifact="ysmu_native-$platform.dll" ;;
+              linux-*) library=libysmu_native.so; artifact="libysmu_native-$platform.so" ;;
+              macos-*) library=libysmu_native.dylib; artifact="libysmu_native-$platform.dylib" ;;
+            esac
+            source="$RUNNER_TEMP/native-artifacts/$artifact"
+            if [[ ! -s "$source" ]]; then
+              echo "::error::Missing platform library: $artifact"
+              exit 1
+            fi
+            mkdir -p "native/$platform"
+            cp "$source" "native/$platform/$library"
+            git add -- "native/$platform/$library"
+          done
+          if git diff --cached --quiet; then
+            echo "All six native libraries are already up to date."
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$FIXED_BRANCH"
+          git commit -m "Rebuild all native libraries for PR #$PR_NUMBER"
+          latest_sha=$(gh pr view "$PR_NUMBER" --json state,headRefOid \
+            --jq 'select(.state == "OPEN") | .headRefOid')
+          if [[ "$latest_sha" != "$current_sha" ]]; then
+            echo "Original PR changed during publication; skipping this update."
+            exit 0
+          fi
+          previous_sha=$(git ls-remote --heads origin "refs/heads/$FIXED_BRANCH" | cut -f1)
+          git push --force-with-lease="refs/heads/$FIXED_BRANCH:$previous_sha" \
+            origin "HEAD:refs/heads/$FIXED_BRANCH"
+
+          title="Rebuild native libraries for PR #$PR_NUMBER"
+          body="$RUNNER_TEMP/native-pr-body.md"
+          {
+            echo "Updates the six pre-distributed native libraries for #$PR_NUMBER."
+            echo
+            echo "Built from commit $BUILT_SHA with cargo build --release --locked on each platform's native runner."
+            echo "Platforms: Windows, Linux and macOS, each for x86_64 and aarch64."
+            echo
+            echo "Build: $RUN_URL"
+            echo
+            echo "Merge this PR into the source branch of #$PR_NUMBER to include the libraries in that PR."
+          } > "$body"
+          existing=$(gh pr list --state open --head "$FIXED_BRANCH" --base "$PR_BRANCH" \
+            --json url --jq '.[0].url // empty')
+          if [[ -n "$existing" ]]; then
+            gh pr edit "$existing" --title "$title" --body-file "$body"
+            url="$existing"
+          else
+            url=$(gh pr create --draft --head "$FIXED_BRANCH" --base "$PR_BRANCH" \
+              --title "$title" --body-file "$body")
+            gh pr comment "$PR_NUMBER" --body "Native dependency update (all six platforms): $url"
+          fi
+          echo "Native dependency update: $url" >> "$GITHUB_STEP_SUMMARY"

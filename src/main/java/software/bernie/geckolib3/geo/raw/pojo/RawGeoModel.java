@@ -1,8 +1,15 @@
 package software.bernie.geckolib3.geo.raw.pojo;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fox.ysmu.nativebridge.NativeModel;
 
 public class RawGeoModel {
+
+    @JsonIgnore
+    public transient NativeModel.Resource nativeResource;
+    @JsonIgnore
+    public transient boolean nativeIncludeModelInfo;
 
     private FormatVersion formatVersion;
     private MinecraftGeometry[] minecraftGeometry;

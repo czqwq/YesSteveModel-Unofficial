@@ -60,9 +60,11 @@ public class SetWelcomeConfig implements IMessage {
         }
     }
 
-    /** Whether the welcome message should be shown. The reference declares no getter; this one exists so the
-     *  single-boolean payload can be pinned by a round-trip test (the same reason {@code S2CSetDebugOverlay} carries
-     *  its port-added {@code getMode()}). */
+    /**
+     * Whether the welcome message should be shown. The reference declares no getter; this one exists so the
+     * single-boolean payload can be pinned by a round-trip test (the same reason {@code S2CSetDebugOverlay} carries
+     * its port-added {@code getMode()}).
+     */
     public boolean isShow() {
         return show;
     }

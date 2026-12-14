@@ -11,69 +11,54 @@ import com.fox.ysmu.client.animation.condition.InnerClassify;
  * {@code query.equipped_item_any_tag} / {@code query.equipped_item_all_tags} 的标签匹配
  * （YSM-wiki: molang/ref，两者都是 1.2.0）。
  *
- * <p><b>1.7.10 没有数据驱动的物品标签</b>，所以这里只把能原生回答的那部分映射出来，其余一律
+ * <p>
+ * <b>1.7.10 没有数据驱动的物品标签</b>，所以这里只把能原生回答的那部分映射出来，其余一律
  * false，并由调用方在 {@code DebugController} 下记一条一次性日志（不要假装匹配，那只会让模型
- * 分支以错误的方式生效）。能回答的两类：</p>
+ * 分支以错误的方式生效）。能回答的两类：
+ * </p>
  *
  * <ol>
- *   <li><b>物品类型标签</b>：{@code minecraft:swords} / {@code axes} / {@code pickaxes} /
- *       {@code shovels} / {@code hoes} / {@code bows} / {@code fishing_rods} / {@code tridents}
- *       —— 直接复用 {@link InnerClassify#getItemType}（它按 1.7.10 的物品类 + 名称 + 矿物词典
- *       判定类型），这是 1.7.10 上最接近这些标签语义的东西。</li>
- *   <li><b>材质标签</b>：{@code forge:ingots/iron}、{@code forge:ores/gold}、
- *       {@code forge:storage_blocks/redstone}、{@code c:ingots/copper} 这类现代约定
- *       → 1.7.10 的矿物词典名（{@code ingotIron}、{@code oreGold}、{@code blockRedstone}…）。
- *       也接受"只要材质家族"的写法（{@code forge:ingots} = 任意 {@code ingot*}）。</li>
+ * <li><b>物品类型标签</b>：{@code minecraft:swords} / {@code axes} / {@code pickaxes} /
+ * {@code shovels} / {@code hoes} / {@code bows} / {@code fishing_rods} / {@code tridents}
+ * —— 直接复用 {@link InnerClassify#getItemType}（它按 1.7.10 的物品类 + 名称 + 矿物词典
+ * 判定类型），这是 1.7.10 上最接近这些标签语义的东西。</li>
+ * <li><b>材质标签</b>：{@code forge:ingots/iron}、{@code forge:ores/gold}、
+ * {@code forge:storage_blocks/redstone}、{@code c:ingots/copper} 这类现代约定
+ * → 1.7.10 的矿物词典名（{@code ingotIron}、{@code oreGold}、{@code blockRedstone}…）。
+ * 也接受"只要材质家族"的写法（{@code forge:ingots} = 任意 {@code ingot*}）。</li>
  * </ol>
  *
- * <p>另外把几个原版方块/材料标签映射到矿物词典名（{@code minecraft:planks} → {@code plankWood}
- * 等）—— 1.7.10 整合包里这些矿物词典名是通用的，比按注册名猜要可靠。</p>
+ * <p>
+ * 另外把几个原版方块/材料标签映射到矿物词典名（{@code minecraft:planks} → {@code plankWood}
+ * 等）—— 1.7.10 整合包里这些矿物词典名是通用的，比按注册名猜要可靠。
+ * </p>
  *
- * <p><b>"没映射"与"模组不在"要分开</b>：标签命名空间对应的模组未安装时（1.7.10 上大量如此，
+ * <p>
+ * <b>"没映射"与"模组不在"要分开</b>：标签命名空间对应的模组未安装时（1.7.10 上大量如此，
  * 例如 {@code irons_spellbooks:staff}）永远匹配不到，这是**正确跳过**而不是本模组的缺口 ——
- * 分类见 {@link #statusOf}，判定在 {@link com.fox.ysmu.util.ModAvailability}。</p>
+ * 分类见 {@link #statusOf}，判定在 {@link com.fox.ysmu.util.ModAvailability}。
+ * </p>
  */
 public final class ItemTagMatcher {
 
     private ItemTagMatcher() {}
 
     /** 现代材质标签前缀 → 1.7.10 矿物词典前缀。键都是"去掉命名空间后"的写法。 */
-    private static final String[][] MATERIAL_PREFIXES = {
-        { "ingots/", "ingot" },
-        { "nuggets/", "nugget" },
-        { "ores/", "ore" },
-        { "storage_blocks/", "block" },
-        { "gems/", "gem" },
-        { "dusts/", "dust" },
+    private static final String[][] MATERIAL_PREFIXES = { { "ingots/", "ingot" }, { "nuggets/", "nugget" },
+        { "ores/", "ore" }, { "storage_blocks/", "block" }, { "gems/", "gem" }, { "dusts/", "dust" },
         { "raw_materials/", null }, // 1.17+ 才有原矿，1.7.10 无法回答
     };
 
     /** 原版标签 → 1.7.10 矿物词典名（等价比较，忽略大小写）。 */
-    private static final String[][] VANILLA_TAGS = {
-        { "planks", "plankWood" },
-        { "wooden_slabs", "slabWood" },
-        { "logs", "logWood" },
-        { "logs_that_burn", "logWood" },
-        { "saplings", "treeSapling" },
-        { "leaves", "treeLeaves" },
-        { "wool", "blockWool" },
-        { "coals", "coal" },
-        { "stone_bricks", "stonebrick" },
-        { "stone_crafting_materials", "cobblestone" },
-    };
+    private static final String[][] VANILLA_TAGS = { { "planks", "plankWood" }, { "wooden_slabs", "slabWood" },
+        { "logs", "logWood" }, { "logs_that_burn", "logWood" }, { "saplings", "treeSapling" },
+        { "leaves", "treeLeaves" }, { "wool", "blockWool" }, { "coals", "coal" }, { "stone_bricks", "stonebrick" },
+        { "stone_crafting_materials", "cobblestone" }, };
 
     /** 物品类型标签（复数）→ {@link InnerClassify} 的物品类型名。 */
-    private static final String[][] ITEM_TYPE_TAGS = {
-        { "swords", "sword" },
-        { "axes", "axe" },
-        { "pickaxes", "pickaxe" },
-        { "shovels", "shovel" },
-        { "hoes", "hoe" },
-        { "bows", "bow" },
-        { "fishing_rods", "fishing_rod" },
-        { "tridents", "spear" },
-        { "shields", "shield" },
-    };
+    private static final String[][] ITEM_TYPE_TAGS = { { "swords", "sword" }, { "axes", "axe" },
+        { "pickaxes", "pickaxe" }, { "shovels", "shovel" }, { "hoes", "hoe" }, { "bows", "bow" },
+        { "fishing_rods", "fishing_rod" }, { "tridents", "spear" }, { "shields", "shield" }, };
 
     /** 标签的三分类：能回答 / 我们能回答的范围之外（值得补映射）/ 来源模组没装（正确跳过）。 */
     public enum Status {
@@ -88,8 +73,10 @@ public final class ItemTagMatcher {
     /**
      * 标签分类。判定顺序：能回答优先 → 来源模组没装 → 否则算未映射。
      *
-     * <p>"能回答优先"是有意的：万一以后给某个模组的标签加了映射，装了该模组时就走映射，
-     * 而不是因为命名空间被判"不在"就跳过。</p>
+     * <p>
+     * "能回答优先"是有意的：万一以后给某个模组的标签加了映射，装了该模组时就走映射，
+     * 而不是因为命名空间被判"不在"就跳过。
+     * </p>
      */
     public static Status statusOf(String tag) {
         if (tag == null || tag.trim()
@@ -135,7 +122,7 @@ public final class ItemTagMatcher {
             return false;
         }
         // 1) 物品类型标签：复用 InnerClassify（其内部会走 OreDictionary，个别未注册物品可能
-        //    抛异常，这里兜住——标签查询不该把渲染带崩）。
+        // 抛异常，这里兜住——标签查询不该把渲染带崩）。
         for (String[] pair : ITEM_TYPE_TAGS) {
             if (pair[0].equals(name) || pair[0].equals(name + "s") || stripPlural(pair[0]).equals(stripPlural(name))) {
                 String itemType;
@@ -221,8 +208,9 @@ public final class ItemTagMatcher {
             if (oreName == null) {
                 continue;
             }
-            if (exact ? oreName.equalsIgnoreCase(name) : oreName.toLowerCase(Locale.ROOT)
-                .startsWith(name.toLowerCase(Locale.ROOT))) {
+            if (exact ? oreName.equalsIgnoreCase(name)
+                : oreName.toLowerCase(Locale.ROOT)
+                    .startsWith(name.toLowerCase(Locale.ROOT))) {
                 return true;
             }
         }

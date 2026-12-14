@@ -67,51 +67,34 @@ public final class MovementSpeedMatcher {
     // 1.7.10 vanilla 玩家速度：行走 4.317、冲刺 5.612（×1.3）、潜行 1.295（×0.3）、
     // 游泳 1.727（×0.4）。fly 无"腿地接触"不参与。
     // 模型自定义动画名（如"行走"/"疾跑"）不在表中 —— 返回 -1 表示不缩放。
-    private static final String[] LOCOMOTION_NAMES = {
-        "walk", "walking", "walk_loop",
-        "run", "running", "run_loop",
-        "sprint", "sprinting",
-        "sneak", "sneaking", "crouch", "crouching",
-        "swim", "swimming",
+    private static final String[] LOCOMOTION_NAMES = { "walk", "walking", "walk_loop", "run", "running", "run_loop",
+        "sprint", "sprinting", "sneak", "sneaking", "crouch", "crouching", "swim", "swimming",
         // Port-specific name: this port's own locomotion list declares `swim_stand` (in water, no movement -
         // `OpenYsmControllerExpressionEvaluator.isControllerStateDirect`), and upstream has no stride matching at all,
         // so there is no upstream name table to copy. Including it is behaviour-neutral while the player is still
         // (`computeMultiplier` answers 1.0 below MIN_GROUND_SPEED) and correct when the state lingers while moving.
-        "swim_stand",
-    };
-    private static final double[] LOCOMOTION_SPEEDS = {
-        4.317, 4.317, 4.317,
-        5.612, 5.612, 5.612,
-        5.612, 5.612,
-        1.295, 1.295, 1.295, 1.295,
-        1.727, 1.727,
-        1.727,
-    };
+        "swim_stand", };
+    private static final double[] LOCOMOTION_SPEEDS = { 4.317, 4.317, 4.317, 5.612, 5.612, 5.612, 5.612, 5.612, 1.295,
+        1.295, 1.295, 1.295, 1.727, 1.727, 1.727, };
 
     // ---- 各步态规范步幅（blocks/完整步幅周期，内部常量，不暴露给配置）----
     // 源自 vanilla 速度 × 默认模型对应动画周期（参考分支仅对 walk/run 共享步幅）：
-    //   walk/run = 4.317、sneak = 1.295、swim = 1.727
+    // walk/run = 4.317、sneak = 1.295、swim = 1.727
     private static final double WALK_RUN_STRIDE = 4.317;
     private static final double SNEAK_STRIDE = 1.295;
     private static final double SWIM_STRIDE = 1.727;
 
-    private static final String[] WALK_RUN_NAMES = {
-        "walk", "walking", "walk_loop",
-        "run", "running", "run_loop",
-        "sprint", "sprinting",
-    };
-    private static final String[] SNEAK_NAMES = {
-        "sneak", "sneaking", "crouch", "crouching",
-    };
-    private static final String[] SWIM_NAMES = {
-        "swim", "swimming", "swim_stand",
-    };
+    private static final String[] WALK_RUN_NAMES = { "walk", "walking", "walk_loop", "run", "running", "run_loop",
+        "sprint", "sprinting", };
+    private static final String[] SNEAK_NAMES = { "sneak", "sneaking", "crouch", "crouching", };
+    private static final String[] SWIM_NAMES = { "swim", "swimming", "swim_stand", };
 
     /**
      * 动画设计速度提供者：返回该动画名对应的设计速度（blocks/s）；<= 0 表示不是移动类
      * 动画（idle/jump/swing 等），不做倍速缩放。
      */
     public interface SpeedProvider {
+
         double designSpeedFor(String animationName);
     }
 
@@ -158,8 +141,8 @@ public final class MovementSpeedMatcher {
      * @param cycleSeconds         该动画的周期时长（秒）；<=0 表示未知，回退名称表
      * @return 播放倍速
      */
-    public static double computeMultiplier(EntityPlayer player, String primaryAnimationName,
-        SpeedProvider provider, double cycleSeconds) {
+    public static double computeMultiplier(EntityPlayer player, String primaryAnimationName, SpeedProvider provider,
+        double cycleSeconds) {
         SpeedProvider prov = provider != null ? provider : DEFAULT_PROVIDER;
         double design = designSpeed(primaryAnimationName, prov, cycleSeconds);
         if (design <= 0.0d) {
@@ -180,8 +163,14 @@ public final class MovementSpeedMatcher {
 
         // 诊断（DEBUG_CONTROLLER 开启时同一标签每秒最多一条）
         if (Config.DEBUG_CONTROLLER && allowDebugLog("SPEED-MATCH")) {
-            ysmu.LOG.info("[YSMU-SPEED] anim='{}' cycle={}s design={} groundSpeed={} target={}x (BASE={})",
-                primaryAnimationName, cycleSeconds, design, groundSpeed, target, Config.ANIMATION_SPEED_MATCH_BASE);
+            ysmu.LOG.info(
+                "[YSMU-SPEED] anim='{}' cycle={}s design={} groundSpeed={} target={}x (BASE={})",
+                primaryAnimationName,
+                cycleSeconds,
+                design,
+                groundSpeed,
+                target,
+                Config.ANIMATION_SPEED_MATCH_BASE);
         }
 
         double response = Config.ANIMATION_SPEED_MATCH_RESPONSE;
@@ -312,8 +301,8 @@ public final class MovementSpeedMatcher {
      * @param isBodyController 是否主身体控制器——防滑步仅对主身体控制器生效
      * @param store            模型动画存储（可 null）
      */
-    public static void applyPlaybackSpeed(AnimationController<?> ctrl, EntityPlayer player,
-        String animationName, boolean isBodyController, AnimationStore store) {
+    public static void applyPlaybackSpeed(AnimationController<?> ctrl, EntityPlayer player, String animationName,
+        boolean isBodyController, AnimationStore store) {
         if (!isEnabled()) {
             return;
         }

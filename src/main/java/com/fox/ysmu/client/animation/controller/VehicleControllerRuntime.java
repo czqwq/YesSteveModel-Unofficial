@@ -21,13 +21,16 @@ import com.fox.ysmu.ysmu;
  * The animations a <b>vehicle</b> sub-entity plays, in the shape upstream's {@code VehicleControllerCollection} gives
  * it ({@code client/controller/collections/VehicleControllerCollection.java:19-44}).
  *
- * <p>This is not a second controller runtime: the machine evaluation lives once, in
+ * <p>
+ * This is not a second controller runtime: the machine evaluation lives once, in
  * {@link ProjectileControllerRuntime}, which takes the fallback used when a model declares no JSON controller as an
  * {@link ImplicitAnimationSelector}. This class supplies the vehicle's fallback - upstream's <em>coded</em> controllers
  * - and nothing else. A vehicle whose pack ships {@code files.vehicles[].controller} therefore runs those definitions
- * through the same code path a projectile does.</p>
+ * through the same code path a projectile does.
+ * </p>
  *
- * <p>The coded set, in upstream's registration order (which is also the bone-overwrite priority, because the caller's
+ * <p>
+ * The coded set, in upstream's registration order (which is also the bone-overwrite priority, because the caller's
  * list order is):
  * <ol>
  * <li>{@code vehicle.pre_parallel0..7} - {@code VehicleControllerCollection.java:27-28}, the family that runs before
@@ -43,14 +46,16 @@ import com.fox.ysmu.ysmu;
  * {@code vehicle.pre_main} ({@code :30}) and {@code vehicle.post_main} ({@code :35}) are empty predicates upstream -
  * they select nothing unless the model's own controller JSON defines them, which the shared runtime evaluates.
  *
- * <p>The two parallel families are selected by "the model declares the clip", which is this port's one rule for a
+ * <p>
+ * The two parallel families are selected by "the model declares the clip", which is this port's one rule for a
  * parallel slot: upstream decides the same question while it builds the model's resource set and skips a slot whose
  * controller data is absent ({@code ParallelControllerDiscovery.java:64-71}), while the port registers a fixed pool and
  * checks existence at the hand-over ({@code AnimationManager#playParallelIfPresent},
  * {@code OpenYsmAnimationControllerRegistry.java:100-103}). Using the port's rule here keeps one mechanism instead of
  * two.
  *
- * <p><b>{@code vehicle.origin} is deliberately absent.</b> Upstream's {@code VehicleOriginController} is a compat hook,
+ * <p>
+ * <b>{@code vehicle.origin} is deliberately absent.</b> Upstream's {@code VehicleOriginController} is a compat hook,
  * not an entity-derived rotation: its only two providers are {@code SimplePlaneCompat.getRotation} (a
  * {@code xyz.przemyk.simpleplanes.entities.PlaneEntity}, {@code SimplePlaneCompat.java:29-37}) and
  * {@code ImmersiveAircraftCompat.getRotation} (an {@code immersive_aircraft.entity.AircraftEntity},
@@ -60,12 +65,15 @@ import com.fox.ysmu.ysmu;
  * what {@code VehicleRenderer} does. So there is nothing to wire, and inventing an entity-yaw "origin controller"
  * would be a mechanism upstream does not have.
  *
- * <p>State is keyed per (entity, animation set); a vehicle that leaves the world is forgotten through
+ * <p>
+ * State is keyed per (entity, animation set); a vehicle that leaves the world is forgotten through
  * {@link #cleanupEntity}.
  */
 public final class VehicleControllerRuntime {
 
-    /** The eight {@code parallel} slots upstream's vehicle family carries ({@code VehicleControllerCollection.java:37}). */
+    /**
+     * The eight {@code parallel} slots upstream's vehicle family carries ({@code VehicleControllerCollection.java:37}).
+     */
     private static final int MAX_PARALLEL_SLOT = 8;
 
     /** {@code VehicleMovePredicate.java:22}'s threshold, unchanged. */
@@ -118,21 +126,18 @@ public final class VehicleControllerRuntime {
      * The animations this vehicle should play this frame, each with its clock origin: a coded clip is timed from the
      * tick its controller selected it, which is what makes a state switch restart it.
      *
-     * <p>That restart is upstream's behaviour - its coded controllers are real GeckoLib controllers, so a switch calls
+     * <p>
+     * That restart is upstream's behaviour - its coded controllers are real GeckoLib controllers, so a switch calls
      * {@code setAnimation} and the clip starts over - and it is the same rule
      * {@link ProjectileControllerRuntime} already applies to a JSON controller's states
      * ({@code ActiveAnimation}'s javadoc: a {@code hold_on_last_frame} clip sampled against the entity's total age
-     * would sit parked on its last frame forever).</p>
+     * would sit parked on its last frame forever).
+     * </p>
      */
     public static List<ActiveAnimation> getActiveAnimationEntries(int entityId, ResourceLocation animId,
         double ageInTicks, VehicleState state) {
-        ImplicitAnimationSelector selector = (id, result, managedAnims, age) -> selectCodedAnimations(
-            entityId,
-            id,
-            result,
-            managedAnims,
-            age,
-            state);
+        ImplicitAnimationSelector selector = (id, result, managedAnims,
+            age) -> selectCodedAnimations(entityId, id, result, managedAnims, age, state);
         return ProjectileControllerRuntime.getActiveAnimationEntries(entityId, animId, ageInTicks, selector);
     }
 

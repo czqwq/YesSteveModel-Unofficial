@@ -3,62 +3,63 @@ package rip.ysm.imagestream.webp.enc;
 import java.util.Arrays;
 
 class GetPointer implements Comparable<GetPointer> {
-   protected final short[] arr;
-   protected int pos;
 
-   GetPointer(short[] data, int pos) {
-      this.arr = data;
-      this.pos = pos;
-   }
+    protected final short[] arr;
+    protected int pos;
 
-   GetPointer(GetPointer other) {
-      this.arr = other.arr;
-      this.pos = other.pos;
-   }
+    GetPointer(short[] data, int pos) {
+        this.arr = data;
+        this.pos = pos;
+    }
 
-   public short get() {
-      return this.arr[this.pos];
-   }
+    GetPointer(GetPointer other) {
+        this.arr = other.arr;
+        this.pos = other.pos;
+    }
 
-   public short getRel(int r) {
-      return this.arr[this.pos + r];
-   }
+    public short get() {
+        return this.arr[this.pos];
+    }
 
-   int size() {
-      return this.arr.length;
-   }
+    public short getRel(int r) {
+        return this.arr[this.pos + r];
+    }
 
-   int getRemaining() {
-      return this.arr.length - this.pos;
-   }
+    int size() {
+        return this.arr.length;
+    }
 
-   int getPos() {
-      return this.pos;
-   }
+    int getRemaining() {
+        return this.arr.length - this.pos;
+    }
 
-   @Override
-   public boolean equals(Object obj) {
-      return !(obj instanceof GetPointer other) ? false : Arrays.equals(other.arr, this.arr) && other.pos == this.pos;
-   }
+    int getPos() {
+        return this.pos;
+    }
 
-   @Override
-   public int hashCode() {
-      return 0;
-   }
+    @Override
+    public boolean equals(Object obj) {
+        return !(obj instanceof GetPointer other) ? false : Arrays.equals(other.arr, this.arr) && other.pos == this.pos;
+    }
 
-   int pointerDiff(GetPointer other) {
-      return other.pos - this.pos;
-   }
+    @Override
+    public int hashCode() {
+        return 0;
+    }
 
-   public int compareTo(GetPointer arg0) {
-      boolean sameArray = Arrays.equals(arg0.arr, this.arr);
-      int compResult = sameArray ? 0 : Integer.compare(arg0.arr.length, this.arr.length);
-      if (compResult == 0 && !sameArray) {
-         for (int i = 0; i < this.arr.length && compResult == 0; i++) {
-            compResult = Short.compare(this.arr[i], arg0.arr[i]);
-         }
-      }
+    int pointerDiff(GetPointer other) {
+        return other.pos - this.pos;
+    }
 
-      return compResult;
-   }
+    public int compareTo(GetPointer arg0) {
+        boolean sameArray = Arrays.equals(arg0.arr, this.arr);
+        int compResult = sameArray ? 0 : Integer.compare(arg0.arr.length, this.arr.length);
+        if (compResult == 0 && !sameArray) {
+            for (int i = 0; i < this.arr.length && compResult == 0; i++) {
+                compResult = Short.compare(this.arr[i], arg0.arr[i]);
+            }
+        }
+
+        return compResult;
+    }
 }

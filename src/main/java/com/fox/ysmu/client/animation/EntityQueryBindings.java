@@ -21,7 +21,8 @@ import software.bernie.geckolib3.util.MolangUtils;
  * The entity-scoped {@code query.*} / {@code ysm.*} values, published for whichever entity the current frame belongs
  * to. Camera distance additionally reads the render-view camera, but its target is always the entity being drawn.
  *
- * <p>Why this exists as one place. The world path binds these names to the local player every frame
+ * <p>
+ * Why this exists as one place. The world path binds these names to the local player every frame
  * ({@code AnimationRegister#setParserValue}), because 1.7.10's legacy {@code MolangParser} is stateless with respect to
  * the animatable - a value is a {@code LazyVariable} whose supplier is a closure. A sub-entity that is drawn by hand
  * (an arrow, a vehicle) never goes through that path, so before this class its animation read either the registered
@@ -29,13 +30,17 @@ import software.bernie.geckolib3.util.MolangUtils;
  * {@code query.is_in_water} answered with the <em>player's</em> state. Upstream has one answer for both cases - its
  * query bindings read the context's entity ({@code IContext.entity()}), so a vehicle's queries come from the vehicle
  * and a boat's player-only queries answer "not applicable" - and this class is the port's counterpart: the same names,
- * once, parameterised by the entity instead of closed over a player.</p>
+ * once, parameterised by the entity instead of closed over a player.
+ * </p>
  *
- * <p>Upstream's {@code CustomVehicleEntity} is a real animatable, so its queries arrive through the engine's own
+ * <p>
+ * Upstream's {@code CustomVehicleEntity} is a real animatable, so its queries arrive through the engine's own
  * binding table; the port's vehicles and projectiles are not animatables at all (see
- * {@code VehicleRenderer#tickAnimation}), so both call this.</p>
+ * {@code VehicleRenderer#tickAnimation}), so both call this.
+ * </p>
  *
- * <p><b>What is not here.</b> The names whose value is frame data or camera state rather than the drawn entity stay on
+ * <p>
+ * <b>What is not here.</b> The names whose value is frame data or camera state rather than the drawn entity stay on
  * the player path, because a sub-entity frame has no source for them at all: the {@code AnimationEvent}-derived head
  * angles ({@code query.head_x_rotation} / {@code head_y_rotation} / {@code head_z_rotation}, {@code ysm.head_yaw} /
  * {@code ysm.head_pitch}) and {@code ysm.is_close_eyes}.
@@ -46,7 +51,8 @@ import software.bernie.geckolib3.util.MolangUtils;
  * camera/input ones ({@code query.is_first_person}, {@code ysm.person_view}) are deliberately left unguarded: their
  * upstream bindings are not entity state either, so a sub-entity frame reading them reads the same value the player
  * frame does. {@link #PUBLISHED_NAMES} is the exact set this class covers, so that boundary is checkable rather than
- * implied.</p>
+ * implied.
+ * </p>
  */
 public final class EntityQueryBindings {
 
@@ -55,7 +61,8 @@ public final class EntityQueryBindings {
      * <p>
      * The first group is answerable by any entity (upstream's {@code entityVar}); the second needs a living entity and
      * the third a player, and each answers the registered default for the other kinds - which is what upstream's typed
-     * registration ({@code livingEntityVar} / {@code playerVar} / {@code clientPlayerVar}, {@code YSMBinding.java:114-175})
+     * registration ({@code livingEntityVar} / {@code playerVar} / {@code clientPlayerVar},
+     * {@code YSMBinding.java:114-175})
      * does when the context entity is not of that type.
      */
     public static final String[] PUBLISHED_NAMES = {
@@ -72,30 +79,34 @@ public final class EntityQueryBindings {
         "ysm.swing_time", "ysm.mainhand_charged_crossbow", "ysm.food_level",
         // player
         "query.is_jumping", "query.is_eating", "query.is_using_item", "query.is_blocking", "query.item_in_use_duration",
-        "query.item_max_use_duration", "query.item_remaining_use_duration", "query.equipment_count",
-        "query.has_cape", "query.player_level", "ysm.has_helmet", "ysm.has_chest_plate", "ysm.has_leggings",
-        "ysm.has_boots", "ysm.has_mainhand", "ysm.has_offhand", "ysm.swinging_arm", "ysm.offhand_charged_crossbow",
-        "ysm.has_elytra", "ysm.elytra_rot_x", "ysm.elytra_rot_y", "ysm.elytra_rot_z" };
+        "query.item_max_use_duration", "query.item_remaining_use_duration", "query.equipment_count", "query.has_cape",
+        "query.player_level", "ysm.has_helmet", "ysm.has_chest_plate", "ysm.has_leggings", "ysm.has_boots",
+        "ysm.has_mainhand", "ysm.has_offhand", "ysm.swinging_arm", "ysm.offhand_charged_crossbow", "ysm.has_elytra",
+        "ysm.elytra_rot_x", "ysm.elytra_rot_y", "ysm.elytra_rot_z" };
 
     private EntityQueryBindings() {}
 
     /**
      * Binds every name in {@link #PUBLISHED_NAMES} to {@code entity}.
      *
-     * <p>The definitions are the ones the player path already used, unchanged - {@code AnimationRegister}'s
+     * <p>
+     * The definitions are the ones the player path already used, unchanged - {@code AnimationRegister}'s
      * {@code setEntityQueryValues} / {@code setStateQueryValues} / {@code setYsmValues} now call this instead of
      * repeating them, so a name has one definition and cannot drift between the two paths. Two of them keep a
      * player-only <em>refinement</em> applied afterwards by that path, and say so there:
      * {@code query.is_on_ground} / {@code query.is_sneaking} / {@code ysm.is_sneak} (1.7.10 does not sync
      * {@code onGround} for a remote player, so the port extrapolates it) and {@code query.ground_speed} /
      * {@code query.yaw_speed} (the port smooths and clamps them for a remote player). Upstream has no such
-     * refinements; a sub-entity takes the plain value here, which is upstream's.</p>
+     * refinements; a sub-entity takes the plain value here, which is upstream's.
+     * </p>
      *
-     * <p><b>Two names take the remote-player branch inside this class</b>, not in the refinement above:
+     * <p>
+     * <b>Two names take the remote-player branch inside this class</b>, not in the refinement above:
      * {@code ysm.food_level} and {@code query.player_level}. 1.7.10 sends food and experience only to the player
      * themself, so a remote player's entity value is the stale default; packet 11
      * ({@code SyncPlayerMotionState}) carries both and {@link RemotePlayerMotionStates} stores them. The local player
-     * still reads its own entity, unchanged.</p>
+     * still reads its own entity, unchanged.
+     * </p>
      *
      * @param partialTicks the render partial tick, needed by the one binding that interpolates a body yaw
      *                     ({@code ysm.input_vertical})
@@ -143,8 +154,9 @@ public final class EntityQueryBindings {
         parser.setValue(
             "query.is_sneaking",
             () -> MolangUtils.booleanToFloat(living != null && entity.onGround && living.isSneaking()));
-        parser.setValue("ysm.is_sneak", () -> MolangUtils.booleanToFloat(living != null && entity.onGround
-            && living.isSneaking()));
+        parser.setValue(
+            "ysm.is_sneak",
+            () -> MolangUtils.booleanToFloat(living != null && entity.onGround && living.isSneaking()));
 
         // Orientation, which is on Entity in 1.7.10 and on any entity upstream.
         parser.setValue("query.body_x_rotation", () -> (double) entity.rotationPitch);
@@ -178,23 +190,36 @@ public final class EntityQueryBindings {
         // QueryBinding.java:102,115-120 registers playerVar, not livingEntityVar or a jump-input field.
         // PlayerVariable.java:14-15 rejects non-players, including airborne pigs. The player path subsequently
         // refines flying/onGround using its existing remote-player sync/extrapolation, unchanged.
-        parser.setValue("query.is_jumping", () -> MolangUtils.booleanToFloat(player != null
-            && !player.capabilities.isFlying && !player.isRiding() && !player.onGround && !player.isInWater()));
-        parser.setValue("query.is_sleeping", () -> MolangUtils.booleanToFloat(living != null && living.isPlayerSleeping()));
+        parser.setValue(
+            "query.is_jumping",
+            () -> MolangUtils.booleanToFloat(
+                player != null && !player.capabilities.isFlying
+                    && !player.isRiding()
+                    && !player.onGround
+                    && !player.isInWater()));
+        parser.setValue(
+            "query.is_sleeping",
+            () -> MolangUtils.booleanToFloat(living != null && living.isPlayerSleeping()));
         // 1.7.10 keeps the item-in-use accessors on EntityPlayer only (EntityPlayer.java:196-213), which is why this
         // whole family is player-guarded rather than living-guarded as upstream's is.
         parser.setValue(
             "query.is_eating",
-            () -> MolangUtils.booleanToFloat(player != null && player.getItemInUse() != null
-                && player.getItemInUse()
-                    .getItemUseAction() == EnumAction.eat));
-        parser.setValue("query.is_using_item", () -> MolangUtils.booleanToFloat(player != null && player.isUsingItem()));
-        parser.setValue("query.is_blocking", () -> MolangUtils.booleanToFloat(player != null && BlockingCompat.isBlocking(player)));
+            () -> MolangUtils.booleanToFloat(
+                player != null && player.getItemInUse() != null
+                    && player.getItemInUse()
+                        .getItemUseAction() == EnumAction.eat));
+        parser
+            .setValue("query.is_using_item", () -> MolangUtils.booleanToFloat(player != null && player.isUsingItem()));
+        parser.setValue(
+            "query.is_blocking",
+            () -> MolangUtils.booleanToFloat(player != null && BlockingCompat.isBlocking(player)));
         parser.setValue(
             "query.item_in_use_duration",
             () -> player == null ? 0.0D : (getMaxUseDuration(player) - player.getItemInUseCount()) / 20.0D);
         parser.setValue("query.item_max_use_duration", () -> player == null ? 0.0D : getMaxUseDuration(player) / 20.0D);
-        parser.setValue("query.item_remaining_use_duration", () -> player == null ? 0.0D : player.getItemInUseCount() / 20.0D);
+        parser.setValue(
+            "query.item_remaining_use_duration",
+            () -> player == null ? 0.0D : player.getItemInUseCount() / 20.0D);
         // A player's inventory is the only armor source 1.7.10 has for this query.
         parser.setValue("query.equipment_count", () -> player == null ? 0.0D : (double) getEquipmentCount(player));
         parser.setValue("query.has_cape", () -> MolangUtils.booleanToFloat(hasCape(player)));
@@ -203,10 +228,14 @@ public final class EntityQueryBindings {
         parser.setValue("query.player_level", () -> player == null ? 0.0D : (double) playerLevel(player));
 
         parser.setValue("ysm.has_helmet", () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 4)));
-        parser.setValue("ysm.has_chest_plate", () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 3)));
-        parser.setValue("ysm.has_leggings", () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 2)));
+        parser.setValue(
+            "ysm.has_chest_plate",
+            () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 3)));
+        parser
+            .setValue("ysm.has_leggings", () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 2)));
         parser.setValue("ysm.has_boots", () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 1)));
-        parser.setValue("ysm.has_mainhand", () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 0)));
+        parser
+            .setValue("ysm.has_mainhand", () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 0)));
         // Slot 5 is Backhand's offhand, a player feature in 1.7.10.
         parser.setValue("ysm.has_offhand", () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 5)));
         // Upstream: livingEntityVar (YSMBinding.java:122-123).
@@ -219,7 +248,8 @@ public final class EntityQueryBindings {
             () -> player == null ? 0.0D : (BackhandCompat.swingingArm(player) ? 0.0D : 1.0D));
         parser.setValue(
             "ysm.mainhand_charged_crossbow",
-            () -> MolangUtils.booleanToFloat(living != null && TinkersCrossbowCompat.isCrossbowLoaded(living.getHeldItem())));
+            () -> MolangUtils
+                .booleanToFloat(living != null && TinkersCrossbowCompat.isCrossbowLoaded(living.getHeldItem())));
         parser.setValue(
             "ysm.offhand_charged_crossbow",
             () -> MolangUtils.booleanToFloat(
@@ -292,7 +322,8 @@ public final class EntityQueryBindings {
      * The player path's helper, unchanged for a living entity: movement direction relative to where the entity faces,
      * as a cosine. The yaw it faces by is the body yaw ({@code renderYawOffset}), which 1.7.10 declares on
      * {@link EntityLivingBase} - so a non-living entity (boat, minecart, arrow) uses the interpolated
-     * {@code rotationYaw} on {@link Entity} instead, which is the 1.7.10 counterpart of the {@code getViewYRot} upstream
+     * {@code rotationYaw} on {@link Entity} instead, which is the 1.7.10 counterpart of the {@code getViewYRot}
+     * upstream
      * feeds this same variable ({@code MoveInputVariable.getVertical}). The delta test and the trigonometry are
      * identical on both branches, so this stays one rule with one substitution.
      */
@@ -332,7 +363,8 @@ public final class EntityQueryBindings {
         float moveAngleDeg = (float) Math.toDegrees(Math.atan2(deltaZ, deltaX));
         float entityYawDeg = 90.0F - MathHelper.wrapAngleTo180_float(-yawDeg);
         float relativeDeg = MathHelper.wrapAngleTo180_float(moveAngleDeg - entityYawDeg);
-        // 0.017453292F is degrees-to-radians, the same literal the port already uses for the body-yaw particle rotation.
+        // 0.017453292F is degrees-to-radians, the same literal the port already uses for the body-yaw particle
+        // rotation.
         float radians = relativeDeg * 0.017453292F;
         return forwardComponent ? MathHelper.cos(radians) : MathHelper.sin(radians);
     }
@@ -350,7 +382,8 @@ public final class EntityQueryBindings {
     /**
      * Horizontal per-tick distance in the port's {@code query.ground_speed} unit (blocks per tick x 20).
      *
-     * <p>Public because A-5's {@code ysm.ground_speed2} is the same quantity under its other upstream name: upstream
+     * <p>
+     * Public because A-5's {@code ysm.ground_speed2} is the same quantity under its other upstream name: upstream
      * computes that one as {@code 20 * |frame position delta| / renderTickDelta}
      * ({@code YSMBinding.java:276-280} over {@code model/EntityStateTracker.java:57-75}), whose quotient is this same
      * per-tick distance. See {@code YsmEntityQueries#groundSpeed2}.

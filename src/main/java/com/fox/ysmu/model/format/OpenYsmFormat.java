@@ -2,13 +2,14 @@ package com.fox.ysmu.model.format;
 
 import static com.fox.ysmu.model.ServerModelManager.removeExtension;
 
-import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Locale;
 
 import org.jetbrains.annotations.NotNull;
 
@@ -20,6 +21,8 @@ import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
+import com.fox.ysmu.model.resource.mxc.MxcContainer;
+import com.fox.ysmu.model.resource.mxc.MxcModelReader;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
@@ -28,7 +31,11 @@ import rip.ysm.security.YsmCrypt;
 
 public final class OpenYsmFormat {
 
-    private static final byte[] OPEN_YSM_PREFIX = new byte[] { (byte) 0xEF, (byte) 0xBB, (byte) 0xBF, 'Y', 'S', 'G', 'P' };
+    private static final byte[] OPEN_YSM_PREFIX = new byte[] { (byte) 0xEF, (byte) 0xBB, (byte) 0xBF, 'Y', 'S', 'G',
+        'P' };
+
+    /** 识别容器只需要前缀；MXC 的头部比 OpenYSM 长，取两者最大值。 */
+    private static final int HEADER_PROBE_BYTES = 16;
 
     private OpenYsmFormat() {}
 
@@ -38,7 +45,8 @@ public final class OpenYsmFormat {
         }
 
         try {
-            Files.walkFileTree(rootPath, new SimpleFileVisitor<Path>() {
+            ModelScanWork.walkTree(rootPath, new SimpleFileVisitor<Path>() {
+
                 @Override
                 public FileVisitResult preVisitDirectory(@NotNull Path dir, @NotNull BasicFileAttributes attrs) {
                     if (dir.equals(rootPath)) {
@@ -48,21 +56,34 @@ public final class OpenYsmFormat {
                         // 包根本身不是模型（即使里面还残留 ysm.json）；继续下钻登记包内模型。
                         return FileVisitResult.CONTINUE;
                     }
-                    if (!Files.isRegularFile(dir.resolve("ysm.json")) || !YSMFolderDeserializer.isModelFolder(dir)) {
+                    // 评审 17：目录探测改由共享快照回答。原来的第二个条件
+                    // `YSMFolderDeserializer.isModelFolder(dir)` 在这里是恒真的：它只做
+                    // `isDirectory(dir)`（preVisitDirectory 恒真）与"有 ysm.json 或 main+arm"，而本行已经要求
+                    // ysm.json 是普通文件；同一个 `Files.isRegularFile` 每次都对每个候选目录再 stat 一遍没有意义。
+                    if (!ModelScanWork.isRegularFile(dir.resolve("ysm.json"))) {
                         return FileVisitResult.CONTINUE;
                     }
 
                     String diskModelName = toModelName(rootPath, dir);
-                    cacheFolderModel(rootPath, dir, ModelIdUtil.getInternalModelId(diskModelName),
-                        ModelIndexCache.Source.of(ModelIndexCache.Scanner.OPEN_YSM, rootPath, dir));
+                    ModelScanWork.submit(
+                        dir,
+                        () -> cacheFolderModel(
+                            rootPath,
+                            dir,
+                            ModelIdUtil.getInternalModelId(diskModelName),
+                            ModelIndexCache.Source.of(ModelIndexCache.Scanner.OPEN_YSM, rootPath, dir)));
                     return FileVisitResult.SKIP_SUBTREE;
                 }
 
                 @Override
                 public FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attrs) {
-                    File diskFile = file.toFile();
-                    if (diskFile.isFile() && diskFile.getName().endsWith(".ysm")) {
-                        cacheBinaryModel(rootPath, file);
+                    if (ModelScanWork.isRegularFile(file, attrs)) {
+                        String name = file.getFileName()
+                            .toString()
+                            .toLowerCase(Locale.ROOT);
+                        if (name.endsWith(".mxc")) ModelScanWork.submit(file, () -> cacheMxcModel(rootPath, file));
+                        else if (name.endsWith(".ysm"))
+                            ModelScanWork.submit(file, () -> cacheBinaryModel(rootPath, file));
                     }
                     return FileVisitResult.CONTINUE;
                 }
@@ -112,11 +133,33 @@ public final class OpenYsmFormat {
                 ysmu.LOG.warn("OpenYSM folder model {} parsed but cannot be bridged to legacy ModelData", display);
                 return;
             }
+            boolean binaryPayloadBridgeable = RawYsmModelAdapter.isBinaryPayloadBridgeable(raw);
+            boolean openYsmOnly = Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL && binaryPayloadBridgeable;
+            OpenYsmSyncInfo syncInfo = null;
+            if (openYsmOnly) {
+                try {
+                    syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
+                    ServerModelInfo info = RawYsmModelAdapter.toServerModelInfo(raw, modelId);
+                    ConfigDeclarations declarations = ConfigDeclarations.from(
+                        WheelDeclarations.from(raw.properties)
+                            .values());
+                    ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
+                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
+                    return;
+                } catch (Exception | LinkageError openYsmFailure) {
+                    ysmu.LOG.warn(
+                        "Failed to prepare OpenYSM cache for {}; falling back to the legacy model cache",
+                        display,
+                        openYsmFailure);
+                }
+            }
             ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
             // phase78：服务端设置声明快照（只留 button id/form 类型/label 名）与登记一起交出，服务端 config 动作
             // 授权与 roaming modelKey 校验都用它；来源就是模型自己的 ysm.json 声明，客户端读的是同一份。
-            ConfigDeclarations declarations = ConfigDeclarations.from(WheelDeclarations.from(raw.properties).values());
+            ConfigDeclarations declarations = ConfigDeclarations.from(
+                WheelDeclarations.from(raw.properties)
+                    .values());
             if (info != null) {
                 // 第 6 项：唯一登记入口的第一次调用（legacy 半边）。拿到 17 载荷后同一来源会再登记一次＝补齐，
                 // 不产生冲突（见 ServerModelManager.registerModel 的 javadoc 第 4 条）。
@@ -124,7 +167,7 @@ public final class OpenYsmFormat {
             }
             // M-01:二进制同步缓存只序列化已烘焙的 bones/cubes/faces,不能用 isBridgeable 做门控
             // ——它对散件模型因 sourceJson != null 恒 true,会写出一个几何为空的缓存。
-            if (!RawYsmModelAdapter.isBinaryPayloadBridgeable(raw)) {
+            if (!binaryPayloadBridgeable) {
                 ysmu.LOG.warn(
                     "Skipping OpenYSM binary sync cache for folder model {}: baked geometry is empty (main faces={}, arm faces={})",
                     display,
@@ -133,7 +176,16 @@ public final class OpenYsmFormat {
                 ModelIndexCache.remember(source, modelId, info, null, declarations);
                 return;
             }
-            OpenYsmSyncInfo syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
+            if (openYsmOnly) {
+                if (syncInfo != null) {
+                    ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
+                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
+                } else {
+                    ModelIndexCache.remember(source, modelId, info, null, declarations);
+                }
+                return;
+            }
+            syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
             ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
             ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
         } catch (Exception | LinkageError e) {
@@ -144,12 +196,20 @@ public final class OpenYsmFormat {
 
     private static void cacheBinaryModel(Path rootPath, Path file) {
         try {
-            byte[] encrypted = Files.readAllBytes(file);
-            if (!isOpenYsmBinary(encrypted)) {
+            if (Files.size(file) > 128L * 1024 * 1024) throw new IOException("Model source exceeds 128 MiB");
+            // 评审 04：先用短头分流，再问索引。旧路径在这里无条件 Files.readAllBytes，热启动时这份完整读取
+            // 白白支付；命中索引后真正需要完整源字节的只有源指纹（且由 ModelIndexCache 自己读一次）。
+            byte[] header = readHeader(file);
+            if (MxcContainer.matchesPrefix(header, header.length)) {
+                cacheMxcModel(rootPath, file);
+                return;
+            }
+            if (!isOpenYsmBinary(header)) {
                 return;
             }
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
-                ysmu.LOG.info("[YSMU-MODEL] Found OpenYSM .ysm file: {} (size={})", file.getFileName(), encrypted.length);
+                ysmu.LOG
+                    .info("[YSMU-MODEL] Found OpenYSM .ysm file: {} (size={})", file.getFileName(), Files.size(file));
             }
             // 模型名只由路径决定，先算出来才能问索引（原来这行在反序列化之后）。命中则整段跳过
             // 解密→解压→反序列化→烘 ModelData→加密。
@@ -158,9 +218,13 @@ public final class OpenYsmFormat {
             if (ModelIndexCache.restoreIfHit(source, modelId)) {
                 return;
             }
+            byte[] encrypted = readSource(file);
             byte[] rawBytes = YsmCrypt.decryptYsmFile(encrypted);
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
-                ysmu.LOG.info("[YSMU-MODEL] Decrypted .ysm file {}: decompressed size={}", file.getFileName(), rawBytes.length);
+                ysmu.LOG.info(
+                    "[YSMU-MODEL] Decrypted .ysm file {}: decompressed size={}",
+                    file.getFileName(),
+                    rawBytes.length);
             }
             try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(rawBytes)) {
                 RawYsmModel raw = deserializer.deserializeKeepOpen();
@@ -171,14 +235,25 @@ public final class OpenYsmFormat {
                     int animCount = raw.mainEntity != null ? raw.mainEntity.animationFiles.size() : 0;
                     boolean hasMainModel = raw.mainEntity != null && raw.mainEntity.mainModel != null;
                     boolean hasArmModel = raw.mainEntity != null && raw.mainEntity.armModel != null;
-                    ysmu.LOG.info("[YSMU-MODEL] Parsed .ysm {} -> modelId={}, formatVersion={}, "
-                        + "mainModel={}, armModel={}, textures={}, animations={}, footer.version={}",
-                        file.getFileName(), modelId, raw.formatVersion,
-                        hasMainModel, hasArmModel, texCount, animCount, raw.footer.version);
+                    ysmu.LOG.info(
+                        "[YSMU-MODEL] Parsed .ysm {} -> modelId={}, formatVersion={}, "
+                            + "mainModel={}, armModel={}, textures={}, animations={}, footer.version={}",
+                        file.getFileName(),
+                        modelId,
+                        raw.formatVersion,
+                        hasMainModel,
+                        hasArmModel,
+                        texCount,
+                        animCount,
+                        raw.footer.version);
                     if (raw.mainEntity != null) {
                         for (RawYsmModel.RawTexture tex : raw.mainEntity.textures.values()) {
-                            ysmu.LOG.info("[YSMU-MODEL]   texture: name={}, format={}, w={}, h={}, dataLen={}",
-                                tex.name, tex.imageFormat, tex.width, tex.height,
+                            ysmu.LOG.info(
+                                "[YSMU-MODEL]   texture: name={}, format={}, w={}, h={}, dataLen={}",
+                                tex.name,
+                                tex.imageFormat,
+                                tex.width,
+                                tex.height,
                                 tex.data == null ? 0 : tex.data.length);
                         }
                     }
@@ -190,16 +265,37 @@ public final class OpenYsmFormat {
                     ysmu.LOG.info("OpenYSM binary model {} parsed but cannot be bridged to legacy ModelData", file);
                     return;
                 }
+                boolean binaryPayloadBridgeable = RawYsmModelAdapter.isBinaryPayloadBridgeable(raw);
+                boolean openYsmOnly = Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL && binaryPayloadBridgeable;
+                OpenYsmSyncInfo syncInfo = null;
+                if (openYsmOnly) {
+                    try {
+                        syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
+                        ServerModelInfo info = RawYsmModelAdapter.toServerModelInfo(raw, modelId);
+                        ConfigDeclarations declarations = ConfigDeclarations.from(
+                            WheelDeclarations.from(raw.properties)
+                                .values());
+                        ServerModelManager.registerModel(modelId, info, syncInfo, file, rootPath, declarations);
+                        ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
+                        return;
+                    } catch (Exception | LinkageError openYsmFailure) {
+                        ysmu.LOG.warn(
+                            "Failed to prepare OpenYSM cache for {}; falling back to the legacy model cache",
+                            file,
+                            openYsmFailure);
+                    }
+                }
                 ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, modelId);
                 ServerModelInfo info = ModelCacheWriter.write(data);
                 // phase78：同 folder 路径，服务端声明快照与登记一起交出（.ysm 二进制的 properties 随 footer 到达）。
-                ConfigDeclarations declarations = ConfigDeclarations
-                    .from(WheelDeclarations.from(raw.properties).values());
+                ConfigDeclarations declarations = ConfigDeclarations.from(
+                    WheelDeclarations.from(raw.properties)
+                        .values());
                 if (info != null) {
                     // 第 6 项：唯一登记入口（先 legacy 半边，拿到 17 载荷后同一来源补齐）。
                     ServerModelManager.registerModel(modelId, info, null, file, rootPath, declarations);
                 }
-                if (!RawYsmModelAdapter.isBinaryPayloadBridgeable(raw)) {
+                if (!binaryPayloadBridgeable) {
                     ysmu.LOG.warn(
                         "Skipping OpenYSM sync cache for binary model {}: baked geometry is empty (main faces={}, arm faces={})",
                         file,
@@ -208,7 +304,16 @@ public final class OpenYsmFormat {
                     ModelIndexCache.remember(source, modelId, info, null, declarations);
                     return;
                 }
-                OpenYsmSyncInfo syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
+                if (openYsmOnly) {
+                    if (syncInfo != null) {
+                        ServerModelManager.registerModel(modelId, info, syncInfo, file, rootPath, declarations);
+                        ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
+                    } else {
+                        ModelIndexCache.remember(source, modelId, info, null, declarations);
+                    }
+                    return;
+                }
+                syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
                 ServerModelManager.registerModel(modelId, info, syncInfo, file, rootPath, declarations);
                 ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
             }
@@ -219,6 +324,50 @@ public final class OpenYsmFormat {
             if (Config.DEBUG_MODEL_LOAD && (Config.DEBUG_MODEL_SCAN || ysmu.LOG.isDebugEnabled())) {
                 ysmu.LOG.warn("[YSMU-MODEL] OpenYSM binary model {} load failure detail", file, e);
             }
+        }
+    }
+
+    private static void cacheMxcModel(Path root, Path file) {
+        String id = ModelIdUtil.getInternalModelId(removeExtension(toModelName(root, file)));
+        ModelIndexCache.Source source = ModelIndexCache.Source.of(ModelIndexCache.Scanner.OPEN_YSM, root, file);
+        if (ModelIndexCache.restoreIfHit(source, id)) return;
+        try {
+            if (Files.size(file) > 128L * 1024 * 1024) throw new IOException("MXC source exceeds 128 MiB");
+            RawYsmModel raw = MxcModelReader.read(readSource(file));
+            raw.modelId = id;
+            boolean binaryPayloadBridgeable = RawYsmModelAdapter.isBridgeable(raw)
+                && RawYsmModelAdapter.isBinaryPayloadBridgeable(raw);
+            boolean openYsmOnly = Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL && binaryPayloadBridgeable;
+            OpenYsmSyncInfo sync = null;
+            if (openYsmOnly) {
+                try {
+                    sync = ModelCacheWriter.writeOpenYsm(raw, id);
+                    ServerModelInfo info = RawYsmModelAdapter.toServerModelInfo(raw, id);
+                    ConfigDeclarations declarations = ConfigDeclarations.from(
+                        WheelDeclarations.from(raw.properties)
+                            .values());
+                    ServerModelManager.registerModel(id, info, sync, file, root, declarations);
+                    ModelIndexCache.remember(source, id, info, sync, declarations);
+                    return;
+                } catch (Exception | LinkageError openYsmFailure) {
+                    ysmu.LOG.warn(
+                        "Failed to prepare OpenYSM cache for {}; falling back to the legacy model cache",
+                        file,
+                        openYsmFailure);
+                }
+            }
+            ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, id);
+            ServerModelInfo info = ModelCacheWriter.write(data);
+            ConfigDeclarations declarations = ConfigDeclarations.from(
+                WheelDeclarations.from(raw.properties)
+                    .values());
+            if (!Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL || binaryPayloadBridgeable) {
+                if (sync == null && !openYsmOnly) sync = ModelCacheWriter.writeOpenYsm(raw, id);
+            }
+            ServerModelManager.registerModel(id, info, sync, file, root, declarations);
+            ModelIndexCache.remember(source, id, info, sync, declarations);
+        } catch (Exception | LinkageError failure) {
+            ysmu.LOG.warn("Rejected MXC model {}", file, failure);
         }
     }
 
@@ -239,6 +388,51 @@ public final class OpenYsmFormat {
             }
         }
         return true;
+    }
+
+    /**
+     * 这个文件是否由 OpenYSM/MXC 扫描器负责（评审 04）。
+     * <p>
+     * legacy 扫描器与 OpenYSM 扫描器都会收到小写 {@code .ysm}，旧路径让 legacy 扫描器先算一次完整源指纹、再整读
+     * 一次文件才发现容器根本不是 YSGP。这里只读短头；命中现代容器或 MXC 时 legacy 扫描器直接跳过，源文件热启动
+     * 的全读次数才会从约四次降到一次。
+     * </p>
+     */
+    public static boolean isModernBinaryFile(Path file) {
+        try {
+            if (file == null || !Files.isRegularFile(file) || Files.size(file) < OPEN_YSM_PREFIX.length) {
+                return false;
+            }
+            byte[] header = readHeader(file);
+            return MxcContainer.matchesPrefix(header, header.length) || isOpenYsmBinary(header);
+        } catch (IOException unreadable) {
+            return false;
+        }
+    }
+
+    private static byte[] readHeader(Path file) throws IOException {
+        byte[] header = new byte[HEADER_PROBE_BYTES];
+        int length = 0;
+        try (InputStream input = Files.newInputStream(file)) {
+            while (length < header.length) {
+                int read = input.read(header, length, header.length - length);
+                if (read < 0) break;
+                length += read;
+            }
+        }
+        LoadingPerf.sourceHeaderRead();
+        if (length == header.length) {
+            return header;
+        }
+        byte[] shortened = new byte[length];
+        System.arraycopy(header, 0, shortened, 0, length);
+        return shortened;
+    }
+
+    private static byte[] readSource(Path file) throws IOException {
+        byte[] bytes = Files.readAllBytes(file);
+        LoadingPerf.sourceFullRead(bytes.length);
+        return bytes;
     }
 
     /**

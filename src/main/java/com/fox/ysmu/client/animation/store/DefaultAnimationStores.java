@@ -79,7 +79,7 @@ public final class DefaultAnimationStores {
      *
      * @param domain {@link AnimationDomain#MAIN} or {@link AnimationDomain#FIRST_PERSON}
      * @throws IllegalArgumentException for any other domain string, so a wiring mistake is reported rather than served
-     *         as an empty fallback
+     *                                  as an empty fallback
      */
     public AnimationStore store(String domain) {
         AnimationStore store = this.pinned.get(domain);
@@ -95,7 +95,7 @@ public final class DefaultAnimationStores {
      * are bound once and shared.
      *
      * @param domain {@link AnimationDomain#MAIN} or {@link AnimationDomain#FIRST_PERSON}
-     * @param file the default model's animation file for that domain, as installed; {@code null} publishes nothing
+     * @param file   the default model's animation file for that domain, as installed; {@code null} publishes nothing
      * @throws IllegalArgumentException for an unknown domain string
      */
     public void publish(String domain, @Nullable AnimationFile file) {

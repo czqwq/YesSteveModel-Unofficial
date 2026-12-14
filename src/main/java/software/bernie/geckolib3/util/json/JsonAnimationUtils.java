@@ -47,7 +47,9 @@ public class JsonAnimationUtils {
      *         and the JsonElement is the actual animation
      */
     public static Set<Map.Entry<String, JsonElement>> getAnimations(JsonObject json) {
-        if (json == null || !json.has("animations") || json.get("animations").isJsonNull()) {
+        if (json == null || !json.has("animations")
+            || json.get("animations")
+                .isJsonNull()) {
             // Some models put non-animation JSON (controllers, molang, etc.) in the
             // animation map. Defensively return an empty set instead of NPE.
             return new java.util.LinkedHashSet<>();
@@ -488,7 +490,9 @@ public class JsonAnimationUtils {
                 if (i > 0) {
                     out.append(";\n");
                 }
-                out.append(array.get(i).getAsString());
+                out.append(
+                    array.get(i)
+                        .getAsString());
             }
             return out.toString();
         }

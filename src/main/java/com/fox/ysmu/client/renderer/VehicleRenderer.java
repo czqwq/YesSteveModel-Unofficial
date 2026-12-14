@@ -72,20 +72,23 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * ({@code mixin/client/EntityRenderDispatcherMixin.java:20-52}). Any entity type therefore qualifies, vanilla or
  * modded, as long as a loaded model declares it.
  *
- * <p>The model is the one the vehicle's <b>owner</b> had when they mounted it, which is what upstream stores in the
+ * <p>
+ * The model is the one the vehicle's <b>owner</b> had when they mounted it, which is what upstream stores in the
  * vehicle's capability ({@code mixin/ServerPlayerMixin.java:14-29} → {@code CapabilityEvent.onVehicleSetModel:244-258})
  * and never clears, so a vehicle keeps its model after the owner dismounts. {@link VehicleModelStates} is the port's
  * copy of that fact; an entity with no entry draws vanilla, exactly as upstream's capability-less entity does
  * ({@code client/renderer/replace/EntityRendererReplace.java:16-23} returns "not handled" in that case).
  *
- * <p>Failure is always "let the host draw": every early return here means the caller does <b>not</b> cancel the
+ * <p>
+ * Failure is always "let the host draw": every early return here means the caller does <b>not</b> cancel the
  * vanilla renderer. A missing model, a missing geometry, a missing texture or a missing renderer therefore leaves the
  * entity's own renderer on screen. That is upstream's fallback rule (its product decisions
  * {@code docs/product-decisions/decisions/model-fallback.md:27} and {@code failure-and-recovery.md:22}: a render
  * failure restores the host's own draw) and it is the same contract {@code ArrowProjectileRenderer} keeps - this
  * renderer never substitutes the built-in default humanoid.
  *
- * <p>Because the dispatcher's redirect replaces the entity's whole renderer call, the parts of the vanilla living
+ * <p>
+ * Because the dispatcher's redirect replaces the entity's whole renderer call, the parts of the vanilla living
  * pass that live <em>inside</em> that call have to be replayed here, which is what upstream's own replaced-entity
  * renderer does: the name tag and its {@code RenderLivingEvent.Specials.Pre} come back through
  * {@link RendererLivingEntityInvoker#ysmu$passSpecialRender}, {@code RenderLivingEvent.Post} is posted after it
@@ -95,7 +98,8 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * {@code Render#doRenderShadowAndFire}, which the dispatcher calls after the redirected call
  * ({@code RenderManager.java:309}).
  *
- * <p>Animation is driven by hand: a vehicle is not an {@code IAnimatable}, so {@link #tickAnimation} selects the
+ * <p>
+ * Animation is driven by hand: a vehicle is not an {@code IAnimatable}, so {@link #tickAnimation} selects the
  * active clips ({@link VehicleControllerRuntime}) and samples their keyframes onto the bones before the draw, exactly
  * as the projectile path does. The vehicle animation sets are forwarded and registered (see
  * {@code RawYsmModelAdapter} and {@code ClientModelManager#registerAnimations}).
@@ -114,7 +118,9 @@ public final class VehicleRenderer {
     /** The rail offset {@code RenderMinecart} samples its tangent at, as the float literal it is in vanilla. */
     private static final double MINECART_TANGENT_OFFSET = (double) 0.3F;
 
-    /** Dedup for the per-frame warnings: a model missing its geometry would otherwise print once per vehicle per frame. */
+    /**
+     * Dedup for the per-frame warnings: a model missing its geometry would otherwise print once per vehicle per frame.
+     */
     private static final Set<String> LOGGED_RENDER_WARNS = Collections
         .newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
@@ -410,7 +416,8 @@ public final class VehicleRenderer {
             Tessellator tessellator = Tessellator.instance;
             tessellator.startDrawing(GL11.GL_QUADS);
             for (GeoBone bone : model.topLevelBones) {
-                ((IGeoRenderer<Entity>) geoRenderer).renderRecursively(tessellator, entity, bone, 1.0F, 1.0F, 1.0F, 1.0F);
+                ((IGeoRenderer<Entity>) geoRenderer)
+                    .renderRecursively(tessellator, entity, bone, 1.0F, 1.0F, 1.0F, 1.0F);
             }
             tessellator.draw();
         } catch (Throwable failure) {
@@ -435,25 +442,29 @@ public final class VehicleRenderer {
     /**
      * Replays the vanilla living pass that the replaced {@code render.doRender(...)} call would have run.
      *
-     * <p>The dispatcher's redirect replaces the entity's <em>whole</em> renderer call, so everything 1.7.10 draws
+     * <p>
+     * The dispatcher's redirect replaces the entity's <em>whole</em> renderer call, so everything 1.7.10 draws
      * inside it is skipped unless it is replayed here. Three things live there:
      * <ul>
      * <li>the name tag and its {@code RenderLivingEvent.Specials.Pre}, both inside
      * {@code RendererLivingEntity#passSpecialRender} ({@code RendererLivingEntity.java:466-471}, called from
      * {@code :296}); upstream replays the same pass through an accessor of its own replaced-entity renderer
      * ({@code GeoReplacedEntityRenderer.java:129});</li>
-     * <li>{@code RenderLivingEvent.Post}, posted by vanilla immediately after it ({@code RendererLivingEntity.java:297})
+     * <li>{@code RenderLivingEvent.Post}, posted by vanilla immediately after it
+     * ({@code RendererLivingEntity.java:297})
      * and by upstream at {@code GeoReplacedEntityRenderer.java:130};</li>
      * <li>the leash, drawn by {@code RenderLiving#doRender} <b>after</b> the model pass
      * ({@code RenderLiving.java:36-37}); the port's own replaced-player renderer re-draws it for the same reason
      * ({@code GeoReplacedEntityRenderer.java:145-150}).</li>
      * </ul>
      *
-     * <p>Shadow and fire are deliberately <b>not</b> replayed: they are {@code Render#doRenderShadowAndFire}
+     * <p>
+     * Shadow and fire are deliberately <b>not</b> replayed: they are {@code Render#doRenderShadowAndFire}
      * ({@code Render.java:311-320}), which the dispatcher calls itself after the redirected call
      * ({@code RenderManager.java:309}), together with the F3+B bounding box at {@code :316-326}.
      *
-     * <p>A non-living entity has no specials pass in vanilla either - {@code RenderBoat} and {@code RenderMinecart}
+     * <p>
+     * A non-living entity has no specials pass in vanilla either - {@code RenderBoat} and {@code RenderMinecart}
      * draw no name tag - so nothing is restored for a boat or a minecart.
      */
     private static void replayLivingSpecials(Render vanillaRenderer, Entity entity, double x, double y, double z,
@@ -497,7 +508,8 @@ public final class VehicleRenderer {
     /**
      * Poses the model for this frame: selects the vehicle's active clips and samples their keyframes onto the bones.
      *
-     * <p>Upstream ticks a real animatable every frame ({@code client/entity/CustomVehicleEntity.java:20-125}) and its
+     * <p>
+     * Upstream ticks a real animatable every frame ({@code client/entity/CustomVehicleEntity.java:20-125}) and its
      * renderer drives a real controller set ({@code VehicleControllerCollection.java:19-44}). A 1.7.10 vehicle is not
      * an {@code IAnimatable} and never enters an {@code AnimationProcessor} - the engine's replaced-entity renderer is
      * {@code RendererLivingEntity}-typed and cannot draw a boat - so its clips are selected and sampled by hand,
@@ -505,8 +517,8 @@ public final class VehicleRenderer {
      * same shared sampler, the same bind-pose reset, a different selector
      * ({@link VehicleControllerRuntime} vs {@code ProjectileControllerRuntime}).
      */
-    private static void tickAnimation(Entity entity, GeoModel model, ResourceLocation geoId,
-        ResourceLocation modelId, float partialTicks, double x, double y, double z, float yaw, float pitch) {
+    private static void tickAnimation(Entity entity, GeoModel model, ResourceLocation geoId, ResourceLocation modelId,
+        float partialTicks, double x, double y, double z, float yaw, float pitch) {
         // The vehicle's own animation store, keyed by its sub-model id and holding only that set's clips
         // (ClientModelManager#installSubModelAnimationStores) - the store replacement for the whole-file read this used
         // to do. No store means the set is not installed yet, which is the missing file it used to be: nothing to
@@ -532,11 +544,8 @@ public final class VehicleRenderer {
             ArrowProjectileRenderer.saveInitialSnapshots(model.topLevelBones);
             ArrowProjectileRenderer.resetBonesToSnapshot(model.topLevelBones);
 
-            List<ActiveAnimation> activeEntries = VehicleControllerRuntime.getActiveAnimationEntries(
-                entity.getEntityId(),
-                geoId,
-                ageInTicks,
-                VehicleState.of(entity));
+            List<ActiveAnimation> activeEntries = VehicleControllerRuntime
+                .getActiveAnimationEntries(entity.getEntityId(), geoId, ageInTicks, VehicleState.of(entity));
             if (entity.isDead) {
                 // The entity is leaving: drop the coded-controller state it will never use again.
                 VehicleControllerRuntime.cleanupEntity(entity.getEntityId());
@@ -571,18 +580,23 @@ public final class VehicleRenderer {
      * Dispatches the vehicle's {@code timeline} instructions - the {@code ysm.particle(...)} a pack writes for an
      * engine wake, a wheel spray, a mount effect.
      *
-     * <p>Same four paired scopes as the projectile path ({@code ArrowProjectileRenderer#dispatchProjectileTimelines}),
+     * <p>
+     * Same four paired scopes as the projectile path ({@code ArrowProjectileRenderer#dispatchProjectileTimelines}),
      * because the runtime underneath is the same one and it is generic: {@code ProjectileTimelineRuntime.dispatch}
      * takes an entity id, an animation id, the file, the active names and the age, and nothing projectile-shaped. The
      * per-frame dispatch budget is already reset once per frame for both kinds
      * ({@code ClientEventHandler:142} → {@code ProjectileTimelineRuntime.beginRenderFrame}), so nothing is reset
-     * here.</p>
+     * here.
+     * </p>
      *
-     * <p>Upstream has no separate timeline dispatcher at all: its vehicle is a real animatable, so the instructions
+     * <p>
+     * Upstream has no separate timeline dispatcher at all: its vehicle is a real animatable, so the instructions
      * run inside the engine's per-frame animation processing, which is where it parses them
-     * ({@code geckolib3/util/json/JsonAnimationUtils.java:48}, {@code format/parser/pojo/animation/Animation.java:124-125}).
+     * ({@code geckolib3/util/json/JsonAnimationUtils.java:48},
+     * {@code format/parser/pojo/animation/Animation.java:124-125}).
      * A 1.7.10 vehicle never enters that processing, so the port's standalone dispatcher is its counterpart - the same
-     * reason the projectile path needed one.</p>
+     * reason the projectile path needed one.
+     * </p>
      */
     private static void dispatchTimeline(Entity entity, ResourceLocation geoId, AnimationStore animationStore,
         List<String> activeAnimations, double ageInTicks, GeoModel model, double x, double y, double z, float yaw,
@@ -594,12 +608,8 @@ public final class VehicleRenderer {
         ParticleEffectUtil.beginProjectileTransform(x, y, z, yaw, pitch);
         Map<String, IBone> previousBones = MolangPhysicsRuntime.beginProjectileBones(model.topLevelBones);
         try {
-            ProjectileTimelineRuntime.dispatch(
-                entity.getEntityId(),
-                geoId,
-                animationStore,
-                activeAnimations,
-                ageInTicks);
+            ProjectileTimelineRuntime
+                .dispatch(entity.getEntityId(), geoId, animationStore, activeAnimations, ageInTicks);
         } catch (Throwable failure) {
             warnOnce(
                 "timeline|" + failure.getClass()
@@ -626,20 +636,24 @@ public final class VehicleRenderer {
     /**
      * Publishes the vehicle owner's roaming variables as {@code v.roaming.<name>} for the duration of one draw.
      *
-     * <p>Upstream carries them in the vehicle state itself ({@code molangVarsServerBound},
+     * <p>
+     * Upstream carries them in the vehicle state itself ({@code molangVarsServerBound},
      * {@code VehicleModelInfoCapability.java:10,12-16}) so a vehicle animation can read the owner's
      * {@code v.roaming.*}. This port does <b>not</b> need a second payload for that: the roaming channel already
      * delivers every player's values to every tracking client ({@code S2CRoamingState}, clientbound id 20, applied to
      * {@code ClientRoamingStore} at {@code S2CRoamingState.java:196}), and the vehicle state carries both halves of
      * the address - the owner's UUID ({@code VehicleModelStates.State#getOwnerId}) and the owner's model id. The
      * namespace key comes from {@link ClientRoamingKeys#keyFor}, the same derivation the owner's own client used when
-     * it reported the values, so the two agree without a wire field.</p>
+     * it reported the values, so the two agree without a wire field.
+     * </p>
      *
-     * <p>The values go into the shared parser table because that is the table the hand-written sampler evaluates
+     * <p>
+     * The values go into the shared parser table because that is the table the hand-written sampler evaluates
      * keyframe expressions against (the projectile path publishes its {@code ysm.*} state there for the same reason,
      * {@code ArrowProjectileRenderer.setMolangVariable}). They are put back afterwards: this is model-specific data,
      * and a name the owner's model defines but another model does not must not be visible to that other model as a
-     * leftover.</p>
+     * leftover.
+     * </p>
      */
     private static PublishedVariables publishOwnerRoamingVariables(Entity vehicle, ResourceLocation modelId) {
         PublishedVariables published = new PublishedVariables();

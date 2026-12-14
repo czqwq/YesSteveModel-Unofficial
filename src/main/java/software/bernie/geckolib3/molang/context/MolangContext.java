@@ -3,11 +3,11 @@ package software.bernie.geckolib3.molang.context;
 import java.util.List;
 import java.util.Random;
 
-import org.jetbrains.annotations.Nullable;
-
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.util.IChatComponent;
+
+import org.jetbrains.annotations.Nullable;
 
 import software.bernie.geckolib3.model.provider.data.EntityModelData;
 import software.bernie.geckolib3.molang.runtime.ExecutionContext;
@@ -21,6 +21,7 @@ import software.bernie.geckolib3.molang.storage.MolangMemory;
 import software.bernie.geckolib3.molang.value.IValue;
 
 public class MolangContext<TEntity> implements IContext<TEntity> {
+
     protected final TEntity entity;
     protected final IMolangAnimatable animatableEntity;
     protected final IMolangAnimationEvent animationEvent;
@@ -35,8 +36,8 @@ public class MolangContext<TEntity> implements IContext<TEntity> {
     protected IForeignVariableStorage foreignStorage;
     private boolean allowEmitting;
 
-    public MolangContext(TEntity entity, IMolangAnimationEvent animationEvent,
-                         MolangMemory memory, Random random, IMolangSoundManager globalSoundManager) {
+    public MolangContext(TEntity entity, IMolangAnimationEvent animationEvent, MolangMemory memory, Random random,
+        IMolangSoundManager globalSoundManager) {
         this.entity = entity;
         this.animatableEntity = animationEvent.getAnimatableEntity();
         this.animationEvent = animationEvent;
@@ -150,11 +151,13 @@ public class MolangContext<TEntity> implements IContext<TEntity> {
 
     @Override
     public Object callUserFunction(ExecutionContext<?> ctx, IValue value, List<?> args) {
-        if (this.memory.getStackMemory().push(args)) {
+        if (this.memory.getStackMemory()
+            .push(args)) {
             try {
                 return value.eval((ExpressionEvaluator<?>) ctx);
             } finally {
-                this.memory.getStackMemory().pop();
+                this.memory.getStackMemory()
+                    .pop();
             }
         }
         return null;
@@ -162,11 +165,13 @@ public class MolangContext<TEntity> implements IContext<TEntity> {
 
     @Override
     public Object callUserFunction(ExecutionContext<?> ctx, IValue value, Function.ArgumentCollection args) {
-        if (this.memory.getStackMemory().push(ctx, args)) {
+        if (this.memory.getStackMemory()
+            .push(ctx, args)) {
             try {
                 return value.eval((ExpressionEvaluator<?>) ctx);
             } finally {
-                this.memory.getStackMemory().pop();
+                this.memory.getStackMemory()
+                    .pop();
             }
         }
         return null;
@@ -174,7 +179,8 @@ public class MolangContext<TEntity> implements IContext<TEntity> {
 
     @Override
     public List<?> userFunctionArgs() {
-        return memory.getStackMemory().argsAccessor();
+        return memory.getStackMemory()
+            .argsAccessor();
     }
 
     @Override

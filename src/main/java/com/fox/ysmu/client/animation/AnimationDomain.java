@@ -72,7 +72,8 @@ public final class AnimationDomain {
      * ({@link #controllerSetId}) - asks this rather than testing {@code instanceof CustomFirstPersonArmEntity}, because
      * the id is the identity the engine and the registries are keyed by.
      *
-     * @param animationFileId the id an animatable answers with as its animation file ({@code CustomPlayerEntity#getAnimation})
+     * @param animationFileId the id an animatable answers with as its animation file
+     *                        ({@code CustomPlayerEntity#getAnimation})
      */
     public static boolean isFirstPersonId(ResourceLocation animationFileId) {
         return animationFileId != null && "arm".equals(ModelIdUtil.getSubNameFromId(animationFileId));

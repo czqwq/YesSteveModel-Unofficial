@@ -17,16 +17,22 @@ import io.netty.buffer.ByteBuf;
 /**
  * 客户端到服务端（phase55）：一个上传分片。
  *
- * <p>字段：目标目录线号（{@link ModelUploadTarget}）、建议文件名、总长度、本片偏移、本片字节。客户端按偏移
+ * <p>
+ * 字段：目标目录线号（{@link ModelUploadTarget}）、建议文件名、总长度、本片偏移、本片字节。客户端按偏移
  * 从 0 开始顺序发送，服务端严格校验连续性与长度上限（见
- * {@link ServerModelUploadManager#acceptChunk}）；任何不一致都丢弃整段传输。</p>
+ * {@link ServerModelUploadManager#acceptChunk}）；任何不一致都丢弃整段传输。
+ * </p>
  *
- * <p><b>32 KB 硬上限。</b>1.7.10 的 {@code C17PacketCustomPayload} 拒绝 ≥32767 字节的载荷，所以单片数据
+ * <p>
+ * <b>32 KB 硬上限。</b>1.7.10 的 {@code C17PacketCustomPayload} 拒绝 ≥32767 字节的载荷，所以单片数据
  * 上限是 {@link #MAX_CHUNK_BYTES}，文件名另有 {@link #MAX_FILE_NAME_BYTES} 上限；两部分加上包头字段仍远小于
- * 32767。</p>
+ * 32767。
+ * </p>
  *
- * <p>解码按 N-10 软失败：长度越界/截断的包把 {@code data} 置 {@code null}，处理器直接忽略。处理器的权限检查
- * 与状态机在服务端管理器里，不在本类。</p>
+ * <p>
+ * 解码按 N-10 软失败：长度越界/截断的包把 {@code data} 置 {@code null}，处理器直接忽略。处理器的权限检查
+ * 与状态机在服务端管理器里，不在本类。
+ * </p>
  */
 public class C2SUploadModelFile implements IMessage {
 
@@ -91,12 +97,14 @@ public class C2SUploadModelFile implements IMessage {
         byte[] safeData = this.data == null ? new byte[0] : this.data;
         if (safeData.length > MAX_CHUNK_BYTES) {
             throw new IllegalArgumentException(
-                "YSM upload chunk is too large: " + safeData.length + " > "
-                    + MAX_CHUNK_BYTES);
+                "YSM upload chunk is too large: " + safeData.length + " > " + MAX_CHUNK_BYTES);
         }
         if (this.offset < 0 || this.totalLength < 0 || this.offset > this.totalLength - safeData.length) {
             throw new IllegalArgumentException(
-                "Invalid YSM upload chunk range: total=" + this.totalLength + ", offset=" + this.offset + ", length="
+                "Invalid YSM upload chunk range: total=" + this.totalLength
+                    + ", offset="
+                    + this.offset
+                    + ", length="
                     + safeData.length);
         }
         buf.writeByte(this.targetWireId & 0xFF);
@@ -170,13 +178,8 @@ public class C2SUploadModelFile implements IMessage {
                         sender.getCommandSenderName());
                     return null;
                 }
-                ServerModelUploadManager.acceptChunk(
-                    sender,
-                    target,
-                    message.fileName,
-                    message.totalLength,
-                    message.offset,
-                    message.data);
+                ServerModelUploadManager
+                    .acceptChunk(sender, target, message.fileName, message.totalLength, message.offset, message.data);
             } catch (Exception e) {
                 // N-10: keep a throwing body from reaching FML's catch(Throwable) -> rejectHandshake.
                 ysmu.LOG.warn("Failed to handle a YSM upload chunk", e);

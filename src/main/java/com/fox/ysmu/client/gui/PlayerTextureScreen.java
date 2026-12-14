@@ -1,20 +1,23 @@
 package com.fox.ysmu.client.gui;
 
-import com.fox.ysmu.client.gui.button.FlatColorButton;
-import com.fox.ysmu.client.gui.button.TextureButton;
-import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
 import net.minecraft.client.audio.PositionedSoundRecord;
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.resources.I18n;
 import net.minecraft.util.ResourceLocation;
+
 import org.lwjgl.input.Mouse;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
+import com.fox.ysmu.client.gui.button.FlatColorButton;
+import com.fox.ysmu.client.gui.button.TextureButton;
+import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
 
 public class PlayerTextureScreen extends GuiScreen {
+
     private static final int TEXTURES_PER_PAGE = 14;
     private static final int TEXTURE_COLUMNS = 7;
     private static final int TEXTURE_X_STEP = 58;
@@ -57,9 +60,12 @@ public class PlayerTextureScreen extends GuiScreen {
         }
 
         int b = 30;
-        this.buttonList.add(new FlatColorButton(0, x + 5, y + 5, 80, 18, I18n.format("gui.yes_steve_model.model.return")));
-        this.buttonList.add(new FlatColorButton(1, x + 198, y + 7, 52, 14, I18n.format("gui.yes_steve_model.pre_page")));
-        this.buttonList.add(new FlatColorButton(2, x + 308, y + 7, 52, 14, I18n.format("gui.yes_steve_model.next_page")));
+        this.buttonList
+            .add(new FlatColorButton(0, x + 5, y + 5, 80, 18, I18n.format("gui.yes_steve_model.model.return")));
+        this.buttonList
+            .add(new FlatColorButton(1, x + 198, y + 7, 52, 14, I18n.format("gui.yes_steve_model.pre_page")));
+        this.buttonList
+            .add(new FlatColorButton(2, x + 308, y + 7, 52, 14, I18n.format("gui.yes_steve_model.next_page")));
 
         for (int i = 0; i < TEXTURES_PER_PAGE; i++) {
             int modelIndex = i + this.texturePage * TEXTURES_PER_PAGE;
@@ -106,7 +112,12 @@ public class PlayerTextureScreen extends GuiScreen {
         this.drawGradientRect(x, y, x + 420, y + 235, 0xff_222222, 0xff_222222);
 
         String texturePageInfo = "%d/%d".formatted(texturePage + 1, this.maxTexturePage + 1);
-        this.drawString(fontRendererObj, texturePageInfo, x + 251 + (56 - fontRendererObj.getStringWidth(texturePageInfo)) / 2, y + 10, 0xF3EFE0);
+        this.drawString(
+            fontRendererObj,
+            texturePageInfo,
+            x + 251 + (56 - fontRendererObj.getStringWidth(texturePageInfo)) / 2,
+            y + 10,
+            0xF3EFE0);
 
         super.drawScreen(mouseX, mouseY, partialTick);
     }
@@ -127,12 +138,14 @@ public class PlayerTextureScreen extends GuiScreen {
     private void scrollTexturePage(int delta) {
         if (delta > 0 && this.texturePage > 0) {
             this.texturePage--;
-            this.mc.getSoundHandler().playSound(PositionedSoundRecord.func_147674_a(new ResourceLocation("gui.button.press"), 1.0F));
+            this.mc.getSoundHandler()
+                .playSound(PositionedSoundRecord.func_147674_a(new ResourceLocation("gui.button.press"), 1.0F));
             this.initGui();
         }
         if (delta < 0 && this.texturePage < this.maxTexturePage) {
             this.texturePage++;
-            this.mc.getSoundHandler().playSound(PositionedSoundRecord.func_147674_a(new ResourceLocation("gui.button.press"), 1.0F));
+            this.mc.getSoundHandler()
+                .playSound(PositionedSoundRecord.func_147674_a(new ResourceLocation("gui.button.press"), 1.0F));
             this.initGui();
         }
     }

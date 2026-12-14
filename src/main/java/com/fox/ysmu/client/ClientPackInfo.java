@@ -10,7 +10,8 @@ import net.minecraft.util.ResourceLocation;
  * {@code ysm-pack.json} manifest and - when the server could afford to inline it - the {@code ysm-pack.png} cover.
  * <p>
  * Built on the sync worker thread from raw bytes only (no Minecraft objects), then handed to
- * {@link ClientPackRegistry#accept} on the client thread, which uploads the cover and publishes the pack.
+ * {@link ClientPackRegistry#accept} on the client thread; the cover is uploaded only when a selection page asks
+ * ({@link ClientPackRegistry#icon(ClientPackInfo)}).
  */
 public final class ClientPackInfo {
 
@@ -24,8 +25,10 @@ public final class ClientPackInfo {
     public final Map<String, Map<String, String>> lang;
     /** Cover image bytes, or {@code null} when the pack ships none (or the server could not afford to send it). */
     public final byte[] iconData;
-    /** Texture id of the uploaded cover; set by {@link ClientPackRegistry#accept}, {@code null} without a cover. */
+    /** Texture id of the uploaded cover; set by {@link ClientPackRegistry#icon(ClientPackInfo)} on first page use. */
     public ResourceLocation icon;
+    /** Whether an upload was already attempted, so an undecodable cover is not retried every frame. */
+    public boolean iconAttempted;
 
     public ClientPackInfo(String hierarchy, String name, String description, Map<String, Map<String, String>> lang,
         byte[] iconData) {

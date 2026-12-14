@@ -1,7 +1,5 @@
 package software.bernie.geckolib3.molang.util;
 
-import org.jetbrains.annotations.Nullable;
-
 import net.minecraft.block.Block;
 import net.minecraft.entity.Entity;
 import net.minecraft.item.Item;
@@ -10,6 +8,8 @@ import net.minecraft.util.ResourceLocation;
 import net.minecraft.world.World;
 import net.minecraft.world.biome.BiomeGenBase;
 import net.minecraftforge.oredict.OreDictionary;
+
+import org.jetbrains.annotations.Nullable;
 
 import software.bernie.geckolib3.molang.context.IContext;
 import software.bernie.geckolib3.molang.runtime.ExecutionContext;

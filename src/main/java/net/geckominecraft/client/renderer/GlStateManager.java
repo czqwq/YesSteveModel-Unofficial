@@ -21,6 +21,10 @@ import org.lwjgl.util.vector.Quaternion;
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 
+/**
+ * Fixed-function facade for the 1.7.10 host. Vanilla, Forge and other mods also call GL directly, so setters must
+ * always reach GL: this class does not own the global state and cannot safely suppress calls using private caches.
+ */
 @SideOnly(Side.CLIENT)
 public class GlStateManager {
 
@@ -64,11 +68,9 @@ public class GlStateManager {
     }
 
     public static void alphaFunc(int func, float ref) {
-        if (func != alphaState.func || ref != alphaState.ref) {
-            alphaState.func = func;
-            alphaState.ref = ref;
-            GL11.glAlphaFunc(func, ref);
-        }
+        alphaState.func = func;
+        alphaState.ref = ref;
+        GL11.glAlphaFunc(func, ref);
     }
 
     public static void enableLighting() {
@@ -96,11 +98,9 @@ public class GlStateManager {
     }
 
     public static void colorMaterial(int face, int mode) {
-        if (face != colorMaterialState.face || mode != colorMaterialState.mode) {
-            colorMaterialState.face = face;
-            colorMaterialState.mode = mode;
-            GL11.glColorMaterial(face, mode);
-        }
+        colorMaterialState.face = face;
+        colorMaterialState.mode = mode;
+        GL11.glColorMaterial(face, mode);
     }
 
     public static void glLight(int light, int pname, FloatBuffer params) {
@@ -124,17 +124,13 @@ public class GlStateManager {
     }
 
     public static void depthFunc(int depthFunc) {
-        if (depthFunc != depthState.depthFunc) {
-            depthState.depthFunc = depthFunc;
-            GL11.glDepthFunc(depthFunc);
-        }
+        depthState.depthFunc = depthFunc;
+        GL11.glDepthFunc(depthFunc);
     }
 
     public static void depthMask(boolean flagIn) {
-        if (flagIn != depthState.maskEnabled) {
-            depthState.maskEnabled = flagIn;
-            GL11.glDepthMask(flagIn);
-        }
+        depthState.maskEnabled = flagIn;
+        GL11.glDepthMask(flagIn);
     }
 
     public static void disableBlend() {
@@ -150,11 +146,9 @@ public class GlStateManager {
     }
 
     public static void blendFunc(int srcFactor, int dstFactor) {
-        if (srcFactor != blendState.srcFactor || dstFactor != blendState.dstFactor) {
-            blendState.srcFactor = srcFactor;
-            blendState.dstFactor = dstFactor;
-            GL11.glBlendFunc(srcFactor, dstFactor);
-        }
+        blendState.srcFactor = srcFactor;
+        blendState.dstFactor = dstFactor;
+        GL11.glBlendFunc(srcFactor, dstFactor);
     }
 
     public static void tryBlendFuncSeparate(GlStateManager.SourceFactor srcFactor, GlStateManager.DestFactor dstFactor,
@@ -163,15 +157,11 @@ public class GlStateManager {
     }
 
     public static void tryBlendFuncSeparate(int srcFactor, int dstFactor, int srcFactorAlpha, int dstFactorAlpha) {
-        if (srcFactor != blendState.srcFactor || dstFactor != blendState.dstFactor
-            || srcFactorAlpha != blendState.srcFactorAlpha
-            || dstFactorAlpha != blendState.dstFactorAlpha) {
-            blendState.srcFactor = srcFactor;
-            blendState.dstFactor = dstFactor;
-            blendState.srcFactorAlpha = srcFactorAlpha;
-            blendState.dstFactorAlpha = dstFactorAlpha;
-            OpenGlHelper.glBlendFunc(srcFactor, dstFactor, srcFactorAlpha, dstFactorAlpha);
-        }
+        blendState.srcFactor = srcFactor;
+        blendState.dstFactor = dstFactor;
+        blendState.srcFactorAlpha = srcFactorAlpha;
+        blendState.dstFactorAlpha = dstFactorAlpha;
+        OpenGlHelper.glBlendFunc(srcFactor, dstFactor, srcFactorAlpha, dstFactorAlpha);
     }
 
     public static void glBlendEquation(int blendEquation) {
@@ -216,31 +206,23 @@ public class GlStateManager {
     }
 
     private static void setFog(int param) {
-        if (param != fogState.mode) {
-            fogState.mode = param;
-            GL11.glFogi(GL11.GL_FOG_MODE, param);
-        }
+        fogState.mode = param;
+        GL11.glFogi(GL11.GL_FOG_MODE, param);
     }
 
     public static void setFogDensity(float param) {
-        if (param != fogState.density) {
-            fogState.density = param;
-            GL11.glFogf(GL11.GL_FOG_DENSITY, param);
-        }
+        fogState.density = param;
+        GL11.glFogf(GL11.GL_FOG_DENSITY, param);
     }
 
     public static void setFogStart(float param) {
-        if (param != fogState.start) {
-            fogState.start = param;
-            GL11.glFogf(GL11.GL_FOG_START, param);
-        }
+        fogState.start = param;
+        GL11.glFogf(GL11.GL_FOG_START, param);
     }
 
     public static void setFogEnd(float param) {
-        if (param != fogState.end) {
-            fogState.end = param;
-            GL11.glFogf(GL11.GL_FOG_END, param);
-        }
+        fogState.end = param;
+        GL11.glFogf(GL11.GL_FOG_END, param);
     }
 
     public static void glFog(int pname, FloatBuffer param) {
@@ -264,10 +246,8 @@ public class GlStateManager {
     }
 
     private static void cullFace(int mode) {
-        if (mode != cullState.mode) {
-            cullState.mode = mode;
-            GL11.glCullFace(mode);
-        }
+        cullState.mode = mode;
+        GL11.glCullFace(mode);
     }
 
     public static void glPolygonMode(int face, int mode) {
@@ -283,11 +263,9 @@ public class GlStateManager {
     }
 
     public static void doPolygonOffset(float factor, float units) {
-        if (factor != polygonOffsetState.factor || units != polygonOffsetState.units) {
-            polygonOffsetState.factor = factor;
-            polygonOffsetState.units = units;
-            GL11.glPolygonOffset(factor, units);
-        }
+        polygonOffsetState.factor = factor;
+        polygonOffsetState.units = units;
+        GL11.glPolygonOffset(factor, units);
     }
 
     public static void enableColorLogic() {
@@ -303,10 +281,8 @@ public class GlStateManager {
     }
 
     public static void colorLogicOp(int opcode) {
-        if (opcode != colorLogicState.opcode) {
-            colorLogicState.opcode = opcode;
-            GL11.glLogicOp(opcode);
-        }
+        colorLogicState.opcode = opcode;
+        GL11.glLogicOp(opcode);
     }
 
     public static void enableTexGenCoord(GlStateManager.TexGen texGen) {
@@ -320,10 +296,8 @@ public class GlStateManager {
     public static void texGen(GlStateManager.TexGen texGen, int param) {
         GlStateManager.TexGenCoord glstatemanager$texgencoord = texGenCoord(texGen);
 
-        if (param != glstatemanager$texgencoord.param) {
-            glstatemanager$texgencoord.param = param;
-            GL11.glTexGeni(glstatemanager$texgencoord.coord, GL11.GL_TEXTURE_GEN_MODE, param);
-        }
+        glstatemanager$texgencoord.param = param;
+        GL11.glTexGeni(glstatemanager$texgencoord.coord, GL11.GL_TEXTURE_GEN_MODE, param);
     }
 
     public static void texGen(GlStateManager.TexGen texGen, int pname, FloatBuffer params) {
@@ -346,18 +320,16 @@ public class GlStateManager {
     }
 
     public static void setActiveTexture(int texture) {
-        if (activeTextureUnit != texture - OpenGlHelper.defaultTexUnit) {
-            activeTextureUnit = texture - OpenGlHelper.defaultTexUnit;
-            OpenGlHelper.setActiveTexture(texture);
-        }
+        activeTextureUnit = texture - OpenGlHelper.defaultTexUnit;
+        OpenGlHelper.setActiveTexture(texture);
     }
 
     public static void enableTexture2D() {
-        textureState[activeTextureUnit].texture2DState.setEnabled();
+        GL11.glEnable(GL11.GL_TEXTURE_2D);
     }
 
     public static void disableTexture2D() {
-        textureState[activeTextureUnit].texture2DState.setDisabled();
+        GL11.glDisable(GL11.GL_TEXTURE_2D);
     }
 
     public static void glTexEnv(int target, int parameterName, FloatBuffer parameters) {
@@ -399,10 +371,7 @@ public class GlStateManager {
     }
 
     public static void bindTexture(int texture) {
-        if (texture != textureState[activeTextureUnit].textureName) {
-            textureState[activeTextureUnit].textureName = texture;
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, texture);
-        }
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, texture);
     }
 
     public static void glTexImage2D(int target, int level, int internalFormat, int width, int height, int border,
@@ -433,10 +402,8 @@ public class GlStateManager {
     }
 
     public static void shadeModel(int mode) {
-        if (mode != activeShadeModel) {
-            activeShadeModel = mode;
-            GL11.glShadeModel(mode);
-        }
+        activeShadeModel = mode;
+        GL11.glShadeModel(mode);
     }
 
     public static void enableRescaleNormal() {
@@ -452,34 +419,24 @@ public class GlStateManager {
     }
 
     public static void colorMask(boolean red, boolean green, boolean blue, boolean alpha) {
-        if (red != colorMaskState.red || green != colorMaskState.green
-            || blue != colorMaskState.blue
-            || alpha != colorMaskState.alpha) {
-            colorMaskState.red = red;
-            colorMaskState.green = green;
-            colorMaskState.blue = blue;
-            colorMaskState.alpha = alpha;
-            GL11.glColorMask(red, green, blue, alpha);
-        }
+        colorMaskState.red = red;
+        colorMaskState.green = green;
+        colorMaskState.blue = blue;
+        colorMaskState.alpha = alpha;
+        GL11.glColorMask(red, green, blue, alpha);
     }
 
     public static void clearDepth(double depth) {
-        if (depth != clearState.depth) {
-            clearState.depth = depth;
-            GL11.glClearDepth(depth);
-        }
+        clearState.depth = depth;
+        GL11.glClearDepth(depth);
     }
 
     public static void clearColor(float red, float green, float blue, float alpha) {
-        if (red != clearState.color.red || green != clearState.color.green
-            || blue != clearState.color.blue
-            || alpha != clearState.color.alpha) {
-            clearState.color.red = red;
-            clearState.color.green = green;
-            clearState.color.blue = blue;
-            clearState.color.alpha = alpha;
-            GL11.glClearColor(red, green, blue, alpha);
-        }
+        clearState.color.red = red;
+        clearState.color.green = green;
+        clearState.color.blue = blue;
+        clearState.color.alpha = alpha;
+        GL11.glClearColor(red, green, blue, alpha);
     }
 
     public static void clear(int mask) {
@@ -570,15 +527,11 @@ public class GlStateManager {
     }
 
     public static void color(float colorRed, float colorGreen, float colorBlue, float colorAlpha) {
-        if (colorRed != colorState.red || colorGreen != colorState.green
-            || colorBlue != colorState.blue
-            || colorAlpha != colorState.alpha) {
-            colorState.red = colorRed;
-            colorState.green = colorGreen;
-            colorState.blue = colorBlue;
-            colorState.alpha = colorAlpha;
-            GL11.glColor4f(colorRed, colorGreen, colorBlue, colorAlpha);
-        }
+        colorState.red = colorRed;
+        colorState.green = colorGreen;
+        colorState.blue = colorBlue;
+        colorState.alpha = colorAlpha;
+        GL11.glColor4f(colorRed, colorGreen, colorBlue, colorAlpha);
     }
 
     public static void color(float colorRed, float colorGreen, float colorBlue) {
@@ -783,14 +736,12 @@ public class GlStateManager {
         }
 
         public void setState(boolean state) {
-            if (state != this.currentState) {
-                this.currentState = state;
+            this.currentState = state;
 
-                if (state) {
-                    GL11.glEnable(this.capability);
-                } else {
-                    GL11.glDisable(this.capability);
-                }
+            if (state) {
+                GL11.glEnable(this.capability);
+            } else {
+                GL11.glDisable(this.capability);
             }
         }
     }
