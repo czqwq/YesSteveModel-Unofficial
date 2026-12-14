@@ -322,3 +322,18 @@ level 6 让 build 解码/PBR 少约 10–180ms，但 native 编码 admission 多
 JFR 有采样和录制开销，cold 绝对值不能与无 JFR 的 2427ms 直接比较；它只用于排序。下一刀按 ROI 选
 **OpenYSM 缓存 writer 从 worker 尾部剥离**（W1a），Gson 动画流式化留到下一轮；5a 每文件摘要缓存只改善
 同 JVM hot，不改善进程重启后的第一次冷启动。
+
+### W1a 负结果（已回退）
+
+按 JFR 建议实现了 OpenYSM 单线程 writer（有界队列 2、失败回退 legacy、发布前 drain），
+`COLD_BAKE_RESULT pass=19`、`CATALOG_SCAN_RESULT pass=32`、`RELOAD_MODES_RESULT pass=45`，功能正确。
+但 3 轮同一 90 源扫描没有收益：
+
+```text
+cold processing: 2313 / 2477 / 2508 ms   (基线约 2427)
+hot processing:   236 /  257 /  253 ms   (基线约 211)
+writerQueued=24, writerMaxQueue=2, writerJoinMs=34ms, writerFailures=0
+```
+
+writer 没有成为冷 processing 的关键路径，拆分反而引入额外登记/同步开销；按“无收益必须回退”，
+W1a 的 server/cache 改动已全部回退，只保留 PBR 门控、E1/E2 和之前的 Phase 2 优化。
