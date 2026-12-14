@@ -1902,18 +1902,21 @@ public class ClientModelManager {
                         .report(modelId, com.fox.ysmu.client.render.ModelFailureNotifier.Outcome.PARTIAL);
                 }
             }
-            // PBR components (normal/specular images) are decoded only when a host will consume them: the only caller
-            // of OuterFileTexture.preparePbr is the loader AngelicaPbrCompat registers with the host's PBR texture
-            // manager (client/compat/AngelicaPbrCompat.java:30-43), and without a host those pixels have no reader.
-            // They are also the largest thing a PBR texture adds to the heap (2 × w·h·4 per texture, wine_fox
-            // 01/11/15 and others ship PBR), and the published texture keeps them for the whole session - so decoding
-            // them for nobody is pure residency. The compressed bytes still travel with the texture (they are passed
-            // to uploadTextures as data.getPbrComponents() below), so preparePbr can decode them on demand if a host
-            // ever asks and the non-empty component map keeps uploadImage from treating a PBR texture as an ordinary
-            // one (it does not downscale when components are present). See AngelicaPbrCompat#isAvailable for why the
-            // answer is fixed before the first decode.
+            // PBR components (normal/specular images) are decoded only when a shader pack will consume them: the only
+            // caller of OuterFileTexture.preparePbr is the loader AngelicaPbrCompat registers with the host's PBR
+            // texture manager, and Angelica routes textures through that loader only while a shader pack is in use.
+            // With shaders off the host renders fixed-function and never asks for normal/specular maps, so decoding
+            // them in the build is pure work and pure residency - the largest thing a PBR texture adds to the heap
+            // (2 × w·h·4 per texture; a 4096² specular map alone is 64 MiB), kept by the published texture for the
+            // whole session. A host that cannot answer (old Angelica without IrisApi) stays on the eager path:
+            // isConsumingPbr returns true for "unknown" rather than moving the decode to the render thread.
+            // The compressed bytes still travel with the texture (they are passed to uploadTextures as
+            // data.getPbrComponents() below), so preparePbr can decode them on demand when a shader pack is enabled
+            // later, and the non-empty component map keeps uploadImage from treating a PBR texture as an ordinary one
+            // (it does not downscale when components are present). See AngelicaPbrCompat#isConsumingPbr for why the
+            // host answer is fixed before the first decode.
             Map<String, Map<Integer, BufferedImage>> components = new LinkedHashMap<>();
-            if (AngelicaPbrCompat.isAvailable()) {
+            if (AngelicaPbrCompat.isConsumingPbr()) {
                 for (Map.Entry<String, Map<Integer, byte[]>> base : data.getPbrComponents()
                     .entrySet()) {
                     Map<Integer, BufferedImage> roles = new LinkedHashMap<>();
@@ -4010,6 +4013,26 @@ public class ClientModelManager {
         return complete;
     }
 
+    /**
+     * Whether {@link #uploadTexture} keeps a decoded base texture's <em>compressed</em> PBR components attached
+     * ({@code componentData}) instead of registering a plain texture.
+     * <p>
+     * That is the route when {@code buildModel} skipped the component decode - no shader pack, no host, or the eager
+     * default path - so the texture must keep the compressed bytes rather than fall through to
+     * {@link #registerTexture}. Keeping them matters twice: {@link OuterFileTexture#uploadImage} skips the
+     * {@code TEXTURE_TARGET_SIZE} downscale while either component map is non-empty, and
+     * {@link OuterFileTexture#preparePbr} can decode them on demand if a shader pack is enabled later.
+     * <p>
+     * Pure and package-visible so the headless fixture can pin the route without constructing a texture or touching GL.
+     *
+     * @param hasDecodedBase     whether the loader thread already decoded the base image
+     * @param hasComponentImages whether decoded PBR component images are present
+     * @param hasComponents      whether compressed PBR component bytes are present
+     */
+    static boolean pbrComponentDataRoute(boolean hasDecodedBase, boolean hasComponentImages, boolean hasComponents) {
+        return hasDecodedBase && !hasComponentImages && hasComponents;
+    }
+
     /** One texture of {@link #uploadTextures}; split out so the tick-budgeted queue uses the same rules. */
     private static boolean uploadTexture(ResourceLocation id, Map.Entry<String, byte[]> entry,
         Map<String, BufferedImage> decoded, Map<String, Map<Integer, byte[]>> components,
@@ -4029,9 +4052,12 @@ public class ClientModelManager {
             if (base != null && componentImages.containsKey(entry.getKey())) {
                 ModelTextureRegistry
                     .register(textureId, new OuterFileTexture(base, componentImages.get(entry.getKey())));
-            } else if (base != null && components.containsKey(entry.getKey())) {
-                // A decoded base with only compressed PBR components: the no-host case (buildModel skipped the
-                // component decode) or a component that failed to decode. Hand the texture its base image so it is
+            } else if (pbrComponentDataRoute(
+                base != null,
+                componentImages.containsKey(entry.getKey()),
+                components.containsKey(entry.getKey()))) {
+                // A decoded base with only compressed PBR components: the no-shader/no-host case, where buildModel
+                // deliberately skipped the component decode. Hand the texture its base image so it is
                 // not decoded a second time, and keep the compressed bytes so the texture stays PBR-classified -
                 // OuterFileTexture.uploadImage does not downscale while either component map is non-empty, and
                 // preparePbr can still decode them if a host asks.
