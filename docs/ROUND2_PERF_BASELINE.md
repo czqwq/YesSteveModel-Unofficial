@@ -504,8 +504,8 @@ canonical DLL 上也全部转绿。`AGENTS.md` 增加“可选、仅新增、独
 
 ## Phase 7：Round 2 完成基线（冷下载全量模型）
 
-本节作为 Round 3 的对照基线。代码基线为 `e90128e`（评审修复后的 PR #29 head），基线记录跟随
-`perf-round2` 分支（不另建 round2 基线分支/标签）。场景：客户端没有任何模型缓存，连接 dedicated server
+本节作为 Round 3 的对照基线。代码基线为 `e90128e`（评审修复后的 PR #29 head），记录已并入
+`perf-optimize`（PR #29 merge commit `6bdb330`）；不另建 round2 基线分支/标签。场景：客户端没有任何模型缓存，连接 dedicated server
 下载并注册全部 25 个模型；服务器固定为当前版本且缓存已热，只替换客户端版本，因此这里测的是客户端
 下载/解析/注册链路，不包含服务端扫描/烘焙。客户端从 packet03 模型索引到达开始计时，到 25 个模型全部下载、
 解密/转码、解析/桥接、注册完成（`[YSMU-BENCH] sync end`）。各版本客户端落地缓存均为 **21.41 MiB**；
