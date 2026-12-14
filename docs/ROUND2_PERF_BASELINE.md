@@ -539,4 +539,6 @@ canonical DLL 上也全部转绿。`AGENTS.md` 增加“可选、仅新增、独
 - 每版 2–4 次；表中用中位数与范围表达。`3fe0565` 到当前 0.26 s 的差距与运行间波动同量级，评审修复本身
   不包含新的性能优化，按“两者基本同档，当前不劣于首版”记录。
 - 剩余慢尾是 2–3 个 `wine_fox` 大模型（约 3 s），不是目标 WebP；本 PR 不再扩大优化范围。
+- Windows DLL 由同源 native 依赖 PR 重建替换（`#36` merge `1f815a2`，随后 `#37` merge `906df43`；
+  Linux/macOS 未变）；以最终 DLL 重跑完整 21 项、`nativeParity png,webp`（6 PASS）和 `assemble`，全部通过。
 
