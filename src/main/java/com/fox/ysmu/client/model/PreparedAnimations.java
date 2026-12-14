@@ -12,14 +12,16 @@ import javax.annotation.Nullable;
  *
  * <p>
  * Parsing a model's animation files is pure CPU (Gson over every file's text, plus the optional-mod scan per animation)
- * but it used to happen on the client thread the first time the model was drawn, so a large pack cost a visible hitch at
+ * but it used to happen on the client thread the first time the model was drawn, so a large pack cost a visible hitch
+ * at
  * that moment. The loader thread now produces each clip's own JSON text as soon as the payload is parked, and the
  * install rule on the client thread hands those texts to the stores'
  * {@link com.fox.ysmu.client.animation.store.JsonAnimationBinder}s - the same split the geometry half uses
  * ({@code COMPLETED_BUILDS}).
  *
  * <p>
- * It carries per-clip text, not the file's parsed tree: a Gson tree costs roughly ten times the text it was parsed from,
+ * It carries per-clip text, not the file's parsed tree: a Gson tree costs roughly ten times the text it was parsed
+ * from,
  * and a store must keep its source alive for later bindings, so keeping trees made the lazy stores heavier than the
  * keyframe graphs they replaced (measured in `.agent/verify-animation-store.md` §3.3). The tree is produced and dropped
  * here on the loader thread; what survives is the payload's own JSON size. Structured (OpenYSM binary) payloads need no

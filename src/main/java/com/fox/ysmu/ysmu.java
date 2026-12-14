@@ -15,11 +15,7 @@ import cpw.mods.fml.common.event.FMLPreInitializationEvent;
 import cpw.mods.fml.common.event.FMLServerStartingEvent;
 import cpw.mods.fml.common.event.FMLServerStoppingEvent;
 
-@Mod(
-    modid = ysmu.MODID,
-    version = Tags.VERSION,
-    name = "ysmu",
-    acceptedMinecraftVersions = "[1.7.10]")
+@Mod(modid = ysmu.MODID, version = Tags.VERSION, name = "ysmu", acceptedMinecraftVersions = "[1.7.10]")
 public class ysmu {
 
     public static final String MODID = "ysmu";

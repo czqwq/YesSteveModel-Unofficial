@@ -4,6 +4,7 @@ import software.bernie.geckolib3.molang.binding.ContextBinding;
 import software.bernie.geckolib3.molang.builtin.math.*;
 
 public class MathBinding extends ContextBinding {
+
     public static final MathBinding INSTANCE = new MathBinding();
 
     private MathBinding() {
@@ -31,8 +32,8 @@ public class MathBinding extends ContextBinding {
         function("pow", new Pow());
 
         /* 三角函数 */
-        function("sin", new Sin());     // degree
-        function("cos", new Cos());     // degree
+        function("sin", new Sin()); // degree
+        function("cos", new Cos()); // degree
         function("acos", new ACos());
         function("asin", new ASin());
         function("atan", new Atan());

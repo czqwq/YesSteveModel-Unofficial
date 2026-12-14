@@ -21,7 +21,7 @@ param(
     [switch]$Gradle,
     # Skip the NativeLoader path and System.load the newest library file directly.
     [switch]$DirectLoad,
-    # Comma-separated subset of zstd,png,geometry,render (default: all).
+    # Comma-separated subset of zstd,png,webp,geometry,render (default: all).
     [string[]]$Modules = @()
 )
 

@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -13,23 +11,22 @@
  */
 package rip.ysm.zstd;
 
-import java.io.IOException;
-import java.io.OutputStream;
-import java.util.Arrays;
-
+import static java.lang.Math.max;
+import static java.lang.Math.min;
+import static java.util.Objects.requireNonNull;
 import static rip.ysm.zstd.CompressionParameters.DEFAULT_COMPRESSION_LEVEL;
 import static rip.ysm.zstd.Constants.SIZE_OF_BLOCK_HEADER;
 import static rip.ysm.zstd.Constants.SIZE_OF_LONG;
 import static rip.ysm.zstd.Util.checkState;
-import static java.lang.Math.max;
-import static java.lang.Math.min;
-import static java.util.Objects.requireNonNull;
 import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.util.Arrays;
+
 @SuppressWarnings("removal")
-public class ZstdOutputStream
-        extends OutputStream
-{
+public class ZstdOutputStream extends OutputStream {
+
     private final OutputStream outputStream;
     private final CompressionContext context;
     private final int maxBufferSize;
@@ -46,11 +43,12 @@ public class ZstdOutputStream
 
     private boolean closed;
 
-    public ZstdOutputStream(OutputStream outputStream)
-            throws IOException
-    {
+    public ZstdOutputStream(OutputStream outputStream) throws IOException {
         this.outputStream = requireNonNull(outputStream, "outputStream is null");
-        this.context = new CompressionContext(CompressionParameters.compute(DEFAULT_COMPRESSION_LEVEL, -1), ARRAY_BYTE_BASE_OFFSET, Integer.MAX_VALUE);
+        this.context = new CompressionContext(
+            CompressionParameters.compute(DEFAULT_COMPRESSION_LEVEL, -1),
+            ARRAY_BYTE_BASE_OFFSET,
+            Integer.MAX_VALUE);
         this.maxBufferSize = context.parameters.getWindowSize() * 4;
 
         // create output buffer large enough for a single block
@@ -61,9 +59,7 @@ public class ZstdOutputStream
     }
 
     @Override
-    public void write(int b)
-            throws IOException
-    {
+    public void write(int b) throws IOException {
         if (closed) {
             throw new IOException("Stream is closed");
         }
@@ -76,16 +72,12 @@ public class ZstdOutputStream
     }
 
     @Override
-    public void write(byte[] buffer)
-            throws IOException
-    {
+    public void write(byte[] buffer) throws IOException {
         write(buffer, 0, buffer.length);
     }
 
     @Override
-    public void write(byte[] buffer, int offset, int length)
-            throws IOException
-    {
+    public void write(byte[] buffer, int offset, int length) throws IOException {
         if (closed) {
             throw new IOException("Stream is closed");
         }
@@ -104,8 +96,7 @@ public class ZstdOutputStream
         }
     }
 
-    private void growBufferIfNecessary(int length)
-    {
+    private void growBufferIfNecessary(int length) {
         if (uncompressedPosition + length <= uncompressed.length || uncompressed.length >= maxBufferSize) {
             return;
         }
@@ -119,21 +110,17 @@ public class ZstdOutputStream
         uncompressed = Arrays.copyOf(uncompressed, newSize);
     }
 
-    private void compressIfNecessary()
-            throws IOException
-    {
-        // only flush when the buffer if is max size, full, and the buffer is larger than the window and one additional block
-        if (uncompressed.length >= maxBufferSize &&
-                uncompressedPosition == uncompressed.length &&
-                uncompressed.length - context.parameters.getWindowSize() > context.parameters.getBlockSize()) {
+    private void compressIfNecessary() throws IOException {
+        // only flush when the buffer if is max size, full, and the buffer is larger than the window and one additional
+        // block
+        if (uncompressed.length >= maxBufferSize && uncompressedPosition == uncompressed.length
+            && uncompressed.length - context.parameters.getWindowSize() > context.parameters.getBlockSize()) {
             writeChunk(false);
         }
     }
 
     // visible for Hadoop stream
-    void finishWithoutClosingSource()
-            throws IOException
-    {
+    void finishWithoutClosingSource() throws IOException {
         if (!closed) {
             writeChunk(true);
             closed = true;
@@ -141,9 +128,7 @@ public class ZstdOutputStream
     }
 
     @Override
-    public void close()
-            throws IOException
-    {
+    public void close() throws IOException {
         if (!closed) {
             writeChunk(true);
 
@@ -152,15 +137,12 @@ public class ZstdOutputStream
         }
     }
 
-    private void writeChunk(boolean lastChunk)
-            throws IOException
-    {
+    private void writeChunk(boolean lastChunk) throws IOException {
         int chunkSize;
         if (lastChunk) {
             // write all the data
             chunkSize = uncompressedPosition - uncompressedOffset;
-        }
-        else {
+        } else {
             int blockSize = context.parameters.getBlockSize();
             chunkSize = uncompressedPosition - uncompressedOffset - context.parameters.getWindowSize() - blockSize;
             checkState(chunkSize > blockSize, "Must write at least one full block");
@@ -177,7 +159,12 @@ public class ZstdOutputStream
 
             int outputAddress = ARRAY_BYTE_BASE_OFFSET;
             outputAddress += ZstdFrameCompressor.writeMagic(compressed, outputAddress, outputAddress + 4);
-            outputAddress += ZstdFrameCompressor.writeFrameHeader(compressed, outputAddress, outputAddress + 14, inputSize, context.parameters.getWindowSize());
+            outputAddress += ZstdFrameCompressor.writeFrameHeader(
+                compressed,
+                outputAddress,
+                outputAddress + 14,
+                inputSize,
+                context.parameters.getWindowSize());
             outputStream.write(compressed, 0, outputAddress - ARRAY_BYTE_BASE_OFFSET);
         }
 
@@ -188,19 +175,18 @@ public class ZstdOutputStream
         do {
             int blockSize = min(chunkSize, context.parameters.getBlockSize());
             int compressedSize = ZstdFrameCompressor.writeCompressedBlock(
-                    uncompressed,
-                    ARRAY_BYTE_BASE_OFFSET + uncompressedOffset,
-                    blockSize,
-                    compressed,
-                    ARRAY_BYTE_BASE_OFFSET,
-                    compressed.length,
-                    context,
-                    lastChunk && blockSize == chunkSize);
+                uncompressed,
+                ARRAY_BYTE_BASE_OFFSET + uncompressedOffset,
+                blockSize,
+                compressed,
+                ARRAY_BYTE_BASE_OFFSET,
+                compressed.length,
+                context,
+                lastChunk && blockSize == chunkSize);
             outputStream.write(compressed, 0, compressedSize);
             uncompressedOffset += blockSize;
             chunkSize -= blockSize;
-        }
-        while (chunkSize > 0);
+        } while (chunkSize > 0);
 
         if (lastChunk) {
             // write checksum
@@ -209,16 +195,19 @@ public class ZstdOutputStream
             outputStream.write(hash >> 8);
             outputStream.write(hash >> 16);
             outputStream.write(hash >> 24);
-        }
-        else {
+        } else {
             // slide window forward, leaving the entire window and the unprocessed data
             int slideWindowSize = uncompressedOffset - context.parameters.getWindowSize();
             context.slideWindow(slideWindowSize);
 
-            System.arraycopy(uncompressed, slideWindowSize, uncompressed, 0, context.parameters.getWindowSize() + (uncompressedPosition - uncompressedOffset));
+            System.arraycopy(
+                uncompressed,
+                slideWindowSize,
+                uncompressed,
+                0,
+                context.parameters.getWindowSize() + (uncompressedPosition - uncompressedOffset));
             uncompressedOffset -= slideWindowSize;
             uncompressedPosition -= slideWindowSize;
         }
     }
 }
-

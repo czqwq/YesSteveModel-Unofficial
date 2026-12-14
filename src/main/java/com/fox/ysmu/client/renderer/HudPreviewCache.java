@@ -18,7 +18,8 @@ import com.fox.ysmu.util.RenderUtil;
  * framebuffer so the full GeckoLib animation + render pipeline runs at a bounded
  * rate instead of on every frame; intermediate frames just blit the cached texture.
  *
- * <p>The cache uses a <b>screen-sized</b> FBO and delegates to
+ * <p>
+ * The cache uses a <b>screen-sized</b> FBO and delegates to
  * {@link RenderUtil#renderPlayerEntity} which expects GUI-scaled coordinates.
  * The projection matrix is left as-is (already set up by the HOTBAR overlay
  * event) — we only intercept the framebuffer target.
@@ -26,22 +27,24 @@ import com.fox.ysmu.util.RenderUtil;
  * <h3>When it re-renders</h3>
  * Two triggers only:
  * <ul>
- *   <li><b>Discrete changes</b> — held item, armour, configured position/scale,
- *       resolution, the model the player is drawn with, or an explicit {@link #invalidate()}.
- *       Applied immediately; they are rare and a delayed one reads as a glitch.</li>
- *   <li><b>The rate policy</b> (see the constants below) — everything else,
- *       including angle tracking. It used to be that any body-yaw change over
- *       0.001 deg forced an immediate re-render, which meant the preview re-baked on
- *       every frame while the player was turning, whatever the budget said.</li>
+ * <li><b>Discrete changes</b> — held item, armour, configured position/scale,
+ * resolution, the model the player is drawn with, or an explicit {@link #invalidate()}.
+ * Applied immediately; they are rare and a delayed one reads as a glitch.</li>
+ * <li><b>The rate policy</b> (see the constants below) — everything else,
+ * including angle tracking. It used to be that any body-yaw change over
+ * 0.001 deg forced an immediate re-render, which meant the preview re-baked on
+ * every frame while the player was turning, whatever the budget said.</li>
  * </ul>
  * A covering screen skips the preview entirely (see {@code ClientEventHandler}).
  *
- * <p>In first person this pass is the <b>only</b> one advancing the self player's
+ * <p>
+ * In first person this pass is the <b>only</b> one advancing the self player's
  * animation (vanilla does not render the local player in the world there), so the
  * rate gets a second, hard bound — see {@link #HUD_SOLE_DRIVER_MAX_SKIP_FRAMES} and
  * {@link #HUD_MIN_HZ}.
  *
- * <p><b>Provenance.</b> Ported from the reference branch's
+ * <p>
+ * <b>Provenance.</b> Ported from the reference branch's
  * {@code client/renderer/HudPreviewCache.java} (its row 44). Upstream
  * ({@code tmp/YesSteveModel-dev-1.20}) has <b>no</b> HUD FBO cache at all — grep of that tree for
  * {@code HudPreviewCache}/{@code FboCache}/{@code GUI_HUD_PREVIEW_CACHE} finds nothing — so the whole feature
@@ -74,10 +77,10 @@ public class HudPreviewCache {
     // The preview is refreshed on a *rate* policy, not a frame-count policy: the
     // rate is expressed in Hz and integrated with a wall-clock accumulator.
     //
-    //   budgetMsPerSec : how much of every second the preview may cost  (15 %)
-    //   budgetHz       = budgetMsPerSec / renderCostMs   (cost measured below)
-    //   frameHz        = 1000 / frameDeltaMs
-    //   targetHz       = clamp(min(budgetHz, frameHz, MAX_HZ), MIN_HZ, MAX_HZ)
+    // budgetMsPerSec : how much of every second the preview may cost (15 %)
+    // budgetHz = budgetMsPerSec / renderCostMs (cost measured below)
+    // frameHz = 1000 / frameDeltaMs
+    // targetHz = clamp(min(budgetHz, frameHz, MAX_HZ), MIN_HZ, MAX_HZ)
     //
     // Why not a frame count: "refresh every N frames" silently couples the rate to the
     // frame rate — the same N was ~60 Hz at 400 fps and 3.75 Hz at 60 fps, so the
@@ -93,16 +96,19 @@ public class HudPreviewCache {
     private static final float HUD_BUDGET_MS_PER_SEC = 150.0F;
     /** Never refresh faster than this, however cheap the preview gets. */
     private static final float HUD_MAX_HZ = 120.0F;
-    /** Never refresh slower than this, however expensive the preview gets — this is the readability floor for the
-     *  "selfie" model, not a cost guard: it deliberately overspends the budget at low frame rates so the doll keeps
-     *  animating instead of freezing.
+    /**
+     * Never refresh slower than this, however expensive the preview gets — this is the readability floor for the
+     * "selfie" model, not a cost guard: it deliberately overspends the budget at low frame rates so the doll keeps
+     * animating instead of freezing.
      *
-     *  <p><b>5 Hz, not the reference's 12 Hz (owner decision).</b> A spark profile of the stuttering ticks put this
-     *  bake at ~44 % of the analyzed window on a client running below 12 fps: with a 12 Hz floor the target interval
-     *  was shorter than the frame interval, so the FBO cache re-baked on every frame and could not throttle at all —
-     *  exactly where throttling matters most. 5 Hz keeps the doll visibly animating (a frame every 200 ms) while
-     *  letting the policy actually skip frames between ~5 and 12 fps; see {@link #render} for the sole-driver
-     *  starvation bound, which still caps the gap independently of this floor. */
+     * <p>
+     * <b>5 Hz, not the reference's 12 Hz (owner decision).</b> A spark profile of the stuttering ticks put this
+     * bake at ~44 % of the analyzed window on a client running below 12 fps: with a 12 Hz floor the target interval
+     * was shorter than the frame interval, so the FBO cache re-baked on every frame and could not throttle at all —
+     * exactly where throttling matters most. 5 Hz keeps the doll visibly animating (a frame every 200 ms) while
+     * letting the policy actually skip frames between ~5 and 12 fps; see {@link #render} for the sole-driver
+     * starvation bound, which still caps the gap independently of this floor.
+     */
     private static final float HUD_MIN_HZ = 5.0F;
     /** Floor for the measured cost, only to keep the division finite. */
     private static final float HUD_MIN_RENDER_COST_MS = 0.1F;
@@ -118,20 +124,23 @@ public class HudPreviewCache {
     // frame (at 1381 fps that is 1381 x 0.5 ms = 69 % of wall clock — measured in the
     // reference). Two things keep it sane:
     //
-    //   HUD_FRAME_RATIO        — the target may never exceed 3/4 of the frame rate.
-    //   HUD_SOLE_DRIVER_...    — the pass may not be *starved* either (see below).
+    // HUD_FRAME_RATIO — the target may never exceed 3/4 of the frame rate.
+    // HUD_SOLE_DRIVER_... — the pass may not be *starved* either (see below).
 
-    /** Fraction of the frame rate the target refresh rate may use. 3/4 means "bake at
-     *  most 3 frames out of 4", so one frame in four reuses the cached texture:
-     *  90 Hz when the frame rate is locked to 120, 120 Hz (the general ceiling) from
-     *  160 fps up. Chosen from measurement in the reference, not taste. */
+    /**
+     * Fraction of the frame rate the target refresh rate may use. 3/4 means "bake at
+     * most 3 frames out of 4", so one frame in four reuses the cached texture:
+     * 90 Hz when the frame rate is locked to 120, 120 Hz (the general ceiling) from
+     * 160 fps up. Chosen from measurement in the reference, not taste.
+     */
     private static final float HUD_FRAME_RATIO = 0.75F;
 
     /**
      * Hardest allowed pass interval, in render frames, while this pass is the only
      * animation pass.
      *
-     * <p><b>Adapted from the reference, and the one place where the derivation could not be carried over.</b>
+     * <p>
+     * <b>Adapted from the reference, and the one place where the derivation could not be carried over.</b>
      * The reference writes this as {@code OpenYsmPlayerControllerRuntime.safePassWindowFrames()}
      * ({@code RE_ENTRY_FRAMES - 2} = {@code 10 - 2} = 8; reference
      * {@code OpenYsmPlayerControllerRuntime.java:1917}, {@code :1938-1952}), because in its tree a pass parked
@@ -144,7 +153,8 @@ public class HudPreviewCache {
      * person: the doll's animation is sampled only by this pass there, so it must not be starved. If this port
      * ever grows a re-entry window, re-derive this from it instead of leaving it at 8.
      *
-     * <p>Package-private so a test can pin the relation, as the reference's {@code HudPreviewSoleDriverBoundTest}
+     * <p>
+     * Package-private so a test can pin the relation, as the reference's {@code HudPreviewSoleDriverBoundTest}
      * does; this port has no such test (its write scope is production code).
      */
     static final int HUD_SOLE_DRIVER_MAX_SKIP_FRAMES = 8;
@@ -165,26 +175,34 @@ public class HudPreviewCache {
      * frame after the screen closes.
      */
     private boolean forceLive;
-    /** Smoothed cost of one full preview re-render, in ms, measured around
-     *  {@link RenderUtil#renderPlayerEntity}. First sample seeds it directly. */
+    /**
+     * Smoothed cost of one full preview re-render, in ms, measured around
+     * {@link RenderUtil#renderPlayerEntity}. First sample seeds it directly.
+     */
     private float smoothRenderCostMs = 0.0F;
-    /** Wall-clock credit towards the next periodic refresh. Owned here rather than
-     *  handed to {@link FboCache#checkAndResize}: that method resets its own
-     *  countdown whenever the interval <b>value</b> differs from the previous frame,
-     *  which is fine for a fixed step but fatal for a measured one — a drifting
-     *  estimate made the comparison differ every frame, so the countdown reset every
-     *  frame and the cache re-rendered on 100 % of frames instead of ~50 %. Measured
-     *  in the reference from a spark profile: re-renders per frame went 0.48 -> 1.01.
-     *  This port passes the constant 0 to {@code checkAndResize} for the same reason. */
+    /**
+     * Wall-clock credit towards the next periodic refresh. Owned here rather than
+     * handed to {@link FboCache#checkAndResize}: that method resets its own
+     * countdown whenever the interval <b>value</b> differs from the previous frame,
+     * which is fine for a fixed step but fatal for a measured one — a drifting
+     * estimate made the comparison differ every frame, so the countdown reset every
+     * frame and the cache re-rendered on 100 % of frames instead of ~50 %. Measured
+     * in the reference from a spark profile: re-renders per frame went 0.48 -> 1.01.
+     * This port passes the constant 0 to {@code checkAndResize} for the same reason.
+     */
     private double refreshAccumMs = 0.0D;
 
-    /** Render frames since the preview last actually re-baked. Only the sole-driver
-     *  branch reads it (as a hard bound, {@link #HUD_SOLE_DRIVER_MAX_SKIP_FRAMES}). */
+    /**
+     * Render frames since the preview last actually re-baked. Only the sole-driver
+     * branch reads it (as a hard bound, {@link #HUD_SOLE_DRIVER_MAX_SKIP_FRAMES}).
+     */
     private int framesSinceBake;
 
     // ── Published stats ─────────────────────────────────────────────────────
-    /** Written on the client thread once per {@link #STAT_WINDOW_NANOS}; read by the
-     *  F3 debug lines. */
+    /**
+     * Written on the client thread once per {@link #STAT_WINDOW_NANOS}; read by the
+     * F3 debug lines.
+     */
     private final Stats stats = new Stats();
 
     private long statWindowStartNanos;
@@ -196,15 +214,18 @@ public class HudPreviewCache {
     private boolean statWindowSoleDriver;
     private double statWindowTargetHzSum;
 
-    /** Snapshot of the preview's measured refresh behaviour. {@link #bakeHz} is the
-     *  FBO refresh rate — the rate the paperdoll animation is actually sampled at,
-     *  i.e. its "effective frame rate". Negative fields mean "no sample yet".
+    /**
+     * Snapshot of the preview's measured refresh behaviour. {@link #bakeHz} is the
+     * FBO refresh rate — the rate the paperdoll animation is actually sampled at,
+     * i.e. its "effective frame rate". Negative fields mean "no sample yet".
      *
-     *  <p>Kept from the reference class. The consumer there is its F3 text readout
-     *  (reference {@code client/ClientEventHandler.java:391-432}), which this port does not carry: that
-     *  method also prints reference-only counters ({@code PreviewRefreshPolicy},
-     *  {@code MolangPhysicsRuntime.evaluationsPerFrame()}) this tree does not have, so porting it would mean
-     *  inventing a reduced version. {@link #stats()} is therefore published but currently unread. */
+     * <p>
+     * Kept from the reference class. The consumer there is its F3 text readout
+     * (reference {@code client/ClientEventHandler.java:391-432}), which this port does not carry: that
+     * method also prints reference-only counters ({@code PreviewRefreshPolicy},
+     * {@code MolangPhysicsRuntime.evaluationsPerFrame()}) this tree does not have, so porting it would mean
+     * inventing a reduced version. {@link #stats()} is therefore published but currently unread.
+     */
     public static final class Stats {
 
         /** False when {@code Config.GUI_HUD_PREVIEW_CACHE} is off (no FBO at all). */
@@ -221,21 +242,26 @@ public class HudPreviewCache {
         public float bakeCostMs = -1.0F;
         /** Average cost of the cached-texture blit that runs every frame. */
         public float blitCostMs = -1.0F;
-        /** Largest gap, in render frames, between two bakes inside the window. This is
-         *  the number to compare against the controller's re-entry window. */
+        /**
+         * Largest gap, in render frames, between two bakes inside the window. This is
+         * the number to compare against the controller's re-entry window.
+         */
         public int maxGapFrames = -1;
         /** True while first person, where this pass is the only animation pass. */
         public boolean soleDriver;
     }
 
-    /** Fed once per frame, whether or not the model is re-rendered this frame.
-     *  Returns this frame's delta in ms (clamped), and updates the frame-rate EMA.
+    /**
+     * Fed once per frame, whether or not the model is re-rendered this frame.
+     * Returns this frame's delta in ms (clamped), and updates the frame-rate EMA.
      *
-     *  <p>Uses {@link System#nanoTime()} rather than {@code Minecraft.getSystemTime()}:
-     *  the latter is integer milliseconds, and at 300-500 fps a frame is 2-3 ms and a
-     *  preview re-render is under 1 ms, so millisecond quantisation would both bias
-     *  the cost estimate low (many samples round to 0) and make the frame delta
-     *  uselessly coarse. */
+     * <p>
+     * Uses {@link System#nanoTime()} rather than {@code Minecraft.getSystemTime()}:
+     * the latter is integer milliseconds, and at 300-500 fps a frame is 2-3 ms and a
+     * preview re-render is under 1 ms, so millisecond quantisation would both bias
+     * the cost estimate low (many samples round to 0) and make the frame delta
+     * uselessly coarse.
+     */
     private float trackFrameTime() {
         long now = System.nanoTime();
         float dtMs = lastFrameNanos == 0 ? 0.0F : (now - lastFrameNanos) / 1.0e6F;
@@ -248,19 +274,20 @@ public class HudPreviewCache {
 
     /** The frame rate the rate policy sizes itself against, in Hz. */
     private float currentFrameHz() {
-        float frameMs = (smoothFrameDeltaMs > 0.0F && !Float.isInfinite(smoothFrameDeltaMs))
-            ? smoothFrameDeltaMs
+        float frameMs = (smoothFrameDeltaMs > 0.0F && !Float.isInfinite(smoothFrameDeltaMs)) ? smoothFrameDeltaMs
             : 16.0F;
         return 1000.0F / Math.max(frameMs, 0.5F);
     }
 
-    /** The refresh rate this preview is allowed to run at, in Hz.
+    /**
+     * The refresh rate this preview is allowed to run at, in Hz.
      *
-     *  @param soleDriver true in first person, where this pass is the only one
-     *                    advancing the self player's animation: the rate then also gets
-     *                    a *lower* bound (the re-entry window). That bound is expressed
-     *                    in frames and re-checked every frame in {@link #render}; the
-     *                    term here only keeps the displayed target honest. */
+     * @param soleDriver true in first person, where this pass is the only one
+     *                   advancing the self player's animation: the rate then also gets
+     *                   a *lower* bound (the re-entry window). That bound is expressed
+     *                   in frames and re-checked every frame in {@link #render}; the
+     *                   term here only keeps the displayed target honest.
+     */
     private float targetRefreshHz(boolean soleDriver) {
         if (!(smoothRenderCostMs > 0.0F) || Float.isInfinite(smoothRenderCostMs)) {
             // Never measured (or a degenerate sample): assume the preview is
@@ -282,12 +309,15 @@ public class HudPreviewCache {
         return Math.max(hz, HUD_MIN_HZ);
     }
 
-    /** Advance the refresh clock by one frame; true when the periodic refresh is due.
+    /**
+     * Advance the refresh clock by one frame; true when the periodic refresh is due.
      *
-     *  <p>A time accumulator rather than a frame countdown, so the *average* rate is
-     *  exactly {@code targetHz} even when frame times jitter. Credit is dropped when a
-     *  single frame covers several intervals (pause menu, chunk load, the model screen
-     *  closing) instead of being paid back as a catch-up burst. */
+     * <p>
+     * A time accumulator rather than a frame countdown, so the *average* rate is
+     * exactly {@code targetHz} even when frame times jitter. Credit is dropped when a
+     * single frame covers several intervals (pause menu, chunk load, the model screen
+     * closing) instead of being paid back as a catch-up burst.
+     */
     private boolean refreshDue(float dtMs, float targetHz) {
         refreshAccumMs += dtMs;
         double intervalMs = 1000.0D / targetHz;
@@ -302,8 +332,8 @@ public class HudPreviewCache {
     }
 
     /** Fold one frame into the published statistics, and republish once per window. */
-    private void publishStats(boolean baked, float bakeMs, double blitMs, int gapFrames,
-                              boolean soleDriver, float targetHz) {
+    private void publishStats(boolean baked, float bakeMs, double blitMs, int gapFrames, boolean soleDriver,
+        float targetHz) {
         long now = System.nanoTime();
         if (statWindowStartNanos == 0L) {
             statWindowStartNanos = now;
@@ -325,19 +355,13 @@ public class HudPreviewCache {
         float seconds = elapsed / 1.0e9F;
         stats.cacheEnabled = true;
         stats.bakeHz = statWindowBakes / seconds;
-        stats.targetHz = statWindowFrames > 0
-            ? (float) (statWindowTargetHzSum / statWindowFrames)
-            : -1.0F;
+        stats.targetHz = statWindowFrames > 0 ? (float) (statWindowTargetHzSum / statWindowFrames) : -1.0F;
         stats.frameHz = currentFrameHz();
         stats.bakesPerFrame = statWindowBakes / (float) statWindowFrames;
         // Per-bake cost, not per-frame: baking happens on a minority of frames, so
         // dividing by the frame count would report the bake cost scaled by the hit rate.
-        stats.bakeCostMs = statWindowBakes > 0
-            ? (float) (statWindowBakeMs / statWindowBakes)
-            : 0.0F;
-        stats.blitCostMs = statWindowFrames > 0
-            ? (float) (statWindowBlitMs / statWindowFrames)
-            : 0.0F;
+        stats.bakeCostMs = statWindowBakes > 0 ? (float) (statWindowBakeMs / statWindowBakes) : 0.0F;
+        stats.blitCostMs = statWindowFrames > 0 ? (float) (statWindowBlitMs / statWindowFrames) : 0.0F;
         stats.maxGapFrames = statWindowMaxGap;
         stats.soleDriver = statWindowSoleDriver;
 
@@ -406,8 +430,8 @@ public class HudPreviewCache {
      * <b>Must be called from the HOTBAR overlay event</b> so that the GUI
      * projection matrix is already active.
      */
-    public void render(EntityPlayer player, double posX, double posY,
-                       double scale, double yawOffset, float partialTicks) {
+    public void render(EntityPlayer player, double posX, double posY, double scale, double yawOffset,
+        float partialTicks) {
         Minecraft mc = Minecraft.getMinecraft();
 
         // ── Cache disabled: render directly every frame (no optimisation) ──
@@ -457,8 +481,10 @@ public class HudPreviewCache {
         // the world already shows the new one.
         AppliedModelRegistry.Applied drawnModel = AppliedModelRegistry.applied(player);
         boolean discreteDirty = screenW != prevScreenW || screenH != prevScreenH
-            || itemHash != prevItemHash || armorHash != prevArmorHash
-            || scale != prevScale || yawOffset != prevYawOffset
+            || itemHash != prevItemHash
+            || armorHash != prevArmorHash
+            || scale != prevScale
+            || yawOffset != prevYawOffset
             || !Objects.equals(drawnModel, prevDrawnModel);
 
         // ── Where the rate policy gets a second bound ──
@@ -468,16 +494,16 @@ public class HudPreviewCache {
         // ONLY pass that advances the self player's animation and controller state
         // machine, which cuts both ways:
         //
-        //  * Throttling it saves nothing on a *visible* model — the model is drawn here
-        //    and nowhere else, so a lower rate is a lower animation sampling rate, not
-        //    a removed duplicate. Hence HUD_MIN_HZ and the lower bound in
-        //    targetRefreshHz(soleDriver=true).
-        //  * In the reference this also collided with its controller runtime's re-entry
-        //    detection (parked for more than RE_ENTRY_FRAMES render frames meant the
-        //    model was switched away and back, so `setAnimation` re-armed and every
-        //    animation restarted from tick 0). THIS PORT HAS NO re-entry detection — see
-        //    HUD_SOLE_DRIVER_MAX_SKIP_FRAMES — so only the first point applies here; the
-        //    hard frame bound is carried as a starvation bound, not as a re-entry fix.
+        // * Throttling it saves nothing on a *visible* model — the model is drawn here
+        // and nowhere else, so a lower rate is a lower animation sampling rate, not
+        // a removed duplicate. Hence HUD_MIN_HZ and the lower bound in
+        // targetRefreshHz(soleDriver=true).
+        // * In the reference this also collided with its controller runtime's re-entry
+        // detection (parked for more than RE_ENTRY_FRAMES render frames meant the
+        // model was switched away and back, so `setAnimation` re-armed and every
+        // animation restarted from tick 0). THIS PORT HAS NO re-entry detection — see
+        // HUD_SOLE_DRIVER_MAX_SKIP_FRAMES — so only the first point applies here; the
+        // hard frame bound is carried as a starvation bound, not as a re-entry fix.
         //
         // A pass that is NOT the sole driver (third person: the world render; the HUD
         // config screen: its own preview) refreshes the animation state for us, so there
@@ -495,16 +521,14 @@ public class HudPreviewCache {
         // A frame count, not a rate — the window is counted in render frames, so this
         // holds regardless of what the frame time does inside the interval.
         framesSinceBake++;
-        boolean reEntryDeadline = soleAnimationDriver
-            && framesSinceBake >= HUD_SOLE_DRIVER_MAX_SKIP_FRAMES;
+        boolean reEntryDeadline = soleAnimationDriver && framesSinceBake >= HUD_SOLE_DRIVER_MAX_SKIP_FRAMES;
         boolean periodicDue = rateDue || reEntryDeadline;
 
         // Interval 0 => FboCache never forces a refresh on its own; the periodic
         // refresh is driven by refreshDue() above. (That argument is exactly why the
         // measured refresh clock has to live in this class: any non-constant interval
         // value would make checkAndResize reset its own countdown every frame.)
-        boolean doRender = fboCache.checkAndResize(screenW, screenH, 0)
-            || needsUpdate || discreteDirty || periodicDue;
+        boolean doRender = fboCache.checkAndResize(screenW, screenH, 0) || needsUpdate || discreteDirty || periodicDue;
 
         int gapFrames = framesSinceBake;
         float bakeCostMs = 0.0F;
@@ -560,8 +584,7 @@ public class HudPreviewCache {
                 }
             }
             // First sample seeds the estimate; afterwards a 0.7/0.3 EMA.
-            smoothRenderCostMs = smoothRenderCostMs <= 0.0F
-                ? bakeCostMs
+            smoothRenderCostMs = smoothRenderCostMs <= 0.0F ? bakeCostMs
                 : smoothRenderCostMs * 0.7F + bakeCostMs * 0.3F;
 
             // Update snapshot
@@ -576,9 +599,9 @@ public class HudPreviewCache {
 
         // ── Draw the cached FBO texture (full-screen blit) ──
         // The model was rendered at its original screen position inside the
-        // FBO.  Draw the full FBO as a textured quad covering the entire
+        // FBO. Draw the full FBO as a textured quad covering the entire
         // screen — only the model area is non-transparent (clear colour was
-        // (0,0,0,0)).  All subsequent HUD elements render on top.
+        // (0,0,0,0)). All subsequent HUD elements render on top.
         //
         // Use GUI-scaled coordinates (the HOTBAR projection is in scaled units).
         // Save/restore GL state around the draw so fboCache.draw()'s state
@@ -608,9 +631,12 @@ public class HudPreviewCache {
         double blitCostMs = (System.nanoTime() - blitStart) / 1.0e6D;
 
         // Restore GL state exactly as it was before the draw
-        if (depthWasOn) GL11.glEnable(GL11.GL_DEPTH_TEST); else GL11.glDisable(GL11.GL_DEPTH_TEST);
-        if (lightWasOn) GL11.glEnable(GL11.GL_LIGHTING); else GL11.glDisable(GL11.GL_LIGHTING);
-        if (colorMatWasOn) GL11.glEnable(GL11.GL_COLOR_MATERIAL); else GL11.glDisable(GL11.GL_COLOR_MATERIAL);
+        if (depthWasOn) GL11.glEnable(GL11.GL_DEPTH_TEST);
+        else GL11.glDisable(GL11.GL_DEPTH_TEST);
+        if (lightWasOn) GL11.glEnable(GL11.GL_LIGHTING);
+        else GL11.glDisable(GL11.GL_LIGHTING);
+        if (colorMatWasOn) GL11.glEnable(GL11.GL_COLOR_MATERIAL);
+        else GL11.glDisable(GL11.GL_COLOR_MATERIAL);
         if (!blendWasOn) GL11.glDisable(GL11.GL_BLEND);
         GL11.glDepthMask(depthMaskWasOn);
 
@@ -622,8 +648,11 @@ public class HudPreviewCache {
     private static int heldItemHash(EntityPlayer player) {
         int h = 0;
         if (player.getHeldItem() != null) {
-            h = player.getHeldItem().getItem().hashCode();
-            h = 31 * h + player.getHeldItem().getItemDamage();
+            h = player.getHeldItem()
+                .getItem()
+                .hashCode();
+            h = 31 * h + player.getHeldItem()
+                .getItemDamage();
         }
         return h;
     }
@@ -632,7 +661,8 @@ public class HudPreviewCache {
         int h = 0;
         for (int i = 0; i < 4; i++) {
             if (player.inventory.armorInventory[i] != null) {
-                h = 31 * h + player.inventory.armorInventory[i].getItem().hashCode();
+                h = 31 * h + player.inventory.armorInventory[i].getItem()
+                    .hashCode();
                 h = 31 * h + player.inventory.armorInventory[i].getItemDamage();
             } else {
                 h = 31 * h;

@@ -14,6 +14,7 @@ import software.bernie.geckolib3.molang.runtime.ExecutionContext;
  * instead, which is what the camera is derived from.
  */
 public class Rot2Camera extends ContextFunction<Object> {
+
     @Override
     protected Object eval(ExecutionContext<IContext<Object>> ctx, ArgumentCollection arguments) {
         int axis = arguments.getAsInt(ctx, 0);

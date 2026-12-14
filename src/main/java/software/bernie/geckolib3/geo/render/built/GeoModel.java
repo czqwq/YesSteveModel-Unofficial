@@ -106,11 +106,15 @@ public class GeoModel implements Serializable {
      * <p>
      * <b>Usage for consumers</b> (e.g. the head group rotation in
      * {@code CustomPlayerModel#codeAnimation} or a layer that wants every hand locator):
-     * <pre>{@code
+     *
+     * <pre>
+     * {@code
      * for (GeoBone bone : model.locatorGroup("Head")) {
      *     // same GeoBone instances the AnimationProcessor registers - writing a rotation here reaches the draw
      * }
-     * }</pre>
+     * }
+     * </pre>
+     *
      * The returned list is unmodifiable and cached; it is empty when the model declares no matching bone, which is
      * what every existing call site already treats as "no locator".
      * <p>

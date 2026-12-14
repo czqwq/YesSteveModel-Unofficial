@@ -29,8 +29,8 @@ public final class LegacyArrow {
         return true;
     }
 
-    public static void append(Map<String, byte[]> models, Map<String, byte[]> textures,
-        Map<String, byte[]> animations, byte[] geometry, byte[] texture, byte[] animation) throws IOException {
+    public static void append(Map<String, byte[]> models, Map<String, byte[]> textures, Map<String, byte[]> animations,
+        byte[] geometry, byte[] texture, byte[] animation) throws IOException {
         if (!validatePair(geometry, texture)) {
             return;
         }

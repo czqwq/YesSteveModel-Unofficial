@@ -198,7 +198,11 @@ public class RawYsmModel {
         public byte[] data;
         public int unknownFlag = 1;
         public List<SubTexture> subTextures = new ArrayList<>();
-
+        /**
+         * 本次解析对象上已经转成 PNG 的字节（评审 08）。只活在这个不可变解析结果里，不写回 wire；
+         * {@code toServerModelInfo}、{@code toLegacyModelData} 与序列化器因此共用一次解码/编码。
+         */
+        public transient byte[] convertedPngData;
         public static class SubTexture {
 
             public String hash = "";
@@ -208,6 +212,7 @@ public class RawYsmModel {
             public int imageFormat;
             public byte[] data;
             public int unknownFlag = 1;
+            public transient byte[] convertedPngData;
         }
     }
 
@@ -263,6 +268,7 @@ public class RawYsmModel {
         public int format;
         public int unknownFlag = 1;
         public boolean isPng;
+        public transient byte[] convertedPngData;
     }
 
     public static class RawProperties {
@@ -270,6 +276,8 @@ public class RawYsmModel {
         // RawModelAssembler.java:82-85,119-125: source folders default to the current release.
         public String originVer = "3.0.0";
         public String sha256 = "";
+        /** Upstream Properties.model_id, distinct from the source/container digest. */
+        public String stableModelId = "";
         public float widthScale = 0.7f;
         public float heightScale = 0.7f;
         public String defaultTexture = "default";
@@ -313,6 +321,8 @@ public class RawYsmModel {
         public Map<String, String> extraAnimations = new LinkedHashMap<>();
         public List<ExtraAnimationClassify> extraAnimationClassifies = new ArrayList<>();
         public List<ExtraAnimationButton> extraAnimationButtons = new ArrayList<>();
+        /** MXC manifest's validated player render-target roaming declaration when the source has one. */
+        public List<String> roamingFields = new ArrayList<>();
     }
 
     public static class ExtraAnimationClassify {

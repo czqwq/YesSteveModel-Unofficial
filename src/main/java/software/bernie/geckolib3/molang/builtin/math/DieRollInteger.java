@@ -5,6 +5,7 @@ import software.bernie.geckolib3.molang.function.ContextFunction;
 import software.bernie.geckolib3.molang.runtime.ExecutionContext;
 
 public class DieRollInteger extends ContextFunction<Object> {
+
     @Override
     public boolean validateArgumentSize(int size) {
         return size == 3;
@@ -15,7 +16,7 @@ public class DieRollInteger extends ContextFunction<Object> {
         int i = Math.round(arguments.getAsFloat(context, 0));
         int min = arguments.getAsInt(context, 1);
         int range = arguments.getAsInt(context, 2);
-        if(min > range) {
+        if (min > range) {
             int temp = min;
             min = range;
             range = temp - range;
@@ -23,7 +24,8 @@ public class DieRollInteger extends ContextFunction<Object> {
             range -= min;
         }
         int total = 0;
-        var rnd = context.entity().random();
+        var rnd = context.entity()
+            .random();
         while (i-- > 0) {
             total += min + rnd.nextInt(range);
         }

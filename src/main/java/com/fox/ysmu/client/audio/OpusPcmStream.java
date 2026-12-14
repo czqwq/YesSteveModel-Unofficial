@@ -1,11 +1,11 @@
 package com.fox.ysmu.client.audio;
 
-import com.fox.ysmu.model.resource.SupportedAudioProbe;
-
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+
+import com.fox.ysmu.model.resource.SupportedAudioProbe;
 
 import io.github.jaredmdobson.concentus.OpusDecoder;
 import io.github.jaredmdobson.concentus.OpusException;
@@ -16,6 +16,7 @@ import io.github.jaredmdobson.concentus.OpusException;
  * Encoded model bytes already live in memory; only one packet of PCM is retained, never a decoded whole clip.
  */
 public final class OpusPcmStream implements Closeable {
+
     private byte[] encoded;
     private OpusDecoder decoder;
     private final SupportedAudioProbe.MediaInfo media;
@@ -32,7 +33,8 @@ public final class OpusPcmStream implements Closeable {
 
     public OpusPcmStream(byte[] data) throws IOException {
         var inspection = SupportedAudioProbe.inspect(ByteBuffer.wrap(data));
-        if (!inspection.playable() || inspection.media().encoding() != SupportedAudioProbe.Encoding.OGG_OPUS) {
+        if (!inspection.playable() || inspection.media()
+            .encoding() != SupportedAudioProbe.Encoding.OGG_OPUS) {
             throw new IOException("Invalid Ogg Opus: " + inspection.diagnostic());
         }
         encoded = data;
@@ -50,13 +52,18 @@ public final class OpusPcmStream implements Closeable {
         nextPacket();
     }
 
-    public long frames() { return media.frames(); }
+    public long frames() {
+        return media.frames();
+    }
 
     /** Returns whole mono frames only; a short positive read is allowed at EOF. */
     public int read(byte[] output, int offset, int length) throws IOException {
         if (offset < 0 || length < 0 || offset > output.length - length) throw new IndexOutOfBoundsException();
         if (encoded == null) return -1;
-        if (remaining == 0) { verifyEnd(); return -1; }
+        if (remaining == 0) {
+            verifyEnd();
+            return -1;
+        }
         if (length < 2) return 0;
         int start = offset;
         int limit = offset + length - length % 2;
@@ -87,8 +94,11 @@ public final class OpusPcmStream implements Closeable {
 
     private int decode(byte[] packet) throws IOException {
         int frames;
-        try { frames = decoder.decode(packet, 0, packet.length, pcm, 0, 5760, false); }
-        catch (OpusException | RuntimeException failure) { throw new IOException("Invalid Opus packet", failure); }
+        try {
+            frames = decoder.decode(packet, 0, packet.length, pcm, 0, 5760, false);
+        } catch (OpusException | RuntimeException failure) {
+            throw new IOException("Invalid Opus packet", failure);
+        }
         if (frames <= 0 || frames > 5760) throw new IOException("Opus decoder made no progress");
         return frames;
     }

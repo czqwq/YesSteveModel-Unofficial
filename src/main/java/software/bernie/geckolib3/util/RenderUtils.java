@@ -7,9 +7,7 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import org.lwjgl.util.vector.Quaternion;
 
-import software.bernie.geckolib3.compat.Axis;
 import software.bernie.geckolib3.compat.Utils;
-
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoCube;
 

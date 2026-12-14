@@ -13,7 +13,8 @@ import io.netty.buffer.ByteBuf;
 /**
  * Server to client: one player's movement/gameplay state that 1.7.10 does not sync to other players.
  *
- * <p>Wire layout (clientbound id 11, {@code NETWORK_PROTOCOL} 11 and later):
+ * <p>
+ * Wire layout (clientbound id 11, {@code NETWORK_PROTOCOL} 11 and later):
  *
  * <pre>
  *   UUID  playerId            2 x long
@@ -22,7 +23,8 @@ import io.netty.buffer.ByteBuf;
  *   int   experienceLevel     full int, the server's {@code EntityPlayer.experienceLevel}
  * </pre>
  *
- * <p><b>Why the last two exist.</b> 1.7.10 sends {@code S06PacketUpdateHealth} (food/saturation) and
+ * <p>
+ * <b>Why the last two exist.</b> 1.7.10 sends {@code S06PacketUpdateHealth} (food/saturation) and
  * {@code S1FPacketSetExperience} only to the player themself, and a remote player's client-side {@code FoodStats} /
  * {@code experienceLevel} are never updated - so {@code ysm.food_level} answered the client-side default (20) and
  * {@code query.player_level} answered 0 for every other player. Upstream carries both on its server-driven state
@@ -31,18 +33,22 @@ import io.netty.buffer.ByteBuf;
  * two facts. The built-in {@code wine_fox} models read {@code ysm.food_level} for their hungry poses, so without it a
  * remote player never looked hungry.
  *
- * <p><b>Flags stay a byte and keep their bit meanings</b> so the only change to the layout is the appended tail; the
+ * <p>
+ * <b>Flags stay a byte and keep their bit meanings</b> so the only change to the layout is the appended tail; the
  * protocol version still had to be bumped because every peer must reject a mismatched partner before decoding
  * (1.7.10's {@code SimpleNetworkWrapper} does no negotiation of its own; see {@code NetworkHandler#NETWORK_PROTOCOL}).
  *
- * <p>The decoder follows the repository's N-10 soft-fail rule: a truncated payload sets {@link #isValid()} false and
+ * <p>
+ * The decoder follows the repository's N-10 soft-fail rule: a truncated payload sets {@link #isValid()} false and
  * is dropped by the handler instead of throwing (a decode-time exception is turned into a disconnect by
  * {@code FMLProxyPacket.processPacket}).
  */
 public class SyncPlayerMotionState implements IMessage {
 
-    /** The food level a receiver assumes before the first packet: vanilla max, and what 1.7.10 leaves on a remote
-     *  player's client-side {@code FoodStats}. */
+    /**
+     * The food level a receiver assumes before the first packet: vanilla max, and what 1.7.10 leaves on a remote
+     * player's client-side {@code FoodStats}.
+     */
     public static final int DEFAULT_FOOD_LEVEL = 20;
     /** {@code foodLevel} is written as one unsigned byte; anything above this saturates (no vanilla source does). */
     public static final int MAX_FOOD_LEVEL = 255;

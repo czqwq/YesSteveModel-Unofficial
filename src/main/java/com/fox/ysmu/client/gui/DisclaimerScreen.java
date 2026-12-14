@@ -1,12 +1,13 @@
 package com.fox.ysmu.client.gui;
 
-import com.fox.ysmu.Config;
+import java.util.List;
+
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.resources.I18n;
 import net.minecraft.entity.player.EntityPlayer;
 
-import java.util.List;
+import com.fox.ysmu.Config;
 
 /**
  * 免责声明界面。
@@ -17,6 +18,7 @@ import java.util.List;
  * {@code PlayerModelScreenKey} 会打开它。
  */
 public class DisclaimerScreen extends GuiScreen {
+
     private GuiButton readCheckbox;
     private boolean hasAgreed;
     private int x;
@@ -28,7 +30,8 @@ public class DisclaimerScreen extends GuiScreen {
         hasAgreed = !Config.DISCLAIMER_SHOW;
         this.buttonList.clear();
 
-        String mainText = I18n.format("gui.yes_steve_model.disclaimer.text").replace("\\n", "\n");
+        String mainText = I18n.format("gui.yes_steve_model.disclaimer.text")
+            .replace("\\n", "\n");
         this.textLines = this.fontRendererObj.listFormattedStringToWidth(mainText, 400);
         int totalHeight = this.textLines.size() * this.fontRendererObj.FONT_HEIGHT + 20 + 20 + 10 + 20;
         x = (this.width - 400) / 2;
@@ -36,9 +39,22 @@ public class DisclaimerScreen extends GuiScreen {
 
         String readCheckboxText = (hasAgreed ? "[X] " : "[ ] ") + I18n.format("gui.yes_steve_model.disclaimer.read");
         int readTextWidth = this.fontRendererObj.getStringWidth(readCheckboxText) + 25; // 为 "[X] " 留出空间
-        readCheckbox = new GuiButton(0, (this.width - readTextWidth) / 2, y + totalHeight - 50, readTextWidth, 20, readCheckboxText);
+        readCheckbox = new GuiButton(
+            0,
+            (this.width - readTextWidth) / 2,
+            y + totalHeight - 50,
+            readTextWidth,
+            20,
+            readCheckboxText);
         this.buttonList.add(readCheckbox);
-        this.buttonList.add(new GuiButton(1, (width - 300) / 2, y + totalHeight - 20, 300, 20, I18n.format("gui.yes_steve_model.disclaimer.close")));
+        this.buttonList.add(
+            new GuiButton(
+                1,
+                (width - 300) / 2,
+                y + totalHeight - 20,
+                300,
+                20,
+                I18n.format("gui.yes_steve_model.disclaimer.close")));
     }
 
     @Override
@@ -46,7 +62,8 @@ public class DisclaimerScreen extends GuiScreen {
         switch (button.id) {
             case 0:
                 hasAgreed = !hasAgreed;
-                button.displayString = (hasAgreed ? "[X] " : "[ ] ") + I18n.format("gui.yes_steve_model.disclaimer.read");
+                button.displayString = (hasAgreed ? "[X] " : "[ ] ")
+                    + I18n.format("gui.yes_steve_model.disclaimer.read");
                 break;
             case 1:
                 if (hasAgreed) {
@@ -62,6 +79,7 @@ public class DisclaimerScreen extends GuiScreen {
                 break;
         }
     }
+
     @Override
     public void drawScreen(int pMouseX, int pMouseY, float pPartialTick) {
         this.drawDefaultBackground();

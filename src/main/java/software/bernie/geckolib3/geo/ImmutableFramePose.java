@@ -8,7 +8,8 @@ import software.bernie.geckolib3.core.processor.IBone;
  * The pose one immutable frame already produced, so a second draw inside that frame can reuse it instead of advancing
  * the animation again.
  *
- * <p>This is the port's counterpart of upstream's extracted render data. Upstream keeps a posed model as data -
+ * <p>
+ * This is the port's counterpart of upstream's extracted render data. Upstream keeps a posed model as data -
  * {@code GeoRenderData.modelState}, filled by {@code extractRenderData}
  * ({@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/geckolib3/model/AnimatableEntity.java:255-263}) and
  * reused for an immutable context through the single {@code mainRenderData} ({@code :265-277}) - and its renderer
@@ -18,14 +19,16 @@ import software.bernie.geckolib3.core.processor.IBone;
  * write-back instead of a second draw from stored data. That reason is the only port-specific part of the mechanism;
  * the decision it serves is upstream's.
  *
- * <p>The frame is identified by the animation time it was evaluated at - the render tick that
+ * <p>
+ * The frame is identified by the animation time it was evaluated at - the render tick that
  * {@code AnimatedGeoModel#setLivingAnimations} computes, which is upstream's {@code renderTicks}
  * ({@code AnimatableEntity.java:342} reads it, {@code :346-357} compares it with {@code lastFrameTime}). Two draws of
  * one animatable inside one rendered frame see the same value, and a value that repeats later is reused rather than
  * re-evaluated, which is upstream's answer for a frame time that does not advance ({@code :354-357} clamps
  * {@code frameTime} to {@code lastFrameTime}).
  *
- * <p>Nothing here holds a bone reference: the record is nine floats per bone plus the frame it belongs to, so it
+ * <p>
+ * Nothing here holds a bone reference: the record is nine floats per bone plus the frame it belongs to, so it
  * cannot keep geometry alive after the resource framework releases it.
  */
 public final class ImmutableFramePose {

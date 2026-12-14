@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
+import java.nio.file.LinkOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
@@ -18,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -62,10 +64,12 @@ import com.google.gson.JsonParser;
  * 反过来，如果它们出现在实际树里，{@link Report#forbiddenPresent()} 会把它报出来——这条同时是许可守卫。</li>
  * </ul>
  *
- * <p>契约不可读/不合法时语义（调用方需要知道）：{@link #declaredModelPaths()} 等一律返回空集合、
+ * <p>
+ * 契约不可读/不合法时语义（调用方需要知道）：{@link #declaredModelPaths()} 等一律返回空集合、
  * {@link #fingerprintHex()} 返回 {@code null}、{@link #verify(Set)} 返回 {@code contractAvailable() == false}
  * 的 {@link Report}，**都不抛异常**。调用方据此决定"是否值得报一条"（例如内置树被裁剪掉、连模型都没有时，
- * 缺契约不是问题）。</p>
+ * 缺契约不是问题）。
+ * </p>
  */
 public final class BuiltinModelIndex {
 
@@ -86,6 +90,8 @@ public final class BuiltinModelIndex {
     private static final String PACK_INFO = "ysm-pack.json";
 
     private static volatile Contract shipped;
+    /** 内容摘要缓存：stat 签名未变时跳过内置树的重复 sha256 读取（评审 13）。 */
+    private static final Map<String, CachedDigest> DIGESTS = new ConcurrentHashMap<>();
 
     private BuiltinModelIndex() {}
 
@@ -113,7 +119,10 @@ public final class BuiltinModelIndex {
             }
             return parse(stream.readAllBytes());
         } catch (Exception | LinkageError e) {
-            return Contract.unavailable(e.getClass().getSimpleName() + ": " + e.getMessage());
+            return Contract.unavailable(
+                e.getClass()
+                    .getSimpleName() + ": "
+                    + e.getMessage());
         }
     }
 
@@ -178,7 +187,9 @@ public final class BuiltinModelIndex {
         JsonObject root = document.getAsJsonObject();
 
         JsonElement versionElement = root.get("formatVersion");
-        if (versionElement == null || !versionElement.isJsonPrimitive() || !versionElement.getAsJsonPrimitive().isNumber()) {
+        if (versionElement == null || !versionElement.isJsonPrimitive()
+            || !versionElement.getAsJsonPrimitive()
+                .isNumber()) {
             return Contract.unavailable("formatVersion must be a number");
         }
         if (versionElement.getAsInt() != FORMAT_VERSION) {
@@ -200,7 +211,8 @@ public final class BuiltinModelIndex {
             if (path == null || path.isEmpty()) {
                 return Contract.unavailable("models entry without a path");
             }
-            if (hash == null || !SHA256_HEX.matcher(hash).matches()) {
+            if (hash == null || !SHA256_HEX.matcher(hash)
+                .matches()) {
                 return Contract.unavailable("models entry " + path + " without a lowercase sha256");
             }
             if (hashes.put(path, hash) != null) {
@@ -239,7 +251,8 @@ public final class BuiltinModelIndex {
             }
         }
         if (!forbiddenDeclared.isEmpty()) {
-            return Contract.unavailable("path declared both as a model and as intentionally absent: " + forbiddenDeclared);
+            return Contract
+                .unavailable("path declared both as a model and as intentionally absent: " + forbiddenDeclared);
         }
 
         return Contract.available(jsonBytes, hashes, absent);
@@ -247,7 +260,9 @@ public final class BuiltinModelIndex {
 
     private static String readString(JsonObject object, String key) {
         JsonElement element = object.get(key);
-        if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) {
+        if (element == null || !element.isJsonPrimitive()
+            || !element.getAsJsonPrimitive()
+                .isString()) {
             return null;
         }
         return element.getAsString();
@@ -265,18 +280,46 @@ public final class BuiltinModelIndex {
      * <li>对规范串再取 sha256，小写 hex。</li>
      * </ol>
      *
-     * <p>NUL 分隔符让"路径"与"哈希"不可能互相串位。摘要覆盖目录里的**每一个**文件，包括
+     * <p>
+     * NUL 分隔符让"路径"与"哈希"不可能互相串位。摘要覆盖目录里的**每一个**文件，包括
      * {@code sounds/*.ogg}、{@code functions/*.molang}、{@code lang/*.json} —— 它们都是模型内容
      * （{@code YSMFolderDeserializer.parseGlobalResources:987-1012} 会把它们收进 soundFiles / functionFiles /
-     * languageFiles），所以内容变了摘要就该变。</p>
+     * languageFiles），所以内容变了摘要就该变。
+     * </p>
      */
     public static String sha256OfModelDir(Path modelDir) throws IOException {
+        return sha256OfModelDir(modelDir, null);
+    }
+
+    /**
+     * 与 {@link #sha256OfModelDir(Path)} 同一份定义，但目录清单与每个文件的 stat 都取自一次
+     * {@link ModelScanWork.ScanTree} 捕获（{@link #verifyActual(Path)} 的路径）：不再对每个模型目录
+     * {@code Files.walk} 一次、再对每个文件 {@code readAttributes} 一次。快照里没有该目录时退回文件系统，
+     * 结果与旧实现逐字相同。
+     */
+    static String sha256OfModelDir(Path modelDir, ModelScanWork.ScanTree tree) throws IOException {
         List<String> relativePaths = new ArrayList<>();
-        try (Stream<Path> walk = Files.walk(modelDir)) {
-            walk.filter(Files::isRegularFile)
-                .forEach(file -> relativePaths.add(normalizeRelative(modelDir.relativize(file))));
+        List<Path> snapshotFiles = tree == null ? null : tree.regularFilesRecursively(modelDir);
+        ModelScanWork.ScanTree statSource = snapshotFiles == null ? null : tree;
+        if (snapshotFiles != null) {
+            for (Path file : snapshotFiles) {
+                relativePaths.add(normalizeRelative(modelDir.relativize(file)));
+            }
+        } else {
+            try (Stream<Path> walk = Files.walk(modelDir)) {
+                walk.filter(Files::isRegularFile)
+                    .forEach(file -> relativePaths.add(normalizeRelative(modelDir.relativize(file))));
+            }
         }
         Collections.sort(relativePaths);
+        String signature = statSignature(modelDir, relativePaths, statSource);
+        String key = modelDir.toAbsolutePath()
+            .normalize()
+            .toString();
+        CachedDigest cached = DIGESTS.get(key);
+        if (cached != null && cached.signature.equals(signature)) {
+            return cached.sha256;
+        }
         StringBuilder canonical = new StringBuilder();
         for (String relative : relativePaths) {
             canonical.append(relative)
@@ -284,52 +327,126 @@ public final class BuiltinModelIndex {
                 .append(sha256Hex(Files.readAllBytes(modelDir.resolve(relative))))
                 .append('\n');
         }
-        return sha256Hex(canonical.toString().getBytes(StandardCharsets.UTF_8));
+        String sha256 = sha256Hex(
+            canonical.toString()
+                .getBytes(StandardCharsets.UTF_8));
+        DIGESTS.put(key, new CachedDigest(signature, sha256));
+        return sha256;
+    }
+
+    /**
+     * 仅用于判断缓存是否还能复用：路径、文件大小、mtime。正常解压/替换会改 mtime；内置目录的
+     * 对抗性同 mtime 同大小改字节不在诊断缓存的威胁模型内，实际内容哈希仍是首次计算值。
+     * <p>
+     * 有快照时大小/mtime 直接取捕获时的 {@code NOFOLLOW_LINKS} 属性——与这里本来就走
+     * {@code readAttributes(..., NOFOLLOW_LINKS)} 逐字一致，符号链接节点不需要回退。
+     * </p>
+     */
+    private static String statSignature(Path modelDir, List<String> relativePaths, ModelScanWork.ScanTree tree)
+        throws IOException {
+        StringBuilder signature = new StringBuilder(relativePaths.size() * 64);
+        for (String relative : relativePaths) {
+            Path file = modelDir.resolve(relative);
+            BasicFileAttributes attributes = tree == null ? null : tree.attributesOf(file);
+            if (attributes == null) {
+                attributes = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            }
+            signature.append(relative)
+                .append('\u0000')
+                .append(attributes.size())
+                .append('\u0000')
+                .append(attributes.lastModifiedTime()
+                    .toMillis())
+                .append('\n');
+        }
+        return signature.toString();
+    }
+
+    private static final class CachedDigest {
+
+        private final String signature;
+        private final String sha256;
+
+        private CachedDigest(String signature, String sha256) {
+            this.signature = signature;
+            this.sha256 = sha256;
+        }
     }
 
     /**
      * 扫出 {@code root} 下所有"模型目录"的相对路径（正斜杠），就地把 {@code root} 自身排除。
      *
-     * <p>认领规则与加载链一致，不另立一套：目录有 {@code ysm.json} 即模型（
+     * <p>
+     * 认领规则与加载链一致，不另立一套：目录有 {@code ysm.json} 即模型（
      * {@code YSMFolderDeserializer.isModelFolder:1201-1209}），否则根下有 {@code main.json}+{@code arm.json}
      * 也算旧扁平模型的判据在 {@code FolderFormat.isModelDirectory:99-117}（那条还要求至少一个 png，
-     * 这里不重复它：契约要覆盖的是"加载链会认领的目录"，而 png 缺失的目录由解析层报错，不该从契约里消失）。</p>
+     * 这里不重复它：契约要覆盖的是"加载链会认领的目录"，而 png 缺失的目录由解析层报错，不该从契约里消失）。
+     * </p>
      *
-     * <p>两处必须复现：包根（含 {@code ysm-pack.json}）自己是容器、要**继续下钻**
+     * <p>
+     * 两处必须复现：包根（含 {@code ysm-pack.json}）自己是容器、要**继续下钻**
      * （{@code OpenYsmFormat:47-50}、{@code FolderFormat:57-62}）；认领一个目录后 {@code SKIP_SUBTREE}
      * （{@code OpenYsmFormat:58}、{@code FolderFormat:81}）——现代包的 {@code models/} 子目录里同样有
-     * {@code main.json}+{@code arm.json}，不下钻跳过的话每个模型会被数成两个。</p>
+     * {@code main.json}+{@code arm.json}，不下钻跳过的话每个模型会被数成两个。
+     * </p>
      */
     public static Set<String> discoverModelPaths(Path root) throws IOException {
+        return discoverModelPaths(root, null);
+    }
+
+    /**
+     * 与 {@link #discoverModelPaths(Path)} 同一套认领规则，目录项属性取自一次 {@link ModelScanWork.ScanTree}
+     * 捕获（{@link #verifyActual(Path)} 用）。{@code tree == null} 时退回原来的 {@link Files#walkFileTree}。
+     */
+    static Set<String> discoverModelPaths(Path root, ModelScanWork.ScanTree tree) throws IOException {
         Set<String> found = new TreeSet<>();
-        if (root == null || !Files.isDirectory(root)) {
+        if (root == null) {
             return found;
         }
-        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+        if (tree == null && !Files.isDirectory(root)) {
+            return found;
+        }
+        SimpleFileVisitor<Path> visitor = new SimpleFileVisitor<Path>() {
 
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (dir.equals(root)) {
                     return FileVisitResult.CONTINUE;
                 }
-                if (Files.isRegularFile(dir.resolve(PACK_INFO))) {
+                if (regularFile(dir.resolve(PACK_INFO), tree)) {
                     return FileVisitResult.CONTINUE;
                 }
-                if (!isModelDirectory(dir)) {
+                if (!isModelDirectory(dir, tree)) {
                     return FileVisitResult.CONTINUE;
                 }
                 found.add(normalizeRelative(root.relativize(dir)));
                 return FileVisitResult.SKIP_SUBTREE;
             }
-        });
+        };
+        if (tree == null) {
+            Files.walkFileTree(root, visitor);
+        } else {
+            tree.walk(visitor);
+        }
         return found;
     }
 
-    private static boolean isModelDirectory(Path dir) {
-        if (Files.isRegularFile(dir.resolve(YSM_JSON))) {
+    private static boolean isModelDirectory(Path dir, ModelScanWork.ScanTree tree) {
+        if (regularFile(dir.resolve(YSM_JSON), tree)) {
             return true;
         }
-        return Files.isRegularFile(dir.resolve(MAIN_JSON)) && Files.isRegularFile(dir.resolve(ARM_JSON));
+        return regularFile(dir.resolve(MAIN_JSON), tree) && regularFile(dir.resolve(ARM_JSON), tree);
+    }
+
+    /** 快照能回答就用它（目录里没有这个文件时是确定的 false）；符号链接节点/不在快照里时回退。 */
+    private static boolean regularFile(Path path, ModelScanWork.ScanTree tree) {
+        if (tree != null) {
+            Boolean answer = tree.isRegularFile(path);
+            if (answer != null) {
+                return answer;
+            }
+        }
+        return Files.isRegularFile(path);
     }
 
     private static String normalizeRelative(Path path) {
@@ -423,12 +540,7 @@ public final class BuiltinModelIndex {
         }
 
         static Contract unavailable(String failure) {
-            return new Contract(
-                false,
-                failure,
-                null,
-                Collections.emptyMap(),
-                Collections.emptyMap());
+            return new Contract(false, failure, null, Collections.emptyMap(), Collections.emptyMap());
         }
 
         public boolean available() {
@@ -490,9 +602,16 @@ public final class BuiltinModelIndex {
 
         /** 扫 {@code builtRoot}、算每个模型目录的摘要，再做双向覆盖 + 哈希比对。 */
         public Report verifyActual(Path builtRoot) throws IOException {
+            // 评审 17：整棵树只捕获一次。旧路径是三段独立 I/O——discoverModelPaths 走一遍 walkFileTree，
+            // 每个模型目录再 Files.walk，statSignature 再对每个文件 readAttributes；现在目录清单与每个文件的
+            // size/mtime 都来自同一份快照（内容哈希仍逐个文件读取，见 sha256OfModelDir）。
+            return verifyActual(builtRoot, ModelScanWork.ScanTree.capture(builtRoot));
+        }
+
+        Report verifyActual(Path builtRoot, ModelScanWork.ScanTree tree) throws IOException {
             Map<String, String> actual = new LinkedHashMap<>();
-            for (String path : discoverModelPaths(builtRoot)) {
-                actual.put(path, sha256OfModelDir(builtRoot.resolve(path)));
+            for (String path : discoverModelPaths(builtRoot, tree)) {
+                actual.put(path, sha256OfModelDir(builtRoot.resolve(path), tree));
             }
             return report(actual);
         }
@@ -503,8 +622,14 @@ public final class BuiltinModelIndex {
             if (!available) {
                 // 契约不可用：不把"实际发现的一切"都报成 unexpected（那会刷屏且毫无信息量），
                 // 只把实际集合交出去，让调用方自己决定说什么。
-                return new Report(false, failure, Collections.emptyList(), Collections.emptyList(),
-                    Collections.emptyList(), Collections.emptyList(), actualPaths);
+                return new Report(
+                    false,
+                    failure,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    actualPaths);
             }
 
             List<String> missing = new ArrayList<>();

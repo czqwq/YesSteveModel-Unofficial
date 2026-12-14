@@ -1,18 +1,14 @@
 /*
  * This file is part of molang, licensed under the MIT license
- *
  * Copyright (c) 2021-2023 Unnamed Team
- *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
  * furnished to do so, subject to the following conditions:
- *
  * The above copyright notice and this permission notice shall be included in all
  * copies or substantial portions of the Software.
- *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -34,6 +30,7 @@ import software.bernie.geckolib3.molang.runtime.Function;
  * with bindings
  */
 public final class StandardBindings {
+
     private static final int MAX_LOOP_ROUND = 1024;
 
     public static final Function LOOP_FUNC = (ctx, args) -> {
@@ -58,7 +55,7 @@ public final class StandardBindings {
         if (args.getExpression(0) instanceof AssignableVariableExpression variableExpr) {
             if (args.getExpression(2) instanceof ExecutionScopeExpression exeExpr) {
                 final Object array = args.getValue(ctx, 1);
-                if (array instanceof Iterable<?> iterable) {
+                if (array instanceof Iterable<?>iterable) {
                     ((ExpressionEvaluatorImpl<?>) ctx).visitForEach(exeExpr, variableExpr.target(), iterable);
                 }
             }

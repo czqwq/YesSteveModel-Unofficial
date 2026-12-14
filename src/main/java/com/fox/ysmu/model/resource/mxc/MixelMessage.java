@@ -3,8 +3,8 @@ package com.fox.ysmu.model.resource.mxc;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -12,12 +12,17 @@ import java.util.Map;
 
 /** Bounded protobuf wire reader for the CC0 Mixel schemas in upstream src/main/proto. */
 final class MixelMessage {
+
     private record Field(int wire, Object value) {}
+
     private final Map<Integer, List<Field>> fields = new LinkedHashMap<>();
+
     private static final class Budget {
+
         int fields = 1_000_000;
         long copied = 256L * 1024 * 1024;
     }
+
     private final Budget budget;
     private final int depth;
 
@@ -33,29 +38,39 @@ final class MixelMessage {
     private static MixelMessage read(byte[] bytes, Budget budget, int depth) throws IOException {
         if (depth > 64) throw new IOException("Protobuf nesting limit");
         MixelMessage result = new MixelMessage(budget, depth);
-        ByteBuffer input = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer input = ByteBuffer.wrap(bytes)
+            .order(ByteOrder.LITTLE_ENDIAN);
         while (input.hasRemaining()) {
             long tag = varint(input);
             int field = (int) (tag >>> 3);
             int wire = (int) (tag & 7);
-            if (tag < 0 || (tag >>> 3) > 0x1fffffff || field <= 0 || --budget.fields < 0) throw new IOException("Invalid protobuf tag/count");
+            if (tag < 0 || (tag >>> 3) > 0x1fffffff || field <= 0 || --budget.fields < 0)
+                throw new IOException("Invalid protobuf tag/count");
             Object value;
             switch (wire) {
                 case 0 -> value = varint(input);
-                case 1 -> { require(input, 8); value = input.getLong(); }
+                case 1 -> {
+                    require(input, 8);
+                    value = input.getLong();
+                }
                 case 2 -> {
                     long length = varint(input);
-                    if (length < 0 || length > input.remaining()) throw new IOException("Protobuf length exceeds input");
+                    if (length < 0 || length > input.remaining())
+                        throw new IOException("Protobuf length exceeds input");
                     if (length > budget.copied) throw new IOException("Protobuf allocation limit");
                     budget.copied -= length;
                     byte[] data = new byte[(int) length];
                     input.get(data);
                     value = data;
                 }
-                case 5 -> { require(input, 4); value = input.getInt(); }
+                case 5 -> {
+                    require(input, 4);
+                    value = input.getInt();
+                }
                 default -> throw new IOException("Unsupported protobuf wire type " + wire);
             }
-            result.fields.computeIfAbsent(field, ignored -> new ArrayList<>()).add(new Field(wire, value));
+            result.fields.computeIfAbsent(field, ignored -> new ArrayList<>())
+                .add(new Field(wire, value));
         }
         return result;
     }
@@ -76,19 +91,28 @@ final class MixelMessage {
         if (input.remaining() < length) throw new IOException("Truncated protobuf field");
     }
 
-    boolean has(int id) { return fields.containsKey(id); }
-    private Field last(int id) { List<Field> values = fields.get(id); return values == null ? null : values.get(values.size() - 1); }
+    boolean has(int id) {
+        return fields.containsKey(id);
+    }
+
+    private Field last(int id) {
+        List<Field> values = fields.get(id);
+        return values == null ? null : values.get(values.size() - 1);
+    }
+
     long number(int id) throws IOException {
         Field field = last(id);
         if (field == null) return 0;
         if (field.wire != 0) throw new IOException("Expected protobuf integer " + id);
         return (Long) field.value;
     }
+
     int integer(int id) throws IOException {
         long value = number(id);
         if (value < 0 || value > Integer.MAX_VALUE) throw new IOException("Protobuf integer out of range");
         return (int) value;
     }
+
     float scalar(int id) throws IOException {
         Field field = last(id);
         if (field == null) return 0;
@@ -97,18 +121,30 @@ final class MixelMessage {
         if (!Float.isFinite(value)) throw new IOException("Non-finite model value");
         return value;
     }
+
     byte[] bytes(int id) throws IOException {
         Field field = last(id);
         if (field == null) return new byte[0];
         if (field.wire != 2) throw new IOException("Expected protobuf bytes " + id);
         return (byte[]) field.value;
     }
+
     static String utf8(byte[] bytes) throws IOException {
-        return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+        return StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+            .toString();
     }
-    String text(int id) throws IOException { return utf8(bytes(id)); }
-    MixelMessage message(int id) throws IOException { return read(bytes(id), budget, depth + 1); }
+
+    String text(int id) throws IOException {
+        return utf8(bytes(id));
+    }
+
+    MixelMessage message(int id) throws IOException {
+        return read(bytes(id), budget, depth + 1);
+    }
+
     List<MixelMessage> messages(int id) throws IOException {
         List<MixelMessage> result = new ArrayList<>();
         for (Field field : fields.getOrDefault(id, List.of())) {
@@ -117,6 +153,7 @@ final class MixelMessage {
         }
         return result;
     }
+
     List<String> texts(int id) throws IOException {
         List<String> result = new ArrayList<>();
         for (Field field : fields.getOrDefault(id, List.of())) {
@@ -125,12 +162,14 @@ final class MixelMessage {
         }
         return result;
     }
+
     float[] floats(int id) throws IOException {
         List<Float> result = new ArrayList<>();
         for (Field field : fields.getOrDefault(id, List.of())) {
             if (field.wire == 5) result.add(Float.intBitsToFloat((Integer) field.value));
             else if (field.wire == 2) {
-                ByteBuffer packed = ByteBuffer.wrap((byte[]) field.value).order(ByteOrder.LITTLE_ENDIAN);
+                ByteBuffer packed = ByteBuffer.wrap((byte[]) field.value)
+                    .order(ByteOrder.LITTLE_ENDIAN);
                 if (packed.remaining() % 4 != 0) throw new IOException("Invalid packed floats");
                 while (packed.hasRemaining()) result.add(packed.getFloat());
             } else throw new IOException("Expected packed floats");
@@ -142,6 +181,7 @@ final class MixelMessage {
         }
         return values;
     }
+
     List<Integer> integers(int id) throws IOException {
         List<Integer> result = new ArrayList<>();
         for (Field field : fields.getOrDefault(id, List.of())) {

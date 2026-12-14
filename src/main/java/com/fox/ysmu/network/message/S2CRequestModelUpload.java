@@ -15,14 +15,18 @@ import io.netty.buffer.ByteBuf;
  * 服务端到客户端（phase55）：请执行 {@code /ysm upload} 的玩家读取**自己机器上**的 {@code path}，把它作为
  * {@code target} 目录的模型上传回服务端。
  *
- * <p>为什么需要这个包：{@code /ysm} 是服务端命令，而命令里的路径是玩家客户端磁盘上的路径；1.7.10 的服务端
+ * <p>
+ * 为什么需要这个包：{@code /ysm} 是服务端命令，而命令里的路径是玩家客户端磁盘上的路径；1.7.10 的服务端
  * 进程读不到它，只能让客户端读。控制台执行同一命令时没有这个往返（见
- * {@code model/upload/ServerModelUploadManager#installFromServerPath}）。</p>
+ * {@code model/upload/ServerModelUploadManager#installFromServerPath}）。
+ * </p>
  *
- * <p>方向由构造决定：只有服务端会发它（{@code ServerModelUploadManager#requestClientUpload}），客户端处理器
+ * <p>
+ * 方向由构造决定：只有服务端会发它（{@code ServerModelUploadManager#requestClientUpload}），客户端处理器
  * 用 {@code ctx.side != Side.CLIENT} 守卫；客户端回传走 {@link C2SUploadModelFile}。解码按本仓 N-10 规则
  * 软失败：畸形/截断路径解成 {@code targetWireId = -1}，处理器直接忽略，不抛异常（抛出去会被 FML 当成协议
- * 错误断开玩家）。</p>
+ * 错误断开玩家）。
+ * </p>
  */
 public class S2CRequestModelUpload implements IMessage {
 

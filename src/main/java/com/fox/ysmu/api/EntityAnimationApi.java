@@ -8,8 +8,6 @@ import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
-import cpw.mods.fml.common.FMLCommonHandler;
-
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.animation.store.AnimationStore;
@@ -20,6 +18,7 @@ import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
+import cpw.mods.fml.common.FMLCommonHandler;
 import software.bernie.geckolib3.core.builder.ILoopType;
 
 /**
@@ -61,8 +60,8 @@ public final class EntityAnimationApi {
      * {@link ResourceLocation} 的构造抛异常。每次调用都重算,避免静态常量把 preInit 之前的值固化下来。
      */
     private static ResourceLocation defaultAnimationId() {
-        return ModelIdUtil.getMainId(
-            new ResourceLocation(ysmu.MODID, ModelIdUtil.getInternalModelId(Config.DEFAULT_MODEL_ID)));
+        return ModelIdUtil
+            .getMainId(new ResourceLocation(ysmu.MODID, ModelIdUtil.getInternalModelId(Config.DEFAULT_MODEL_ID)));
     }
 
     /**
@@ -127,8 +126,9 @@ public final class EntityAnimationApi {
     @Nullable
     public static String getEntityClipLoop(EntityLivingBase entity) {
         EntityClips.Clip clip = EntityClips.get(entity);
-        return clip == null ? null : clip.getLoopType()
-            .toString();
+        return clip == null ? null
+            : clip.getLoopType()
+                .toString();
     }
 
     /**
@@ -172,7 +172,9 @@ public final class EntityAnimationApi {
      */
     @Nullable
     static AnimationStore animationStoreForModel(@Nullable ResourceLocation mainId) {
-        if (!FMLCommonHandler.instance().getSide().isClient()) {
+        if (!FMLCommonHandler.instance()
+            .getSide()
+            .isClient()) {
             // D-A6: the stores live in the client's classes, which a dedicated server cannot load at all
             // (NoClassDefFoundError, see .agent/phase76-animation-store-port.md "实机反馈修复"). Answering "no store"
             // keeps this entry point's documented server-side contract: effective on the client only, never throws.

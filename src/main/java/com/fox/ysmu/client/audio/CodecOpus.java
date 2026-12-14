@@ -14,18 +14,26 @@ import paulscode.sound.SoundSystemConfig;
 
 /** Host adapter for upstream OpusAudioStream.java:16-117. SoundSystem owns initialize/rewind/cleanup. */
 public final class CodecOpus implements ICodec {
+
     private static final AudioFormat FORMAT = new AudioFormat(48000, 16, 1, true, false);
     private OpusPcmStream stream;
     private boolean eof;
     private long initializations;
     private long framesRead;
 
-    synchronized long initializations() { return initializations; }
-    synchronized long framesRead() { return framesRead; }
+    synchronized long initializations() {
+        return initializations;
+    }
 
-    @Override public void reverseByteOrder(boolean reverse) { /* PCM is explicitly little endian, as is CodecJOrbis. */ }
+    synchronized long framesRead() {
+        return framesRead;
+    }
 
-    @Override public synchronized boolean initialize(URL url) {
+    @Override
+    public void reverseByteOrder(boolean reverse) { /* PCM is explicitly little endian, as is CodecJOrbis. */ }
+
+    @Override
+    public synchronized boolean initialize(URL url) {
         cleanup();
         try {
             stream = new OpusPcmStream(ModelAudio.readEncoded(url));
@@ -38,14 +46,21 @@ public final class CodecOpus implements ICodec {
         }
     }
 
-    @Override public synchronized boolean initialized() { return stream != null; }
+    @Override
+    public synchronized boolean initialized() {
+        return stream != null;
+    }
 
-    @Override public synchronized SoundBuffer read() {
+    @Override
+    public synchronized SoundBuffer read() {
         if (stream == null || eof) return null;
         byte[] data = new byte[Math.max(2, SoundSystemConfig.getStreamingBufferSize() & ~1)];
         try {
             int count = stream.read(data, 0, data.length);
-            if (count < 0) { eof = true; return null; }
+            if (count < 0) {
+                eof = true;
+                return null;
+            }
             if (count != data.length) {
                 byte[] tail = new byte[count];
                 System.arraycopy(data, 0, tail, 0, count);
@@ -62,7 +77,8 @@ public final class CodecOpus implements ICodec {
         }
     }
 
-    @Override public synchronized SoundBuffer readAll() {
+    @Override
+    public synchronized SoundBuffer readAll() {
         if (stream == null || eof) return null;
         int limit = Math.max(0, SoundSystemConfig.getMaxFileSize()) & ~1;
         ByteArrayOutputStream result = new ByteArrayOutputStream();
@@ -74,13 +90,20 @@ public final class CodecOpus implements ICodec {
         return result.size() == 0 ? null : new SoundBuffer(result.toByteArray(), FORMAT);
     }
 
-    @Override public synchronized boolean endOfStream() { return eof; }
+    @Override
+    public synchronized boolean endOfStream() {
+        return eof;
+    }
 
-    @Override public synchronized void cleanup() {
+    @Override
+    public synchronized void cleanup() {
         if (stream != null) stream.close();
         stream = null;
         eof = false;
     }
 
-    @Override public AudioFormat getAudioFormat() { return FORMAT; }
+    @Override
+    public AudioFormat getAudioFormat() {
+        return FORMAT;
+    }
 }

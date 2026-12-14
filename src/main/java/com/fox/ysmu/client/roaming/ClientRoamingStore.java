@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import javax.annotation.Nullable;
 
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.model.roaming.ModelRoamingLimits;
 
 /**
@@ -77,10 +78,10 @@ public final class ClientRoamingStore {
      * （{@code resetRoamingVars}），DELTA 是合并（{@code updateRemoteRoamingVars}）；FULL 里省略一个变量就是"它没了"。
      * 这里同样：{@code full} 为真时整段替换、空 map 等于删掉这个命名空间；否则只覆盖出现的键。
      *
-     * @param playerId        the player the state belongs to
-     * @param modelKey        the model's roaming key ({@link ClientRoamingKeys#keyFor})
-     * @param fullNameValues  full {@code v.roaming.*} names to values; {@code null} is an empty map
-     * @param full            {@code true} = FULL/replace, {@code false} = DELTA/merge
+     * @param playerId       the player the state belongs to
+     * @param modelKey       the model's roaming key ({@link ClientRoamingKeys#keyFor})
+     * @param fullNameValues full {@code v.roaming.*} names to values; {@code null} is an empty map
+     * @param full           {@code true} = FULL/replace, {@code false} = DELTA/merge
      */
     public static void acceptState(UUID playerId, int modelKey, @Nullable Map<String, Double> fullNameValues,
         boolean full) {
@@ -189,6 +190,8 @@ public final class ClientRoamingStore {
      * 会回一份新的权威状态（{@code network/forge/PlayerStateHandler.java:331-332,353-357} 的"FULL 省略=清空"）。
      */
     public static void forget(UUID playerId, int modelKey) {
+        ClientSelectionOwner.get()
+            .clearRoaming(playerId, modelKey);
         if (playerId != null) {
             Map<Integer, Map<String, Double>> byKey = BY_PLAYER.get(playerId);
             if (byKey != null) {

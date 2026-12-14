@@ -259,11 +259,11 @@ public class ModelConfigScreen extends GuiScreen {
         if (close && this.mc != null && this.mc.thePlayer != null && Config.DEBUG_MODEL_LOAD) {
             // 静默关闭会让"点了没反应"无从排查：把三个条件各自的答案打出来（phase78 回归诊断）。
             ExtendedModelInfo info = ExtendedModelInfo.get(this.mc.thePlayer);
-            ysmu.LOG
-                .info("[YSMU-CONFIG] ModelConfigScreen closing: model={} playerModel={} hasSettings={} localModel=false",
-                    this.modelId,
-                    info == null ? null : info.getModelId(),
-                    ModelConfigRegistry.hasSettings(this.modelId));
+            ysmu.LOG.info(
+                "[YSMU-CONFIG] ModelConfigScreen closing: model={} playerModel={} hasSettings={} localModel=false",
+                this.modelId,
+                info == null ? null : info.getModelId(),
+                ModelConfigRegistry.hasSettings(this.modelId));
         }
         return close;
     }
@@ -307,8 +307,8 @@ public class ModelConfigScreen extends GuiScreen {
         if (pages > 1) {
             int pagerY = panelY + BOTTOM_OFFSET - PAGER_HEIGHT + 4;
             this.buttonList.add(new FlatColorButton(LIST_PREV_ID, panelX + LIST_X_OFFSET, pagerY, 20, 16, "<"));
-            this.buttonList.add(
-                new FlatColorButton(LIST_NEXT_ID, panelX + LIST_X_OFFSET + LIST_WIDTH - 20, pagerY, 20, 16, ">"));
+            this.buttonList
+                .add(new FlatColorButton(LIST_NEXT_ID, panelX + LIST_X_OFFSET + LIST_WIDTH - 20, pagerY, 20, 16, ">"));
         }
     }
 
@@ -550,7 +550,9 @@ public class ModelConfigScreen extends GuiScreen {
         return ROW_HEIGHT;
     }
 
-    /** Pages the prepared forms greedily by the height each one needs; a form taller than the column gets its own page. */
+    /**
+     * Pages the prepared forms greedily by the height each one needs; a form taller than the column gets its own page.
+     */
     private void paginateForms() {
         this.formPageOfForm = new int[this.resolvedForms.size()];
         int page = 0;
@@ -725,12 +727,8 @@ public class ModelConfigScreen extends GuiScreen {
                 route.radioGroup.get(i)
                     .setChecked(i == route.label.index);
             }
-            ConfigActionRuntime.submit(
-                this.modelId,
-                route.form.buttonId,
-                route.form.formIndex,
-                route.label.name,
-                route.label.index);
+            ConfigActionRuntime
+                .submit(this.modelId, route.form.buttonId, route.form.formIndex, route.label.name, route.label.index);
             return;
         }
         box.doPress();
@@ -874,14 +872,8 @@ public class ModelConfigScreen extends GuiScreen {
         if (previewY > this.height - 40) {
             previewY = Math.max(40, this.height - 40);
         }
-        RenderUtil.renderFormPreview(
-            previewX,
-            previewY,
-            45,
-            this.mc.thePlayer,
-            this.modelId,
-            texture,
-            this.formPreview);
+        RenderUtil
+            .renderFormPreview(previewX, previewY, 45, this.mc.thePlayer, this.modelId, texture, this.formPreview);
     }
 
     /**

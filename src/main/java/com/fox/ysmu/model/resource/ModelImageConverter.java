@@ -1,12 +1,17 @@
 package com.fox.ysmu.model.resource;
 
 import java.awt.image.BufferedImage;
+import java.awt.image.ComponentSampleModel;
+import java.awt.image.DataBuffer;
+import java.awt.image.DataBufferByte;
+import java.awt.image.Raster;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.imageio.ImageIO;
 
@@ -36,40 +41,138 @@ public final class ModelImageConverter {
 
     /** Format id used by the model formats: 1=BMP, 2=PNG, 3=JPEG, 4=WEBP, 5=AVIF. */
     public static final int FORMAT_PNG = 2;
+    private static final int FORMAT_WEBP = 4;
 
     /**
-     * Deflate effort the Rust PNG encoder is asked for. The normalised image only has to decode to the same pixels,
-     * not match {@code ImageIO.write}'s bytes, so a middle-of-the-road level keeps the payload size in the same
-     * range; PNG inputs are passed through untouched and never reach the encoder.
+     * Deflate effort for the RGBA-to-PNG bridge. Its output can be written into a serialized model, so a
+     * middle-of-the-road level keeps the payload size in the same range; PNG inputs are passed through untouched and
+     * never reach the encoder.
      */
     private static final int PNG_DEFLATE_LEVEL = 6;
 
+    /**
+     * Deflate effort for transient BMP/JPEG/WebP/AVIF normalisation. The produced PNG is decoded again before it
+     * becomes a texture and is never written back to the payload or cache, so the fastest lossless bucket trades a
+     * larger temporary byte array for encode time. The pixels are identical at every level.
+     */
+    private static final int NORMALIZED_PNG_DEFLATE_LEVEL = 2;
+
     private static final Set<Integer> WARNED_FORMATS = Collections
         .newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
+    private static final AtomicInteger DECODE_CALLS = new AtomicInteger();
+    private static final AtomicInteger PNG_ENCODE_CALLS = new AtomicInteger();
+    private static final AtomicInteger RGBA_ENCODE_CALLS = new AtomicInteger();
+    /** Off in production; the fixture opts in so the hot path pays no atomic write. */
+    private static volatile boolean trackCalls;
 
     private ModelImageConverter() {}
 
+    static void resetDecodeCallsForTest() {
+        DECODE_CALLS.set(0);
+        PNG_ENCODE_CALLS.set(0);
+        RGBA_ENCODE_CALLS.set(0);
+        trackCalls = true;
+    }
+
+    static void stopTrackingCallsForTest() {
+        trackCalls = false;
+    }
+
+    private static void count(AtomicInteger counter) {
+        if (trackCalls) {
+            counter.incrementAndGet();
+        }
+    }
+
+    static int decodeCallsForTest() {
+        return DECODE_CALLS.get();
+    }
+
+    static int rgbaEncodeCallsForTest() {
+        return RGBA_ENCODE_CALLS.get();
+    }
+
+    static int pngEncodeCallsForTest() {
+        return PNG_ENCODE_CALLS.get();
+    }
+
     /** Native legacy image.cc:59-98; codecs are the host publishing boundary on 1.7.10. */
-    public static void validateHistoricalImage(byte[] data, int width, int height, int encoding, int frames) {
+    public static byte[] validateHistoricalImage(byte[] data, int width, int height, int encoding, int frames) {
+        return validateHistoricalImage(data, width, height, encoding, frames, true);
+    }
+
+    /**
+     * Validates one historical image and, when {@code convert} is true, returns its PNG form. PNG and raw RGBA
+     * pass through untouched (null), so a valid PNG is never decoded/re-encoded by this path. Author avatars are
+     * validated with {@code convert=false}: they are shipped as compressed bytes, so their pixels must not be
+     * retained.
+     */
+    public static byte[] validateHistoricalImage(byte[] data, int width, int height, int encoding, int frames,
+        boolean convert) {
         if (data == null || width <= 0 || height <= 0 || width > 4096 || height > 4096 || frames != 1)
             throw new IllegalArgumentException("Invalid historical image dimensions or frame count");
         if (encoding == -1 || encoding == 1) {
             if ((long) width * height * 4 != data.length)
                 throw new IllegalArgumentException("Inconsistent RGBA image length");
-            return;
+            return null;
         }
         if (YSMFolderDeserializer.detectFormat(data) != encoding)
             throw new IllegalArgumentException("Inconsistent image encoding");
+        if (encoding == FORMAT_PNG) {
+            long probe = NativeImages.probePngDimensions(data);
+            NativeImages.ImageDiagnostics.noteProbe(probe);
+            if (probe < 0) throw new IllegalArgumentException("Historical PNG dimensions exceed the image limit");
+            if (probe > 0) {
+                int actualWidth = (int) (probe >>> 32);
+                int actualHeight = (int) probe;
+                if (actualWidth != width || actualHeight != height)
+                    throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+                return null;
+            }
+            // The metadata probe is deliberately narrow. For a PNG outside that fast path, use the native decoder as
+            // the strict fallback before ImageIO: it returns complete ARGB pixels (so a malformed image is rejected)
+            // without paying the Java ImageIO path for large textures. A JNI/native-module failure is not a content
+            // verdict, so a null result still falls through to the original ImageIO validation.
+            int[] nativePixels = NativeImages.decodePng(data);
+            NativeImages.ImageDiagnostics.noteNativeDecode(nativePixels != null);
+            if (nativePixels != null) {
+                if (nativePixels.length < 2 || nativePixels[0] != width || nativePixels[1] != height) {
+                    throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+                }
+                return null;
+            }
+            NativeImages.ImageDiagnostics.noteJavaFallback();
+            try {
+                BufferedImage image = decode(data, FORMAT_PNG);
+                if (image == null || image.getWidth() != width || image.getHeight() != height)
+                    throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+                return null;
+            } catch (Exception failure) {
+                throw new IllegalArgumentException("Historical image cannot be decoded", failure);
+            }
+        }
+        if (convert && encoding == FORMAT_WEBP) {
+            // VP8L lossless is the format the shipped target textures use. The native path decodes the bitstream and
+            // writes PNG in one call, avoiding the BufferedImage/getRGB/encode round trip; lossy, animated and
+            // unsupported inputs return null so the proven Java decoder below still owns them.
+            byte[] nativePng = NativeImages.encodeWebpAsPng(data, NORMALIZED_PNG_DEFLATE_LEVEL);
+            NativeImages.ImageDiagnostics.noteConverted(nativePng);
+            if (nativePng != null) {
+                int[] size = pngSize(nativePng);
+                if (size[0] != width || size[1] != height)
+                    throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+                return nativePng;
+            }
+            // Lossy/animated WebP is an expected Java fallback, not a native failure; do not mark the whole model
+            // interesting for it. The Java decoder below still validates or converts it as before.
+        }
         try {
-            BufferedImage image = switch (encoding) {
-                case 2 -> ImageIO.read(new ByteArrayInputStream(data));
-                case 3 -> new JpegDecoder().read(data);
-                case 4 -> new WebpDecoder().read(data);
-                case 5 -> new AvifDecoder().read(data);
-                default -> null;
-            };
+            BufferedImage image = decode(data, encoding);
             if (image == null || image.getWidth() != width || image.getHeight() != height)
                 throw new IllegalArgumentException("Inconsistent encoded image dimensions");
+            byte[] png = convert ? encodePng(image) : null;
+            NativeImages.ImageDiagnostics.noteConverted(png);
+            return png;
         } catch (Exception failure) {
             throw new IllegalArgumentException("Historical image cannot be decoded", failure);
         }
@@ -125,10 +228,13 @@ public final class ModelImageConverter {
     }
 
     private static BufferedImage decode(byte[] data, int format) {
+        count(DECODE_CALLS);
         try {
             switch (format) {
                 case 1:
                     return ImageIO.read(new ByteArrayInputStream(data)); // BMP
+                case 2:
+                    return ImageIO.read(new ByteArrayInputStream(data)); // PNG fallback for validation
                 case 3:
                     return new JpegDecoder().read(data); // JPEG
                 case 4:
@@ -153,6 +259,7 @@ public final class ModelImageConverter {
     }
 
     private static byte[] encodePng(BufferedImage image) {
+        count(PNG_ENCODE_CALLS);
         byte[] nativePng = encodePngNative(image);
         if (nativePng != null) {
             return nativePng;
@@ -174,6 +281,7 @@ public final class ModelImageConverter {
      * Declines invalid data with null; leaves I/O failures to each bridge's original fallback/diagnostic contract.
      */
     public static byte[] rgbaToPng(byte[] rgba, int width, int height) throws IOException {
+        count(RGBA_ENCODE_CALLS);
         long count = (long) width * height;
         if (rgba == null || width <= 0 || height <= 0 || count > rgba.length / 4L) {
             return null;
@@ -219,12 +327,107 @@ public final class ModelImageConverter {
             }
             int width = image.getWidth();
             int height = image.getHeight();
-            int[] argb = image.getRGB(0, 0, width, height, null, 0, width);
-            return NativeImages.encodePng(width, height, argb, PNG_DEFLATE_LEVEL);
+            int[] argb = fastArgb(image);
+            if (argb == null) {
+                argb = image.getRGB(0, 0, width, height, null, 0, width);
+            }
+            return NativeImages.encodePng(width, height, argb, NORMALIZED_PNG_DEFLATE_LEVEL);
         } catch (Throwable e) {
             // "This image cannot be converted here": ImageIO.write below owns the conversion-failure reporting.
             return null;
         }
+    }
+
+    /**
+     * Reads the sRGB samples of a {@code TYPE_4BYTE_ABGR} image straight from its byte raster.
+     * <p>
+     * The WebP lossless decoder returns exactly that type ({@code Frame.decodeLossless}, image type 6). Its raster is
+     * interleaved as A,B,G,R, so {@link BufferedImage#getRGB(int, int, int, int, int[], int, int)} would copy every
+     * pixel through the generic color-model path. This produces the same non-premultiplied ARGB values without that
+     * per-pixel dispatch.
+     * <p>
+     * The layout is accepted only when the samples sit in this image's own untranslated bank, start at offset 0 and
+     * use the {@code TYPE_4BYTE_ABGR} sRGB, non-premultiplied model. Anything else - a sub-image (whose raster keeps
+     * the parent's buffer and reports a non-zero sample-model translate), a shifted origin, a multi-bank buffer, a
+     * premultiplied alpha model or a non-sRGB colour space - returns {@code null} so the caller keeps the proven
+     * generic path. Reading such a raster from the buffer offset alone would pick a neighbouring pixel.
+     */
+    private static int[] fastArgb(BufferedImage image) {
+        if (image.getType() != BufferedImage.TYPE_4BYTE_ABGR || image.isAlphaPremultiplied()
+            || !image.getColorModel()
+                .getColorSpace()
+                .isCS_sRGB()) {
+            return null;
+        }
+        Raster raster = image.getRaster();
+        // `getSubimage` returns a child raster that shares the parent's pixel buffer: the crop is reported as the
+        // sample-model translation, so the buffer offset is the parent's first pixel, not this image's.
+        if (raster.getSampleModelTranslateX() != 0 || raster.getSampleModelTranslateY() != 0
+            || raster.getMinX() != 0
+            || raster.getMinY() != 0) {
+            return null;
+        }
+        if (!(raster.getSampleModel() instanceof ComponentSampleModel)) {
+            return null;
+        }
+        ComponentSampleModel sampleModel = (ComponentSampleModel) raster.getSampleModel();
+        if (sampleModel.getPixelStride() != 4 || sampleModel.getNumBands() != 4) {
+            return null;
+        }
+        int[] bandOffsets = sampleModel.getBandOffsets();
+        // R=3, G=2, B=1, A=0 is the layout BufferedImage assigns to TYPE_4BYTE_ABGR.
+        if (bandOffsets[0] != 3 || bandOffsets[1] != 2 || bandOffsets[2] != 1 || bandOffsets[3] != 0) {
+            return null;
+        }
+        DataBuffer dataBuffer = raster.getDataBuffer();
+        if (!(dataBuffer instanceof DataBufferByte) || dataBuffer.getNumBanks() != 1) {
+            return null;
+        }
+        byte[] data = ((DataBufferByte) dataBuffer).getData();
+        int width = image.getWidth();
+        int height = image.getHeight();
+        int scanlineStride = sampleModel.getScanlineStride();
+        int pixelStride = sampleModel.getPixelStride();
+        int start = dataBuffer.getOffset();
+        if (scanlineStride < width * pixelStride) {
+            return null;
+        }
+        long required = (long) start + (long) (height - 1) * scanlineStride
+            + (long) (width - 1) * pixelStride + 4L;
+        if (required > data.length) {
+            return null;
+        }
+        // The sample model's own offset is not exposed; verify the four corners through the raster accessor so a
+        // translated/sub-raster layout falls back instead of reading a neighbouring row.
+        int last = start + (height - 1) * scanlineStride + (width - 1) * pixelStride;
+        if (!matchesAbgrRaster(raster, data, start, 0, 0) || !matchesAbgrRaster(raster, data, last, width - 1,
+            height - 1)) {
+            return null;
+        }
+        int[] argb = new int[width * height];
+        int pixel = 0;
+        for (int y = 0; y < height; y++) {
+            int row = start + y * scanlineStride;
+            for (int x = 0; x < width; x++) {
+                int offset = row + x * pixelStride;
+                argb[pixel++] = ((data[offset] & 0xFF) << 24) | ((data[offset + 3] & 0xFF) << 16)
+                    | ((data[offset + 2] & 0xFF) << 8)
+                    | (data[offset + 1] & 0xFF);
+            }
+        }
+        return argb;
+    }
+
+    private static boolean matchesAbgrRaster(Raster raster, byte[] data, int offset, int x, int y) {
+        return (raster.getSample(x, y, 3) & 0xFF) == (data[offset] & 0xFF)
+            && (raster.getSample(x, y, 2) & 0xFF) == (data[offset + 1] & 0xFF)
+            && (raster.getSample(x, y, 1) & 0xFF) == (data[offset + 2] & 0xFF)
+            && (raster.getSample(x, y, 0) & 0xFF) == (data[offset + 3] & 0xFF);
+    }
+
+    /** Test seam for the {@code TYPE_4BYTE_ABGR} fast path; {@code null} means the generic path is used. */
+    static int[] fastArgbForTest(BufferedImage image) {
+        return fastArgb(image);
     }
 
     /**

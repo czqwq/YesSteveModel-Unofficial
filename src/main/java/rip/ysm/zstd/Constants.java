@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -13,8 +11,8 @@
  */
 package rip.ysm.zstd;
 
-final class Constants
-{
+final class Constants {
+
     public static final int SIZE_OF_BYTE = 1;
     public static final int SIZE_OF_SHORT = 2;
     public static final int SIZE_OF_INT = 4;
@@ -29,8 +27,8 @@ final class Constants
 
     public static final int MIN_SEQUENCES_SIZE = 1;
     public static final int MIN_BLOCK_SIZE = 1 // block type tag
-            + 1 // min size of raw or rle length header
-            + MIN_SEQUENCES_SIZE;
+        + 1 // min size of raw or rle length header
+        + MIN_SEQUENCES_SIZE;
     public static final int MAX_BLOCK_SIZE = 128 * 1024;
 
     public static final int REPEATED_OFFSET_COUNT = 3;
@@ -63,22 +61,11 @@ final class Constants
 
     public static final int LONG_NUMBER_OF_SEQUENCES = 0x7F00;
 
-    public static final int[] LITERALS_LENGTH_BITS = {0, 0, 0, 0, 0, 0, 0, 0,
-                                                      0, 0, 0, 0, 0, 0, 0, 0,
-                                                      1, 1, 1, 1, 2, 2, 3, 3,
-                                                      4, 6, 7, 8, 9, 10, 11, 12,
-                                                      13, 14, 15, 16};
+    public static final int[] LITERALS_LENGTH_BITS = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2,
+        3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 
-    public static final int[] MATCH_LENGTH_BITS = {0, 0, 0, 0, 0, 0, 0, 0,
-                                                   0, 0, 0, 0, 0, 0, 0, 0,
-                                                   0, 0, 0, 0, 0, 0, 0, 0,
-                                                   0, 0, 0, 0, 0, 0, 0, 0,
-                                                   1, 1, 1, 1, 2, 2, 3, 3,
-                                                   4, 4, 5, 7, 8, 9, 10, 11,
-                                                   12, 13, 14, 15, 16};
+    public static final int[] MATCH_LENGTH_BITS = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 
-    private Constants()
-    {
-    }
+    private Constants() {}
 }
-

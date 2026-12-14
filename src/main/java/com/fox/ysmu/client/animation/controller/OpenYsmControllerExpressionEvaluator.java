@@ -13,6 +13,7 @@ import net.minecraft.util.MathHelper;
 
 import org.apache.commons.lang3.StringUtils;
 
+import com.eliotlash.mclib.math.Operation;
 import com.fox.ysmu.client.animation.AnimationManager;
 import com.fox.ysmu.client.animation.AnimationRegister;
 import com.fox.ysmu.client.animation.RemotePlayerMotionStates;
@@ -23,10 +24,10 @@ import com.fox.ysmu.compat.BlockingCompat;
 import com.fox.ysmu.compat.EtFuturumCompat;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 
-import software.bernie.geckolib3.core.builder.Animation;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.core.molang.LazyVariable;
 import software.bernie.geckolib3.core.molang.MolangParser;
+import software.bernie.geckolib3.core.molang.MolangRandom;
 
 public final class OpenYsmControllerExpressionEvaluator {
 
@@ -34,16 +35,17 @@ public final class OpenYsmControllerExpressionEvaluator {
     private static final double FALSE = 0.0d;
 
     /** Cache of compiled expressions — avoids re-parsing the same string every frame. */
-    private static final java.util.concurrent.ConcurrentHashMap<String, CompiledExpr> COMPILED_CACHE =
-        new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, CompiledExpr> COMPILED_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** 清理编译表达式缓存（模型重载/资源清空时调用），避免按表达式文本累积的
-     *  解析结果在长时间运行/反复重载后无限增长。
-     *  <p>
-     *  {@link #LAST_ANIMATION_FINISHED} is cleared here too: both are keyed by expression/controller text
-     *  that belongs to the model catalog being dropped, and neither had any caller until the connection
-     *  teardown was wired (.agent/perf-audit-memory.md R6). Keeping the two lifetimes together is the
-     *  point — a later call site cannot clear one and forget the other. */
+    /**
+     * 清理编译表达式缓存（模型重载/资源清空时调用），避免按表达式文本累积的
+     * 解析结果在长时间运行/反复重载后无限增长。
+     * <p>
+     * {@link #LAST_ANIMATION_FINISHED} is cleared here too: both are keyed by expression/controller text
+     * that belongs to the model catalog being dropped, and neither had any caller until the connection
+     * teardown was wired (.agent/perf-audit-memory.md R6). Keeping the two lifetimes together is the
+     * point — a later call site cannot clear one and forget the other.
+     */
     public static void clearCompiledCache() {
         COMPILED_CACHE.clear();
         LAST_ANIMATION_FINISHED.clear();
@@ -60,8 +62,7 @@ public final class OpenYsmControllerExpressionEvaluator {
      * （注册时的默认值），并不反映控制器条件里动态计算的结果，因此这里单独缓存
      * 真实值，供 debug overlay / /ysm query 读取。
      */
-    private static final java.util.concurrent.ConcurrentHashMap<String, Double> LAST_ANIMATION_FINISHED =
-        new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Double> LAST_ANIMATION_FINISHED = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** 全局"最后评估"结果（跨所有控制器），供 query.any/all_animation_finished 的 overlay 显示。 */
     private static volatile double lastAnyAnimationFinished = FALSE;
@@ -90,13 +91,16 @@ public final class OpenYsmControllerExpressionEvaluator {
      * （见 {@code OpenYsmConditionEvaluationTest}）。{@link Context} 是它在游戏里的实现。
      */
     interface ConditionScope {
+
         double variableValue(String name);
+
         double functionValue(String name, List<Argument> arguments);
 
         /**
          * 条件里的赋值需要的写入口。
          *
-         * <p>上游把 {@code =} 当**表达式**：求值时写入目标并返回赋入值
+         * <p>
+         * 上游把 {@code =} 当**表达式**：求值时写入目标并返回赋入值
          * （{@code .../molang/runtime/ExpressionEvaluatorImpl.java:78-103} 的 {@code var.assign(evaluator, val);
          * return val;}），因此"求值一条条件"是**有副作用**的，而包的转移表正是靠这个副作用依次推进
          * （LaPluma2.5.3 的 {@code (v.attack=0/1/2)}，见 {@code parseAssignmentCompiled}）。默认空实现：只有真的
@@ -107,18 +111,37 @@ public final class OpenYsmControllerExpressionEvaluator {
 
     @FunctionalInterface
     interface CompiledExpr {
+
         double eval(ConditionScope ctx);
     }
 
     /** Holds a compiled argument for function calls: either a string constant or a compiled expression. */
     static final class CompiledArg {
+
         final boolean isString;
         final String stringValue;
         final CompiledExpr exprValue;
-        private CompiledArg(String s) { isString = true; stringValue = s; exprValue = null; }
-        private CompiledArg(CompiledExpr e) { isString = false; stringValue = null; exprValue = e; }
-        static CompiledArg ofString(String s) { return new CompiledArg(s); }
-        static CompiledArg ofExpr(CompiledExpr e) { return new CompiledArg(e); }
+
+        private CompiledArg(String s) {
+            isString = true;
+            stringValue = s;
+            exprValue = null;
+        }
+
+        private CompiledArg(CompiledExpr e) {
+            isString = false;
+            stringValue = null;
+            exprValue = e;
+        }
+
+        static CompiledArg ofString(String s) {
+            return new CompiledArg(s);
+        }
+
+        static CompiledArg ofExpr(CompiledExpr e) {
+            return new CompiledArg(e);
+        }
+
         Argument toArgument(ConditionScope ctx) {
             return isString ? Argument.string(stringValue) : Argument.number(exprValue.eval(ctx));
         }
@@ -159,7 +182,7 @@ public final class OpenYsmControllerExpressionEvaluator {
             return ctx -> TRUE;
         }
         // Use a simple index-based parser that builds a CompiledExpr tree
-        int[] idx = {0};
+        int[] idx = { 0 };
         CompiledExpr result = parseExpressionCompiled(expr, idx);
         return result != null ? result : ctx -> FALSE;
     }
@@ -196,14 +219,16 @@ public final class OpenYsmControllerExpressionEvaluator {
      * （{@code tmp/YesSteveModel-dev-1.20 .../molang/runtime/ExpressionEvaluatorImpl.java:78-103} 的
      * {@code var.assign(evaluator, val); return val;}），优先级比三元低、比 {@code ||} 高，右结合。
      *
-     * <p><b>包的转移表依赖这个副作用</b>：LaPluma2.5.3 的 {@code player.parallel_5} 在 {@code Default} 里依次写
+     * <p>
+     * <b>包的转移表依赖这个副作用</b>：LaPluma2.5.3 的 {@code player.parallel_5} 在 {@code Default} 里依次写
      * {@code v.Swing_Sword&&(v.attack=0)}、{@code …(v.attack=1)}、{@code …(v.attack=2)}，{@code BedrockAnimationController}
      * 又是**从头逐条求值、命中即跳转**（{@code .../controller/BedrockAnimationController.java:244-257}）：第一条把
      * {@code v.attack} 写成 0 并返回 0（假），第二条把它写成 1 并返回 1（真）→ 立刻跳转。每次左键重新求值一轮就
      * 推进一格，于是"点一下出一刀、一直点一直出"，而 {@code on_exit} 里的 {@code math.mod(v.attack+1,3)} 只是把
      * 轮换补齐。
      *
-     * <p>缺少这一层时 {@code (v.attack=1)} 只会被读成变量 {@code v.attack} 的旧值（0），三条守卫全假、
+     * <p>
+     * 缺少这一层时 {@code (v.attack=1)} 只会被读成变量 {@code v.attack} 的旧值（0），三条守卫全假、
      * {@code swd1/2/3} 永不进入——这正是本仓此前的实机症状（"LaPluma 没有挥动"）。
      */
     private static CompiledExpr parseAssignmentCompiled(String expr, int[] idx) {
@@ -225,7 +250,8 @@ public final class OpenYsmControllerExpressionEvaluator {
     /**
      * 若 {@code probe} 处是"变量 = "（单个 {@code =}，不是 {@code ==}/{@code !=}/{@code <=}/{@code >=} 的一部分），
      * 吃掉变量名与等号并返回变量名（带 {@code v.} 前缀）；否则 {@code probe} 原地不动并返回 null。
-     * <p>只认 {@code v.} 开头的目标，与语句路径（{@code executeStatements} 里 target 必须是 {@code v.*}）保持一致；
+     * <p>
+     * 只认 {@code v.} 开头的目标，与语句路径（{@code executeStatements} 里 target 必须是 {@code v.*}）保持一致；
      * 结构体路径的赋值（上游还允许 {@code struct->x = v}）本引擎没有对象值，不在这一层假装支持。
      */
     private static String probeAssignmentTarget(String expr, int[] probe) {
@@ -243,7 +269,7 @@ public final class OpenYsmControllerExpressionEvaluator {
         if (i == start) {
             return null;
         }
-        String name = expr.substring(start, i);
+        String name = normalizeVariableName(expr.substring(start, i));
         if (!name.startsWith("v.")) {
             return null;
         }
@@ -375,11 +401,14 @@ public final class OpenYsmControllerExpressionEvaluator {
             } else if (match(expr, idx, "/")) {
                 CompiledExpr right = parseUnaryCompiled(expr, idx);
                 CompiledExpr l = left, r = right;
-                left = ctx -> { double d = r.eval(ctx); return d == 0.0d ? 0.0d : l.eval(ctx) / d; };
+                left = ctx -> Operation.divide(l.eval(ctx), r.eval(ctx));
             } else if (match(expr, idx, "%")) {
                 CompiledExpr right = parseUnaryCompiled(expr, idx);
                 CompiledExpr l = left, r = right;
-                left = ctx -> { double d = r.eval(ctx); return d == 0.0d ? 0.0d : l.eval(ctx) % d; };
+                left = ctx -> {
+                    double d = r.eval(ctx);
+                    return d == 0.0d ? 0.0d : l.eval(ctx) % d;
+                };
             } else {
                 return left;
             }
@@ -421,8 +450,8 @@ public final class OpenYsmControllerExpressionEvaluator {
             }
             return ctx -> Double.NaN;
         }
-        if (Character.isDigit(c) || (c == '.' && idx[0] + 1 < expr.length()
-            && Character.isDigit(expr.charAt(idx[0] + 1)))) {
+        if (Character.isDigit(c)
+            || (c == '.' && idx[0] + 1 < expr.length() && Character.isDigit(expr.charAt(idx[0] + 1)))) {
             return parseNumberCompiled(expr, idx);
         }
         int start = idx[0];
@@ -573,7 +602,7 @@ public final class OpenYsmControllerExpressionEvaluator {
                 "expr:" + expression,
                 "Failed to evaluate OpenYSM controller expression: " + expression + " (" + e.getMessage() + ")");
             // DEBUG_CONTROLLER 下打印完整堆栈，方便定位表达式求值的真实失败点
-            //（warnOnce 只警告一次，掩盖了每次触发的上下文）。
+            // （warnOnce 只警告一次，掩盖了每次触发的上下文）。
             if (com.fox.ysmu.Config.DEBUG_CONTROLLER) {
                 com.fox.ysmu.ysmu.LOG.debug("Failed to evaluate OpenYSM controller expression: {}", expression, e);
             }
@@ -640,8 +669,11 @@ public final class OpenYsmControllerExpressionEvaluator {
                 evaluateNumber(trimmed, context);
                 continue;
             }
-            String target = normalizeVariableName(trimmed.substring(0, equals).trim());
-            String valueExpression = trimmed.substring(equals + 1).trim();
+            String target = normalizeVariableName(
+                trimmed.substring(0, equals)
+                    .trim());
+            String valueExpression = trimmed.substring(equals + 1)
+                .trim();
             if (target.startsWith("v.")) {
                 // A-03: on_entry/on_exit assignments go through the shared variable entry, i.e. into the engine's
                 // per-frame scope, the same store the animation file and its timeline instructions use.
@@ -734,7 +766,7 @@ public final class OpenYsmControllerExpressionEvaluator {
                 value *= parseUnary();
             } else if (match("/")) {
                 double divisor = parseUnary();
-                value = divisor == 0.0d ? 0.0d : value / divisor;
+                value = Operation.divide(value, divisor);
             } else if (match("%")) {
                 double divisor = parseUnary();
                 value = divisor == 0.0d ? 0.0d : value % divisor;
@@ -771,8 +803,8 @@ public final class OpenYsmControllerExpressionEvaluator {
             readQuotedString();
             return FALSE;
         }
-        if (Character.isDigit(c) || (c == '.' && index + 1 < expression.length()
-            && Character.isDigit(expression.charAt(index + 1)))) {
+        if (Character.isDigit(c)
+            || (c == '.' && index + 1 < expression.length() && Character.isDigit(expression.charAt(index + 1)))) {
             return parseNumber();
         }
         String identifier = parseIdentifier();
@@ -840,7 +872,8 @@ public final class OpenYsmControllerExpressionEvaluator {
             }
             index++;
         }
-        return expression.substring(start, index).trim();
+        return expression.substring(start, index)
+            .trim();
     }
 
     private String readQuotedString() {
@@ -900,18 +933,15 @@ public final class OpenYsmControllerExpressionEvaluator {
     }
 
     private static boolean truthy(double value) {
-        return Math.abs(value) > 0.000001d;
+        return Operation.asBoolean(value);
     }
 
     private static boolean nearlyEqual(double left, double right) {
-        return Math.abs(left - right) < 0.000001d;
+        return left == right;
     }
 
     private static String normalizeVariableName(String variable) {
-        if (variable.startsWith("variable.")) {
-            return "v." + variable.substring("variable.".length());
-        }
-        return variable;
+        return MolangParser.canonicalVariableName(variable);
     }
 
     private static int findAssignmentOperator(String statement) {
@@ -928,8 +958,10 @@ public final class OpenYsmControllerExpressionEvaluator {
         return -1;
     }
 
-    /** 当前求值上下文所属的模型 id（用于 roaming 显式标记的模型维度）；
-     *  拿不到（event/animatable 缺失或非玩家实体）时返回 null，退化为全局标记。 */
+    /**
+     * 当前求值上下文所属的模型 id（用于 roaming 显式标记的模型维度）；
+     * 拿不到（event/animatable 缺失或非玩家实体）时返回 null，退化为全局标记。
+     */
     private static net.minecraft.util.ResourceLocation currentModelId(Context ctx) {
         if (ctx == null || ctx.event == null || ctx.event.getAnimatable() == null) {
             return null;
@@ -947,11 +979,28 @@ public final class OpenYsmControllerExpressionEvaluator {
      */
     public static final java.util.List<String> CONTROLLER_STATE_NAMES = java.util.Collections.unmodifiableList(
         java.util.Arrays.asList(
-            "idle", "death", "sleep", "swim", "climb", "climbing",
-            "ladder_up", "ladder_stillness", "ladder_down",
-            "ride", "ride_pig", "boat", "sit",
-            "elytra_fly", "fly", "swim_stand",
-            "attacked", "jump", "sneak", "sneaking", "run", "walk"));
+            "idle",
+            "death",
+            "sleep",
+            "swim",
+            "climb",
+            "climbing",
+            "ladder_up",
+            "ladder_stillness",
+            "ladder_down",
+            "ride",
+            "ride_pig",
+            "boat",
+            "sit",
+            "elytra_fly",
+            "fly",
+            "swim_stand",
+            "attacked",
+            "jump",
+            "sneak",
+            "sneaking",
+            "run",
+            "walk"));
 
     /**
      * Static helper for debug queries — evaluates a {@code ctrl.*} state using only the player reference, without
@@ -982,11 +1031,11 @@ public final class OpenYsmControllerExpressionEvaluator {
      * 关键帧路径的 {@code ysm.head_yaw}/{@code query.head_x_rotation} 取它的负值。
      */
     private static double netHeadYaw(EntityPlayer player) {
-        return net.minecraft.util.MathHelper
-            .wrapAngleTo180_float(player.rotationYawHead - player.renderYawOffset);
+        return net.minecraft.util.MathHelper.wrapAngleTo180_float(player.rotationYawHead - player.renderYawOffset);
     }
 
     static final class Context implements ConditionScope {
+
         private AnimationEvent<?> event;
         private EntityPlayer player;
         private OpenYsmPlayerControllerRuntime.RuntimeState state;
@@ -1017,7 +1066,8 @@ public final class OpenYsmControllerExpressionEvaluator {
         /**
          * 条件里赋值的落点：与 {@link #variableValue} 读取**同一张表**。
          *
-         * <p>有状态机上下文时直接走 {@code RuntimeState#setVariable}（引擎逐帧作用域优先、本地表兜底，与
+         * <p>
+         * 有状态机上下文时直接走 {@code RuntimeState#setVariable}（引擎逐帧作用域优先、本地表兜底，与
          * timeline/on_entry/on_exit 的写入是同一个入口）。没有上下文时（{@code .molang} 脚本条件）写引擎的共享
          * 作用域——脚本写的变量本来就在那里，与读取路径一致。名字先规范化，理由见 {@code RuntimeState#setVariable}。
          */
@@ -1069,9 +1119,8 @@ public final class OpenYsmControllerExpressionEvaluator {
             if ("math.e".equals(normalized)) {
                 return Math.E;
             }
-            OpenYsmAnimationControllerRegistry.warnOnce(
-                "var:" + normalized,
-                "Unsupported OpenYSM controller variable: " + normalized);
+            OpenYsmAnimationControllerRegistry
+                .warnOnce("var:" + normalized, "Unsupported OpenYSM controller variable: " + normalized);
             return FALSE;
         }
 
@@ -1115,7 +1164,9 @@ public final class OpenYsmControllerExpressionEvaluator {
             // --- query.position(axis) / query.position_delta(axis)（SOURCE:793-805）---
             if ("query.position".equals(name) && !arguments.isEmpty()) {
                 // 复用本类已有的 queryPositionValue（渲染插值位置）：它此前只有定义、没有调用点。
-                return queryPositionValue((int) arguments.get(0).asNumber());
+                return queryPositionValue(
+                    (int) arguments.get(0)
+                        .asNumber());
             }
             if ("query.position_delta".equals(name) && !arguments.isEmpty()) {
                 // 与关键帧路径同一个取数点：QueryPositionDeltaFunction 读 MolangFrameContext
@@ -1125,8 +1176,9 @@ public final class OpenYsmControllerExpressionEvaluator {
                 // 参考分支把同一个槽放在 QueryPositionDeltaFunction.delta(axis) 静态方法上
                 // (SOURCE:796-805)——本仓没有那个方法，MolangFrameContext 就是它的对应物，
                 // 这里不再新开一个侧信道。
-                return com.fox.ysmu.client.animation.molang.MolangFrameContext
-                    .getPositionDelta((int) arguments.get(0).asNumber());
+                return com.fox.ysmu.client.animation.molang.MolangFrameContext.getPositionDelta(
+                    (int) arguments.get(0)
+                        .asNumber());
             }
             // --- ysm.* 函数（兼容层取数点，与关键帧路径共用同一个 compat 类）---
             // 键码是 GLFW 的（wiki），1.7.10 上要经 KeyboardCompat 换算成 LWJGL2；
@@ -1150,14 +1202,17 @@ public final class OpenYsmControllerExpressionEvaluator {
             if ("ysm.has_any_curios".equals(name) && !arguments.isEmpty()) {
                 java.util.List<String> ids = new java.util.ArrayList<>(arguments.size());
                 for (int i = 1; i < arguments.size(); i++) {
-                    String id = arguments.get(i).asString();
+                    String id = arguments.get(i)
+                        .asString();
                     if (id != null && !id.isEmpty()) {
                         ids.add(id);
                     }
                 }
-                return com.fox.ysmu.compat.BaublesCompat.hasAnyCurio(player, arguments.get(0).asString(), ids)
-                    ? TRUE
-                    : FALSE;
+                return com.fox.ysmu.compat.BaublesCompat.hasAnyCurio(
+                    player,
+                    arguments.get(0)
+                        .asString(),
+                    ids) ? TRUE : FALSE;
             }
             // query.equipped_item_any_tag / all_tags：标签匹配与关键帧路径共用 ItemTagMatcher，
             // 槽位解析共用 MolangEquipmentSlots。(reference branch same file:862-889)
@@ -1167,7 +1222,8 @@ public final class OpenYsmControllerExpressionEvaluator {
                 if (player == null) {
                     return FALSE;
                 }
-                String slotType = arguments.get(0).asString();
+                String slotType = arguments.get(0)
+                    .asString();
                 ItemStack stack = com.fox.ysmu.client.animation.molang.MolangEquipmentSlots.get(player, slotType);
                 if (stack == null || stack.getItem() == null) {
                     return FALSE;
@@ -1176,7 +1232,8 @@ public final class OpenYsmControllerExpressionEvaluator {
                 boolean matchedAny = false;
                 int checked = 0;
                 for (int i = 1; i < arguments.size(); i++) {
-                    String tag = arguments.get(i).asString();
+                    String tag = arguments.get(i)
+                        .asString();
                     if (tag == null || tag.isEmpty()) {
                         continue;
                     }
@@ -1199,11 +1256,13 @@ public final class OpenYsmControllerExpressionEvaluator {
             // (molang/ParticleFunction.java:62-74)，连实现都汇到同一个 ParticleEffectUtil。
             // (reference branch same file:831-848)
             if (("particle".equals(name) || "abs_particle".equals(name)
-                || "ysm.particle".equals(name) || "ysm.abs_particle".equals(name)) && !arguments.isEmpty()) {
+                || "ysm.particle".equals(name)
+                || "ysm.abs_particle".equals(name)) && !arguments.isEmpty()) {
                 if (player == null) {
                     return FALSE;
                 }
-                String id = arguments.get(0).asString();
+                String id = arguments.get(0)
+                    .asString();
                 double ox = argNumber(arguments, 1);
                 double oy = argNumber(arguments, 2);
                 double oz = argNumber(arguments, 3);
@@ -1213,10 +1272,11 @@ public final class OpenYsmControllerExpressionEvaluator {
                 double speed = argNumber(arguments, 7);
                 int count = (int) argNumber(arguments, 8);
                 // OpenYSM 默认 lifetime=20（同 ParticleFunction:71）
-                int lifetime = arguments.size() > 9 ? (int) arguments.get(9).asNumber() : 20;
+                int lifetime = arguments.size() > 9 ? (int) arguments.get(9)
+                    .asNumber() : 20;
                 boolean abs = name.startsWith("abs_") || name.startsWith("ysm.abs_");
-                return com.fox.ysmu.client.particle.ParticleEffectUtil.handleParticle(player, id,
-                    ox, oy, oz, dx, dy, dz, speed, count, lifetime, abs) ? TRUE : FALSE;
+                return com.fox.ysmu.client.particle.ParticleEffectUtil
+                    .handleParticle(player, id, ox, oy, oz, dx, dy, dz, speed, count, lifetime, abs) ? TRUE : FALSE;
             }
             // --- ysm.* 音效函数（SOURCE:890-921，参数布局对齐上游 SoundFunction）---
             // ysm.play_sound('id', 'sound_name', flags?, volume?, pitch?)：2~5 参数，
@@ -1226,13 +1286,20 @@ public final class OpenYsmControllerExpressionEvaluator {
                 if (player == null) {
                     return FALSE;
                 }
-                String soundName = arguments.get(1).asString();
-                float volume = arguments.size() > 3 ? (float) arguments.get(3).asNumber() : 1.0f;
-                float pitch = arguments.size() > 4 ? (float) arguments.get(4).asNumber() : 1.0f;
+                String soundName = arguments.get(1)
+                    .asString();
+                float volume = arguments.size() > 3 ? (float) arguments.get(3)
+                    .asNumber() : 1.0f;
+                float pitch = arguments.size() > 4 ? (float) arguments.get(4)
+                    .asNumber() : 1.0f;
                 // 音乐归属模型用关键帧路径同一个取数点（YsmSoundFunction.java:149）：音效名要按
                 // "声明它的模型"解析，否则会命中别的模型的同名音效。
-                com.fox.ysmu.client.audio.YSMSoundManager.playSound(player, soundName,
-                    software.bernie.geckolib3.core.molang.MolangPhysicsRuntime.getCurrentModelId(), volume, pitch);
+                com.fox.ysmu.client.audio.YSMSoundManager.playSound(
+                    player,
+                    soundName,
+                    software.bernie.geckolib3.core.molang.MolangPhysicsRuntime.getCurrentModelId(),
+                    volume,
+                    pitch);
                 // YSMSoundManager.playSound 返回 void（关键帧路径也只能回报 1），所以这里按参考分支
                 // 无条件 1.0，而不是上游 playSound(...) 的布尔结果。
                 return TRUE;
@@ -1243,8 +1310,10 @@ public final class OpenYsmControllerExpressionEvaluator {
                 if (player == null) {
                     return FALSE;
                 }
-                String stopId = arguments.get(0).asString();
-                boolean global = arguments.size() > 1 && arguments.get(1).asNumber() != 0;
+                String stopId = arguments.get(0)
+                    .asString();
+                boolean global = arguments.size() > 1 && arguments.get(1)
+                    .asNumber() != 0;
                 if (global) {
                     com.fox.ysmu.client.audio.YSMSoundManager.stopSound(stopId);
                 } else {
@@ -1257,7 +1326,8 @@ public final class OpenYsmControllerExpressionEvaluator {
                 if (player == null) {
                     return FALSE;
                 }
-                boolean global = !arguments.isEmpty() && arguments.get(0).asNumber() != 0;
+                boolean global = !arguments.isEmpty() && arguments.get(0)
+                    .asNumber() != 0;
                 if (global) {
                     com.fox.ysmu.client.audio.YSMSoundManager.stopAll();
                 } else {
@@ -1283,10 +1353,14 @@ public final class OpenYsmControllerExpressionEvaluator {
             // (SOURCE:922-929)
             if ("ysm.perlin_noise".equals(name) && arguments.size() >= 4) {
                 return com.fox.ysmu.client.animation.molang.PerlinNoiseFunction.noise(
-                    (int) arguments.get(0).asNumber(),
-                    arguments.get(1).asNumber(),
-                    arguments.get(2).asNumber(),
-                    arguments.get(3).asNumber());
+                    (int) arguments.get(0)
+                        .asNumber(),
+                    arguments.get(1)
+                        .asNumber(),
+                    arguments.get(2)
+                        .asNumber(),
+                    arguments.get(3)
+                        .asNumber());
             }
             // ysm.mod_version(modid)：**与关键帧路径同一个池化机制**，不是第二份惰性实现。
             // 关键帧/时间轴路径把名字注册到 AnimationRegister.java:277，函数体是 YsmModVersionFunction；
@@ -1295,21 +1369,22 @@ public final class OpenYsmControllerExpressionEvaluator {
             // 少了这一条，控制器条件里的 ysm.mod_version('ysm') 落到 unsupportedFunction 恒 0，
             // 而同一个名字在动画文件里答的是池化 id —— 又一处"一个名字两个答案"。
             // SOURCE(上游 1.20): YSMBinding.java:73 `function("mod_version", new ModVersion())`;
-            //   ModVersion.java:14-28（validateArgumentSize == 1，返回 Maven 版本字符串）。
+            // ModVersion.java:14-28（validateArgumentSize == 1，返回 Maven 版本字符串）。
             // 参考分支在这条路径上既没有分支也没有桩；本仓的关键帧注册（AnimationRegister.java:277）就是
             // 唯一的实现，这里复用它。
             if ("ysm.mod_version".equals(name) && !arguments.isEmpty()) {
                 return com.fox.ysmu.client.animation.molang.YsmModVersionFunction.versionId(
-                    com.fox.ysmu.client.animation.molang.YsmModVersionFunction.modVersion(arguments.get(0).asString()));
+                    com.fox.ysmu.client.animation.molang.YsmModVersionFunction.modVersion(
+                        arguments.get(0)
+                            .asString()));
             }
             return unsupportedFunction(name);
         }
 
         /** 未知函数：一条一次性提示 + 0（两条路径共用的收尾）。 */
         private static double unsupportedFunction(String name) {
-            OpenYsmAnimationControllerRegistry.warnOnce(
-                "func:" + name,
-                "Unsupported OpenYSM controller function: " + name);
+            OpenYsmAnimationControllerRegistry
+                .warnOnce("func:" + name, "Unsupported OpenYSM controller function: " + name);
             return FALSE;
         }
 
@@ -1319,19 +1394,25 @@ public final class OpenYsmControllerExpressionEvaluator {
          * (tmp/YesSteveModel-dev-1.20 .../geckolib3/core/molang/builtin/MathBinding.java:9-58)
          * 同一批名字。
          *
-         * <p><b>语义按上游</b>（本仓的行为权威），逐条落在
+         * <p>
+         * <b>语义按上游</b>（本仓的行为权威），逐条落在
          * {@code builtin/math/*.java}；与参考分支（SOURCE:695-792）不一致的地方都在下面注明，
-         * 因为参考分支在几处自己改了上游的算法。</p>
+         * 因为参考分支在几处自己改了上游的算法。
+         * </p>
          *
-         * <p>弹射物轴（{@code ProjectileControllerRuntime.evaluateFunction}）分派的同名函数不再各写一份：
+         * <p>
+         * 弹射物轴（{@code ProjectileControllerRuntime.evaluateFunction}）分派的同名函数不再各写一份：
          * {@code sqrt} / {@code mod} / {@code atan} / {@code atan2} / {@code min_angle} / {@code lerprotate} /
          * {@code clamp} / {@code random} / {@code die_roll} / {@code die_roll_integer} 的实现收在
          * {@link ControllerMath} 一份，两轴都调它（AGENTS.md「Prefer one implementation to two」）。
          * 只有本轴分派、弹射物轴没有分支的名字（{@code trunc} / {@code acos} / {@code asin} /
-         * {@code random_integer} / {@code randomi}）仍是这里的局部实现。</p>
+         * {@code random_integer} / {@code randomi}）仍是这里的局部实现。
+         * </p>
          *
-         * <p>参数个数按上游的 {@code validateArgumentSize} 处理：个数不对时与"这个名字答不了"
-         * 同一个结果（0），不会因为少写一个实参就抛异常。</p>
+         * <p>
+         * 参数个数按上游的 {@code validateArgumentSize} 处理：个数不对时与"这个名字答不了"
+         * 同一个结果（0），不会因为少写一个实参就抛异常。
+         * </p>
          */
         private static double mathValue(String name, List<Argument> arguments) {
             int size = arguments.size();
@@ -1345,7 +1426,8 @@ public final class OpenYsmControllerExpressionEvaluator {
             if (size < 1) {
                 return unsupportedFunction(name);
             }
-            double a = arguments.get(0).asNumber();
+            double a = arguments.get(0)
+                .asNumber();
             // --- 单参数 ---
             if ("math.floor".equals(name)) {
                 return Math.floor(a);
@@ -1413,7 +1495,8 @@ public final class OpenYsmControllerExpressionEvaluator {
                 // 上游/关键帧路径把它当 2 参的 random_integer，所以只有 1 个实参时走这里。
                 return oneArgumentFallback(name, a);
             }
-            double b = arguments.get(1).asNumber();
+            double b = arguments.get(1)
+                .asNumber();
             // 上游 Mod.java:9：Java 取余（参考分支把负数结果折成正数）。
             // 实现与弹射物轴共用 ControllerMath.mod。
             if ("math.mod".equals(name)) {
@@ -1452,7 +1535,8 @@ public final class OpenYsmControllerExpressionEvaluator {
             if (size < 3) {
                 return unsupportedFunction(name);
             }
-            double c = arguments.get(2).asNumber();
+            double c = arguments.get(2)
+                .asNumber();
             // 上游 Clamp.java:10-12 = Mth.clamp（a < min ? min : Math.min(a, max)）。
             // 实现与弹射物轴共用 ControllerMath.clamp（那边此前是另一种 clamp 约定）。
             if ("math.clamp".equals(name)) {
@@ -1484,7 +1568,7 @@ public final class OpenYsmControllerExpressionEvaluator {
          */
         private static double oneArgumentFallback(String name, double a) {
             if ("math.randomi".equals(name)) {
-                return (int) (Math.random() * ((int) a));
+                return MolangRandom.randomIntegerUpper(a);
             }
             return unsupportedFunction(name);
         }
@@ -1492,14 +1576,18 @@ public final class OpenYsmControllerExpressionEvaluator {
         /**
          * 上游 RandomInteger.java:17-26 / DieRollInteger.java 的整数形态：{@code min + nextInt(span)}。
          *
-         * <p>两条与上游不同的地方，都是"不要照抄一个会抛异常的写法"：上游在 {@code min == max}
+         * <p>
+         * 两条与上游不同的地方，都是"不要照抄一个会抛异常的写法"：上游在 {@code min == max}
          * 时 {@code nextInt(0)} 抛 {@code IllegalArgumentException}（整条表达式失效），这里退化区间
          * 直接返回那个唯一值；随机源用 {@link Math#random()}（与关键帧路径 mclib
-         * RandomInteger 和参考分支一致，原因见 {@code math.random} 的注释）。</p>
+         * RandomInteger 和参考分支一致，原因见 {@code math.random} 的注释）。
+         * </p>
          *
-         * <p>只服务 {@code math.random_integer} / {@code math.randomi} —— 这两个名字弹射物轴不分派，
+         * <p>
+         * 只服务 {@code math.random_integer} / {@code math.randomi} —— 这两个名字弹射物轴不分派，
          * 所以它们没有 {@link ControllerMath} 里的对应项。{@code math.random} / {@code math.die_roll} /
-         * {@code math.die_roll_integer} 是两轴共有的名字，实现已经收进 {@link ControllerMath}。</p>
+         * {@code math.die_roll_integer} 是两轴共有的名字，实现已经收进 {@link ControllerMath}。
+         * </p>
          */
         private static double randomInteger(double a, double b) {
             int min = (int) a;
@@ -1513,11 +1601,12 @@ public final class OpenYsmControllerExpressionEvaluator {
             if (span <= 0) {
                 return min;
             }
-            return min + (int) (Math.random() * span);
+            return MolangRandom.randomInteger(a, b);
         }
 
         private static double argNumber(List<Argument> args, int index) {
-            return index < args.size() ? args.get(index).asNumber() : 0.0d;
+            return index < args.size() ? args.get(index)
+                .asNumber() : 0.0d;
         }
 
         private double localVariableValue(String name) {
@@ -1592,9 +1681,8 @@ public final class OpenYsmControllerExpressionEvaluator {
                 return player.isDead ? TRUE : FALSE;
             }
             if ("is_eating".equals(name)) {
-                return player.getItemInUse() != null && player.getItemInUse().getItemUseAction() == EnumAction.eat
-                    ? TRUE
-                    : FALSE;
+                return player.getItemInUse() != null && player.getItemInUse()
+                    .getItemUseAction() == EnumAction.eat ? TRUE : FALSE;
             }
             if ("is_blocking".equals(name)) {
                 return BlockingCompat.isBlocking(player) ? TRUE : FALSE;
@@ -1615,7 +1703,8 @@ public final class OpenYsmControllerExpressionEvaluator {
                 // keyframe path's published default holds), so an old server keeps the previous behaviour. The local
                 // player is unchanged.
                 return RemotePlayerMotionStates.isRemotePlayer(player)
-                    ? RemotePlayerMotionStates.experienceLevel(player) : player.experienceLevel;
+                    ? RemotePlayerMotionStates.experienceLevel(player)
+                    : player.experienceLevel;
             }
             // A-1: `query.time_of_day` is the fraction of a day in [0,1) and `query.time_stamp` is the raw world
             // time; upstream binds exactly those two (geckolib3/core/molang/builtin/QueryBinding.java:61-62) and
@@ -1664,9 +1753,8 @@ public final class OpenYsmControllerExpressionEvaluator {
             if (published != null) {
                 return published.get();
             }
-            OpenYsmAnimationControllerRegistry.warnOnce(
-                "query:" + name,
-                "Unsupported OpenYSM controller query: query." + name);
+            OpenYsmAnimationControllerRegistry
+                .warnOnce("query:" + name, "Unsupported OpenYSM controller query: query." + name);
             return FALSE;
         }
 
@@ -1699,9 +1787,8 @@ public final class OpenYsmControllerExpressionEvaluator {
             if (CONTROLLER_STATE_NAMES.contains(name)) {
                 return isControllerState(name) ? TRUE : FALSE;
             }
-            OpenYsmAnimationControllerRegistry.warnOnce(
-                "var:ctrl." + name,
-                "Unsupported OpenYSM controller variable: ctrl." + name);
+            OpenYsmAnimationControllerRegistry
+                .warnOnce("var:ctrl." + name, "Unsupported OpenYSM controller variable: ctrl." + name);
             return FALSE;
         }
 
@@ -1709,14 +1796,16 @@ public final class OpenYsmControllerExpressionEvaluator {
          * Whether this actor is really playing an external animation - the source of
          * {@code ctrl.playing_extra_animation}.
          *
-         * <p>Same store {@code AnimationManager.predicateCap} plays from ({@code eep.getAnimation()} guarded by
+         * <p>
+         * Same store {@code AnimationManager.predicateCap} plays from ({@code eep.getAnimation()} guarded by
          * {@code eep.isPlayAnimation()}, {@code AnimationManager.java:293-326}), so the condition and the hand-over
          * cannot disagree about <em>which name</em> is lit - the "one name, two stores" defect class A-03 fixed
          * for {@code v.*}. The hand-over itself already refuses a name the model does not declare
          * ({@code playIfPresent}, {@code AnimationManager.java:1420-1440}); this method asks the same question before
          * it calls a request "playing", which is where upstream asks it too.
          *
-         * <p>Upstream rejects the unplayable name at the request site, {@code CustomPlayerEntity#playExtraAnimation}
+         * <p>
+         * Upstream rejects the unplayable name at the request site, {@code CustomPlayerEntity#playExtraAnimation}
          * ({@code client/entity/CustomPlayerEntity.java:91-103}): the name and {@code isPlayingExtraAnimation} are set
          * only when {@code getAnimation(animationName) != null}, and the flag is cleared otherwise. This port cannot
          * reject it there: the EEP name is written by the server ({@code SetPlayAnimation}, {@code /ysm play}) and
@@ -1726,7 +1815,8 @@ public final class OpenYsmControllerExpressionEvaluator {
          * stayed in its bind pose. {@link AnimationManager#canPlayExtraAnimation} asks upstream's question against the
          * one store this port has (its javadoc covers the conservative "no answer yet" case).
          *
-         * <p>Upstream gates the same fact on the cap controller not being IDLE
+         * <p>
+         * Upstream gates the same fact on the cap controller not being IDLE
          * ({@code CtrlBinding.java:112-117} {@code entity.isPlayingExtraAnimation() &&
          * entity.getCodedAnimationStates(CAP_CONTROLLER) != AnimationState.IDLE}). That half has no equivalent on
          * this path: the controller state is only readable while the cap controller is being processed, and
@@ -1788,8 +1878,9 @@ public final class OpenYsmControllerExpressionEvaluator {
                 return com.fox.ysmu.compat.TinkersCrossbowCompat.isCrossbowLoaded(player.getHeldItem()) ? TRUE : FALSE;
             }
             if ("offhand_charged_crossbow".equals(name)) {
-                return com.fox.ysmu.compat.TinkersCrossbowCompat.isCrossbowLoaded(
-                    BackhandCompat.getOffhandItem(player)) ? TRUE : FALSE;
+                return com.fox.ysmu.compat.TinkersCrossbowCompat.isCrossbowLoaded(BackhandCompat.getOffhandItem(player))
+                    ? TRUE
+                    : FALSE;
             }
             if ("armor_value".equals(name)) {
                 return player.getTotalArmorValue();
@@ -1798,7 +1889,8 @@ public final class OpenYsmControllerExpressionEvaluator {
                 return player.hurtTime;
             }
             if ("food_level".equals(name)) {
-                // Remote player: packet 11 carries the server's FoodStats value (1.7.10 only sends S06PacketUpdateHealth
+                // Remote player: packet 11 carries the server's FoodStats value (1.7.10 only sends
+                // S06PacketUpdateHealth
                 // to the player themself), so read the synced copy; the local player keeps its own FoodStats. No packet
                 // yet -> RemotePlayerMotionStates falls back to the entity value, which is the pre-sync behaviour.
                 return RemotePlayerMotionStates.isRemotePlayer(player) ? RemotePlayerMotionStates.foodLevel(player)
@@ -1816,14 +1908,15 @@ public final class OpenYsmControllerExpressionEvaluator {
             if (published != null) {
                 return published.get();
             }
-            OpenYsmAnimationControllerRegistry.warnOnce(
-                "ysm:" + name,
-                "Unsupported OpenYSM controller ysm variable: ysm." + name);
+            OpenYsmAnimationControllerRegistry
+                .warnOnce("ysm:" + name, "Unsupported OpenYSM controller ysm variable: ysm." + name);
             return FALSE;
         }
 
-        /** Returns the entity's position component (0=x, 1=y, 2=z), using
-         *  partial tick interpolation.  Implements query.position(index). */
+        /**
+         * Returns the entity's position component (0=x, 1=y, 2=z), using
+         * partial tick interpolation. Implements query.position(index).
+         */
         private double queryPositionValue(int index) {
             if (index < 0 || index > 2 || player == null) return 0.0d;
             // 事件脚本（@player_init / @player_update / @sync）没有 AnimationEvent，也就没有
@@ -1885,9 +1978,9 @@ public final class OpenYsmControllerExpressionEvaluator {
          * this is the order the first match has to use. {@code riptide} is not in the list: 1.7.10 has no riptide
          * state, and the port registers none.
          */
-        private static final String[] CONTROLLER_STATE_PRIORITY_ORDER = { "death", "sleep", "swim", "climb",
-            "climbing", "ladder_up", "ladder_stillness", "ladder_down", "fly", "elytra_fly", "swim_stand", "attacked",
-            "jump", "sneak", "sneaking", "run", "walk" };
+        private static final String[] CONTROLLER_STATE_PRIORITY_ORDER = { "death", "sleep", "swim", "climb", "climbing",
+            "ladder_up", "ladder_stillness", "ladder_down", "fly", "elytra_fly", "swim_stand", "attacked", "jump",
+            "sneak", "sneaking", "run", "walk" };
 
         private String selectedControllerState() {
             for (String candidate : CONTROLLER_STATE_PRIORITY_ORDER) {
@@ -1988,12 +2081,16 @@ public final class OpenYsmControllerExpressionEvaluator {
             return (float) horizontalSpeed();
         }
 
-        /** ctrl.armor('chest'|'feet'|'legs'|'head', '$物品ID'|'empty'|'#tag')。
-         *  1.7.10 无物品 tag 系统，'#tag' 恒 false（对齐 OpenYSM 语义）。 */
+        /**
+         * ctrl.armor('chest'|'feet'|'legs'|'head', '$物品ID'|'empty'|'#tag')。
+         * 1.7.10 无物品 tag 系统，'#tag' 恒 false（对齐 OpenYSM 语义）。
+         */
         /** 与关键帧/脚本路径共用 {@code CtrlItemMatcher}，避免两条路径规则漂移。 */
         private double armorMatch(List<Argument> arguments) {
-            String slot = arguments.size() > 0 ? arguments.get(0).asString() : "";
-            String matcher = arguments.size() > 1 ? arguments.get(1).asString() : "";
+            String slot = arguments.size() > 0 ? arguments.get(0)
+                .asString() : "";
+            String matcher = arguments.size() > 1 ? arguments.get(1)
+                .asString() : "";
             if (StringUtils.isBlank(matcher)) {
                 return FALSE; // OpenYSM：id 为空返回 0
             }
@@ -2009,11 +2106,15 @@ public final class OpenYsmControllerExpressionEvaluator {
             return com.fox.ysmu.client.animation.molang.CtrlItemMatcher.armorMatches(stack, matcher) ? TRUE : FALSE;
         }
 
-        /** ctrl.ride('vehicle'|'passenger', '$实体ID')；与关键帧/脚本路径共用 {@code CtrlRideFunction}。
-         *  {@code #实体标签} 那一半在 1.7.10 无对应物，恒 false（见 CtrlRideFunction 的类注释）。 */
+        /**
+         * ctrl.ride('vehicle'|'passenger', '$实体ID')；与关键帧/脚本路径共用 {@code CtrlRideFunction}。
+         * {@code #实体标签} 那一半在 1.7.10 无对应物，恒 false（见 CtrlRideFunction 的类注释）。
+         */
         private double rideMatch(List<Argument> arguments) {
-            String type = arguments.size() > 0 ? arguments.get(0).asString() : "";
-            String matcher = arguments.size() > 1 ? arguments.get(1).asString() : "";
+            String type = arguments.size() > 0 ? arguments.get(0)
+                .asString() : "";
+            String matcher = arguments.size() > 1 ? arguments.get(1)
+                .asString() : "";
             if (player == null) {
                 // 没有实体（脱离帧的求值）时按假回答，不抛异常。
                 return FALSE;
@@ -2023,8 +2124,10 @@ public final class OpenYsmControllerExpressionEvaluator {
         }
 
         private double handMatch(List<Argument> arguments, boolean requireUse, boolean requireSwing) {
-            String hand = arguments.size() > 0 ? arguments.get(0).asString() : "mainhand";
-            String matcher = arguments.size() > 1 ? arguments.get(1).asString() : "";
+            String hand = arguments.size() > 0 ? arguments.get(0)
+                .asString() : "mainhand";
+            String matcher = arguments.size() > 1 ? arguments.get(1)
+                .asString() : "";
             // A-06③ / A-07: the animation-file `ctrl.hold` function calls the very same method, so the two paths
             // cannot disagree about hands, `$id` / `#ore-dictionary` / `:kind` / `empty`, or the aliases
             // (trident/spear, fishingrod/fishing_rod, EnumAction names).
@@ -2046,14 +2149,17 @@ public final class OpenYsmControllerExpressionEvaluator {
             // before this frame reevaluates activation. Newly entered states have no applied players yet.
             return state.finishedAnimations(
                 entry -> state.activeState != null && state.currentState.equals(state.lastSelectedAnimationState)
-                    && event.getController().concurrentAnimationApplies(state.activeState.animations.indexOf(entry)),
-                entry -> event.getController().concurrentAnimationFinished(state.activeState.animations.indexOf(entry)));
+                    && event.getController()
+                        .concurrentAnimationApplies(state.activeState.animations.indexOf(entry)),
+                entry -> event.getController()
+                    .concurrentAnimationFinished(state.activeState.animations.indexOf(entry)));
         }
 
         /**
          * A-2: the same question the keyframe path asks, answered by the same implementation.
          *
-         * <p>This used to be a second copy of the local/remote split ({@code Minecraft.getMinecraft().thePlayer} vs
+         * <p>
+         * This used to be a second copy of the local/remote split ({@code Minecraft.getMinecraft().thePlayer} vs
          * {@code RemotePlayerMotionStates}), which is how the two paths could drift apart in the first place. It now
          * delegates to {@link com.fox.ysmu.client.animation.AnimationRegister#isPlayerOnGround}, which the animation
          * states ({@code run}/{@code walk}/{@code jump}/...) are themselves gated on - one rule, so a controller
@@ -2066,7 +2172,8 @@ public final class OpenYsmControllerExpressionEvaluator {
         /**
          * A-2: whether the player is flying, taken from the keyframe path's implementation.
          *
-         * <p><b>Two deliberate changes from what this method used to be.</b> It counted Et Futurum Requiem's elytra
+         * <p>
+         * <b>Two deliberate changes from what this method used to be.</b> It counted Et Futurum Requiem's elytra
          * glide as flight ({@code EtFuturumCompat.isElytraFlying}) while the {@code fly} state and
          * {@code query.is_jumping} on the keyframe path did not, so a gliding player was "flying" in a controller
          * condition and "jumping" in the animation file - the exact divergence A-2 is about. Upstream does not count
@@ -2078,7 +2185,8 @@ public final class OpenYsmControllerExpressionEvaluator {
          * kept because it was a real fix for a real symptom - see below - and it is now answered by the same source as
          * the state it was meant to fix.
          *
-         * <p>History: {@code ctrl.fly=false} while {@code isJumping()=true} made a glide read as a jump; with the glide
+         * <p>
+         * History: {@code ctrl.fly=false} while {@code isJumping()=true} made a glide read as a jump; with the glide
          * excluded from both sides, {@code query.is_jumping} is true during a glide on <em>both</em> paths (upstream's
          * airborne predicate cannot tell a glide from a fall) and the {@code elytra_fly} state still wins over
          * {@code jump} by priority ({@code HIGH} against {@code NORMAL}).
@@ -2091,7 +2199,8 @@ public final class OpenYsmControllerExpressionEvaluator {
          * A-2: the airborne predicate behind {@code query.is_jumping} and {@code ctrl.jump}, delegating to
          * {@link com.fox.ysmu.client.animation.AnimationRegister#isPlayerJumping(net.minecraft.entity.player.EntityPlayer)}.
          *
-         * <p><b>Removed: {@code && motionYState(0.0d) != 0}.</b> The keyframe path deleted that term with a written
+         * <p>
+         * <b>Removed: {@code && motionYState(0.0d) != 0}.</b> The keyframe path deleted that term with a written
          * record of the defect it caused ({@code AnimationRegister#isPlayerJumping}'s javadoc: {@code motionY} is
          * exactly 0 at the apex of a jump, so for that tick the local player dropped out of the jump state and the arms
          * snapped back to neutral and out again, while remote players - which never had the term - looked different).
@@ -2123,6 +2232,7 @@ public final class OpenYsmControllerExpressionEvaluator {
     }
 
     static final class Argument {
+
         private final String stringValue;
         private final double numberValue;
         private final boolean string;

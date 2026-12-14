@@ -153,6 +153,16 @@ public final class NativeModelCheck {
             animations(java, nativeModel, label);
             geometry(java,nativeModel,java.mainEntity.mainModel,nativeModel.mainEntity.mainModel,label+" main",true);
             geometry(java,nativeModel,java.mainEntity.armModel,nativeModel.mainEntity.armModel,label+" arm",false);
+            for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : java.projectiles.entrySet()) {
+                RawYsmModel.RawSubEntity nativeSub = nativeModel.projectiles.get(entry.getKey());
+                if (nativeSub != null) geometry(java, nativeModel, entry.getValue().model, nativeSub.model,
+                    label + " projectile " + entry.getKey(), false);
+            }
+            for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : java.vehicles.entrySet()) {
+                RawYsmModel.RawSubEntity nativeSub = nativeModel.vehicles.get(entry.getKey());
+                if (nativeSub != null) geometry(java, nativeModel, entry.getValue().model, nativeSub.model,
+                    label + " vehicle " + entry.getKey(), false);
+            }
         }
         models++;
         System.out.println("NATIVE_MODEL_PASS "+label);
@@ -176,7 +186,12 @@ public final class NativeModelCheck {
         try {
             require(handle!=0,label+" baked handle");
             require(NativeGeometry.blob(handle)==null,label+" no full materialization blob");
-            GeoModel actual=NativeGeometryReader.readSkeleton(handle);
+            GeoModel actual;
+            try {
+                actual=NativeGeometryReader.readSkeleton(handle);
+            } catch (IllegalStateException failure) {
+                throw new IllegalStateException(label+" native skeleton decode failed",failure);
+            }
             List<GeoBone> a=new ArrayList<>(),b=new ArrayList<>();flatten(expected.topLevelBones,a);flatten(actual.topLevelBones,b);
             require(a.size()==b.size(),label+" skeleton size");
             BufferedImage image=new BufferedImage(4,4,BufferedImage.TYPE_INT_ARGB);

@@ -1,20 +1,23 @@
 package rip.ysm.security;
 
-import rip.ysm.algorithms.CityHash;
-import rip.ysm.algorithms.MT19937;
-
 import java.io.File;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.file.Files;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
 import com.fox.ysmu.ysmu;
 
+import rip.ysm.algorithms.CityHash;
+import rip.ysm.algorithms.MT19937;
+
 public class YSMClientCache {
+
+    /** Keep a malformed/stale cache entry from reaching Files.readAllBytes and exhausting the client heap. */
+    private static final long MAX_CACHE_FILE_BYTES = 64L * 1024L * 1024L;
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     public static String generateCacheFileName(long hash1, long hash2, byte[] rtKey) {
         if (rtKey == null || rtKey.length != 56) return null;
@@ -27,7 +30,8 @@ public class YSMClientCache {
         long m1 = hash1 ^ mt.extract_number();
         long m2 = hash2 ^ mt.extract_number();
 
-        ByteBuffer buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer buf = ByteBuffer.allocate(20)
+            .order(ByteOrder.LITTLE_ENDIAN);
         buf.putInt(seed);
         buf.putLong(m1);
         buf.putLong(m2);
@@ -37,35 +41,60 @@ public class YSMClientCache {
             bufArray[i] ^= rtKey[i % rtKey.length];
         }
 
-        StringBuilder sb = new StringBuilder(40);
+        char[] name = new char[bufArray.length * 2];
+        int index = 0;
         for (byte b : bufArray) {
-            sb.append(String.format("%02x", b & 0xFF));
+            int value = b & 0xFF;
+            name[index++] = HEX_DIGITS[value >>> 4];
+            name[index++] = HEX_DIGITS[value & 0x0F];
         }
-        return sb.toString();
+        return new String(name);
     }
 
     public static boolean verifyFileContent(File cacheFile, long hash1, long hash2) {
-        if (cacheFile == null || !cacheFile.exists() || cacheFile.length() <= 8) {
-            return false;
+        return readVerifiedFileContent(cacheFile, hash1, hash2) != null;
+    }
+
+    /**
+     * Reads and verifies a cache entry in one pass. The old join path verified a hit by reading and hashing the
+     * complete encrypted file, then read the same file again before decrypting it. For multi-megabyte model payloads
+     * that doubled disk IO and page-cache pressure for every cached model. The async OpenYSM loader uses this method
+     * so the verified bytes are handed directly to the decryptor.
+     */
+    public static byte[] readVerifiedFileContent(File cacheFile, long hash1, long hash2) {
+        if (cacheFile == null || !cacheFile.exists()) {
+            return null;
         }
 
-        try {
-            byte[] fileData = Files.readAllBytes(cacheFile.toPath());
+        long fileLength = cacheFile.length();
+        if (fileLength <= 8 || fileLength > MAX_CACHE_FILE_BYTES) {
+            return null;
+        }
+
+        try (RandomAccessFile input = new RandomAccessFile(cacheFile, "r")) {
+            // Read exactly the bounded length observed above. Files.readAllBytes would size its allocation from a
+            // later, potentially grown file and could therefore defeat the pre-read bound during a concurrent write.
+            byte[] fileData = new byte[(int) fileLength];
+            input.readFully(fileData);
+            if (input.length() != fileLength) {
+                return null;
+            }
             int payloadLen = fileData.length - 8;
 
-            long realHash = ByteBuffer.wrap(fileData, payloadLen, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
+            long realHash = ByteBuffer.wrap(fileData, payloadLen, 8)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .getLong();
 
-            byte[] payload = Arrays.copyOfRange(fileData, 0, payloadLen);
             CityHash ch = new CityHash();
-            long calculatedHash = ch.hash64WithSeed(payload, YsmCrypt.SEED_CACHE_VERIFICATION);
+            long calculatedHash = ch.hash64WithSeed(fileData, 0, payloadLen, YsmCrypt.SEED_CACHE_VERIFICATION);
 
             long verif = calculatedHash ^ hash1 ^ hash2;
-            return verif == realHash;
+            return verif == realHash ? fileData : null;
         } catch (Exception e) {
             // M-16：旧实现静默 return false（“文件不可读”与“签名不符”无法区分，latest.log 里查不到线索）。
             // 返回语义不变，只补一条日志。
             ysmu.LOG.warn("Failed to verify YSM client cache file {}", cacheFile, e);
-            return false;
+            return null;
         }
     }
 
@@ -87,7 +116,8 @@ public class YSMClientCache {
                 buf[i] ^= rtKey[i % rtKey.length];
             }
 
-            ByteBuffer byteBuf = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer byteBuf = ByteBuffer.wrap(buf)
+                .order(ByteOrder.LITTLE_ENDIAN);
             int seed = byteBuf.getInt();
             long m1 = byteBuf.getLong();
             long m2 = byteBuf.getLong();

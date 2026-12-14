@@ -21,8 +21,6 @@ import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.IChatComponent;
 import net.minecraft.util.ResourceLocation;
 
-import cpw.mods.fml.common.FMLCommonHandler;
-
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.filefilter.DirectoryFileFilter;
 import org.apache.commons.io.filefilter.FileFileFilter;
@@ -34,8 +32,8 @@ import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.compat.ServerUtilitiesCompat;
 import com.fox.ysmu.eep.ExtendedAuthModels;
 import com.fox.ysmu.eep.ExtendedModelInfo;
-import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.ReloadProgress;
+import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.manage.ServerModelManage;
 import com.fox.ysmu.model.upload.ModelUploadTarget;
@@ -56,6 +54,8 @@ import com.fox.ysmu.network.message.SyncGamePath;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
+
+import cpw.mods.fml.common.FMLCommonHandler;
 
 public class YsmCommand extends CommandBase {
 
@@ -88,8 +88,8 @@ public class YsmCommand extends CommandBase {
      * here because {@link #processHelp} walks this array. {@code molang} is upstream's {@code MolangCommand}, placed
      * after {@code play} because that is where {@code command/RootCommand.java:21-22} registers it.
      */
-    private static final String[] HELP_TOPICS = { "reload", "reload_status", "play", "molang", "playsound", "buffer", "setgamepath",
-        "welcome", "sync", "reset", "auth", "model", "upload", "manage", "debug", "ysmclient" };
+    private static final String[] HELP_TOPICS = { "reload", "reload_status", "play", "molang", "playsound", "buffer",
+        "setgamepath", "welcome", "sync", "reset", "auth", "model", "upload", "manage", "debug", "ysmclient" };
 
     /**
      * The literal word upstream's play command treats as "stop instead of play"
@@ -195,8 +195,22 @@ public class YsmCommand extends CommandBase {
         if (args.length == 1) {
             return getListOfStringsMatchingLastWord(
                 args,
-                "reload", "reload_status", "play", "molang", "playsound", "setgamepath", "buffer", "welcome", "debug", "reset",
-                "sync", "auth", "model", "upload", "manage", "help");
+                "reload",
+                "reload_status",
+                "play",
+                "molang",
+                "playsound",
+                "setgamepath",
+                "buffer",
+                "welcome",
+                "debug",
+                "reset",
+                "sync",
+                "auth",
+                "model",
+                "upload",
+                "manage",
+                "help");
         }
         if (args.length == 2) {
             if ("reload".equalsIgnoreCase(args[0])) {
@@ -409,8 +423,7 @@ public class YsmCommand extends CommandBase {
      * chain answers with the usage line.
      */
     private static int rankVerdict(ICommandSender sender, @Nullable ServerUtilitiesCompat.Subcommand node) {
-        return sender instanceof EntityPlayerMP
-            ? ServerUtilitiesCompat.permissionResult((EntityPlayerMP) sender, node)
+        return sender instanceof EntityPlayerMP ? ServerUtilitiesCompat.permissionResult((EntityPlayerMP) sender, node)
             : ServerUtilitiesCompat.PERMISSION_DEFAULT;
     }
 
@@ -445,10 +458,10 @@ public class YsmCommand extends CommandBase {
                 return;
             }
             sender.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.help.detail.title", sub));
-            sender.addChatMessage(
-                new ChatComponentTranslation("commands.yes_steve_model.help.detail." + sub + ".usage"));
-            sender.addChatMessage(
-                new ChatComponentTranslation("commands.yes_steve_model.help.detail." + sub + ".desc"));
+            sender
+                .addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.help.detail." + sub + ".usage"));
+            sender
+                .addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.help.detail." + sub + ".desc"));
             return;
         }
         sender.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.help.title"));
@@ -542,9 +555,7 @@ public class YsmCommand extends CommandBase {
         }
         if (affected > 0) {
             sender.addChatMessage(
-                stop ? new ChatComponentTranslation(
-                    "commands.yes_steve_model.play.stopped",
-                    String.valueOf(affected))
+                stop ? new ChatComponentTranslation("commands.yes_steve_model.play.stopped", String.valueOf(affected))
                     : new ChatComponentTranslation(
                         "commands.yes_steve_model.play.done",
                         animName,
@@ -596,9 +607,7 @@ public class YsmCommand extends CommandBase {
         // those entities runs the expression on its own copy of them. sendToAll is the same audience on 1.7.10.
         NetworkHandler.CHANNEL.sendToAll(new S2CExecuteMolang(expression, entityIds));
         sender.addChatMessage(
-            new ChatComponentTranslation(
-                "commands.yes_steve_model.molang.done",
-                String.valueOf(targets.length)));
+            new ChatComponentTranslation("commands.yes_steve_model.molang.done", String.valueOf(targets.length)));
     }
 
     /**
@@ -637,12 +646,10 @@ public class YsmCommand extends CommandBase {
         if (newPath.isEmpty()) {
             player.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.setgamepath.cleared"));
         } else {
-            player.addChatMessage(
-                new ChatComponentTranslation("commands.yes_steve_model.setgamepath.set", newPath));
+            player.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.setgamepath.set", newPath));
             player.addChatMessage(
                 new ChatComponentTranslation("commands.yes_steve_model.setgamepath.version", newVersion));
-            player.addChatMessage(
-                new ChatComponentTranslation("commands.yes_steve_model.setgamepath.local_notice"));
+            player.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.setgamepath.local_notice"));
         }
     }
 
@@ -749,9 +756,7 @@ public class YsmCommand extends CommandBase {
      * {@link #parseEvalExpression} and {@link #parseUploadPath} use.
      */
     static String parseMolangExpression(String[] args) {
-        return stripOneQuotePair(
-            joinCommandArguments(args, 3)
-                .trim());
+        return stripOneQuotePair(joinCommandArguments(args, 3).trim());
     }
 
     /** Whether an action word is one of {@link #MOLANG_ACTIONS}; there is no "unknown action" fallback upstream. */
@@ -782,7 +787,9 @@ public class YsmCommand extends CommandBase {
         // The animation stores are client-only classes: a dedicated server cannot load ClientModelManager at all
         // (NoClassDefFoundError, see .agent/phase76-animation-store-port.md "实机反馈修复"), so its completion offers just
         // stop - which is what a dedicated server effectively had before, since it has no client store to read.
-        if (FMLCommonHandler.instance().getSide().isClient()) {
+        if (FMLCommonHandler.instance()
+            .getSide()
+            .isClient()) {
             names.addAll(ClientModelManager.allAnimationNames());
         }
         return new ArrayList<>(names);
@@ -904,8 +911,7 @@ public class YsmCommand extends CommandBase {
             // 都取 MODE_TOGGLE；无法识别的模式不报错、不新增拒绝分支（本仓不复刻参考分支没有的规则）。
             NetworkHandler.CHANNEL.sendTo(new S2CSetDebugOverlay(parseOverlayMode(args)), player);
         } else {
-            player.addChatMessage(
-                new ChatComponentTranslation("commands.yes_steve_model.debug.unknown", sub));
+            player.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.debug.unknown", sub));
         }
     }
 
@@ -936,8 +942,7 @@ public class YsmCommand extends CommandBase {
         for (EntityPlayerMP target : targets) {
             NetworkHandler.CHANNEL.sendTo(new PacketResetMolang(), target);
         }
-        sender.addChatMessage(
-            new ChatComponentTranslation("commands.yes_steve_model.reset.done", targets.length));
+        sender.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.reset.done", targets.length));
     }
 
     /**
@@ -1066,9 +1071,7 @@ public class YsmCommand extends CommandBase {
                 // Upstream's own wording for a path the catalog cannot resolve (:49), kept because it is the text an
                 // operator will look up.
                 sender.addChatMessage(
-                    new ChatComponentTranslation(
-                        "commands.yes_steve_model.auth.unknown_model",
-                        modelArgument));
+                    new ChatComponentTranslation("commands.yes_steve_model.auth.unknown_model", modelArgument));
                 return;
             }
             for (EntityPlayerMP target : targets) {
@@ -1079,10 +1082,7 @@ public class YsmCommand extends CommandBase {
                 }
             }
             sender.addChatMessage(
-                new ChatComponentTranslation(
-                    authFeedbackKey(action),
-                    modelArgument,
-                    String.valueOf(targets.length)));
+                new ChatComponentTranslation(authFeedbackKey(action), modelArgument, String.valueOf(targets.length)));
             return;
         }
         for (EntityPlayerMP target : targets) {
@@ -1092,8 +1092,7 @@ public class YsmCommand extends CommandBase {
                 clearAuthModels(target);
             }
         }
-        sender.addChatMessage(
-            new ChatComponentTranslation(authFeedbackKey(action), String.valueOf(targets.length)));
+        sender.addChatMessage(new ChatComponentTranslation(authFeedbackKey(action), String.valueOf(targets.length)));
     }
 
     /**
@@ -1121,9 +1120,7 @@ public class YsmCommand extends CommandBase {
      * dispatcher hands quotes through instead of consuming them.
      */
     static String parseAuthModelArgument(String[] args) {
-        return stripOneQuotePair(
-            joinCommandArguments(args, 3)
-                .trim());
+        return stripOneQuotePair(joinCommandArguments(args, 3).trim());
     }
 
     /**
@@ -1283,8 +1280,7 @@ public class YsmCommand extends CommandBase {
      * ({@code :94}). The port's root kind half is {@link ModelAuthorization#requiresAuth(ResourceLocation)} - the
      * effective source is {@code config/ysmu/auth}.
      */
-    static boolean clearResetsSelection(@Nullable ResourceLocation current, boolean restricted,
-        boolean ignoresGrants) {
+    static boolean clearResetsSelection(@Nullable ResourceLocation current, boolean restricted, boolean ignoresGrants) {
         return current != null && restricted && !ignoresGrants;
     }
 
@@ -1544,12 +1540,15 @@ public class YsmCommand extends CommandBase {
      * model to the others.
      *
      * @param restricted whether the model's access policy is {@code SESSION_AUTHORIZED}
-     *        ({@link ModelAuthorization#requiresAuth(ResourceLocation)})
+     *                   ({@link ModelAuthorization#requiresAuth(ResourceLocation)})
      * @param selectable whether this target may select it ({@link ModelAuthorization#maySelect(EntityPlayer,
-     *        ResourceLocation)}: public, or granted). An <em>absent</em> grant table answers {@code true} - the
-     *        documented "this build did not attach the EEP" rule of {@code api/ModelAuthorization.canSelect}, which
-     *        upstream does not have a counterpart for: its {@code ifPresent} chain would do nothing at all for such a
-     *        target instead of applying the model.
+     *                   ResourceLocation)}: public, or granted). An <em>absent</em> grant table answers {@code true} -
+     *                   the
+     *                   documented "this build did not attach the EEP" rule of
+     *                   {@code api/ModelAuthorization.canSelect}, which
+     *                   upstream does not have a counterpart for: its {@code ifPresent} chain would do nothing at all
+     *                   for such a
+     *                   target instead of applying the model.
      */
     static boolean targetRefusesModelSet(boolean ignoreAuth, boolean restricted, boolean selectable) {
         return !ignoreAuth && restricted && !selectable;
@@ -1584,7 +1583,9 @@ public class YsmCommand extends CommandBase {
         return textureArgument != null && textureNames != null && textureNames.contains(textureArgument);
     }
 
-    /** Upstream's {@code BoolArgumentType.bool()} ({@code ModelCommand.java:48}) spells a boolean as true/false only. */
+    /**
+     * Upstream's {@code BoolArgumentType.bool()} ({@code ModelCommand.java:48}) spells a boolean as true/false only.
+     */
     static boolean isBooleanWord(String word) {
         return "true".equalsIgnoreCase(word) || "false".equalsIgnoreCase(word);
     }
@@ -1653,30 +1654,38 @@ public class YsmCommand extends CommandBase {
      * {@code /ysm upload <auth|custom> <path>} - install one local {@code .ysm} file into
      * {@code config/ysmu/auth} or {@code config/ysmu/custom}.
      *
-     * <p><b>Who reads the path.</b> The path belongs to whoever executes the command: a player's client owns it (the
+     * <p>
+     * <b>Who reads the path.</b> The path belongs to whoever executes the command: a player's client owns it (the
      * dedicated server cannot read a player's disk), so the command asks that client to read, pre-validate and upload
      * the bytes ({@code ServerModelUploadManager#requestClientUpload}); a console/command-block sender has no client,
      * so the server reads its own local path and copies the file into the target directory
      * ({@code ServerModelUploadManager#installFromServerPath}). Both paths end in the same validator and installer,
-     * so the destination, the validation and the rename-if-taken rules cannot differ between them.</p>
+     * so the destination, the validation and the rename-if-taken rules cannot differ between them.
+     * </p>
      *
-     * <p><b>Permission level 4, re-checked here.</b> The whole command is gated at level 2 by the framework and by
+     * <p>
+     * <b>Permission level 4, re-checked here.</b> The whole command is gated at level 2 by the framework and by
      * {@link #processCommand}; that is not enough for an operation that writes into the server's model catalog, so
      * this method re-checks level 4 in-body - the same shape {@link #processDebug} uses. The network path
      * ({@code ServerModelUploadManager#acceptChunk}) re-checks the same node on every chunk, because a client can send
      * an upload packet without going through this command. An explicit ServerUtilities rank ALLOW on
      * {@code command.ysmu.ysm.upload} replaces both checks ({@link #rankAllows}); with ServerUtilities absent, or
-     * with no rank entry, they are exactly the vanilla level-4 checks.</p>
+     * with no rank entry, they are exactly the vanilla level-4 checks.
+     * </p>
      *
-     * <p><b>Feedback.</b> A player sender gets one line only when their client cannot read the path (no YSMU
+     * <p>
+     * <b>Feedback.</b> A player sender gets one line only when their client cannot read the path (no YSMU
      * handshake recorded - a vanilla client has no way to answer the request); otherwise the client's upload task
      * reports its own read/validation failures and the server replies with the final file name once it writes the
      * file. The reply is a port addition: upstream has no upload command, and every other YSMU subcommand reports
      * what it did. All keys are {@code %s}-only because {@code ChatComponentTranslation} refuses other conversions
-     * on 1.7.10.</p>
+     * on 1.7.10.
+     * </p>
      *
-     * <p><b>No automatic reload.</b> The file lands on disk and the sender is told to run {@code /ysm reload};
-     * that is the owner's explicit decision (a player-triggered upload must not force a whole-catalog resync).</p>
+     * <p>
+     * <b>No automatic reload.</b> The file lands on disk and the sender is told to run {@code /ysm reload};
+     * that is the owner's explicit decision (a player-triggered upload must not force a whole-catalog resync).
+     * </p>
      */
     private void processUpload(ICommandSender sender, String[] args) {
         if (!rankAllows(sender, ServerUtilitiesCompat.Subcommand.UPLOAD)
@@ -1700,8 +1709,7 @@ public class YsmCommand extends CommandBase {
         if (sender instanceof EntityPlayerMP) {
             EntityPlayerMP player = (EntityPlayerMP) sender;
             if (!ServerModelUploadManager.requestClientUpload(player, target, path)) {
-                player.addChatMessage(
-                    new ChatComponentTranslation("commands.yes_steve_model.upload.client_missing"));
+                player.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.upload.client_missing"));
             }
             return;
         }
@@ -1719,13 +1727,12 @@ public class YsmCommand extends CommandBase {
     /**
      * The path of {@code /ysm upload <auth|custom> <path>}: every argument from index 2 re-joined with single spaces
      * (1.7.10 splits the command line on spaces even inside quotes, so this is also how a path with spaces is
-     * reassembled), then one surrounding pair of double quotes stripped - the same convention {@link #parseEvalExpression}
+     * reassembled), then one surrounding pair of double quotes stripped - the same convention
+     * {@link #parseEvalExpression}
      * uses.
      */
     static String parseUploadPath(String[] args) {
-        return stripOneQuotePair(
-            joinCommandArguments(args, 2)
-                .trim());
+        return stripOneQuotePair(joinCommandArguments(args, 2).trim());
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -1736,16 +1743,20 @@ public class YsmCommand extends CommandBase {
      * {@code /ysm manage} - open the server model-manage GUI for the issuing player (phase55; a port of
      * LgeacyYSM's {@code command/sub/ManageCommand.java:24-40} and its {@code RequestServerModelInfo} packet).
      *
-     * <p>The server lists the top-level entries of {@code config/ysmu/custom} and {@code config/ysmu/auth}
+     * <p>
+     * The server lists the top-level entries of {@code config/ysmu/custom} and {@code config/ysmu/auth}
      * ({@code ServerModelManage.listEntries}) and sends them to the player, whose client opens
      * {@code ModelManageScreen}. The GUI's own packets (refresh, delete/move/rename, upload) re-check the same
      * ServerUtilities node plus the vanilla level-4 gate server-side
      * ({@code RefreshModelManage.Handler}, {@code HandleFile.Handler}), so this command is only the entry point, not
      * the security boundary. An explicit rank ALLOW on {@code command.ysmu.ysm.manage} replaces both level-4 checks
-     * ({@link #rankAllows}); with ServerUtilities absent, or with no rank entry, they are exactly the vanilla checks.</p>
+     * ({@link #rankAllows}); with ServerUtilities absent, or with no rank entry, they are exactly the vanilla checks.
+     * </p>
      *
-     * <p><b>Player-only.</b> Lgeacy opens a client GUI, so the sender must have a client: {@code getPlayerOrException}
-     * on its side, {@code commands.generic.player.notFound} here. A console sender has no GUI to open.</p>
+     * <p>
+     * <b>Player-only.</b> Lgeacy opens a client GUI, so the sender must have a client: {@code getPlayerOrException}
+     * on its side, {@code commands.generic.player.notFound} here. A console sender has no GUI to open.
+     * </p>
      */
     private void processManage(ICommandSender sender) {
         if (!rankAllows(sender, ServerUtilitiesCompat.Subcommand.MANAGE)
@@ -1799,11 +1810,19 @@ public class YsmCommand extends CommandBase {
 
     private static void processReloadStatus(ICommandSender sender) {
         ReloadProgress progress = ServerModelManager.reloadProgress();
-        sendReloadFeedback(sender, new ChatComponentTranslation("message.yes_steve_model.model.reload.status",
-            progress.mode().label(), new ChatComponentTranslation(progress.phaseKey()),
-            Integer.toString(progress.processed()), progress.total() < 0 ? "?" : Integer.toString(progress.total()),
-            Integer.toString(progress.loaded()), Integer.toString(progress.reused()),
-            Integer.toString(ServerModelManager.CACHE_NAME_INFO.size()), Long.toString(progress.elapsedMillis())));
+        sendReloadFeedback(
+            sender,
+            new ChatComponentTranslation(
+                "message.yes_steve_model.model.reload.status",
+                progress.mode()
+                    .label(),
+                new ChatComponentTranslation(progress.phaseKey()),
+                Integer.toString(progress.processed()),
+                progress.total() < 0 ? "?" : Integer.toString(progress.total()),
+                Integer.toString(progress.loaded()),
+                Integer.toString(progress.reused()),
+                Integer.toString(ServerModelManager.CACHE_NAME_INFO.size()),
+                Long.toString(progress.elapsedMillis())));
     }
 
     private void processReload(ICommandSender sender, ReloadProgress.Mode mode) {
@@ -1822,8 +1841,11 @@ public class YsmCommand extends CommandBase {
             ysmu.LOG.error("Failed to reload YSM model catalog; retaining the previous catalog", failure);
             sendReloadFeedback(sender, new ChatComponentTranslation("message.yes_steve_model.model.reload.failed"));
         });
-        sendReloadFeedback(sender, new ChatComponentTranslation(
-            started ? "message.yes_steve_model.model.reload.started" : "message.yes_steve_model.model.reload.busy"));
+        sendReloadFeedback(
+            sender,
+            new ChatComponentTranslation(
+                started ? "message.yes_steve_model.model.reload.started"
+                    : "message.yes_steve_model.model.reload.busy"));
     }
 
     private static void sendReloadFeedback(ICommandSender sender, IChatComponent message) {
@@ -1857,9 +1879,11 @@ public class YsmCommand extends CommandBase {
 
         // CU-02: 语言串只能是 %s（%.2f 会被 ChatComponentTranslation 当作非法格式串并抛异常），
         // 且 %.2f 必须接收 double —— 传 long 会抛 IllegalFormatConversionException。
-        sendReloadFeedback(sender, new ChatComponentTranslation(
-            "message.yes_steve_model.model.reload.info",
-            String.format(Locale.ROOT, "%.2f", (double) elapsedMillis)));
+        sendReloadFeedback(
+            sender,
+            new ChatComponentTranslation(
+                "message.yes_steve_model.model.reload.info",
+                String.format(Locale.ROOT, "%.2f", (double) elapsedMillis)));
     }
 
     private void checkModelFiles(List<IChatComponent> warnings, Path rootPath) {
@@ -1872,7 +1896,11 @@ public class YsmCommand extends CommandBase {
             boolean noMainModelFile = true;
             boolean noArmModelFile = true;
             boolean noTextureFile = true;
-            Collection<File> files = FileUtils.listFiles(rootPath.resolve(dirName).toFile(), FileFileFilter.FILE, null);
+            Collection<File> files = FileUtils.listFiles(
+                rootPath.resolve(dirName)
+                    .toFile(),
+                FileFileFilter.FILE,
+                null);
             for (File file : files) {
                 String fileName = file.getName();
                 if (MAIN_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
@@ -1887,18 +1915,26 @@ public class YsmCommand extends CommandBase {
                     name = name.substring(0, name.length() - 4);
                     if (!isValidResourceLocation(name)) {
                         String showName = String.format("%s/%s.png", dirName, name);
-                        warnings.add(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.texture_name", showName));
+                        warnings.add(
+                            new ChatComponentTranslation(
+                                "message.yes_steve_model.model.reload.error.texture_name",
+                                showName));
                     }
                 }
             }
             if (noMainModelFile) {
-                warnings.add(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_main_file", dirName));
+                warnings.add(
+                    new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_main_file", dirName));
             }
             if (noArmModelFile) {
-                warnings.add(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_arm_file", dirName));
+                warnings.add(
+                    new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_arm_file", dirName));
             }
             if (noTextureFile) {
-                warnings.add(new ChatComponentTranslation("message.yes_steve_model.model.reload.error.no_texture_file", dirName));
+                warnings.add(
+                    new ChatComponentTranslation(
+                        "message.yes_steve_model.model.reload.error.no_texture_file",
+                        dirName));
             }
         }
     }

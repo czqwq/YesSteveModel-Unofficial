@@ -1,14 +1,15 @@
 package rip.ysm.algorithms;
 
-import com.fox.ysmu.nativebridge.NativeCodecs;
-
-import rip.ysm.zstd.ZstdUtil;
-
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
+import com.fox.ysmu.nativebridge.NativeCodecs;
+
+import rip.ysm.zstd.ZstdUtil;
+
 public class YsmZstd {
+
     /**
      * 解压 YSM 魔改过的 zstd 帧。
      *
@@ -26,7 +27,16 @@ public class YsmZstd {
      * 默认路径（模型缓存/磁盘模型读取）仍用无限上限，只有网络上传的校验走这里。
      */
     public static byte[] decompress(byte[] rawData, long maxOutputBytes) throws IOException {
-        byte[] data = YsmZstd.wash(rawData == null ? null : rawData.clone());
+        // 公共入口默认假设调用方可能复用入参，所以先克隆；wash 仍需就地改写。
+        return decompressOwned(rawData == null ? null : rawData.clone(), maxOutputBytes);
+    }
+
+    /**
+     * 评审 12：调用方保证 {@code rawData} 是独占的、不会再被读取时使用。{@link #wash(byte[])} 会就地改写
+     * 块头，这里省掉 {@link #decompress(byte[], long)} 的整份克隆。只允许传刚解密/刚切出的私有数组。
+     */
+    public static byte[] decompressOwned(byte[] rawData, long maxOutputBytes) throws IOException {
+        byte[] data = YsmZstd.wash(rawData);
         // The native layer is a standard-zstd codec; `wash` above has already turned the YSM frame into
         // one, so it can take the same bytes. It declines (null) frames with no declared content size and
         // when the layer is unavailable, which is exactly when the Java streaming path below is needed.
@@ -51,7 +61,8 @@ public class YsmZstd {
             throw new IllegalArgumentException("Invalid data length");
         }
 
-        ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer buffer = ByteBuffer.wrap(data)
+            .order(ByteOrder.LITTLE_ENDIAN);
 
         int magic = buffer.getInt(0);
         if (magic != 0xFD2FB528) {
@@ -113,7 +124,8 @@ public class YsmZstd {
             throw new IllegalArgumentException("Invalid data length");
         }
 
-        ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer buffer = ByteBuffer.wrap(data)
+            .order(ByteOrder.LITTLE_ENDIAN);
         int magic = buffer.getInt(0);
         if (magic != 0xFD2FB528) {
             throw new IllegalArgumentException("Not a standard ZSTD frame.");

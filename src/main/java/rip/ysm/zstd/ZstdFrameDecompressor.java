@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -13,9 +11,7 @@
  */
 package rip.ysm.zstd;
 
-
-import java.util.Arrays;
-
+import static java.lang.String.format;
 import static rip.ysm.zstd.BitInputStream.peekBits;
 import static rip.ysm.zstd.Constants.COMPRESSED_BLOCK;
 import static rip.ysm.zstd.Constants.COMPRESSED_LITERALS_BLOCK;
@@ -52,67 +48,61 @@ import static rip.ysm.zstd.Util.fail;
 import static rip.ysm.zstd.Util.get24BitLittleEndian;
 import static rip.ysm.zstd.Util.mask;
 import static rip.ysm.zstd.Util.verify;
-import static java.lang.String.format;
 import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
 
+import java.util.Arrays;
+
 @SuppressWarnings("removal")
-class ZstdFrameDecompressor
-{
-    private static final int[] DEC_32_TABLE = {4, 1, 2, 1, 4, 4, 4, 4};
-    private static final int[] DEC_64_TABLE = {0, 0, 0, -1, 0, 1, 2, 3};
+class ZstdFrameDecompressor {
+
+    private static final int[] DEC_32_TABLE = { 4, 1, 2, 1, 4, 4, 4, 4 };
+    private static final int[] DEC_64_TABLE = { 0, 0, 0, -1, 0, 1, 2, 3 };
 
     private static final int V07_MAGIC_NUMBER = 0xFD2FB527;
 
     static final int MAX_WINDOW_SIZE = 1 << 23;
 
-    private static final int[] LITERALS_LENGTH_BASE = {
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-            16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000,
-            0x2000, 0x4000, 0x8000, 0x10000};
+    private static final int[] LITERALS_LENGTH_BASE = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18,
+        20, 22, 24, 28, 32, 40, 48, 64, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000 };
 
-    private static final int[] MATCH_LENGTH_BASE = {
-            3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-            19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-            35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 0x83, 0x103, 0x203, 0x403, 0x803,
-            0x1003, 0x2003, 0x4003, 0x8003, 0x10003};
+    private static final int[] MATCH_LENGTH_BASE = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 0x83, 0x103,
+        0x203, 0x403, 0x803, 0x1003, 0x2003, 0x4003, 0x8003, 0x10003 };
 
-    private static final int[] OFFSET_CODES_BASE = {
-            0, 1, 1, 5, 0xD, 0x1D, 0x3D, 0x7D,
-            0xFD, 0x1FD, 0x3FD, 0x7FD, 0xFFD, 0x1FFD, 0x3FFD, 0x7FFD,
-            0xFFFD, 0x1FFFD, 0x3FFFD, 0x7FFFD, 0xFFFFD, 0x1FFFFD, 0x3FFFFD, 0x7FFFFD,
-            0xFFFFFD, 0x1FFFFFD, 0x3FFFFFD, 0x7FFFFFD, 0xFFFFFFD};
+    private static final int[] OFFSET_CODES_BASE = { 0, 1, 1, 5, 0xD, 0x1D, 0x3D, 0x7D, 0xFD, 0x1FD, 0x3FD, 0x7FD,
+        0xFFD, 0x1FFD, 0x3FFD, 0x7FFD, 0xFFFD, 0x1FFFD, 0x3FFFD, 0x7FFFD, 0xFFFFD, 0x1FFFFD, 0x3FFFFD, 0x7FFFFD,
+        0xFFFFFD, 0x1FFFFFD, 0x3FFFFFD, 0x7FFFFFD, 0xFFFFFFD };
 
     private static final FiniteStateEntropy.Table DEFAULT_LITERALS_LENGTH_TABLE = new FiniteStateEntropy.Table(
-            6,
-            new int[] {
-                    0, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 32, 0, 0, 32, 0, 32, 0, 32, 0, 0, 32, 0, 32, 0, 32, 0, 0, 16, 32, 0, 0, 48, 16, 32, 32, 32,
-                    32, 32, 32, 32, 32, 0, 32, 32, 32, 32, 32, 32, 0, 0, 0, 0},
-            new byte[] {
-                    0, 0, 1, 3, 4, 6, 7, 9, 10, 12, 14, 16, 18, 19, 21, 22, 24, 25, 26, 27, 29, 31, 0, 1, 2, 4, 5, 7, 8, 10, 11, 13, 16, 17, 19, 20, 22, 23, 25, 25, 26, 28, 30, 0,
-                    1, 2, 3, 5, 6, 8, 9, 11, 12, 15, 17, 18, 20, 21, 23, 24, 35, 34, 33, 32},
-            new byte[] {
-                    4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 4, 4, 5, 5, 5, 5, 5, 5, 5, 6, 5, 5, 5, 5, 5, 5, 4, 4, 5, 6, 6, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
-                    6, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6});
+        6,
+        new int[] { 0, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 32, 0, 0, 32, 0, 32, 0, 32, 0,
+            0, 32, 0, 32, 0, 32, 0, 0, 16, 32, 0, 0, 48, 16, 32, 32, 32, 32, 32, 32, 32, 32, 0, 32, 32, 32, 32, 32, 32,
+            0, 0, 0, 0 },
+        new byte[] { 0, 0, 1, 3, 4, 6, 7, 9, 10, 12, 14, 16, 18, 19, 21, 22, 24, 25, 26, 27, 29, 31, 0, 1, 2, 4, 5, 7,
+            8, 10, 11, 13, 16, 17, 19, 20, 22, 23, 25, 25, 26, 28, 30, 0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 15, 17, 18, 20,
+            21, 23, 24, 35, 34, 33, 32 },
+        new byte[] { 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 4, 4, 5, 5, 5, 5, 5, 5, 5, 6, 5,
+            5, 5, 5, 5, 5, 4, 4, 5, 6, 6, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6 });
 
     private static final FiniteStateEntropy.Table DEFAULT_OFFSET_CODES_TABLE = new FiniteStateEntropy.Table(
-            5,
-            new int[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0},
-            new byte[] {0, 6, 9, 15, 21, 3, 7, 12, 18, 23, 5, 8, 14, 20, 2, 7, 11, 17, 22, 4, 8, 13, 19, 1, 6, 10, 16, 28, 27, 26, 25, 24},
-            new byte[] {5, 4, 5, 5, 5, 5, 4, 5, 5, 5, 5, 4, 5, 5, 5, 4, 5, 5, 5, 5, 4, 5, 5, 5, 4, 5, 5, 5, 5, 5, 5, 5});
+        5,
+        new int[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0 },
+        new byte[] { 0, 6, 9, 15, 21, 3, 7, 12, 18, 23, 5, 8, 14, 20, 2, 7, 11, 17, 22, 4, 8, 13, 19, 1, 6, 10, 16, 28,
+            27, 26, 25, 24 },
+        new byte[] { 5, 4, 5, 5, 5, 5, 4, 5, 5, 5, 5, 4, 5, 5, 5, 4, 5, 5, 5, 5, 4, 5, 5, 5, 4, 5, 5, 5, 5, 5, 5, 5 });
 
     private static final FiniteStateEntropy.Table DEFAULT_MATCH_LENGTH_TABLE = new FiniteStateEntropy.Table(
-            6,
-            new int[] {
-                    0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 32, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 48, 16, 32, 32, 32, 32,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-            new byte[] {
-                    0, 1, 2, 3, 5, 6, 8, 10, 13, 16, 19, 22, 25, 28, 31, 33, 35, 37, 39, 41, 43, 45, 1, 2, 3, 4, 6, 7, 9, 12, 15, 18, 21, 24, 27, 30, 32, 34, 36, 38, 40, 42, 44, 1,
-                    1, 2, 4, 5, 7, 8, 11, 14, 17, 20, 23, 26, 29, 52, 51, 50, 49, 48, 47, 46},
-            new byte[] {
-                    6, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6,
-                    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6});
+        6,
+        new int[] { 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 32, 0, 32, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 48, 16, 32, 32, 32, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        new byte[] { 0, 1, 2, 3, 5, 6, 8, 10, 13, 16, 19, 22, 25, 28, 31, 33, 35, 37, 39, 41, 43, 45, 1, 2, 3, 4, 6, 7,
+            9, 12, 15, 18, 21, 24, 27, 30, 32, 34, 36, 38, 40, 42, 44, 1, 1, 2, 4, 5, 7, 8, 11, 14, 17, 20, 23, 26, 29,
+            52, 51, 50, 49, 48, 47, 46 },
+        new byte[] { 6, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6,
+            6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6 });
 
-    private final byte[] literals = new byte[MAX_BLOCK_SIZE + SIZE_OF_LONG]; // extra space to allow for long-at-a-time copy
+    private final byte[] literals = new byte[MAX_BLOCK_SIZE + SIZE_OF_LONG]; // extra space to allow for long-at-a-time
+                                                                             // copy
 
     // current buffer containing literals
     private Object literalsBase;
@@ -132,14 +122,8 @@ class ZstdFrameDecompressor
     private final Huffman huffman = new Huffman();
     private final FseTableReader fse = new FseTableReader();
 
-    public int decompress(
-            final Object inputBase,
-            final long inputAddress,
-            final long inputLimit,
-            final Object outputBase,
-            final long outputAddress,
-            final long outputLimit)
-    {
+    public int decompress(final Object inputBase, final long inputAddress, final long inputLimit,
+        final Object outputBase, final long outputAddress, final long outputLimit) {
         if (outputAddress == outputLimit) {
             return 0;
         }
@@ -181,7 +165,15 @@ class ZstdFrameDecompressor
                         break;
                     case COMPRESSED_BLOCK:
                         verify(input + blockSize <= inputLimit, input, "Not enough input bytes");
-                        decodedSize = decodeCompressedBlock(inputBase, input, blockSize, outputBase, output, outputLimit, frameHeader.windowSize, outputAddress);
+                        decodedSize = decodeCompressedBlock(
+                            inputBase,
+                            input,
+                            blockSize,
+                            outputBase,
+                            output,
+                            outputLimit,
+                            frameHeader.windowSize,
+                            outputAddress);
                         input += blockSize;
                         break;
                     default:
@@ -189,8 +181,7 @@ class ZstdFrameDecompressor
                 }
 
                 output += decodedSize;
-            }
-            while (!lastBlock);
+            } while (!lastBlock);
 
             if (frameHeader.hasChecksum) {
                 int decodedFrameSize = (int) (output - outputStart);
@@ -200,7 +191,12 @@ class ZstdFrameDecompressor
                 verify(input + SIZE_OF_INT <= inputLimit, input, "Not enough input bytes");
                 int checksum = UNSAFE.getInt(inputBase, input);
                 if (checksum != (int) hash) {
-                    throw new MalformedInputException(input, format("Bad checksum. Expected: %s, actual: %s", Integer.toHexString(checksum), Integer.toHexString((int) hash)));
+                    throw new MalformedInputException(
+                        input,
+                        format(
+                            "Bad checksum. Expected: %s, actual: %s",
+                            Integer.toHexString(checksum),
+                            Integer.toHexString((int) hash)));
                 }
 
                 input += SIZE_OF_INT;
@@ -210,8 +206,7 @@ class ZstdFrameDecompressor
         return (int) (output - outputAddress);
     }
 
-    void reset()
-    {
+    void reset() {
         previousOffsets[0] = 1;
         previousOffsets[1] = 4;
         previousOffsets[2] = 8;
@@ -221,16 +216,16 @@ class ZstdFrameDecompressor
         currentMatchLengthTable = null;
     }
 
-    static int decodeRawBlock(Object inputBase, long inputAddress, int blockSize, Object outputBase, long outputAddress, long outputLimit)
-    {
+    static int decodeRawBlock(Object inputBase, long inputAddress, int blockSize, Object outputBase, long outputAddress,
+        long outputLimit) {
         verify(outputAddress + blockSize <= outputLimit, inputAddress, "Output buffer too small");
 
         UNSAFE.copyMemory(inputBase, inputAddress, outputBase, outputAddress, blockSize);
         return blockSize;
     }
 
-    static int decodeRleBlock(int size, Object inputBase, long inputAddress, Object outputBase, long outputAddress, long outputLimit)
-    {
+    static int decodeRleBlock(int size, Object inputBase, long inputAddress, Object outputBase, long outputAddress,
+        long outputLimit) {
         verify(outputAddress + size <= outputLimit, inputAddress, "Output buffer too small");
 
         long output = outputAddress;
@@ -238,21 +233,19 @@ class ZstdFrameDecompressor
 
         int remaining = size;
         if (remaining >= SIZE_OF_LONG) {
-            long packed = value
-                    | (value << 8)
-                    | (value << 16)
-                    | (value << 24)
-                    | (value << 32)
-                    | (value << 40)
-                    | (value << 48)
-                    | (value << 56);
+            long packed = value | (value << 8)
+                | (value << 16)
+                | (value << 24)
+                | (value << 32)
+                | (value << 40)
+                | (value << 48)
+                | (value << 56);
 
             do {
                 UNSAFE.putLong(outputBase, output, packed);
                 output += SIZE_OF_LONG;
                 remaining -= SIZE_OF_LONG;
-            }
-            while (remaining >= SIZE_OF_LONG);
+            } while (remaining >= SIZE_OF_LONG);
         }
 
         for (int i = 0; i < remaining; i++) {
@@ -263,16 +256,8 @@ class ZstdFrameDecompressor
         return size;
     }
 
-    int decodeCompressedBlock(
-            Object inputBase,
-            final long inputAddress,
-            int blockSize,
-            Object outputBase,
-            long outputAddress,
-            long outputLimit,
-            int windowSize,
-            long outputAbsoluteBaseAddress)
-    {
+    int decodeCompressedBlock(Object inputBase, final long inputAddress, int blockSize, Object outputBase,
+        long outputAddress, long outputLimit, int windowSize, long outputAbsoluteBaseAddress) {
         long inputLimit = inputAddress + blockSize;
         long input = inputAddress;
 
@@ -304,18 +289,21 @@ class ZstdFrameDecompressor
         verify(windowSize <= MAX_WINDOW_SIZE, input, "Window size too large (not yet supported)");
 
         return decompressSequences(
-                inputBase, input, inputAddress + blockSize,
-                outputBase, outputAddress, outputLimit,
-                literalsBase, literalsAddress, literalsLimit,
-                outputAbsoluteBaseAddress);
+            inputBase,
+            input,
+            inputAddress + blockSize,
+            outputBase,
+            outputAddress,
+            outputLimit,
+            literalsBase,
+            literalsAddress,
+            literalsLimit,
+            outputAbsoluteBaseAddress);
     }
 
-    private int decompressSequences(
-            final Object inputBase, final long inputAddress, final long inputLimit,
-            final Object outputBase, final long outputAddress, final long outputLimit,
-            final Object literalsBase, final long literalsAddress, final long literalsLimit,
-            long outputAbsoluteBaseAddress)
-    {
+    private int decompressSequences(final Object inputBase, final long inputAddress, final long inputLimit,
+        final Object outputBase, final long outputAddress, final long outputLimit, final Object literalsBase,
+        final long literalsAddress, final long literalsLimit, long outputAbsoluteBaseAddress) {
         final long fastOutputLimit = outputLimit - SIZE_OF_LONG;
         final long fastMatchOutputLimit = fastOutputLimit - SIZE_OF_LONG;
 
@@ -334,8 +322,7 @@ class ZstdFrameDecompressor
                 verify(input + SIZE_OF_SHORT <= inputLimit, input, "Not enough input bytes");
                 sequenceCount = (UNSAFE.getShort(inputBase, input) & 0xFFFF) + LONG_NUMBER_OF_SEQUENCES;
                 input += SIZE_OF_SHORT;
-            }
-            else if (sequenceCount > 127) {
+            } else if (sequenceCount > 127) {
                 verify(input < inputLimit, input, "Not enough input bytes");
                 sequenceCount = ((sequenceCount - 128) << 8) + (UNSAFE.getByte(inputBase, input++) & 0xFF);
             }
@@ -389,7 +376,12 @@ class ZstdFrameDecompressor
             while (sequenceCount > 0) {
                 sequenceCount--;
 
-                BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
+                BitInputStream.Loader loader = new BitInputStream.Loader(
+                    inputBase,
+                    input,
+                    currentAddress,
+                    bits,
+                    bitsConsumed);
                 loader.load();
                 bitsConsumed = loader.getBitsConsumed();
                 bits = loader.getBits();
@@ -423,8 +415,7 @@ class ZstdFrameDecompressor
                         int temp;
                         if (offset == 3) {
                             temp = previousOffsets[0] - 1;
-                        }
-                        else {
+                        } else {
                             temp = previousOffsets[offset];
                         }
 
@@ -439,12 +430,10 @@ class ZstdFrameDecompressor
                         previousOffsets[0] = temp;
 
                         offset = temp;
-                    }
-                    else {
+                    } else {
                         offset = previousOffsets[0];
                     }
-                }
-                else {
+                } else {
                     previousOffsets[2] = previousOffsets[1];
                     previousOffsets[1] = previousOffsets[0];
                     previousOffsets[0] = offset;
@@ -464,7 +453,12 @@ class ZstdFrameDecompressor
 
                 int totalBits = literalsLengthBits + matchLengthBits + offsetBits;
                 if (totalBits > 64 - 7 - (LITERAL_LENGTH_TABLE_LOG + MATCH_LENGTH_TABLE_LOG + OFFSET_TABLE_LOG)) {
-                    BitInputStream.Loader loader1 = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
+                    BitInputStream.Loader loader1 = new BitInputStream.Loader(
+                        inputBase,
+                        input,
+                        currentAddress,
+                        bits,
+                        bitsConsumed);
                     loader1.load();
 
                     bitsConsumed = loader1.getBitsConsumed();
@@ -475,15 +469,18 @@ class ZstdFrameDecompressor
                 int numberOfBits;
 
                 numberOfBits = literalsLengthNumbersOfBits[literalsLengthState];
-                literalsLengthState = (int) (literalsLengthNewStates[literalsLengthState] + peekBits(bitsConsumed, bits, numberOfBits)); // <= 9 bits
+                literalsLengthState = (int) (literalsLengthNewStates[literalsLengthState]
+                    + peekBits(bitsConsumed, bits, numberOfBits)); // <= 9 bits
                 bitsConsumed += numberOfBits;
 
                 numberOfBits = matchLengthNumbersOfBits[matchLengthState];
-                matchLengthState = (int) (matchLengthNewStates[matchLengthState] + peekBits(bitsConsumed, bits, numberOfBits)); // <= 9 bits
+                matchLengthState = (int) (matchLengthNewStates[matchLengthState]
+                    + peekBits(bitsConsumed, bits, numberOfBits)); // <= 9 bits
                 bitsConsumed += numberOfBits;
 
                 numberOfBits = offsetCodesNumbersOfBits[offsetCodesState];
-                offsetCodesState = (int) (offsetCodesNewStates[offsetCodesState] + peekBits(bitsConsumed, bits, numberOfBits)); // <= 8 bits
+                offsetCodesState = (int) (offsetCodesNewStates[offsetCodesState]
+                    + peekBits(bitsConsumed, bits, numberOfBits)); // <= 8 bits
                 bitsConsumed += numberOfBits;
 
                 final long literalOutputLimit = output + literalsLength;
@@ -497,13 +494,27 @@ class ZstdFrameDecompressor
                 verify(matchAddress >= outputAbsoluteBaseAddress, input, "Input is corrupted");
 
                 if (literalOutputLimit > fastOutputLimit) {
-                    executeLastSequence(outputBase, output, literalOutputLimit, matchOutputLimit, fastOutputLimit, literalsInput, matchAddress);
-                }
-                else {
+                    executeLastSequence(
+                        outputBase,
+                        output,
+                        literalOutputLimit,
+                        matchOutputLimit,
+                        fastOutputLimit,
+                        literalsInput,
+                        matchAddress);
+                } else {
                     // copy literals. literalOutputLimit <= fastOutputLimit, so we can copy
                     // long at a time with over-copy
                     output = copyLiterals(outputBase, literalsBase, output, literalsInput, literalOutputLimit);
-                    copyMatch(outputBase, fastOutputLimit, output, offset, matchOutputLimit, matchAddress, matchLength, fastMatchOutputLimit);
+                    copyMatch(
+                        outputBase,
+                        fastOutputLimit,
+                        output,
+                        offset,
+                        matchOutputLimit,
+                        matchAddress,
+                        matchLength,
+                        fastMatchOutputLimit);
                 }
                 output = matchOutputLimit;
                 literalsInput = literalEnd;
@@ -516,8 +527,8 @@ class ZstdFrameDecompressor
         return (int) (output - outputAddress);
     }
 
-    private static long copyLastLiteral(long input, Object literalsBase, long literalsInput, long literalsLimit, Object outputBase, long output, long outputLimit)
-    {
+    private static long copyLastLiteral(long input, Object literalsBase, long literalsInput, long literalsLimit,
+        Object outputBase, long output, long outputLimit) {
         long lastLiteralsSize = literalsLimit - literalsInput;
         verify(output + lastLiteralsSize <= outputLimit, input, "Output buffer too small");
         UNSAFE.copyMemory(literalsBase, literalsInput, outputBase, output, lastLiteralsSize);
@@ -525,27 +536,29 @@ class ZstdFrameDecompressor
         return output;
     }
 
-    private static void copyMatch(Object outputBase,
-            long fastOutputLimit,
-            long output,
-            int offset,
-            long matchOutputLimit,
-            long matchAddress,
-            int matchLength,
-            long fastMatchOutputLimit)
-    {
+    private static void copyMatch(Object outputBase, long fastOutputLimit, long output, int offset,
+        long matchOutputLimit, long matchAddress, int matchLength, long fastMatchOutputLimit) {
         matchAddress = copyMatchHead(outputBase, output, offset, matchAddress);
         output += SIZE_OF_LONG;
         matchLength -= SIZE_OF_LONG; // first 8 bytes copied above
 
-        copyMatchTail(outputBase, fastOutputLimit, output, matchOutputLimit, matchAddress, matchLength, fastMatchOutputLimit);
+        copyMatchTail(
+            outputBase,
+            fastOutputLimit,
+            output,
+            matchOutputLimit,
+            matchAddress,
+            matchLength,
+            fastMatchOutputLimit);
     }
 
-    private static void copyMatchTail(Object outputBase, long fastOutputLimit, long output, long matchOutputLimit, long matchAddress, int matchLength, long fastMatchOutputLimit)
-    {
-        // fastMatchOutputLimit is just fastOutputLimit - SIZE_OF_LONG. It needs to be passed in so that it can be computed once for the
+    private static void copyMatchTail(Object outputBase, long fastOutputLimit, long output, long matchOutputLimit,
+        long matchAddress, int matchLength, long fastMatchOutputLimit) {
+        // fastMatchOutputLimit is just fastOutputLimit - SIZE_OF_LONG. It needs to be passed in so that it can be
+        // computed once for the
         // whole invocation to decompressSequences. Otherwise, we'd just compute it here.
-        // If matchOutputLimit is < fastMatchOutputLimit, we know that even after the head (8 bytes) has been copied, the output pointer
+        // If matchOutputLimit is < fastMatchOutputLimit, we know that even after the head (8 bytes) has been copied,
+        // the output pointer
         // will be within fastOutputLimit, so it's safe to copy blindly before checking the limit condition
         if (matchOutputLimit < fastMatchOutputLimit) {
             int copied = 0;
@@ -554,10 +567,8 @@ class ZstdFrameDecompressor
                 output += SIZE_OF_LONG;
                 matchAddress += SIZE_OF_LONG;
                 copied += SIZE_OF_LONG;
-            }
-            while (copied < matchLength);
-        }
-        else {
+            } while (copied < matchLength);
+        } else {
             while (output < fastOutputLimit) {
                 UNSAFE.putLong(outputBase, output, UNSAFE.getLong(outputBase, matchAddress));
                 matchAddress += SIZE_OF_LONG;
@@ -570,8 +581,7 @@ class ZstdFrameDecompressor
         }
     }
 
-    private static long copyMatchHead(Object outputBase, long output, int offset, long matchAddress)
-    {
+    private static long copyMatchHead(Object outputBase, long output, int offset, long matchAddress) {
         // copy match
         if (offset < 8) {
             // 8 bytes apart so that we can copy long-at-a-time below
@@ -586,29 +596,26 @@ class ZstdFrameDecompressor
 
             UNSAFE.putInt(outputBase, output + 4, UNSAFE.getInt(outputBase, matchAddress));
             matchAddress -= decrement64;
-        }
-        else {
+        } else {
             UNSAFE.putLong(outputBase, output, UNSAFE.getLong(outputBase, matchAddress));
             matchAddress += SIZE_OF_LONG;
         }
         return matchAddress;
     }
 
-    private static long copyLiterals(Object outputBase, Object literalsBase, long output, long literalsInput, long literalOutputLimit)
-    {
+    private static long copyLiterals(Object outputBase, Object literalsBase, long output, long literalsInput,
+        long literalOutputLimit) {
         long literalInput = literalsInput;
         do {
             UNSAFE.putLong(outputBase, output, UNSAFE.getLong(literalsBase, literalInput));
             output += SIZE_OF_LONG;
             literalInput += SIZE_OF_LONG;
-        }
-        while (output < literalOutputLimit);
+        } while (output < literalOutputLimit);
         output = literalOutputLimit; // correction in case we over-copied
         return output;
     }
 
-    private long computeMatchLengthTable(int matchLengthType, Object inputBase, long input, long inputLimit)
-    {
+    private long computeMatchLengthTable(int matchLengthType, Object inputBase, long input, long inputLimit) {
         switch (matchLengthType) {
             case SEQUENCE_ENCODING_RLE:
                 verify(input < inputLimit, input, "Not enough input bytes");
@@ -626,7 +633,13 @@ class ZstdFrameDecompressor
                 verify(currentMatchLengthTable != null, input, "Expected match length table to be present");
                 break;
             case SEQUENCE_ENCODING_COMPRESSED:
-                input += fse.readFseTable(matchLengthTable, inputBase, input, inputLimit, MAX_MATCH_LENGTH_SYMBOL, MATCH_LENGTH_TABLE_LOG);
+                input += fse.readFseTable(
+                    matchLengthTable,
+                    inputBase,
+                    input,
+                    inputLimit,
+                    MAX_MATCH_LENGTH_SYMBOL,
+                    MATCH_LENGTH_TABLE_LOG);
                 currentMatchLengthTable = matchLengthTable;
                 break;
             default:
@@ -635,8 +648,7 @@ class ZstdFrameDecompressor
         return input;
     }
 
-    private long computeOffsetsTable(int offsetCodesType, Object inputBase, long input, long inputLimit)
-    {
+    private long computeOffsetsTable(int offsetCodesType, Object inputBase, long input, long inputLimit) {
         switch (offsetCodesType) {
             case SEQUENCE_ENCODING_RLE:
                 verify(input < inputLimit, input, "Not enough input bytes");
@@ -654,7 +666,13 @@ class ZstdFrameDecompressor
                 verify(currentOffsetCodesTable != null, input, "Expected match length table to be present");
                 break;
             case SEQUENCE_ENCODING_COMPRESSED:
-                input += fse.readFseTable(offsetCodesTable, inputBase, input, inputLimit, DEFAULT_MAX_OFFSET_CODE_SYMBOL, OFFSET_TABLE_LOG);
+                input += fse.readFseTable(
+                    offsetCodesTable,
+                    inputBase,
+                    input,
+                    inputLimit,
+                    DEFAULT_MAX_OFFSET_CODE_SYMBOL,
+                    OFFSET_TABLE_LOG);
                 currentOffsetCodesTable = offsetCodesTable;
                 break;
             default:
@@ -663,8 +681,7 @@ class ZstdFrameDecompressor
         return input;
     }
 
-    private long computeLiteralsTable(int literalsLengthType, Object inputBase, long input, long inputLimit)
-    {
+    private long computeLiteralsTable(int literalsLengthType, Object inputBase, long input, long inputLimit) {
         switch (literalsLengthType) {
             case SEQUENCE_ENCODING_RLE:
                 verify(input < inputLimit, input, "Not enough input bytes");
@@ -682,7 +699,13 @@ class ZstdFrameDecompressor
                 verify(currentLiteralsLengthTable != null, input, "Expected match length table to be present");
                 break;
             case SEQUENCE_ENCODING_COMPRESSED:
-                input += fse.readFseTable(literalsLengthTable, inputBase, input, inputLimit, MAX_LITERALS_LENGTH_SYMBOL, LITERAL_LENGTH_TABLE_LOG);
+                input += fse.readFseTable(
+                    literalsLengthTable,
+                    inputBase,
+                    input,
+                    inputLimit,
+                    MAX_LITERALS_LENGTH_SYMBOL,
+                    LITERAL_LENGTH_TABLE_LOG);
                 currentLiteralsLengthTable = literalsLengthTable;
                 break;
             default:
@@ -691,8 +714,8 @@ class ZstdFrameDecompressor
         return input;
     }
 
-    private void executeLastSequence(Object outputBase, long output, long literalOutputLimit, long matchOutputLimit, long fastOutputLimit, long literalInput, long matchAddress)
-    {
+    private void executeLastSequence(Object outputBase, long output, long literalOutputLimit, long matchOutputLimit,
+        long fastOutputLimit, long literalInput, long matchAddress) {
         // copy literals
         if (output < fastOutputLimit) {
             // wild copy
@@ -700,8 +723,7 @@ class ZstdFrameDecompressor
                 UNSAFE.putLong(outputBase, output, UNSAFE.getLong(literalsBase, literalInput));
                 output += SIZE_OF_LONG;
                 literalInput += SIZE_OF_LONG;
-            }
-            while (output < fastOutputLimit);
+            } while (output < fastOutputLimit);
 
             literalInput -= output - fastOutputLimit;
             output = fastOutputLimit;
@@ -721,8 +743,8 @@ class ZstdFrameDecompressor
         }
     }
 
-    private int decodeCompressedLiterals(Object inputBase, final long inputAddress, int blockSize, int literalsBlockType)
-    {
+    private int decodeCompressedLiterals(Object inputBase, final long inputAddress, int blockSize,
+        int literalsBlockType) {
         long input = inputAddress;
         verify(blockSize >= 5, input, "Not enough input bytes");
 
@@ -753,8 +775,8 @@ class ZstdFrameDecompressor
             }
             case 3: {
                 // read 5 little-endian bytes
-                long header = UNSAFE.getByte(inputBase, input) & 0xFF |
-                        (UNSAFE.getInt(inputBase, input + 1) & 0xFFFF_FFFFL) << 8;
+                long header = UNSAFE.getByte(inputBase, input) & 0xFF
+                    | (UNSAFE.getInt(inputBase, input + 1) & 0xFFFF_FFFFL) << 8;
 
                 headerSize = 5;
                 uncompressedSize = (int) ((header >>> 4) & mask(18));
@@ -781,16 +803,14 @@ class ZstdFrameDecompressor
 
         if (singleStream) {
             huffman.decodeSingleStream(inputBase, input, inputLimit, literals, literalsAddress, literalsLimit);
-        }
-        else {
+        } else {
             huffman.decode4Streams(inputBase, input, inputLimit, literals, literalsAddress, literalsLimit);
         }
 
         return headerSize + compressedSize;
     }
 
-    private int decodeRleLiterals(Object inputBase, final long inputAddress, int blockSize)
-    {
+    private int decodeRleLiterals(Object inputBase, final long inputAddress, int blockSize) {
         long input = inputAddress;
         int outputSize;
 
@@ -827,8 +847,7 @@ class ZstdFrameDecompressor
         return (int) (input - inputAddress);
     }
 
-    private int decodeRawLiterals(Object inputBase, final long inputAddress, long inputLimit)
-    {
+    private int decodeRawLiterals(Object inputBase, final long inputAddress, long inputLimit) {
         long input = inputAddress;
         int type = (UNSAFE.getByte(inputBase, input) >> 2) & 0b11;
 
@@ -845,8 +864,8 @@ class ZstdFrameDecompressor
                 break;
             case 3:
                 // read 3 little-endian bytes
-                int header = ((UNSAFE.getByte(inputBase, input) & 0xFF) |
-                        ((UNSAFE.getShort(inputBase, input + 1) & 0xFFFF) << 8));
+                int header = ((UNSAFE.getByte(inputBase, input) & 0xFF)
+                    | ((UNSAFE.getShort(inputBase, input + 1) & 0xFFFF) << 8));
 
                 literalSize = header >>> 4;
                 input += 3;
@@ -857,7 +876,8 @@ class ZstdFrameDecompressor
 
         verify(input + literalSize <= inputLimit, input, "Not enough input bytes");
 
-        // Set literals pointer to [input, literalSize], but only if we can copy 8 bytes at a time during sequence decoding
+        // Set literals pointer to [input, literalSize], but only if we can copy 8 bytes at a time during sequence
+        // decoding
         // Otherwise, copy literals into buffer that's big enough to guarantee that
         if (literalSize > (inputLimit - input) - SIZE_OF_LONG) {
             literalsBase = literals;
@@ -866,8 +886,7 @@ class ZstdFrameDecompressor
 
             UNSAFE.copyMemory(inputBase, input, literals, literalsAddress, literalSize);
             Arrays.fill(literals, literalSize, literalSize + SIZE_OF_LONG, (byte) 0);
-        }
-        else {
+        } else {
             literalsBase = inputBase;
             literalsAddress = input;
             literalsLimit = literalsAddress + literalSize;
@@ -877,8 +896,7 @@ class ZstdFrameDecompressor
         return (int) (input - inputAddress);
     }
 
-    static FrameHeader readFrameHeader(final Object inputBase, final long inputAddress, final long inputLimit)
-    {
+    static FrameHeader readFrameHeader(final Object inputBase, final long inputAddress, final long inputLimit) {
         long input = inputAddress;
         verify(input < inputLimit, input, "Not enough input bytes");
 
@@ -887,10 +905,9 @@ class ZstdFrameDecompressor
         int dictionaryDescriptor = frameHeaderDescriptor & 0b11;
         int contentSizeDescriptor = frameHeaderDescriptor >>> 6;
 
-        int headerSize = 1 +
-                (singleSegment ? 0 : 1) +
-                (dictionaryDescriptor == 0 ? 0 : (1 << (dictionaryDescriptor - 1))) +
-                (contentSizeDescriptor == 0 ? (singleSegment ? 1 : 0) : (1 << contentSizeDescriptor));
+        int headerSize = 1 + (singleSegment ? 0 : 1)
+            + (dictionaryDescriptor == 0 ? 0 : (1 << (dictionaryDescriptor - 1)))
+            + (contentSizeDescriptor == 0 ? (singleSegment ? 1 : 0) : (1 << contentSizeDescriptor));
 
         verify(headerSize <= inputLimit - inputAddress, input, "Not enough input bytes");
 
@@ -949,23 +966,16 @@ class ZstdFrameDecompressor
 
         boolean hasChecksum = (frameHeaderDescriptor & 0b100) != 0;
 
-        return new FrameHeader(
-                input - inputAddress,
-                windowSize,
-                contentSize,
-                dictionaryId,
-                hasChecksum);
+        return new FrameHeader(input - inputAddress, windowSize, contentSize, dictionaryId, hasChecksum);
     }
 
-    public static long getDecompressedSize(final Object inputBase, final long inputAddress, final long inputLimit)
-    {
+    public static long getDecompressedSize(final Object inputBase, final long inputAddress, final long inputLimit) {
         long input = inputAddress;
         input += verifyMagic(inputBase, input, inputLimit);
         return readFrameHeader(inputBase, input, inputLimit).contentSize;
     }
 
-    static int verifyMagic(Object inputBase, long inputAddress, long inputLimit)
-    {
+    static int verifyMagic(Object inputBase, long inputAddress, long inputLimit) {
         verify(inputLimit - inputAddress >= 4, inputAddress, "Not enough input bytes");
 
         int magic = UNSAFE.getInt(inputBase, inputAddress);
@@ -979,4 +989,3 @@ class ZstdFrameDecompressor
         return SIZE_OF_INT;
     }
 }
-

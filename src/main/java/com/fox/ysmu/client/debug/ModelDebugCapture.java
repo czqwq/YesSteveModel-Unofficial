@@ -16,7 +16,11 @@ import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.entity.EntityOtherPlayerMP;
 import net.minecraft.client.gui.GuiButton;
+import net.minecraft.client.gui.GuiDisconnected;
+import net.minecraft.client.gui.GuiMainMenu;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.entity.monster.EntityZombie;
 import net.minecraft.entity.player.EntityPlayer;
@@ -30,6 +34,7 @@ import net.minecraft.world.WorldType;
 
 import com.fox.ysmu.api.EntityAnimationApi;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.client.ClientProxy;
 import com.fox.ysmu.client.animation.AnimationManager;
 import com.fox.ysmu.client.animation.store.AnimationStore;
@@ -56,6 +61,7 @@ import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 import com.mojang.authlib.GameProfile;
 
+import cpw.mods.fml.client.FMLClientHandler;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
@@ -103,6 +109,11 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * then play one of its playable root entries through the real {@link AnimationRouletteScreen#activateRootSlot(int)}
  * path (client -> server {@link SetPlayAnimation} -> sync -> cap controller) and check the EEP flag, the animation
  * name and that the pose moves; (3) <b>settings</b> - open the real {@link ConfigScreen} and screenshot it.</li>
+ * <li>{@code YSMU_DEBUG_SERVER} - optional {@code host:port}; joins that dedicated server instead of launching the
+ * integrated capture world. This is the real-network path for loading-performance acceptance.</li>
+ * <li>{@code YSMU_DEBUG_RECONNECT=1} - with {@code YSMU_DEBUG_SERVER}, disconnect after the first completed model sync,
+ * join the same server again, wait for the second completed sync, then run the normal capture. The client process
+ * stays alive, so the second join exercises the same-session cleanup and encrypted-sidecar reuse path.</li>
  * <li>{@code YSMU_DEBUG_RENDER_STATE=1} - run real-GL state and batch regression checks once a model is drawn.</li>
  * <li>{@code YSMU_DEBUG_HAND_LOOP=1} - dedicated source-version hand-loop acceptance; skips the general camera
  * suite.</li>
@@ -178,6 +189,10 @@ public final class ModelDebugCapture {
      * Enables the per-model settings-panel probe (open the real settings screen, click a form widget, screenshot both).
      */
     private static final String ENV_SETTINGS = "YSMU_DEBUG_SETTINGS";
+    /** Optional {@code host:port}; set means "join this dedicated server instead of launching an integrated one". */
+    private static final String ENV_SERVER = "YSMU_DEBUG_SERVER";
+    /** With {@code YSMU_DEBUG_SERVER}, disconnect after the first sync and join the same server again. */
+    private static final String ENV_RECONNECT = "YSMU_DEBUG_RECONNECT";
 
     /** The save folder the harness owns, so a run never touches a human's world. */
     private static final String WORLD_FOLDER = "ysmu_debug_capture";
@@ -315,15 +330,24 @@ public final class ModelDebugCapture {
     private String modelLabel = "<current-selection>";
     /** Guard so the timing table is written exactly once (normal end and the timeout/max-ticks path both exit). */
     private boolean timingsWritten;
+    /** Optional dedicated-server address; null means the integrated capture world. */
+    private final String serverAddress;
+    /** Same-session disconnect/reconnect evidence against {@link #serverAddress}. */
+    private final boolean reconnectRequested;
+    private int reconnectPhase;
+    private int reconnectBaselineSync;
+    private int connectAttempts;
 
     private ModelDebugCapture(File outputDir, String[] models, String texture, String[] bones, boolean features,
-        boolean settingsProbe) {
+        boolean settingsProbe, String serverAddress, boolean reconnectRequested) {
         this.outputDir = outputDir;
         this.models = models;
         this.texture = texture;
         this.bones = bones;
         this.features = features;
         this.settingsProbe = settingsProbe;
+        this.serverAddress = serverAddress;
+        this.reconnectRequested = reconnectRequested;
     }
 
     /** Registers the harness if {@code YSMU_DEBUG_CAPTURE} is set; does nothing otherwise. */
@@ -345,18 +369,38 @@ public final class ModelDebugCapture {
         String settingsEnv = System.getenv(ENV_SETTINGS);
         boolean settingsProbe = settingsEnv != null && !settingsEnv.trim()
             .isEmpty() && !"0".equals(settingsEnv.trim()) && !"false".equalsIgnoreCase(settingsEnv.trim());
+        String serverEnv = System.getenv(ENV_SERVER);
+        String serverAddress = serverEnv == null || serverEnv.trim()
+            .isEmpty() ? null : serverEnv.trim();
+        String reconnectEnv = System.getenv(ENV_RECONNECT);
+        boolean reconnectRequested = serverAddress != null && reconnectEnv != null
+            && !reconnectEnv.trim()
+                .isEmpty()
+            && !"0".equals(reconnectEnv.trim())
+            && !"false".equalsIgnoreCase(reconnectEnv.trim());
         ysmu.LOG.info(
-            "[YSMU-DEBUG] auto capture enabled: dir={} models={} texture={} bones={} features={} settingsProbe={}",
+            "[YSMU-DEBUG] auto capture enabled: dir={} models={} texture={} bones={} features={} settingsProbe={} server={} reconnect={}",
             outputDir,
             models.length == 0 ? "<current selection>" : String.join(",", models),
             texture,
             bones.length == 0 ? "<none>" : String.join(",", bones),
             features,
-            settingsProbe);
+            settingsProbe,
+            serverAddress == null ? "<integrated>" : serverAddress,
+            reconnectRequested);
         Minecraft.getMinecraft().gameSettings.pauseOnLostFocus = false;
         FMLCommonHandler.instance()
             .bus()
-            .register(new ModelDebugCapture(outputDir, models, texture, bones, features, settingsProbe));
+            .register(
+                new ModelDebugCapture(
+                    outputDir,
+                    models,
+                    texture,
+                    bones,
+                    features,
+                    settingsProbe,
+                    serverAddress,
+                    reconnectRequested));
     }
 
     private static String[] splitEnv(String name) {
@@ -442,6 +486,14 @@ public final class ModelDebugCapture {
         }
         switch (state) {
             case 0:
+                if (serverAddress != null) {
+                    if (mc.currentScreen != null && mc.theWorld == null && ticks >= 40) {
+                        connectToDebugServer("initial join");
+                        state = 1;
+                        ticks = 0;
+                    }
+                    break;
+                }
                 if (mc.currentScreen != null && mc.theWorld == null) {
                     deleteWorldFolder();
                     WorldSettings settings = new WorldSettings(
@@ -457,6 +509,18 @@ public final class ModelDebugCapture {
                 }
                 break;
             case 1:
+                if (serverAddress != null && mc.theWorld == null && mc.currentScreen instanceof GuiDisconnected
+                    && connectAttempts < 20 && ticks % 100 == 0) {
+                    // The dedicated server may still be starting when the client reaches the menu; retry instead of
+                    // leaving the capture waiting on a dead connection. The tick counter is not reset, so the
+                    // reconnect phase's own timeout still expires if every attempt fails.
+                    connectAttempts++;
+                    connectToDebugServer("retry after disconnect");
+                    break;
+                }
+                if (serverAddress != null && reconnectRequested && tickReconnect()) {
+                    break;
+                }
                 if (mc.theWorld != null && mc.thePlayer != null) {
                     enterCaptureCamera();
                     startModel();
@@ -484,6 +548,80 @@ public final class ModelDebugCapture {
                 break;
             default:
                 break;
+        }
+    }
+
+    private void connectToDebugServer(String reason) {
+        ysmu.LOG.info("[YSMU-DEBUG] {}: connecting to {}", reason, serverAddress);
+        // FML's connectToServer reads the per-server extended data map; a launch that never opened the multiplayer
+        // list has not initialized it. setupServerList is the same call the launch-argument path makes.
+        FMLClientHandler.instance()
+            .setupServerList();
+        FMLClientHandler.instance()
+            .connectToServer(
+                mc.currentScreen,
+                new ServerData("YSMU Debug Server", serverAddress));
+    }
+
+    /**
+     * Same-session reconnect: wait for the first sync, disconnect, join the same server again, then wait for the
+     * second sync. Returns true while the reconnect is in progress; false means the capture may start.
+     */
+    private boolean tickReconnect() {
+        switch (reconnectPhase) {
+            case 0:
+                if (mc.theWorld != null && mc.thePlayer != null) {
+                    int completed = ClientPerfTimeline.syncCompletionCount();
+                    if (completed >= 1) {
+                        ysmu.LOG.info(
+                            "[YSMU-DEBUG] same-session reconnect: first sync complete count={} at {}; disconnecting",
+                            completed,
+                            mc.thePlayer.getPosition(1f));
+                        reconnectBaselineSync = completed;
+                        mc.theWorld.sendQuittingDisconnectingPacket();
+                        mc.loadWorld((WorldClient) null);
+                        mc.displayGuiScreen(new GuiMainMenu());
+                        reconnectPhase = 1;
+                        ticks = 0;
+                        return true;
+                    }
+                    if (ticks % 200 == 0) {
+                        ysmu.LOG.info("[YSMU-DEBUG] same-session reconnect: waiting for first sync");
+                    }
+                }
+                if (ticks > 20 * 120) {
+                    ysmu.LOG.error("[YSMU-DEBUG] same-session reconnect: first sync never completed, exiting");
+                    exitGame();
+                }
+                return true;
+            case 1:
+                if (ticks >= 40) {
+                    connectToDebugServer("same-session reconnect");
+                    reconnectPhase = 2;
+                    ticks = 0;
+                }
+                return true;
+            case 2:
+                if (mc.theWorld != null && mc.thePlayer != null
+                    && ClientPerfTimeline.syncCompletionCount() > reconnectBaselineSync) {
+                    ysmu.LOG.info(
+                        "[YSMU-DEBUG] same-session reconnect: second sync complete count={} at {}",
+                        ClientPerfTimeline.syncCompletionCount(),
+                        mc.thePlayer.getPosition(1f));
+                    reconnectPhase = 3;
+                    ticks = 0;
+                    return true;
+                }
+                if (ticks % 200 == 0) {
+                    ysmu.LOG.info("[YSMU-DEBUG] same-session reconnect: waiting for second sync");
+                }
+                if (ticks > 20 * 120) {
+                    ysmu.LOG.error("[YSMU-DEBUG] same-session reconnect: second sync never completed, exiting");
+                    exitGame();
+                }
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -539,6 +677,18 @@ public final class ModelDebugCapture {
                 renderStateChecked = true;
                 new RenderStateDebugProbe().run(mc);
             }
+            if (features && !earlyDone) {
+                // Upstream does not impose a long probe before the first drawable pose; sample before the optional
+                // attack and performance loops so this remains the model's actual first-frame check.
+                ysmu.LOG.info("[YSMU-DEBUG] model {} is ready and drawn; running the early pose checks", modelId);
+                endItem();
+                beginItem("early-idle");
+                earlyPhase = 0;
+                earlyPose = null;
+                state = 4;
+                ticks = 0;
+                return;
+            }
             if (PerformanceDebugProbe.enabled()) {
                 if (performanceProbe == null) {
                     endItem(); // Model-ready timing ends here, before the deliberate performance warmup/window.
@@ -576,19 +726,6 @@ public final class ModelDebugCapture {
                     advanceModel();
                     return;
                 }
-            }
-            if (features && !earlyDone) {
-                // The interesting window: the model is drawn but its animation store may still be installing. That is
-                // exactly where the concurrent children used to be created with an unresolvable clip and never
-                // retried, which left the standing/walking pose at the bind pose. Measure before doing anything else.
-                ysmu.LOG.info("[YSMU-DEBUG] model {} is ready and drawn; running the early pose checks", modelId);
-                endItem();
-                beginItem("early-idle");
-                earlyPhase = 0;
-                earlyPose = null;
-                state = 4;
-                ticks = 0;
-                return;
             }
             if (earlyDone || ticks > 100) {
                 ysmu.LOG.info("[YSMU-DEBUG] model {} is ready and drawn, capturing", modelId);
@@ -907,35 +1044,41 @@ public final class ModelDebugCapture {
         }
         if (!projectileDone && ClientModelManager.PROJECTILE_MODEL_IDS.containsKey(modelId)) {
             projectileDone = true;
-            mc.gameSettings.hideGUI = true;
-            mc.thePlayer.rotationPitch = mc.thePlayer.prevRotationPitch = 8;
-            beginItem("projectile");
-            projectileEntity = null;
-            String playerName = mc.thePlayer.getCommandSenderName();
-            double probeX = mc.thePlayer.posX + 1.5;
-            double probeY = mc.thePlayer.boundingBox.minY + 1.0;
-            double probeZ = mc.thePlayer.posZ;
-            DeferredWork.server(() -> {
-                EntityPlayerMP owner = mc.getIntegratedServer()
-                    .getConfigurationManager()
-                    .func_152612_a(playerName);
-                if (owner == null) return;
-                EntityArrow arrow = new EntityArrow(owner.worldObj, owner, 0);
-                // This is a stationary render fixture: spawn outside the owner before tracking starts,
-                // and prevent vanilla pickup from deleting it during the observation window.
-                arrow.setPosition(probeX, probeY, probeZ);
-                arrow.motionX = arrow.motionY = arrow.motionZ = 0;
-                arrow.canBePickedUp = 0;
-                projectileEntity = arrow;
+            if (mc.getIntegratedServer() == null) {
                 ysmu.LOG.info(
-                    "[YSMU-DEBUG][PROJECTILE] spawned={} id={} owner={}",
-                    owner.worldObj.spawnEntityInWorld(arrow),
-                    arrow.getEntityId(),
-                    owner.getEntityId());
-            });
-            state = 7;
-            ticks = 0;
-            return;
+                    "[YSMU-DEBUG][PROJECTILE] model={} verdict=SKIP reason=projectile-fixture-requires-integrated-server",
+                    modelId);
+            } else {
+                mc.gameSettings.hideGUI = true;
+                mc.thePlayer.rotationPitch = mc.thePlayer.prevRotationPitch = 8;
+                beginItem("projectile");
+                projectileEntity = null;
+                String playerName = mc.thePlayer.getCommandSenderName();
+                double probeX = mc.thePlayer.posX + 1.5;
+                double probeY = mc.thePlayer.boundingBox.minY + 1.0;
+                double probeZ = mc.thePlayer.posZ;
+                DeferredWork.server(() -> {
+                    EntityPlayerMP owner = mc.getIntegratedServer()
+                        .getConfigurationManager()
+                        .func_152612_a(playerName);
+                    if (owner == null) return;
+                    EntityArrow arrow = new EntityArrow(owner.worldObj, owner, 0);
+                    // This is a stationary render fixture: spawn outside the owner before tracking starts,
+                    // and prevent vanilla pickup from deleting it during the observation window.
+                    arrow.setPosition(probeX, probeY, probeZ);
+                    arrow.motionX = arrow.motionY = arrow.motionZ = 0;
+                    arrow.canBePickedUp = 0;
+                    projectileEntity = arrow;
+                    ysmu.LOG.info(
+                        "[YSMU-DEBUG][PROJECTILE] spawned={} id={} owner={}",
+                        owner.worldObj.spawnEntityInWorld(arrow),
+                        arrow.getEntityId(),
+                        owner.getEntityId());
+                });
+                state = 7;
+                ticks = 0;
+                return;
+            }
         }
         if (!headDone) {
             // Head sweep runs after the shots and before the feature sweep: world visible, no GUI, same as the shots.

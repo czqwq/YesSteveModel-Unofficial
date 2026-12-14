@@ -1,18 +1,21 @@
 package rip.ysm.security;
 
-import io.netty.buffer.ByteBuf;
-
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
+import io.netty.buffer.ByteBuf;
+
 public class YSMByteBuf implements AutoCloseable {
+
     private final ByteBuf buf;
 
     public YSMByteBuf(ByteBuf buf) {
         this.buf = buf.order(ByteOrder.LITTLE_ENDIAN); // YSM的基於C++，使用小端序
     }
 
-    public ByteBuf getRawBuf() { return this.buf; }
+    public ByteBuf getRawBuf() {
+        return this.buf;
+    }
 
     // 消費垃圾數據頭部，防止讀寫出問題
     public int skipGarbageHeader() {

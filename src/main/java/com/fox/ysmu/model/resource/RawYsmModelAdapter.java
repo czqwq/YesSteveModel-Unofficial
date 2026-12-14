@@ -7,13 +7,16 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
@@ -118,6 +121,41 @@ public final class RawYsmModelAdapter {
             }
         }
         return false;
+    }
+
+    /**
+     * Builds only the server-side directory metadata for a model that is sent through the OpenYSM channel.
+     * The legacy cache requires JSON geometry, but OpenYSM transports the decoded structured model; generating that
+     * unused representation made cold scans walk every native bone twice. Keep the exact legacy skin-name filtering
+     * and order without constructing geometry, animation JSON, or a legacy cache container.
+     *
+     * <p>
+     * Upstream keeps decoded model data structured in RawModelAssembler.java:200-206; it does not create a
+     * second legacy JSON cache for the same model.
+     * </p>
+     */
+    public static ServerModelInfo toServerModelInfo(RawYsmModel raw, String modelId) throws IOException {
+        if (raw == null || raw.mainEntity == null) {
+            throw new IOException("RawYsmModel cannot provide server model metadata");
+        }
+        Set<String> textures = new LinkedHashSet<>();
+        for (RawYsmModel.RawTexture texture : raw.mainEntity.textures.values()) {
+            if (texture == null || texture.data == null) continue;
+            if (getLegacyTextureData(texture) == null) {
+                ysmu.LOG.warn(
+                    "Skipping unsupported OpenYSM texture {} (format {}) in model {}",
+                    textureName(texture),
+                    texture.imageFormat,
+                    modelId);
+                continue;
+            }
+            String fileName = texture.sourceFileName;
+            if (StringUtils.isBlank(fileName)) {
+                fileName = texture.name.endsWith(".png") ? texture.name : texture.name + ".png";
+            }
+            if (!ModelData.isSubEntityTextureKey(fileName)) textures.add(fileName);
+        }
+        return new ServerModelInfo(textures, Type.FOLDER);
     }
 
     /** 已烘焙(可直接序列化)的面数;只看 bones/cubes/faces,与 sourceJson 无关。 */
@@ -554,22 +592,32 @@ public final class RawYsmModelAdapter {
             component.imageFormat = sub.imageFormat;
             component.width = sub.width;
             component.height = sub.height;
+            component.convertedPngData = sub.convertedPngData;
             byte[] png = getLegacyTextureData(component);
+            sub.convertedPngData = component.convertedPngData;
             if (png != null) output.put(sub.specularType, png);
         }
         return output;
     }
 
-    private static byte[] getLegacyTextureData(RawYsmModel.RawTexture texture) {
+    static byte[] getLegacyTextureData(RawYsmModel.RawTexture texture) {
+        if (texture == null || texture.data == null) {
+            return null;
+        }
         if (texture.imageFormat == PNG_FORMAT) {
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG
                 .info("[YSMU-MODEL]   getLegacyTextureData: PNG, returning as-is ({} bytes)", texture.data.length);
             return texture.data;
         }
+        if (texture.convertedPngData != null) {
+            return texture.convertedPngData;
+        }
         if (texture.imageFormat == RGBA_FORMAT && canConvertRgba(texture)) {
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE)
                 ysmu.LOG.info("[YSMU-MODEL]   getLegacyTextureData: RGBA->PNG ({}x{})", texture.width, texture.height);
-            return convertRgbaToPng(texture.data, texture.width, texture.height);
+            byte[] png = convertRgbaToPng(texture.data, texture.width, texture.height);
+            if (png != null) texture.convertedPngData = png;
+            return png;
         }
         if (!isConvertibleImageFormat(texture.imageFormat)) {
             return null;
@@ -584,6 +632,7 @@ public final class RawYsmModelAdapter {
         if (!converted.isPng()) {
             return null;
         }
+        texture.convertedPngData = converted.data;
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
             ysmu.LOG.info(
                 "[YSMU-MODEL]   getLegacyTextureData: format {} -> PNG ({} bytes)",
@@ -591,6 +640,36 @@ public final class RawYsmModelAdapter {
                 converted.data.length);
         }
         return converted.data;
+    }
+
+    /** 序列化器复用 {@link RawYsmModel.RawTexture#convertedPngData} 的只读入口；{@code null} 表示还没转过。 */
+    public static byte[] convertedPngFor(RawYsmModel.RawTexture texture) {
+        return texture == null ? null : texture.convertedPngData;
+    }
+
+    /** 评审 08：二进制 RGBA 在序列化器里转换一次并缓存，后面的目录/桥接直接复用。 */
+    static byte[] rgbaPngFor(RawYsmModel.RawTexture texture) {
+        if (texture == null || texture.data == null) return null;
+        if (texture.convertedPngData != null) return texture.convertedPngData;
+        try {
+            byte[] png = ModelImageConverter.rgbaToPng(texture.data, texture.width, texture.height);
+            if (png != null) texture.convertedPngData = png;
+            return png;
+        } catch (IOException failure) {
+            return null;
+        }
+    }
+
+    static byte[] rgbaPngFor(RawYsmModel.RawTexture.SubTexture texture) {
+        if (texture == null || texture.data == null) return null;
+        if (texture.convertedPngData != null) return texture.convertedPngData;
+        try {
+            byte[] png = ModelImageConverter.rgbaToPng(texture.data, texture.width, texture.height);
+            if (png != null) texture.convertedPngData = png;
+            return png;
+        } catch (IOException failure) {
+            return null;
+        }
     }
 
     private static boolean canConvertRgba(RawYsmModel.RawTexture texture) {
@@ -621,6 +700,12 @@ public final class RawYsmModelAdapter {
     private static byte[] toLegacyImageData(RawYsmModel.RawImage image) {
         if (image == null || image.data == null) {
             return null;
+        }
+        if (image.isPng || YSMFolderDeserializer.detectFormat(image.data) == ModelImageConverter.FORMAT_PNG) {
+            return image.data;
+        }
+        if (image.convertedPngData != null) {
+            return image.convertedPngData;
         }
         return ModelImageConverter.toPng(image.data, StringUtils.defaultIfBlank(image.name, "gui_image")).data;
     }
@@ -787,6 +872,8 @@ public final class RawYsmModelAdapter {
         boolean includeModelInfo) {
         ModelProperties properties = new ModelProperties();
         properties.setOriginVersion(ModelOriginVersion.fromModVersion(raw.properties.originVer));
+        properties.setOriginRelease(raw.properties.originVer);
+        properties.setStableModelId(raw.properties.stableModelId);
         properties.setIdentifier(StringUtils.defaultIfBlank(geometry.identifier, "geometry.ysmu.generated"));
         properties.setTextureWidth((double) defaultPositive(geometry.textureWidth, 64f));
         properties.setTextureHeight((double) defaultPositive(geometry.textureHeight, 64f));
@@ -948,6 +1035,8 @@ public final class RawYsmModelAdapter {
 
     private static void applyOpenYsmModelInfo(RawYsmModel raw, JsonObject description) {
         description.addProperty("ysm_origin_version", ModelOriginVersion.fromModVersion(raw.properties.originVer));
+        description.addProperty("ysm_origin_release", raw.properties.originVer);
+        description.addProperty("ysm_model_id", raw.properties.stableModelId);
         description.addProperty("ysm_height_scale", (double) raw.properties.heightScale);
         description.addProperty("ysm_width_scale", (double) raw.properties.widthScale);
         // The renderer orders its layer pass by this, and the packed payload is the only place the client can read it

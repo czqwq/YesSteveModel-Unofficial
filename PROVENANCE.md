@@ -589,6 +589,7 @@ Dependencies (crates.io, statically linked into the shipped cdylib; `rust/Cargo.
 | `jni` 0.21 | MIT OR Apache-2.0 | JNI bindings |
 | `zstd` 0.13 / `zstd-safe` 7.4 / `zstd-sys` 2.1 (bundled zstd 1.5.7 C source) | Rust wrapper MIT OR BSD-3-Clause; zstd itself BSD-3-Clause OR GPL-2.0 (this project uses the BSD option) | standard zstd frames |
 | `png` 0.17 | MIT OR Apache-2.0 | model texture PNG decode/encode |
+| `image-webp` 0.2.5 | MIT OR Apache-2.0 | lossless (VP8L) WebP decode for texture normalization |
 | `serde` / `serde_json` 1 | MIT OR Apache-2.0 | geometry JSON parsing |
 
 Only the compiled artifact (`native/<platform>/`, packaged as `assets/ysmu/native/<platform>/` inside the jar and

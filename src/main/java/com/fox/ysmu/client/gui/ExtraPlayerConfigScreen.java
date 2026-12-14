@@ -1,12 +1,14 @@
 package com.fox.ysmu.client.gui;
 
-import com.fox.ysmu.Config;
-import com.fox.ysmu.client.ClientEventHandler;
+import java.util.List;
+
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.resources.I18n;
+
 import org.lwjgl.input.Keyboard;
 
-import java.util.List;
+import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientEventHandler;
 
 /**
  * HUD paperdoll position/scale/yaw config screen.
@@ -24,6 +26,7 @@ import java.util.List;
  * game). Values are persisted on close by {@link #onGuiClosed()}.
  */
 public class ExtraPlayerConfigScreen extends GuiScreen {
+
     private static final char RESET_KEY = 'r';
     /** CU-09: 与 Config.PLAYER_SCALE 声明的范围（8.0..360.0）一致，避免拖拽产生 0/负值。 */
     private static final float MIN_SCALE = 8.0F;
@@ -62,18 +65,19 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
      * the whole time this screen was open:
      *
      * <ul>
-     *   <li>{@code Minecraft.updateTimer} freezes {@code renderPartialTicks} while paused, so
-     *       {@code AnimatedGeoModel.setLivingAnimations} sees a constant {@code seekTime}; the engine's
-     *       same-render-state de-duplication then short-circuits every frame and the bones keep their previous
-     *       values - the pose freezes (a blink sticks on the closed frame) while the transform still follows the
-     *       mouse, so it looks like the preview "keeps swaying but stopped animating".</li>
-     *   <li>{@code CustomPlayerModel.setLivingAnimations} gates its whole humanoid-hook branch on
-     *       {@code !Minecraft.getMinecraft().isGamePaused()} ({@code client/model/CustomPlayerModel.java:186-187}),
-     *       so the paused player fell into the <em>GUI preview</em> branch: neutralised parser values, i.e. the model
-     *       was drawn in its preview state - parts the in-game state hides were all shown.</li>
+     * <li>{@code Minecraft.updateTimer} freezes {@code renderPartialTicks} while paused, so
+     * {@code AnimatedGeoModel.setLivingAnimations} sees a constant {@code seekTime}; the engine's
+     * same-render-state de-duplication then short-circuits every frame and the bones keep their previous
+     * values - the pose freezes (a blink sticks on the closed frame) while the transform still follows the
+     * mouse, so it looks like the preview "keeps swaying but stopped animating".</li>
+     * <li>{@code CustomPlayerModel.setLivingAnimations} gates its whole humanoid-hook branch on
+     * {@code !Minecraft.getMinecraft().isGamePaused()} ({@code client/model/CustomPlayerModel.java:186-187}),
+     * so the paused player fell into the <em>GUI preview</em> branch: neutralised parser values, i.e. the model
+     * was drawn in its preview state - parts the in-game state hides were all shown.</li>
      * </ul>
      *
-     * <p>Ported from the reference branch's {@code client/gui/ExtraPlayerConfigScreen.java:30-59}, whose two bullets
+     * <p>
+     * Ported from the reference branch's {@code client/gui/ExtraPlayerConfigScreen.java:30-59}, whose two bullets
      * name the same two failures. The follow-mode preview ({@link Config#HUD_FOLLOW_MODE}) makes this load-bearing
      * rather than cosmetic: a paused preview cannot show a mode change at all.
      */
@@ -81,7 +85,6 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
     public boolean doesGuiPauseGame() {
         return false;
     }
-
 
     @Override
     public void drawScreen(int pMouseX, int pMouseY, float pPartialTick) {
@@ -108,7 +111,8 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
         this.drawGradientRect(startX - 5, startY - 5, startX + 5, startY + 5, 0xFF00FF9F, 0xFF00FF9F);
         this.drawGradientRect(endX - 5, endY - 5, endX + 5, endY + 5, 0xFF00009F, 0xFF00009F);
 
-        String mainText = I18n.format("gui.yes_steve_model.extra_player_render.tips").replace("\\n", "\n");
+        String mainText = I18n.format("gui.yes_steve_model.extra_player_render.tips")
+            .replace("\\n", "\n");
         List<String> textLines = this.fontRendererObj.listFormattedStringToWidth(mainText, 500);
         int y = 15;
         for (String line : textLines) {
@@ -119,10 +123,14 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
 
         // HUD FBO cache hint (reference client/gui/ExtraPlayerConfigScreen.java:96-100); toggled on 'C' below.
         // Row 44. Both lang keys already exist.
-        String cacheStatus = I18n.format(Config.GUI_HUD_PREVIEW_CACHE
-            ? "gui.yes_steve_model.hud_cache.on"
-            : "gui.yes_steve_model.hud_cache.off");
-        this.drawString(fontRendererObj, cacheStatus, 15, height - 20, Config.GUI_HUD_PREVIEW_CACHE ? 0x55FF55 : 0xFFAA00);
+        String cacheStatus = I18n.format(
+            Config.GUI_HUD_PREVIEW_CACHE ? "gui.yes_steve_model.hud_cache.on" : "gui.yes_steve_model.hud_cache.off");
+        this.drawString(
+            fontRendererObj,
+            cacheStatus,
+            15,
+            height - 20,
+            Config.GUI_HUD_PREVIEW_CACHE ? 0x55FF55 : 0xFFAA00);
 
         // HUD follow mode hint (reference client/gui/ExtraPlayerConfigScreen.java:102-120).
         String followKey;
@@ -145,7 +153,6 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
         this.drawString(fontRendererObj, followStatus, 15, height - 10, followColor);
     }
 
-
     @Override
     protected void mouseClicked(int mouseX, int mouseY, int button) {
         super.mouseClicked(mouseX, mouseY, button);
@@ -166,7 +173,6 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
         }
     }
 
-
     @Override
     protected void mouseMovedOrUp(int mouseX, int mouseY, int state) {
         super.mouseMovedOrUp(mouseX, mouseY, state);
@@ -175,7 +181,6 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
             this.isChangeScale = false;
         }
     }
-
 
     @Override
     protected void mouseClickMove(int mouseX, int mouseY, int button, long timeSinceLastClick) {
@@ -231,7 +236,6 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
         return value;
     }
 
-
     @Override
     protected void keyTyped(char typedChar, int keyCode) {
         if (keyCode == Keyboard.KEY_ESCAPE && this.parent != null) {
@@ -277,7 +281,6 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
         }
         super.keyTyped(typedChar, keyCode);
     }
-
 
     @Override
     public void onGuiClosed() {

@@ -1,13 +1,16 @@
 package com.fox.ysmu.client.input;
 
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.settings.KeyBinding;
+
+import org.lwjgl.input.Keyboard;
+
 import com.fox.ysmu.client.gui.debug.DebugOverlay;
 import com.gtnewhorizon.gtnhlib.eventbus.EventBusSubscriber;
+
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.InputEvent;
 import cpw.mods.fml.relauncher.Side;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.settings.KeyBinding;
-import org.lwjgl.input.Keyboard;
 
 /**
  * Ctrl+&lt;Alt+P 绑定的键&gt; 切换 Debug Overlay。
@@ -18,8 +21,10 @@ import org.lwjgl.input.Keyboard;
  * 当 overlay 激活时，所有键盘事件先交给 DebugOverlay.handleKeyInput()
  * 处理（过滤/滚动/Esc关闭），未被消费的事件再透传。
  *
- * <p>overlay 本身挂在默认关闭的 {@code Config.DEBUG_MOLANG_OVERLAY} 之后：
- * {@link DebugOverlay#isActive()} 在开关关闭时恒为 false，所以这个按键在默认配置下不会打开任何东西。</p>
+ * <p>
+ * overlay 本身挂在默认关闭的 {@code Config.DEBUG_MOLANG_OVERLAY} 之后：
+ * {@link DebugOverlay#isActive()} 在开关关闭时恒为 false，所以这个按键在默认配置下不会打开任何东西。
+ * </p>
  */
 @EventBusSubscriber(side = Side.CLIENT)
 public class DebugOverlayKey {

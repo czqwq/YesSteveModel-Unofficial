@@ -5,7 +5,6 @@ import java.util.List;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
-
 import com.fox.ysmu.compat.KeyboardCompat;
 
 /**

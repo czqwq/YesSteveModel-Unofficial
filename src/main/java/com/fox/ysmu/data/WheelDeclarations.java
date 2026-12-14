@@ -20,7 +20,10 @@ public final class WheelDeclarations {
     private final String json;
 
     public static final class Values {
+
         public String sha256 = "";
+        public String stableModelId = "";
+        public List<String> roamingFields = new ArrayList<>();
         public Map<String, String> animations = new LinkedHashMap<>();
         public List<RawYsmModel.ExtraAnimationButton> buttons = new ArrayList<>();
         public List<RawYsmModel.ExtraAnimationClassify> classifies = new ArrayList<>();
@@ -39,6 +42,8 @@ public final class WheelDeclarations {
         Values values = new Values();
         if (properties != null) {
             values.sha256 = properties.sha256;
+            values.stableModelId = properties.stableModelId == null ? "" : properties.stableModelId;
+            values.roamingFields = properties.roamingFields == null ? new ArrayList<>() : properties.roamingFields;
             values.animations = properties.extraAnimations;
             values.buttons = properties.extraAnimationButtons;
             values.classifies = properties.extraAnimationClassifies;
@@ -48,10 +53,16 @@ public final class WheelDeclarations {
 
     public static WheelDeclarations decode(String json) {
         Values values = GSON.fromJson(json, Values.class);
-        if (values == null || values.sha256 == null || values.animations == null
-            || values.buttons == null || values.classifies == null) {
+        if (values == null || values.sha256 == null
+            || values.animations == null
+            || values.buttons == null
+            || values.classifies == null) {
             throw new IllegalArgumentException("Incomplete wheel declarations");
         }
+        if (values.stableModelId == null) {
+            values.stableModelId = "";
+        }
+        if (values.roamingFields == null) values.roamingFields = new ArrayList<>();
         for (RawYsmModel.ExtraAnimationButton button : values.buttons) {
             if (button == null || button.forms == null) {
                 throw new IllegalArgumentException("Incomplete wheel button");
@@ -78,6 +89,7 @@ public final class WheelDeclarations {
     public Values values() {
         Values values = GSON.fromJson(json, Values.class);
         values.animations = new LinkedHashMap<>(values.animations);
+        values.roamingFields = new ArrayList<>(values.roamingFields);
         for (RawYsmModel.ExtraAnimationClassify classify : values.classifies) {
             classify.extras = new LinkedHashMap<>(classify.extras);
         }

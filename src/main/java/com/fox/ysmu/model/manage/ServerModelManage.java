@@ -21,20 +21,28 @@ import com.fox.ysmu.ysmu;
  * 服务端侧的模型管理文件操作（phase55，LgeacyYSM 的 {@code ManageCommand.getFilesInfo} + {@code HandleFile}
  * 的移植）：列出 {@code config/ysmu/{custom,auth}} 顶层条目，并执行删除/移动/重命名。
  *
- * <p><b>列表范围。</b>顶层 FOLDER、{@code .ysm} 文件与 {@code .zip} 模型包——三者都是本仓扫描器会加载的形态
+ * <p>
+ * <b>列表范围。</b>顶层 FOLDER、{@code .ysm} 文件与 {@code .zip} 模型包——三者都是本仓扫描器会加载的形态
  * （ZIP 见 {@link ZipModelFormat}；Lgeacy 的列表同样有 {@code .zip} 一类）。符号链接不列也不允许操作：它可能指向
- * 目录之外，而删除目录会跟随链接。</p>
+ * 目录之外，而删除目录会跟随链接。
+ * </p>
  *
- * <p><b>名字不可信。</b>条目名来自客户端。每个操作都先经 {@link #sanitizeEntryName} 清洗，再把
+ * <p>
+ * <b>名字不可信。</b>条目名来自客户端。每个操作都先经 {@link #sanitizeEntryName} 清洗，再把
  * {@code root.resolve(name).normalize()} 的父目录与根的绝对规范化路径比较——名字里带 {@code /}、
  * {@code \\}、{@code ..} 或控制字符一律拒绝。解析出的条目还必须"像管理列表里的东西"（目录、{@code .ysm} 或
- * {@code .zip} 常规文件），否则拒绝。</p>
+ * {@code .zip} 常规文件），否则拒绝。
+ * </p>
  *
- * <p><b>不覆盖。</b>移动/重命名的目标已存在时返回 {@link Outcome#DEST_EXISTS}，绝不覆盖已有模型；这是与
+ * <p>
+ * <b>不覆盖。</b>移动/重命名的目标已存在时返回 {@link Outcome#DEST_EXISTS}，绝不覆盖已有模型；这是与
  * Lgeacy 的行为差异（它直接 {@code FileUtils.moveFile}，IOException 被 {@code printStackTrace} 吞掉，
- * 客户端看不到反馈）。</p>
+ * 客户端看不到反馈）。
+ * </p>
  *
- * <p>这些操作只改磁盘文件，不触模型重载——与 Lgeacy 一致：要让变化生效需要 {@code /ysm reload}。</p>
+ * <p>
+ * 这些操作只改磁盘文件，不触模型重载——与 Lgeacy 一致：要让变化生效需要 {@code /ysm reload}。
+ * </p>
  */
 public final class ServerModelManage {
 
@@ -71,6 +79,7 @@ public final class ServerModelManage {
 
     /** 管理操作的结果；非 {@link #OK} 时带一个聊天提示键。 */
     public enum Outcome {
+
         OK(""),
         NOT_FOUND("commands.yes_steve_model.manage.error.not_found"),
         DEST_EXISTS("commands.yes_steve_model.manage.error.dest_exists"),
@@ -96,8 +105,10 @@ public final class ServerModelManage {
      * 列出一个扫描根的顶层条目（文件夹 + {@code .ysm} 文件），按名字排序，最多
      * {@link RequestServerModelInfo#MAX_ENTRIES} 条。
      *
-     * <p>目录大小是递归字节数（与 Lgeacy 的 {@code FileUtils.sizeOf} 一致）；目录不存在时返回空列表而不是
-     * 报错——管理界面在首次使用前可能还没有这些目录，但 {@code ServerModelManager.reloadPacks()} 会创建它们。</p>
+     * <p>
+     * 目录大小是递归字节数（与 Lgeacy 的 {@code FileUtils.sizeOf} 一致）；目录不存在时返回空列表而不是
+     * 报错——管理界面在首次使用前可能还没有这些目录，但 {@code ServerModelManager.reloadPacks()} 会创建它们。
+     * </p>
      */
     public static List<RequestServerModelInfo.Info> listEntries(Path root) {
         List<RequestServerModelInfo.Info> entries = new ArrayList<>();
@@ -110,13 +121,15 @@ public final class ServerModelManage {
                     ysmu.LOG.warn("Stopping the YSM model-manage listing at {} entries", MAX_LIST_ENTRIES);
                     break;
                 }
-                String name = candidate.getFileName() == null ? null : candidate.getFileName()
-                    .toString();
+                String name = candidate.getFileName() == null ? null
+                    : candidate.getFileName()
+                        .toString();
                 if (name == null || Files.isSymbolicLink(candidate)) {
                     continue;
                 }
                 if (Files.isDirectory(candidate)) {
-                    entries.add(new RequestServerModelInfo.Info(name, Type.FOLDER, FileUtils.sizeOf(candidate.toFile())));
+                    entries
+                        .add(new RequestServerModelInfo.Info(name, Type.FOLDER, FileUtils.sizeOf(candidate.toFile())));
                 } else if (Files.isRegularFile(candidate)) {
                     Type type = modelFileType(candidate);
                     if (type != null) {
@@ -237,9 +250,11 @@ public final class ServerModelManage {
 
     /**
      * 名称清洗：去首尾空白、拒绝空名/过长/路径分隔符/控制字符/Windows 非法字符/保留设备名/首尾点或空格。
-     * <p>与 {@code ModelUploadInstaller.sanitizeFileName} 的区别：这里不做"替换非法字符"或"补后缀"的修复，
+     * <p>
+     * 与 {@code ModelUploadInstaller.sanitizeFileName} 的区别：这里不做"替换非法字符"或"补后缀"的修复，
      * 因为管理动作是对已有条目的精确操作，修复过的名字会指向不存在的条目；非法就返回 {@code null} 让调用方
-     * 报错。</p>
+     * 报错。
+     * </p>
      */
     public static String sanitizeEntryName(String raw) {
         if (raw == null) {
@@ -253,18 +268,26 @@ public final class ServerModelManage {
             return null;
         }
         if (name.charAt(0) == '.' || name.charAt(0) == ' '
-            || name.charAt(name.length() - 1) == '.' || name.charAt(name.length() - 1) == ' ') {
+            || name.charAt(name.length() - 1) == '.'
+            || name.charAt(name.length() - 1) == ' ') {
             return null;
         }
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
-            if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '<' || c == '>' || c == ':' || c == '"'
-                || c == '|' || c == '?' || c == '*') {
+            if (c < 0x20 || c == 0x7F
+                || c == '/'
+                || c == '\\'
+                || c == '<'
+                || c == '>'
+                || c == ':'
+                || c == '"'
+                || c == '|'
+                || c == '?'
+                || c == '*') {
                 return null;
             }
         }
-        if (WINDOWS_RESERVED_NAMES.contains(
-            name.toUpperCase(Locale.ROOT))) {
+        if (WINDOWS_RESERVED_NAMES.contains(name.toUpperCase(Locale.ROOT))) {
             return null;
         }
         return name;
@@ -313,8 +336,9 @@ public final class ServerModelManage {
      * {@code .ysm} 与 {@code .zip} 各归一类（ZIP 见 {@link ZipModelFormat}）。
      */
     private static Type modelFileType(Path path) {
-        String name = path.getFileName() == null ? null : path.getFileName()
-            .toString();
+        String name = path.getFileName() == null ? null
+            : path.getFileName()
+                .toString();
         if (name == null || !Files.isRegularFile(path)) {
             return null;
         }

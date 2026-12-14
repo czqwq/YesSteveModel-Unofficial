@@ -5,13 +5,42 @@ import java.io.Serializable;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 public class ModelProperties implements Serializable {
+
     /** Source behavior level carried by the host along with the geometry, not its container format. */
     @JsonProperty("ysm_origin_version")
     private Integer originVersion;
 
-    public Integer getOriginVersion() { return originVersion; }
+    public Integer getOriginVersion() {
+        return originVersion;
+    }
 
-    public void setOriginVersion(Integer originVersion) { this.originVersion = originVersion; }
+    public void setOriginVersion(Integer originVersion) {
+        this.originVersion = originVersion;
+    }
+
+    /** Exact source release; upstream ModelOriginVersion applies compatibility to this value. */
+    @JsonProperty("ysm_origin_release")
+    private String originRelease;
+
+    public String getOriginRelease() {
+        return originRelease;
+    }
+
+    public void setOriginRelease(String originRelease) {
+        this.originRelease = originRelease;
+    }
+
+    /** The stable manifest owner/name@version, independent of catalog location. */
+    @JsonProperty("ysm_model_id")
+    private String stableModelId;
+
+    public String getStableModelId() {
+        return stableModelId;
+    }
+
+    public void setStableModelId(String stableModelId) {
+        this.stableModelId = stableModelId;
+    }
 
     private static final long serialVersionUID = 42L;
     private Boolean animationArmsDown;
@@ -34,9 +63,11 @@ public class ModelProperties implements Serializable {
     private Double heightScale = 0.7D;
     private Double widthScale = 0.7D;
     private ExtraInfo extraInfo = null;
-    /** YSM 的 {@code properties.render_layers_first}：渲染层（手持物品层）在本体之前提交，
-     *  让本体把物品盖住。由 {@code RawYsmModelAdapter.applyOpenYsmModelInfo} 注入 geometry
-     *  的 description。 */
+    /**
+     * YSM 的 {@code properties.render_layers_first}：渲染层（手持物品层）在本体之前提交，
+     * 让本体把物品盖住。由 {@code RawYsmModelAdapter.applyOpenYsmModelInfo} 注入 geometry
+     * 的 description。
+     */
     private Boolean renderLayersFirst;
     /**
      * The texture the model declares as its own default, carried the same way as the other host-specific properties,

@@ -9,22 +9,25 @@ import java.util.Arrays;
 import java.util.Locale;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.inventory.GuiInventory;
 import net.minecraft.client.gui.inventory.GuiContainerCreative;
+import net.minecraft.client.gui.inventory.GuiInventory;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.ScreenShotHelper;
 
-import com.fox.ysmu.client.gui.PlayerModelScreen;
-import com.fox.ysmu.util.ModelIdUtil;
-import com.fox.ysmu.nativebridge.NativeLoader;
-import com.fox.ysmu.ysmu;
 import org.lwjgl.opengl.Display;
+
+import com.fox.ysmu.client.gui.PlayerModelScreen;
+import com.fox.ysmu.nativebridge.NativeLoader;
+import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.ysmu;
+
 import software.bernie.geckolib3.core.controller.AnimationController;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 
 /** Opt-in measurements in the capture harness' disposable world. No production rendering policy changes. */
 final class PerformanceDebugProbe {
+
     private static final String[] SCENES = { "third_idle", "third_walk", "first_idle", "inventory", "catalog" };
     private static final int WARMUP_TICKS = 60;
     private static final int MEASURE_TICKS = 140;
@@ -43,10 +46,14 @@ final class PerformanceDebugProbe {
     private double startX, startZ;
     private boolean measuring, done;
 
-    static boolean enabled() { return "1".equals(System.getenv("YSMU_DEBUG_PERF")); }
+    static boolean enabled() {
+        return "1".equals(System.getenv("YSMU_DEBUG_PERF"));
+    }
 
     PerformanceDebugProbe(ResourceLocation model, File output, int index) {
-        this.model = model; this.output = output; this.label = "model" + index;
+        this.model = model;
+        this.output = output;
+        this.label = "model" + index;
         savedView = mc.gameSettings.thirdPersonView;
         savedLimit = mc.gameSettings.limitFramerate;
         savedVsync = mc.gameSettings.enableVsync;
@@ -55,12 +62,25 @@ final class PerformanceDebugProbe {
         mc.gameSettings.limitFramerate = 260;
         mc.gameSettings.enableVsync = false;
         Display.setVSyncEnabled(false);
-        ysmu.LOG.info("[YSMU-PERF] engine={} resolution={}x{} native={} model={}",
-            AnimationController.class.getProtectionDomain().getCodeSource().getLocation(),
-            mc.displayWidth, mc.displayHeight, NativeLoader.status(), model);
+        ysmu.LOG.info(
+            "[YSMU-PERF] engine={} resolution={}x{} native={} model={}",
+            AnimationController.class.getProtectionDomain()
+                .getCodeSource()
+                .getLocation(),
+            mc.displayWidth,
+            mc.displayHeight,
+            NativeLoader.status(),
+            model);
         try {
-            boolean baseline = Modifier.isStatic(AnimationController.class.getDeclaredMethod("blendRotation",
-                double[].class, BoneSnapshot.class, BoneSnapshot.class, double.class).getModifiers());
+            boolean baseline = Modifier.isStatic(
+                AnimationController.class
+                    .getDeclaredMethod(
+                        "blendRotation",
+                        double[].class,
+                        BoneSnapshot.class,
+                        BoneSnapshot.class,
+                        double.class)
+                    .getModifiers());
             ysmu.LOG.info("[YSMU-PERF] variant={}", baseline ? "baseline" : "optimized");
         } catch (ReflectiveOperationException failure) {
             throw new IllegalStateException("Cannot identify the loaded engine", failure);
@@ -70,7 +90,10 @@ final class PerformanceDebugProbe {
     void frame(boolean start) {
         if (!measuring) return;
         long now = System.nanoTime();
-        if (start) { renderStart = now; return; }
+        if (start) {
+            renderStart = now;
+            return;
+        }
         if (lastEnd != 0 && count < intervals.length) intervals[count++] = now - lastEnd;
         if (renderStart != 0 && renderCount < renders.length) renders[renderCount++] = now - renderStart;
         lastEnd = now;
@@ -83,7 +106,8 @@ final class PerformanceDebugProbe {
                 KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), scene == 1);
                 mc.gameSettings.thirdPersonView = scene == 2 ? 0 : 2;
                 mc.thePlayer.setPositionAndUpdate(0.5, 5, 0.5);
-                mc.thePlayer.rotationYaw = 0; mc.thePlayer.rotationPitch = 0;
+                mc.thePlayer.rotationYaw = 0;
+                mc.thePlayer.rotationPitch = 0;
                 if (scene == 3) mc.displayGuiScreen(new GuiInventory(mc.thePlayer));
                 else if (scene == 4) mc.displayGuiScreen(new PlayerModelScreen());
                 else mc.displayGuiScreen(null);
@@ -92,17 +116,29 @@ final class PerformanceDebugProbe {
             tick++;
             if (scene == 1) KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), true);
             if (tick == WARMUP_TICKS) {
-                count = 0; renderCount = 0; lastEnd = 0; renderStart = 0;
-                startX = mc.thePlayer.posX; startZ = mc.thePlayer.posZ;
-                startEpoch = System.currentTimeMillis(); measuring = true;
+                count = 0;
+                renderCount = 0;
+                lastEnd = 0;
+                renderStart = 0;
+                startX = mc.thePlayer.posX;
+                startZ = mc.thePlayer.posZ;
+                startEpoch = System.currentTimeMillis();
+                measuring = true;
             }
             if (tick >= WARMUP_TICKS + MEASURE_TICKS) {
                 measuring = false;
                 report();
                 // Screenshots and disk output are outside the measurement window.
-                ScreenShotHelper.saveScreenshot(output, label + "-perf-" + SCENES[scene] + ".png",
-                    mc.displayWidth, mc.displayHeight, mc.getFramebuffer());
-                if (++scene == SCENES.length) { close(); return true; }
+                ScreenShotHelper.saveScreenshot(
+                    output,
+                    label + "-perf-" + SCENES[scene] + ".png",
+                    mc.displayWidth,
+                    mc.displayHeight,
+                    mc.getFramebuffer());
+                if (++scene == SCENES.length) {
+                    close();
+                    return true;
+                }
                 tick = 0;
             }
         } catch (Exception failure) {
@@ -123,15 +159,33 @@ final class PerformanceDebugProbe {
             throw new IllegalStateException("inventory scene lost its screen");
         if (scene == 4 && !(mc.currentScreen instanceof PlayerModelScreen))
             throw new IllegalStateException("catalog scene lost its screen");
-        long total = 0; int slow = 0;
-        for (int i = 0; i < count; i++) { total += intervals[i]; if (intervals[i] > 50_000_000L) slow++; }
-        Arrays.sort(intervals, 0, count); Arrays.sort(renders, 0, renderCount);
-        String row = String.format(Locale.ROOT, "%s\t%s\t%s\t%d\t%d\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%.3f%n",
-            label, ModelIdUtil.getModelDisplayName(model), SCENES[scene], startEpoch, endEpoch, count,
-            count * 1e9 / total, percentile(intervals, count, .5), percentile(intervals, count, .95),
-            percentile(intervals, count, .99), percentile(renders, renderCount, .95), slow, distance);
+        long total = 0;
+        int slow = 0;
+        for (int i = 0; i < count; i++) {
+            total += intervals[i];
+            if (intervals[i] > 50_000_000L) slow++;
+        }
+        Arrays.sort(intervals, 0, count);
+        Arrays.sort(renders, 0, renderCount);
+        String row = String.format(
+            Locale.ROOT,
+            "%s\t%s\t%s\t%d\t%d\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%.3f%n",
+            label,
+            ModelIdUtil.getModelDisplayName(model),
+            SCENES[scene],
+            startEpoch,
+            endEpoch,
+            count,
+            count * 1e9 / total,
+            percentile(intervals, count, .5),
+            percentile(intervals, count, .95),
+            percentile(intervals, count, .99),
+            percentile(renders, renderCount, .95),
+            slow,
+            distance);
         File report = new File(output, "performance.tsv");
-        if (!report.isFile()) Files.write(report.toPath(),
+        if (!report.isFile()) Files.write(
+            report.toPath(),
             ("model\tname\tscene\tstart_epoch_ms\tend_epoch_ms\tframes\tfps\tp50_ms\tp95_ms\tp99_ms\trender_p95_ms\tover50ms\tdistance\n")
                 .getBytes(StandardCharsets.UTF_8));
         Files.write(report.toPath(), row.getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
@@ -143,7 +197,8 @@ final class PerformanceDebugProbe {
     }
 
     void close() {
-        measuring = false; done = true;
+        measuring = false;
+        done = true;
         KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), false);
         mc.displayGuiScreen(null);
         mc.gameSettings.thirdPersonView = savedView;

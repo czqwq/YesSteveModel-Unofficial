@@ -3,6 +3,7 @@ package software.bernie.geckolib3.molang.parser.ast;
 import org.jetbrains.annotations.NotNull;
 
 public class ArrayAccessExpression implements Expression {
+
     private final Expression array;
     private final Expression index;
 

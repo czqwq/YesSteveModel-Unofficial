@@ -8,18 +8,6 @@ import java.util.Map;
 
 import javax.annotation.Nullable;
 
-import com.fox.ysmu.api.EntityAnimationApi;
-import com.fox.ysmu.eep.ExtendedModelInfo;
-import com.fox.ysmu.client.ClientModelManager;
-import com.fox.ysmu.client.gui.button.FlatColorButton;
-import com.fox.ysmu.client.input.ExtraAnimationKey;
-import com.fox.ysmu.client.input.WheelAnimationLock;
-import com.fox.ysmu.Config;
-import com.fox.ysmu.model.resource.pojo.RawYsmModel;
-import com.fox.ysmu.network.NetworkHandler;
-import com.fox.ysmu.network.message.SetPlayAnimation;
-import com.fox.ysmu.util.ModelIdUtil;
-import com.fox.ysmu.ysmu;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.audio.PositionedSoundRecord;
 import net.minecraft.client.gui.GuiButton;
@@ -28,10 +16,24 @@ import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.resources.I18n;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.util.*;
+
 import org.apache.commons.lang3.StringUtils;
 import org.lwjgl.input.Keyboard;
 import org.lwjgl.input.Mouse;
 import org.lwjgl.opengl.GL11;
+
+import com.fox.ysmu.Config;
+import com.fox.ysmu.api.EntityAnimationApi;
+import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.gui.button.FlatColorButton;
+import com.fox.ysmu.client.input.ExtraAnimationKey;
+import com.fox.ysmu.client.input.WheelAnimationLock;
+import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.network.NetworkHandler;
+import com.fox.ysmu.network.message.SetPlayAnimation;
+import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.ysmu;
 
 /**
  * The extra-animation wheel: eight sectors around the screen centre, one per {@link ExtraAnimationKey} binding.
@@ -43,37 +45,37 @@ import org.lwjgl.opengl.GL11;
  * upstream does in its {@code mouseClicked} ({@code tmp/YesSteveModel-dev-1.20/.../client/gui/
  * AnimationRouletteScreen.java:582-608}):
  * <ul>
- *   <li><b>key {@code "#return"}</b> - leave the current sub-page (right-click and ESC do the same here; upstream
- *       needs its own entry or its Return button, {@code :686-694}).</li>
- *   <li><b>key starts with {@code '#'}</b> - descend into the sub-page of that {@code extra_animation_classify} id
- *       ({@code clickClassify}, {@code :669-684}; nesting is capped at {@link #MAX_SUBMENU_DEPTH}, upstream's own
- *       "最多让你套 5 层"). A marker is not an animation and is never sent as a play request.</li>
- *   <li><b>value starts with {@code '#'}</b> - the entry points at a settings button, and the <em>inner</em> ring opens
- *       that button's panel ({@code clickConfig}, {@code :638-643}). Upstream draws the panel as a column of the same
- *       screen; this port's settings panel is its own screen, so the route lands on {@link ModelConfigScreen} opened at
- *       that button. The outer ring still plays the key, which is why LaPluma's {@code Bird} can both be played and
- *       open {@code #鸦之配置}.</li>
- *   <li><b>anything else</b> - play the key by name ({@code clickDefault}, {@code :645-667}).</li>
+ * <li><b>key {@code "#return"}</b> - leave the current sub-page (right-click and ESC do the same here; upstream
+ * needs its own entry or its Return button, {@code :686-694}).</li>
+ * <li><b>key starts with {@code '#'}</b> - descend into the sub-page of that {@code extra_animation_classify} id
+ * ({@code clickClassify}, {@code :669-684}; nesting is capped at {@link #MAX_SUBMENU_DEPTH}, upstream's own
+ * "最多让你套 5 层"). A marker is not an animation and is never sent as a play request.</li>
+ * <li><b>value starts with {@code '#'}</b> - the entry points at a settings button, and the <em>inner</em> ring opens
+ * that button's panel ({@code clickConfig}, {@code :638-643}). Upstream draws the panel as a column of the same
+ * screen; this port's settings panel is its own screen, so the route lands on {@link ModelConfigScreen} opened at
+ * that button. The outer ring still plays the key, which is why LaPluma's {@code Bird} can both be played and
+ * open {@code #鸦之配置}.</li>
+ * <li><b>anything else</b> - play the key by name ({@code clickDefault}, {@code :645-667}).</li>
  * </ul>
  *
  * <h3>What this port does differently</h3>
  * <ul>
- *   <li><b>Paging.</b> Upstream pages eight entries at a time ({@code MAX_ROULETTE_COUNT}, {@code pageUp/pageDown},
- *       {@code :562-571}); so does this wheel (scroll wheel, page indicator), because a sub-page may declare more than
- *       eight entries (LaPluma's {@code §5默认动作} declares 22) and the rest would be unreachable otherwise.</li>
- *   <li><b>The movement lock is here; the stop / Return buttons and the config column are not.</b> Upstream's
- *       {@code init} adds a movement-lock button, a stop button, a Return button and a scrolling config column
- *       ({@code :175-235}); the lock button is the one this port now has (see {@link #initGui}), because the lock
- *       itself exists upstream and in the reference branch while this port had only the "moving stops the animation"
- *       half. The other two have no feature behind them here: the port's stop path is the existing "move key" handler
- *       plus the {@code #return} entry ({@link #activateRootSlot}), and its settings panel is {@link ModelConfigScreen},
- *       a screen of its own. Upstream's lock button sits in the {@code else} of "is the animatable a player", whose
- *       other branch is the maid stop button ({@code :189-194}); this wheel is always the local player's, so there is
- *       no maid half to pair the lock with and the button is unconditional.</li>
- *   <li><b>The label.</b> Element {@code i} of the baked flat array
- *       ({@code ClientModelManager.EXTRA_ANIMATION_NAME}, written by {@code RawYsmModelAdapter.getExtraAnimationNames})
- *       is the language-resolved label of entry {@code i} - both are in declaration order - so it wins when present;
- *       the value-derived label is the fallback for sub-pages and for a model with no rich table.</li>
+ * <li><b>Paging.</b> Upstream pages eight entries at a time ({@code MAX_ROULETTE_COUNT}, {@code pageUp/pageDown},
+ * {@code :562-571}); so does this wheel (scroll wheel, page indicator), because a sub-page may declare more than
+ * eight entries (LaPluma's {@code §5默认动作} declares 22) and the rest would be unreachable otherwise.</li>
+ * <li><b>The movement lock is here; the stop / Return buttons and the config column are not.</b> Upstream's
+ * {@code init} adds a movement-lock button, a stop button, a Return button and a scrolling config column
+ * ({@code :175-235}); the lock button is the one this port now has (see {@link #initGui}), because the lock
+ * itself exists upstream and in the reference branch while this port had only the "moving stops the animation"
+ * half. The other two have no feature behind them here: the port's stop path is the existing "move key" handler
+ * plus the {@code #return} entry ({@link #activateRootSlot}), and its settings panel is {@link ModelConfigScreen},
+ * a screen of its own. Upstream's lock button sits in the {@code else} of "is the animatable a player", whose
+ * other branch is the maid stop button ({@code :189-194}); this wheel is always the local player's, so there is
+ * no maid half to pair the lock with and the button is unconditional.</li>
+ * <li><b>The label.</b> Element {@code i} of the baked flat array
+ * ({@code ClientModelManager.EXTRA_ANIMATION_NAME}, written by {@code RawYsmModelAdapter.getExtraAnimationNames})
+ * is the language-resolved label of entry {@code i} - both are in declaration order - so it wins when present;
+ * the value-derived label is the fallback for sub-pages and for a model with no rich table.</li>
  * </ul>
  */
 public class AnimationRouletteScreen extends GuiScreen {
@@ -263,14 +265,15 @@ public class AnimationRouletteScreen extends GuiScreen {
      * ({@code AnimationRouletteScreen.java:726-736}) - else the key.
      */
     private String labelFor(int index, String key, @Nullable String value) {
-        if (this.navigation.isEmpty() && this.names != null && index < this.names.length
+        if (this.navigation.isEmpty() && this.names != null
+            && index < this.names.length
             && StringUtils.isNoneBlank(this.names[index])) {
             return this.names[index];
         }
         if (StringUtils.isNotBlank(value)) {
             if (value.startsWith(SPEC_PREFIX)) {
-                RawYsmModel.ExtraAnimationButton button =
-                    ModelConfigRegistry.buttonFor(this.modelId, value.substring(SPEC_PREFIX.length()));
+                RawYsmModel.ExtraAnimationButton button = ModelConfigRegistry
+                    .buttonFor(this.modelId, value.substring(SPEC_PREFIX.length()));
                 if (button != null && StringUtils.isNotBlank(button.name)) {
                     return button.name;
                 }
@@ -297,13 +300,19 @@ public class AnimationRouletteScreen extends GuiScreen {
     private void dumpWheelData(ResourceLocation modelId) {
         Map<String, String> wheel = ModelConfigRegistry.wheelEntriesFor(modelId);
         ysmu.LOG.info("[YSMU-WHEEL] === Wheel Data for {} ===", modelId);
-        ysmu.LOG.info("[YSMU-WHEEL] Total entries: {} ({} pages)", wheel.size(),
+        ysmu.LOG.info(
+            "[YSMU-WHEEL] Total entries: {} ({} pages)",
+            wheel.size(),
             (wheel.size() + KEY_COUNT - 1) / KEY_COUNT);
         int index = 0;
         for (Map.Entry<String, String> entry : wheel.entrySet()) {
-            String marker = entry.getKey().startsWith(SPEC_PREFIX) ? "[SUB]"
-                : isConfigEntry(entry.getValue()) ? "[CONFIG]" : "[ANIM]";
-            ysmu.LOG.info("[YSMU-WHEEL]   page={} {} key='{}' label='{}'", index / KEY_COUNT, marker, entry.getKey(),
+            String marker = entry.getKey()
+                .startsWith(SPEC_PREFIX) ? "[SUB]" : isConfigEntry(entry.getValue()) ? "[CONFIG]" : "[ANIM]";
+            ysmu.LOG.info(
+                "[YSMU-WHEEL]   page={} {} key='{}' label='{}'",
+                index / KEY_COUNT,
+                marker,
+                entry.getKey(),
                 labelFor(index, entry.getKey(), entry.getValue()));
             index++;
         }
@@ -311,8 +320,11 @@ public class AnimationRouletteScreen extends GuiScreen {
             // The legacy-channel fallback: no rich table, only the baked labels mapped onto the slot keys.
             for (int i = 0; i < this.names.length; i++) {
                 if (StringUtils.isNotBlank(this.names[i])) {
-                    ysmu.LOG
-                        .info("[YSMU-WHEEL]   page={} [ANIM] key='extra{}' label='{}'", i / KEY_COUNT, i, this.names[i]);
+                    ysmu.LOG.info(
+                        "[YSMU-WHEEL]   page={} [ANIM] key='extra{}' label='{}'",
+                        i / KEY_COUNT,
+                        i,
+                        this.names[i]);
                 }
             }
         }
@@ -332,13 +344,24 @@ public class AnimationRouletteScreen extends GuiScreen {
         if (!buttons.isEmpty()) {
             ysmu.LOG.info("[YSMU-WHEEL] === Config Buttons ({} total) ===", buttons.size());
             for (RawYsmModel.ExtraAnimationButton button : buttons) {
-                ysmu.LOG.info("[YSMU-WHEEL]   btn id='{}' name='{}' desc='{}' forms={}", button.id, button.name,
-                    button.description, button.forms.size());
+                ysmu.LOG.info(
+                    "[YSMU-WHEEL]   btn id='{}' name='{}' desc='{}' forms={}",
+                    button.id,
+                    button.name,
+                    button.description,
+                    button.forms.size());
                 for (int i = 0; i < button.forms.size(); i++) {
                     RawYsmModel.ConfigForm form = button.forms.get(i);
                     ysmu.LOG.info(
                         "[YSMU-WHEEL]     form[{}] type='{}' title='{}' desc='{}' default='{}' min={} max={} step={} labels={}",
-                        i, form.type, form.title, form.description, form.defaultValue, form.min, form.max, form.step,
+                        i,
+                        form.type,
+                        form.title,
+                        form.description,
+                        form.defaultValue,
+                        form.min,
+                        form.max,
+                        form.step,
                         form.labels);
                 }
             }
@@ -501,7 +524,9 @@ public class AnimationRouletteScreen extends GuiScreen {
             return;
         }
         this.playClickSound();
-        this.dispatch(entries.get(index).getKey());
+        this.dispatch(
+            entries.get(index)
+                .getKey());
     }
 
     /**
@@ -553,7 +578,8 @@ public class AnimationRouletteScreen extends GuiScreen {
         if (index < 0 || index >= entries.size()) {
             return;
         }
-        String value = entries.get(index).getValue();
+        String value = entries.get(index)
+            .getValue();
         if (value == null || !value.startsWith(SPEC_PREFIX)) {
             return;
         }
@@ -627,7 +653,8 @@ public class AnimationRouletteScreen extends GuiScreen {
         if (slot >= entries.size()) {
             return;
         }
-        String key = entries.get(slot).getKey();
+        String key = entries.get(slot)
+            .getKey();
         if (SPEC_RETURN.equals(key)) {
             if (eep != null && eep.isPlayAnimation()) {
                 NetworkHandler.CHANNEL.sendToServer(SetPlayAnimation.stop());
@@ -671,8 +698,8 @@ public class AnimationRouletteScreen extends GuiScreen {
             if (i < entries.size()) {
                 Map.Entry<String, String> entry = entries.get(i);
                 int index = this.page * KEY_COUNT + i;
-                int color = entry.getKey().startsWith(SPEC_PREFIX) ? 0xFF5555
-                    : isConfigEntry(entry.getValue()) ? 0x55FFFF : 0xF3EFE0;
+                int color = entry.getKey()
+                    .startsWith(SPEC_PREFIX) ? 0xFF5555 : isConfigEntry(entry.getValue()) ? 0x55FFFF : 0xF3EFE0;
                 drawLabelLines(labelFor(index, entry.getKey(), entry.getValue()), textX, textY, color);
                 // Key-binding hints belong to the root page only: a sub-page entry has no binding of its own
                 // (upstream: AnimationRouletteScreen.java:751-755).
@@ -724,7 +751,9 @@ public class AnimationRouletteScreen extends GuiScreen {
             boolean inSector = startDeg < theta && theta < endDeg;
             // Outer ring (50..100): play / descend / return. Inner ring (20..50): only for an entry whose value
             // references a declared settings button - upstream's split (AnimationRouletteScreen.java:816-835).
-            boolean configEntry = i < entries.size() && isConfigEntry(entries.get(i).getValue());
+            boolean configEntry = i < entries.size() && isConfigEntry(
+                entries.get(i)
+                    .getValue());
             if (inSector && OUTER_MIN_RADIUS < distance && distance < OUTER_MAX_RADIUS && i < entries.size()) {
                 drawFan(tessellator, 25, 105, startDeg, endDeg, 0xf0FFB100);
                 isSelected = true;

@@ -125,13 +125,14 @@ src/main/java/com/fox/ysmu/nativebridge：Rust 层的 Java facade（`NativeLoade
 
 Rust 原生加速层
 
-`rust/` 是本仓自己的 Rust 代码（不是 vendored 第三方）：`rust/ysmu_native` 编成 JNI cdylib，由 `com/fox/ysmu/nativebridge/NativeLoader` 从 jar 内 `assets/ysmu/native/<platform>/` 提取到 `config/ysmu/native/<platform>-abiN-<modversion>/` 后 `System.load`。它对应上游 dev-1.20 的 native 模块（`tmp/YesSteveModel-Native-dev/modules/**`）：上游把几何烘焙、逐帧顶点生成、zstd、图像解码放在 native，本移植先用 Java 重写，现在按同一形态把其中一部分改回 native。当前模块：`codec`（标准 zstd 帧；`YsmZstd` 只保留 wash/obfuscate 协议改写）、`image`（PNG 解码/编码）、`geometry`（几何 JSON 解析 + 烘焙，产出紧凑 blob，由 `NativeGeometryReader` 物化回 `GeoModel` 对象图，同一 handle 供渲染层使用）、`render`（逐帧把一组骨骼的顶点按 Tessellator 的 8-int 记录写进 `rawBuffer`，GL 状态与渲染类型仍全部由 Java 决定）。
+`rust/` 是本仓自己的 Rust 代码（不是 vendored 第三方）：`rust/ysmu_native` 编成 JNI cdylib，由 `com/fox/ysmu/nativebridge/NativeLoader` 从 jar 内 `assets/ysmu/native/<platform>/` 提取到 `config/ysmu/native/<platform>-abiN-<modversion>/` 后 `System.load`。它对应上游 dev-1.20 的 native 模块（`tmp/YesSteveModel-Native-dev/modules/**`）：上游把几何烘焙、逐帧顶点生成、zstd、图像解码放在 native，本移植先用 Java 重写，现在按同一形态把其中一部分改回 native。当前模块：`codec`（标准 zstd 帧；`YsmZstd` 只保留 wash/obfuscate 协议改写）、`image`（PNG 解码/编码 + WebP VP8L→PNG 归一化）、`geometry`（几何 JSON 解析 + 烘焙，产出紧凑 blob，由 `NativeGeometryReader` 物化回 `GeoModel` 对象图，同一 handle 供渲染层使用）、`render`（逐帧把一组骨骼的顶点按 Tessellator 的 8-int 记录写进 `rawBuffer`，GL 状态与渲染类型仍全部由 Java 决定）。
 
 三条硬规则：
 
 1. native 层永不改变行为。每个 facade（`NativeCodecs`/`NativeImages`/`NativeGeometry`/`NativeDrawGroups`）在库不可用、拒绝该输入或抛异常时都回退到原 Java 实现；某模块一次调用抛异常只禁用该模块本会话（`NativeLoader.onModuleFailure`），不中断游戏。native 不可用时的行为必须与引入前逐字节一致。
 2. 不新增"上游没有的语义"。模块只做 CPU 计算：不碰 GL、不碰线协议、不决定渲染状态；zstd 的 YSM 帧改写留在 Java；几何/渲染语义以本仓 Java 路径为唯一基准（parity harness 断言）。
 3. ABI 变化必须同时 bump `rust/ysmu_native/src/lib.rs` 的 `ABI_VERSION` 与 `NativeLoader.ABI_VERSION`。加载器拒绝版本不一致的库并回退；新增/修改 JNI 签名或 Java↔Rust 内存布局都属于 ABI 变化。
+   - 例外（2026-12-14 owner 评审）：仅新增、可选、旧 DLL 缺符号时独立回退，且不修改任何既有 JNI 签名/布局的入口，可以保持 ABI；必须保留专门的旧 DLL 兼容性测试（例如 `encodeWebpAsPngNative` 的旧 DLL probe 与 `nativeParity`）。修改既有签名/布局仍按本条 bump。
 
 构建/分发：`native/<platform>/` 下预分发 windows/linux/macos 的 `x86_64` 与 `aarch64` 六个 cdylib，`processResources` 把它们打成 `assets/ysmu/native/<platform>/`，所以 CI 与普通 `gradlew build` 不要求 Rust，构建结果只取决于仓库里的二进制。本机重编：`-PysmuNative=build`（要求 cargo，产物覆盖本平台预分发文件，逻辑在 `gradle/native.gradle`；不带该开关时 `cargoBuild` 会明确报错）。`cargoTest` 跑 Rust 单测。Windows 用静态 CRT（`rust/.cargo/config.toml`），产物只依赖系统 DLL；没有对应平台产物时自动回退 Java。
 

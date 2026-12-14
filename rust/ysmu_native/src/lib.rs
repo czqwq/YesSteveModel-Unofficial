@@ -12,7 +12,7 @@
 //! | module | what it replaces on the Java side | reference |
 //! | --- | --- | --- |
 //! | [`codec`] | `rip/ysm/algorithms/YsmZstd` + `rip/ysm/zstd/ZstdUtil` | `natives/Zstd.java`, `codec/zstd.cc` |
-//! | [`image`] | `javax.imageio.ImageIO` PNG decode/encode | `natives/image/Image.java`, `codec/image/png.cc` |
+//! | [`image`] | `javax.imageio.ImageIO` PNG decode/encode, WebP→PNG normalisation | `natives/image/Image.java`, `codec/image/png.cc` |
 //! | [`geometry`] | `Converter` + `RawGeometryTree` + `GeoBuilder` | `natives/render/NativeBakedModel.java`, `gfx/src/bake/baked_model.cc` |
 //! | [`render`] | `IGeoRenderer.renderCube` vertex loop | `natives/render/NativeRenderer.java`, `gfx/src/renderer/render_impl.inc` |
 //!
@@ -22,12 +22,15 @@
 //! whole native layer off for the session and continue on the Java implementation, so a bug here can
 //! cost performance but never correctness or a crash.
 
+mod cancellation;
+mod archives;
 mod codec;
 mod faces;
 mod geometry;
 mod image;
 mod jni_util;
 mod legacy;
+mod player_data;
 mod render;
 
 use jni::objects::JClass;

@@ -8,28 +8,33 @@ import net.minecraft.entity.EntityLivingBase;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
-
 import com.fox.ysmu.client.animation.condition.ConditionalEntityIdMatch;
 
 /**
  * {@code ctrl.ride(type, matcher)} 的 mclib 实现（YSM-wiki: 动画控制器「函数」）。
  *
- * <p>wiki 的用法是 {@code ctrl.ride('vehicle', '$minecraft:pig')} 与
+ * <p>
+ * wiki 的用法是 {@code ctrl.ride('vehicle', '$minecraft:pig')} 与
  * {@code ctrl.ride('passenger', '$minecraft:pig')}；上游的真实现是
  * {@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/client/animation/molang/functions/RideCheck.java:28-72}
  * （由 {@code .../molang/CtrlBinding.java:82} 的 {@code function("ride", RideCheck.rideCheck())} 注册），
- * 参数个数校验为 2 或 3（{@code RideCheck.java:74-77}）。</p>
+ * 参数个数校验为 2 或 3（{@code RideCheck.java:74-77}）。
+ * </p>
  *
- * <p>本仓此前只有控制器条件路径的一条简化实现（{@code OpenYsmControllerExpressionEvaluator} 里
+ * <p>
+ * 本仓此前只有控制器条件路径的一条简化实现（{@code OpenYsmControllerExpressionEvaluator} 里
  * {@code return player.isRiding() ? TRUE : FALSE; }），关键帧/时间轴查找的是 mclib 函数表，表里没有这个名字 ——
  * 于是 {@code ctrl.ride(...)} 在关键帧里是一次解析失败，整条通道被丢弃。
  * 参考分支注册的 {@code CtrlHoldFunction} 是恒 0 桩
  * （{@code tmp/YesSteveModel-Unofficial-perf-previewUI/src/main/java/com/fox/ysmu/client/animation/molang/CtrlHoldFunction.java:11-14}
- * 的 {@code return 0;}），不能照抄，所以这里移植的是上游的真机制。</p>
+ * 的 {@code return 0;}），不能照抄，所以这里移植的是上游的真机制。
+ * </p>
  *
- * <p><b>1.7.10 缺口</b>：上游的 {@code #<实体 tag>} 那一半靠 {@code ForgeRegistries.ENTITY_TYPES.tags()}
+ * <p>
+ * <b>1.7.10 缺口</b>：上游的 {@code #<实体 tag>} 那一半靠 {@code ForgeRegistries.ENTITY_TYPES.tags()}
  * （{@code RideCheck.java:61-69}）；1.7.10 的 {@code EntityList} 只有注册名、没有实体标签管理器，
- * 所以 {@code #} 恒 false —— 与上游"标签不匹配时的返回"一致，不是新语义。</p>
+ * 所以 {@code #} 恒 false —— 与上游"标签不匹配时的返回"一致，不是新语义。
+ * </p>
  */
 public class CtrlRideFunction extends Function {
 

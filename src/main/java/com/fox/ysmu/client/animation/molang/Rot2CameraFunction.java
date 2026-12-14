@@ -9,20 +9,23 @@ import com.eliotlash.mclib.math.functions.Function;
 /**
  * {@code query.rotation_to_camera(axis)} - the camera's own orientation, one axis at a time.
  *
- * <p>Upstream registers it as {@code function("rotation_to_camera", new Rot2Camera())}
+ * <p>
+ * Upstream registers it as {@code function("rotation_to_camera", new Rot2Camera())}
  * ({@code tmp/YesSteveModel-dev-1.20 .../geckolib3/core/molang/builtin/QueryBinding.java:47}) and its body is
  * {@code client/animation/molang/functions/Rot2Camera.java:9-27}: exactly one argument
  * ({@code validateArgumentSize == 1}), axis {@code 0} answers {@code -camera.getXRot()} and axis {@code 1} answers
  * {@code 180 + camera.getYRot()}, anything else answers nothing. The camera is the main camera, i.e. a client-global
  * value rather than a per-entity one.
  *
- * <p>1.7.10's camera angles are the render-view entity's, interpolated by the partial tick exactly as
+ * <p>
+ * 1.7.10's camera angles are the render-view entity's, interpolated by the partial tick exactly as
  * {@code EntityRenderer#orientCamera} interpolates them (the modern {@code Camera#setup} lerps the same two fields),
  * so the values are read from {@code Minecraft#renderViewEntity} with {@code timer.renderPartialTicks}. Without a
  * client (or before a view entity exists) the function answers 0, which is upstream's answer for an axis it cannot
  * serve.
  *
- * <p>The name has to exist: a pack's expression containing an unknown function fails to parse, and the whole
+ * <p>
+ * The name has to exist: a pack's expression containing an unknown function fails to parse, and the whole
  * keyframe channel is dropped - that is the defect this class closes for {@code query.rotation_to_camera}.
  */
 public class Rot2CameraFunction extends Function {

@@ -1,7 +1,7 @@
 package com.fox.ysmu.eep; // 建议放在 eep 包下
 
-import com.fox.ysmu.network.NetworkHandler;
-import com.fox.ysmu.network.message.SyncModelInfo;
+import java.util.Objects;
+
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.nbt.NBTTagCompound;
@@ -29,11 +29,27 @@ public class ExtendedModelInfo implements IExtendedEntityProperties {
     private ResourceLocation selectTexture = defaultTextureId(modelId);
     private String animation = "idle";
     private boolean playAnimation = false;
-    /** See {@link #getAnimationReplayCount()}; serialized, because the client that renders is not the side that asked. */
+    /**
+     * See {@link #getAnimationReplayCount()}; serialized, because the client that renders is not the side that asked.
+     */
     private int animationReplayCount;
     /** The count this side has already acted on; not serialized, it belongs to whoever is rendering. */
     private int consumedReplayCount;
     private boolean dirty; // dirty 标志可以保留，用于客户端渲染逻辑判断是否需要更新
+    /** Connection-owned producer number; never persisted across login (upstream CommittedSelection.java:13-34). */
+    private long selectionIntent;
+
+    public long getSelectionIntent() {
+        return selectionIntent;
+    }
+
+    public void setSelectionIntent(long value) {
+        if (value < 0) {
+            throw new IllegalArgumentException("Negative selection intent");
+        }
+        selectionIntent = value;
+    }
+
     /**
      * Whether the current selection may bypass the model-authorization grant check - upstream's
      * {@code ModelInfoCapability.ignoreGrants} ({@code capability/ModelInfoCapability.java:18,43-58}). It is set only
@@ -69,8 +85,15 @@ public class ExtendedModelInfo implements IExtendedEntityProperties {
         // 上游 ModelInfoCapability.setModelAndTexture:26-35：普通选择只有在"选的还是同一个模型"时才保留
         // ignoreGrants，换一个模型就作废——强制选择是绑定在具体模型上的，不是一张永久通行证。
         boolean keepIgnoreGrants = this.ignoreGrants && modelId.equals(this.modelId);
+        boolean sameModel = Objects.equals(this.modelId, modelId);
         this.modelId = modelId;
         this.selectTexture = selectTexture;
+        // Upstream ClientSelectionOwner keeps the committed producer for a texture-only change
+        // (model/selection/ClientSelectionOwner.java:313-317, 535-560). A model change starts a
+        // new selection; its caller installs the new token immediately after this method returns.
+        if (!sameModel) {
+            this.selectionIntent = 0L;
+        }
         this.ignoreGrants = keepIgnoreGrants;
         markDirty();
     }
@@ -92,7 +115,8 @@ public class ExtendedModelInfo implements IExtendedEntityProperties {
 
     /**
      * Whether the current selection may ignore the grant table for {@code modelId}; upstream's
-     * {@code ModelInfoCapability.ignoresGrantsFor:56-58} ({@code ignoreGrants && Objects.equals(this.modelId, modelId)}).
+     * {@code ModelInfoCapability.ignoresGrantsFor:56-58}
+     * ({@code ignoreGrants && Objects.equals(this.modelId, modelId)}).
      */
     public boolean ignoresGrantsFor(ResourceLocation modelId) {
         return this.ignoreGrants && modelId != null && modelId.equals(this.modelId);

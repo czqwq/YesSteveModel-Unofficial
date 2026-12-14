@@ -112,7 +112,8 @@ public class YSMBinarySerializer {
             byte[] baseData = baseTex.data;
             int baseFormat = baseTex.imageFormat;
             if (baseFormat == -1) {
-                baseData = convertRgbaToPng(baseData, baseTex.width, baseTex.height);
+                byte[] png = RawYsmModelAdapter.rgbaPngFor(baseTex);
+                baseData = png != null ? png : convertRgbaToPng(baseData, baseTex.width, baseTex.height);
                 baseFormat = 2;
             }
             writeSpecialImage(buf, baseTex.hash, baseData);
@@ -126,7 +127,8 @@ public class YSMBinarySerializer {
                 byte[] subData = subTex.data;
                 int subFormat = subTex.imageFormat;
                 if (subFormat == -1) {
-                    subData = convertRgbaToPng(subData, subTex.width, subTex.height);
+                    byte[] png = RawYsmModelAdapter.rgbaPngFor(subTex);
+                    subData = png != null ? png : convertRgbaToPng(subData, subTex.width, subTex.height);
                     subFormat = 2;
                 }
                 writeSpecialImage(buf, subTex.hash, subData);
@@ -388,7 +390,8 @@ public class YSMBinarySerializer {
             byte[] texData = tex.data;
             int texFormat = tex.imageFormat;
             if (texFormat == -1) {
-                texData = convertRgbaToPng(texData, tex.width, tex.height);
+                byte[] converted = RawYsmModelAdapter.rgbaPngFor(tex);
+                texData = converted != null ? converted : convertRgbaToPng(texData, tex.width, tex.height);
                 texFormat = 2;
             }
             buf.writeByteArray(texData);
@@ -403,7 +406,8 @@ public class YSMBinarySerializer {
                 byte[] subData = sub.data;
                 int subFormat = sub.imageFormat;
                 if (subFormat == -1) {
-                    subData = convertRgbaToPng(subData, sub.width, sub.height);
+                    byte[] png = RawYsmModelAdapter.rgbaPngFor(sub);
+                    subData = png != null ? png : convertRgbaToPng(subData, sub.width, sub.height);
                     subFormat = 2;
                 }
                 writeSpecialImage(buf, sub.hash, subData);
@@ -602,6 +606,11 @@ public class YSMBinarySerializer {
         }
         // Same historical field as upstream legacy decoder.cc:1205-1207. Sync must preserve source semantics.
         if (format >= 27) buf.writeVarInt(ModelOriginVersion.fromModVersion(props.originVer));
+        // The host sync protocol needs the exact source version and logical identity; historical files do not.
+        buf.getRawBuf()
+            .writeBytes(new byte[] { 89, 77, 85, 50 });
+        buf.writeString(props.originVer == null ? ModelOriginVersion.CURRENT_RELEASE : props.originVer);
+        buf.writeString(props.stableModelId == null ? "" : props.stableModelId);
     }
 
     private static byte[] convertRgbaToPng(byte[] rgbaData, int width, int height) {

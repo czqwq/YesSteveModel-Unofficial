@@ -3,11 +3,12 @@ package com.fox.ysmu.client.asset;
 /**
  * 一种资源类型的「如何加载 / 应用 / 释放」策略，由 {@link AssetCache} 调度驱动。
  *
- * <p>实现类只描述资源本身的读写方式（从哪读、写到哪、怎么释放），
+ * <p>
+ * 实现类只描述资源本身的读写方式（从哪读、写到哪、怎么释放），
  * 不关心线程调度、状态机与回收——这些都由缓存核心统一处理：
  * <ul>
- *   <li>{@link #load} 在后台线程池执行（重活：解密、JSON 解析）。</li>
- *   <li>{@link #apply} / {@link #release} 在主线程执行（GL 操作、全局缓存写入）。</li>
+ * <li>{@link #load} 在后台线程池执行（重活：解密、JSON 解析）。</li>
+ * <li>{@link #apply} / {@link #release} 在主线程执行（GL 操作、全局缓存写入）。</li>
  * </ul>
  */
 public interface AssetProvider<K, V> {

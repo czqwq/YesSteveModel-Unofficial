@@ -1,18 +1,14 @@
 /*
  * This file is part of molang, licensed under the MIT license
- *
  * Copyright (c) 2021-2023 Unnamed Team
- *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
  * furnished to do so, subject to the following conditions:
- *
  * The above copyright notice and this permission notice shall be included in all
  * copies or substantial portions of the Software.
- *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -31,15 +27,22 @@ import org.jetbrains.annotations.NotNull;
  * functionalities to the expression interface and all
  * of its implementations.
  *
- * <p>See the following example on visiting an expression:</p>
- * <pre>{@code
+ * <p>
+ * See the following example on visiting an expression:
+ * </p>
+ *
+ * <pre>
+ * {@code
  *      Expression expr = ...;
  *      String str = expr.visit(new ToStringVisitor());
- * }</pre>
+ * }
+ * </pre>
  *
- * <p>Please note that users MUST use {@link Expression#visit(ExpressionVisitor)}
+ * <p>
+ * Please note that users MUST use {@link Expression#visit(ExpressionVisitor)}
  * and NOT ExpressionVisitor's {@link ExpressionVisitor#visit(Expression)}, because
- * it will not work as intended.</p>
+ * it will not work as intended.
+ * </p>
  *
  * @param <R> The visit result type
  * @since 3.0.0

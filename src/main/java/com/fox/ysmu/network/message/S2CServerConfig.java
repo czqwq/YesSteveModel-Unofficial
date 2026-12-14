@@ -35,7 +35,8 @@ import io.netty.buffer.ByteBuf;
  *
  * <h3>What upstream this stands in for</h3>
  * Upstream has no such packet, and that is the point: it registers {@code ServerConfig} as
- * {@code ModConfig.Type.SERVER} ({@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/YesSteveModel.java:54})
+ * {@code ModConfig.Type.SERVER}
+ * ({@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/YesSteveModel.java:54})
  * and Forge ships the server config file to each client on login, which is why
  * {@code client/input/PlayerModelScreenKey.java:41} and {@code client/input/AnimationRouletteKey.java:46} can read a
  * <em>server</em> value locally. 1.7.10's {@code Configuration} has no exchange of any kind, so the port's minimal

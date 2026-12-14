@@ -35,6 +35,10 @@ dependencies {
     implementation("io.github.jaredmdobson:concentus:1.0.2")
     shadowImplementation("io.github.jaredmdobson:concentus:1.0.2")
 
+    // Upstream 81509d78: the portable Molang frontend emits Semaweave IR (bundled upstream snapshot).
+    implementation files("libs/semaweave-engine-0.1.0-SNAPSHOT.jar")
+    shadowImplementation files("libs/semaweave-engine-0.1.0-SNAPSHOT.jar")
+
     //Optional Addon
     devOnlyNonPublishable("com.github.czqwq:TacZ:1.0:dev") {transitive=false}
     compileOnly("com.github.czqwq:TacZ:1.0:dev") {transitive=false}

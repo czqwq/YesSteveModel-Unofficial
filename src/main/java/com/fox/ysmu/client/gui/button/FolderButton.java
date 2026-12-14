@@ -24,7 +24,9 @@ import com.fox.ysmu.ysmu;
  */
 public class FolderButton extends GuiButton {
 
-    private static final ResourceLocation DEFAULT_ICON = new ResourceLocation(ysmu.MODID, "texture/default_pack_icon.png");
+    private static final ResourceLocation DEFAULT_ICON = new ResourceLocation(
+        ysmu.MODID,
+        "texture/default_pack_icon.png");
     private static final int BACKGROUND_COLOR = 0xFF_9B51E0;
     private static final int BORDER_COLOR = 0xFF_E1BEE7;
     private static final int LABEL_COLOR = 0x55_5555;
@@ -107,21 +109,60 @@ public class FolderButton extends GuiButton {
 
         List<String> split = font.listFormattedStringToWidth(this.displayString, LABEL_WIDTH);
         if (split.size() > 1) {
-            this.drawCenteredString(font, split.get(0), this.xPosition + this.width / 2, this.yPosition + this.height - 19, LABEL_COLOR);
+            this.drawCenteredString(
+                font,
+                split.get(0),
+                this.xPosition + this.width / 2,
+                this.yPosition + this.height - 19,
+                LABEL_COLOR);
             String secondLine = split.get(1);
             if (split.size() > 2) {
                 secondLine = font.trimStringToWidth(secondLine, LABEL_WIDTH - font.getStringWidth("...")) + "...";
             }
-            this.drawCenteredString(font, secondLine, this.xPosition + this.width / 2, this.yPosition + this.height - 10, LABEL_COLOR);
+            this.drawCenteredString(
+                font,
+                secondLine,
+                this.xPosition + this.width / 2,
+                this.yPosition + this.height - 10,
+                LABEL_COLOR);
         } else {
-            this.drawCenteredString(font, this.displayString, this.xPosition + this.width / 2, this.yPosition + this.height - 15, LABEL_COLOR);
+            this.drawCenteredString(
+                font,
+                this.displayString,
+                this.xPosition + this.width / 2,
+                this.yPosition + this.height - 15,
+                LABEL_COLOR);
         }
 
         if (this.field_146123_n) {
-            this.drawGradientRect(this.xPosition, this.yPosition + 1, this.xPosition + 1, this.yPosition + this.height - 1, BORDER_COLOR, BORDER_COLOR);
-            this.drawGradientRect(this.xPosition, this.yPosition, this.xPosition + this.width, this.yPosition + 1, BORDER_COLOR, BORDER_COLOR);
-            this.drawGradientRect(this.xPosition + this.width - 1, this.yPosition + 1, this.xPosition + this.width, this.yPosition + this.height - 1, BORDER_COLOR, BORDER_COLOR);
-            this.drawGradientRect(this.xPosition, this.yPosition + this.height - 1, this.xPosition + this.width, this.yPosition + this.height, BORDER_COLOR, BORDER_COLOR);
+            this.drawGradientRect(
+                this.xPosition,
+                this.yPosition + 1,
+                this.xPosition + 1,
+                this.yPosition + this.height - 1,
+                BORDER_COLOR,
+                BORDER_COLOR);
+            this.drawGradientRect(
+                this.xPosition,
+                this.yPosition,
+                this.xPosition + this.width,
+                this.yPosition + 1,
+                BORDER_COLOR,
+                BORDER_COLOR);
+            this.drawGradientRect(
+                this.xPosition + this.width - 1,
+                this.yPosition + 1,
+                this.xPosition + this.width,
+                this.yPosition + this.height - 1,
+                BORDER_COLOR,
+                BORDER_COLOR);
+            this.drawGradientRect(
+                this.xPosition,
+                this.yPosition + this.height - 1,
+                this.xPosition + this.width,
+                this.yPosition + this.height,
+                BORDER_COLOR,
+                BORDER_COLOR);
         }
     }
 }

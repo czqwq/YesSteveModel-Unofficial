@@ -2,26 +2,26 @@ package com.fox.ysmu.client;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import com.fox.ysmu.client.compat.touhoulittlemaid.TlmCompat;
-import com.fox.ysmu.client.debug.ModelDebugCapture;
-import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
-import com.fox.ysmu.client.entity.CustomPlayerEntity;
-import com.fox.ysmu.client.input.*;
-import cpw.mods.fml.client.registry.ClientRegistry;
 import net.minecraft.client.Minecraft;
 import net.minecraftforge.client.ClientCommandHandler;
 
 import com.fox.ysmu.CommonProxy;
 import com.fox.ysmu.client.animation.AnimationRegister;
+import com.fox.ysmu.client.animation.RemotePlayerMotionStates;
+import com.fox.ysmu.client.compat.touhoulittlemaid.TlmCompat;
+import com.fox.ysmu.client.debug.ModelDebugCapture;
+import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
+import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.input.*;
 import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
 import com.fox.ysmu.client.sync.LocalModelLoader;
 import com.fox.ysmu.command.CommandYsmClient;
 import com.fox.ysmu.eep.ExtendedStarModels;
 import com.fox.ysmu.network.message.SyncPlayerMotionState;
 import com.fox.ysmu.network.message.SyncStarModels;
-import com.fox.ysmu.client.animation.RemotePlayerMotionStates;
 import com.fox.ysmu.util.ThreadTools;
 
+import cpw.mods.fml.client.registry.ClientRegistry;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import software.bernie.geckolib3.geo.GeoReplacedEntityRenderer;
 
@@ -40,6 +40,7 @@ public class ClientProxy extends CommonProxy {
     // Don't forget to call the super methods as well.
     @Override
     public void init(FMLInitializationEvent event) {
+        ClientPerfTimeline.markClientInitStart();
         super.init(event);
         // The earliest client-only entry point: record the client thread here so the model manager's off-thread
         // install guard is meaningful from mod init, not only from the first resource reload or tick.
@@ -79,28 +80,23 @@ public class ClientProxy extends CommonProxy {
         // (reference branch ClientProxy.java:37-60)
         // TacZ 的 1.7.10 移植（github.com/czqwq/TacZ）真实存在：装了就由 client/compat/tacz 适配器提供
         // ctrl.tac_* 的值与动画通道；没装时这里的检测让引用这些变量的控制器整条跳过。
-        com.fox.ysmu.client.animation.controller.ModDependencyRegistry.register(
-            new com.fox.ysmu.client.animation.controller.ModDependency("tacz",
-                "ctrl.tac_"));
+        com.fox.ysmu.client.animation.controller.ModDependencyRegistry
+            .register(new com.fox.ysmu.client.animation.controller.ModDependency("tacz", "ctrl.tac_"));
         // 以下模组在 1.7.10 上通常不存在，注册后其控制器的变量条件
         // 会被自动检测并跳过。如需在 1.7.10 上使用这些模组，只需确保
         // Loader.isModLoaded() 返回 true 即可。
-        com.fox.ysmu.client.animation.controller.ModDependencyRegistry.register(
-            new com.fox.ysmu.client.animation.controller.ModDependency("parcool",
-                "ctrl.parcool_"));
-        com.fox.ysmu.client.animation.controller.ModDependencyRegistry.register(
-            new com.fox.ysmu.client.animation.controller.ModDependency("slashblade",
-                "ctrl.slashblade_"));
-        com.fox.ysmu.client.animation.controller.ModDependencyRegistry.register(
-            new com.fox.ysmu.client.animation.controller.ModDependency("swem",
-                "ctrl.swem_"));
+        com.fox.ysmu.client.animation.controller.ModDependencyRegistry
+            .register(new com.fox.ysmu.client.animation.controller.ModDependency("parcool", "ctrl.parcool_"));
+        com.fox.ysmu.client.animation.controller.ModDependencyRegistry
+            .register(new com.fox.ysmu.client.animation.controller.ModDependency("slashblade", "ctrl.slashblade_"));
+        com.fox.ysmu.client.animation.controller.ModDependencyRegistry
+            .register(new com.fox.ysmu.client.animation.controller.ModDependency("swem", "ctrl.swem_"));
         // 1.7.10 上不存在的模组：模型用它的命名空间写物品标签/条件时（例如某枪械模型写
         // equipped_item_any_tag('mainhand','irons_spellbooks:staff')）永远匹配不到。注册后
         // 控制器解析阶段就能发现它，标签路径也会报"该 mod 未安装"而不是"我们没实现"——
         // 这是"正确跳过"，不是缺口。
         com.fox.ysmu.client.animation.controller.ModDependencyRegistry.register(
-            new com.fox.ysmu.client.animation.controller.ModDependency("irons_spellbooks",
-                "irons_spellbooks:"));
+            new com.fox.ysmu.client.animation.controller.ModDependency("irons_spellbooks", "irons_spellbooks:"));
         CUSTOM_PLAYER_RENDERER = new CustomPlayerRenderer();
         GeoReplacedEntityRenderer.registerReplacedEntity(CustomPlayerEntity.class, CUSTOM_PLAYER_RENDERER);
         // ...and the first-person arm's animatable, which is a second animatable for the same player and the same
@@ -129,6 +125,7 @@ public class ClientProxy extends CommonProxy {
         // Developer-only auto-capture harness (flat world -> select models -> screenshots -> exit). Inert unless
         // YSMU_DEBUG_CAPTURE is set in the client process; see ModelDebugCapture's javadoc for the variables.
         ModelDebugCapture.startIfEnabled();
+        ClientPerfTimeline.markClientInit();
     }
 
     /**
@@ -150,7 +147,12 @@ public class ClientProxy extends CommonProxy {
             return;
         }
         ThreadTools.THREAD_POOL.submit(() -> {
-            LocalModelLoader.registerLocalModels();
+            ClientPerfTimeline.markLocalRegistrationStart();
+            try {
+                LocalModelLoader.registerLocalModels();
+            } finally {
+                ClientPerfTimeline.markLocalRegistrationFinished();
+            }
         });
     }
 
@@ -173,11 +175,7 @@ public class ClientProxy extends CommonProxy {
     public void handlePlayerMotionState(SyncPlayerMotionState message) {
         // Packet 11 carries the movement flags plus the two gameplay facts 1.7.10 only sends to the player themself
         // (food/experience, see SyncPlayerMotionState's javadoc); all three land in the one per-UUID table.
-        RemotePlayerMotionStates.update(
-            message.getPlayerId(),
-            message.getFlags(),
-            message.getFoodLevel(),
-            message.getExperienceLevel());
+        RemotePlayerMotionStates
+            .update(message.getPlayerId(), message.getFlags(), message.getFoodLevel(), message.getExperienceLevel());
     }
 }
-

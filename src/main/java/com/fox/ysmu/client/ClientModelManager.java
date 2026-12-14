@@ -6,14 +6,17 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -30,6 +33,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
 import javax.imageio.ImageIO;
@@ -69,10 +75,13 @@ import com.fox.ysmu.client.texture.CustomTextureManager;
 import com.fox.ysmu.client.texture.ModelTextureRegistry;
 import com.fox.ysmu.client.texture.OuterFileTexture;
 import com.fox.ysmu.client.texture.TextureHolder;
+import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.FolderFormat;
 import com.fox.ysmu.model.format.ServerModelInfo;
+import com.fox.ysmu.model.resource.ModelImageConverter;
 import com.fox.ysmu.model.resource.ModelOriginVersion;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
@@ -86,6 +95,7 @@ import com.fox.ysmu.network.message.SyncModelFiles;
 import com.fox.ysmu.util.GsonHelper;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.UuidUtils;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Lists;
@@ -337,6 +347,12 @@ public class ClientModelManager {
      */
     private static final java.util.Set<ResourceLocation> OPENYSM_CACHE_FORMAT = java.util.concurrent.ConcurrentHashMap
         .newKeySet();
+    /**
+     * Main model IDs whose {@link #CACHED_MODEL_MD5} entry was written by {@code LocalModelLoader} rather than by
+     * the connected server. A remote payload for the same id replaces the file association (and this mark), so a
+     * disconnect must not keep the remote file as if it were the local model's own cache.
+     */
+    private static final Set<ResourceLocation> CLIENT_LOCAL_CACHE_MODELS = ConcurrentHashMap.newKeySet();
 
     /**
      * Whether the model preview GUI (PlayerModelScreen) is currently open.
@@ -383,6 +399,18 @@ public class ClientModelManager {
 
     /** The built-in fallback model's path inside this mod's domain; see {@link #isDefaultModelId}. */
     private static final String BUILT_IN_DEFAULT_MODEL = "default";
+    /**
+     * 评审 14（部分）：内置 default 的不可变解析结果。资源重载会再次调用 {@link #loadDefaultModel()}，
+     * 但内置目录只在模组更新时变化；复用解析图可以省掉每次 recource reload 的 ysm.json/几何/贴图桥接。
+     * 用户自己的 {@code custom/default} 不缓存，仍然每次重新读取。
+     */
+    private static volatile ModelData cachedBuiltinDefault;
+    /** 评审 14：资源重载的后台解析任务状态；tick 只负责安装已经解析/桥接好的 ModelData。 */
+    private static final AtomicBoolean DEFAULT_PREPARE_IN_FLIGHT = new AtomicBoolean();
+    private static volatile ModelData pendingDefaultData;
+    private static final AtomicInteger DEFAULT_PARSE_COUNT = new AtomicInteger();
+    private static final AtomicInteger DEFAULT_CACHE_REUSE_COUNT = new AtomicInteger();
+    private static final AtomicInteger DEFAULT_INSTALL_REQUEST_COUNT = new AtomicInteger();
 
     /**
      * True when {@code id} — a base id, a mainId, or any sub-model id such as
@@ -431,24 +459,43 @@ public class ClientModelManager {
      * Whether this model's payload can be re-read from the encrypted client cache — the
      * precondition for the lazy asset eviction's reload half.
      * <p>
-     * Port-specific addition, with a port-specific reason: the reference's
-     * {@code loadLegacyModelData} ({@code ClientModelManager.java:1484-1508}) re-reads both the
-     * legacy ({@code EncryptTools.decryptModel}) and the OpenYSM format, and the reference calls
-     * it from every provider {@code load}. This port's {@link #loadLegacyModelData} is that bridge
-     * minus the legacy channel ({@link #loadRawModelFromCache}, {@code :2200-2227}) because the
-     * model → cache-file association for the legacy channel is recorded inside
-     * {@code network/message/RequestLoadModel}, which this task may not edit. Registering a
-     * geometry or an animation the reload cannot restore would mean evicting it into a permanent
-     * fallback to the built-in default, so the eviction must not adopt those models at all — see
-     * {@code .agent/phase32-asset-eviction-subsystem.md} and
-     * {@code .agent/phase40-eviction-members.md} (the animation half uses this same gate).
+     * Both client-cache dialects now record their own file association: the OpenYSM path through
+     * {@link #rememberOpenYsmModelCache} and the legacy encrypted path through
+     * {@link #rememberLegacyModelCache}, and {@link #loadLegacyModelData} re-reads either one.
+     * Registering a geometry or an animation the reload cannot restore would mean evicting it into
+     * a permanent fallback to the built-in default, so this gate must stay false for any model
+     * whose file association is missing.
+     * <p>
+     * The association is stored under the model's {@code main} id. A base model id may itself contain slashes (a
+     * model inside a pack folder, {@code ysmu:local_pack/rebuild}), so the lookup asks the map for the exact key
+     * first, then for the id with {@code /main} appended, and only then falls back to the parent model a true
+     * sub-model id (such as {@code ysmu:model/main}) belongs to.
      */
     public static boolean hasReloadableClientCache(@Nullable ResourceLocation modelOrSubId) {
+        return clientCacheKey(modelOrSubId) != null;
+    }
+
+    /**
+     * Resolves the actual {@link #CACHED_MODEL_MD5} key for a base or sub-model id, or {@code null} when this client
+     * has no file association. Never guesses from slashes: every candidate is checked against the map's real keys.
+     */
+    @Nullable
+    private static ResourceLocation clientCacheKey(@Nullable ResourceLocation modelOrSubId) {
         if (modelOrSubId == null) {
-            return false;
+            return null;
         }
-        ResourceLocation mainId = ModelIdUtil.getMainId(ModelIdUtil.getParentModelId(modelOrSubId));
-        return CACHED_MODEL_MD5.containsKey(mainId) && OPENYSM_CACHE_FORMAT.contains(mainId);
+        if (CACHED_MODEL_MD5.containsKey(modelOrSubId)) {
+            return modelOrSubId;
+        }
+        ResourceLocation mainId = ModelIdUtil.getMainId(modelOrSubId);
+        if (CACHED_MODEL_MD5.containsKey(mainId)) {
+            return mainId;
+        }
+        ResourceLocation parentMainId = ModelIdUtil.getMainId(ModelIdUtil.getParentModelId(modelOrSubId));
+        if (CACHED_MODEL_MD5.containsKey(parentMainId)) {
+            return parentMainId;
+        }
+        return null;
     }
 
     /** Layout versions already reported, so an unsupported geometry format is logged once instead of 150 times. */
@@ -459,6 +506,13 @@ public class ClientModelManager {
      * describes.
      */
     private static final Map<ResourceLocation, String> REGISTERED_MODEL_CONTENT = Maps.newConcurrentMap();
+    /**
+     * Base model ids last registered by a connection-delivered payload. Catalogue membership alone cannot answer
+     * this: a client-scanned model and a server model may share an id, and the server's payload must be withdrawn at
+     * the disconnect even though the id belongs to the local catalogue. Written by {@link #registerAll} from the
+     * delivery source, cleared with the payload tables.
+     */
+    private static final Set<ResourceLocation> CONNECTION_REGISTERED_MODELS = ConcurrentHashMap.newKeySet();
 
     /**
      * Animation bytes of models whose animations have been received but not yet installed, keyed by the model's
@@ -579,14 +633,371 @@ public class ClientModelManager {
      * is published by {@link #tick()}.
      */
     private static final Map<ResourceLocation, ModelData> PENDING_GEOMETRY = Maps.newConcurrentMap();
+    /**
+     * 评审 16：目录/模型 ID 已登记、但尚未被展示的内容。注册只建立目录投影；第一次 {@link #ensureGeometry}
+     * 才把载荷放进 PENDING_GEOMETRY/PENDING_ANIMATIONS 并请求构建。未展示的模型不创建运行时几何/贴图。
+     */
+    private static final Map<ResourceLocation, ModelData> CATALOG_CONTENT = Maps.newConcurrentMap();
+    /** 已经为目录内容 park 过动画的模型；避免未声明动画的模型每帧重复 release/defer。 */
+    private static final Set<ResourceLocation> CATALOG_ANIMATIONS_ACTIVATED = ConcurrentHashMap.newKeySet();
+    /** 评审 16：目录内容可从磁盘客户端缓存重建的 ID；这些 ID 的 CATALOG_CONTENT 在同步后丢弃。 */
+    private static final Set<ResourceLocation> CATALOG_RELOADABLE = ConcurrentHashMap.newKeySet();
+    /**
+     * Catalog reloads currently owned by one task, token-stamped with the connection generation they were started
+     * on. A plain set was not enough: a task from a finished round removed the marker of a newer task for the same
+     * id and could add its own failure after the replacement round had already cleared it.
+     */
+    private static final Map<ResourceLocation, CatalogReloadTask> CATALOG_RELOADING = Maps.newConcurrentMap();
+    /**
+     * Per-main-model registration epoch. It is bumped whenever a registration binds a cache file (the same content
+     * re-registered, a different payload, or a path change), so a reload task can prove that the model it started for
+     * is still the one the manager has now. A generation alone cannot see an in-round replacement.
+     */
+    private static final Map<ResourceLocation, Long> REGISTRATION_EPOCH = Maps.newConcurrentMap();
+    private static final Set<ResourceLocation> CATALOG_RELOAD_FAILED = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Per-cache-path lock shared with {@code OpenYsmModelSyncClient.writeCacheAtomically}. It makes the version
+     * change (atomic move) and the failure invalidation (identity check + delete) one serial operation for a path,
+     * without holding the global geometry lock across file IO.
+     */
+    private static final ConcurrentHashMap<String, Object> CACHE_FILE_LOCKS = new ConcurrentHashMap<>();
+    private static final AtomicInteger CACHE_FILE_IDENTITY_READS = new AtomicInteger();
+
+    /** One cache file version: byte length plus a streaming content digest (SHA-256 prefix). */
+    private static final class CacheFileIdentity {
+
+        private static final CacheFileIdentity UNKNOWN = new CacheFileIdentity(-1L, 0L);
+
+        private final long length;
+        private final long contentHash;
+
+        private CacheFileIdentity(long length, long contentHash) {
+            this.length = length;
+            this.contentHash = contentHash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof CacheFileIdentity)) {
+                return false;
+            }
+            CacheFileIdentity identity = (CacheFileIdentity) other;
+            return length == identity.length && contentHash == identity.contentHash;
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Long.hashCode(length) + Long.hashCode(contentHash);
+        }
+    }
+
+    /**
+     * The per-path lock shared with {@code OpenYsmModelSyncClient.writeCacheAtomically}. Public because the sync
+     * client lives in another package; the key is the normalized absolute path.
+     */
+    public static Object cacheFileLockFor(Path file) {
+        Path normalized = file.toAbsolutePath()
+            .normalize();
+        return CACHE_FILE_LOCKS.computeIfAbsent(normalized.toString(), ignored -> new Object());
+    }
+
+    /**
+     * Reads one cache file's version identity. Runs once per reload task or invalidation on a loader/worker thread,
+     * never on every rendered frame. The digest is a SHA-256 prefix; length alone is not enough for an equal-length
+     * rewrite with a restored mtime.
+     */
+    private static CacheFileIdentity readCacheFileIdentity(String cachePath) {
+        CACHE_FILE_IDENTITY_READS.incrementAndGet();
+        Path root = ServerModelManager.CACHE_CLIENT.toAbsolutePath()
+            .normalize();
+        Path file = root.resolve(cachePath)
+            .normalize();
+        if (!file.startsWith(root) || !Files.isRegularFile(file)) {
+            return CacheFileIdentity.UNKNOWN;
+        }
+        try (InputStream input = Files.newInputStream(file)) {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[8192];
+            long length = 0L;
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                if (read > 0) {
+                    digest.update(buffer, 0, read);
+                    length += read;
+                }
+            }
+            long contentHash = ByteBuffer.wrap(digest.digest(), 0, 8)
+                .getLong();
+            return new CacheFileIdentity(length, contentHash);
+        } catch (Exception unreadable) {
+            return CacheFileIdentity.UNKNOWN;
+        }
+    }
+
+    static int cacheFileIdentityReadsForTest() {
+        return CACHE_FILE_IDENTITY_READS.get();
+    }
+
+    /**
+     * Stage attribution for one lazily re-read catalog payload. {@code totalNanos} is the sum of the measured stages,
+     * not a wall-clock span: gaps that are not instrumented (for example failure cleanup) are deliberately excluded
+     * instead of being folded into a stage. An unmeasured stage stays {@code -1}.
+     */
+    private static final class CatalogReloadProfile {
+
+        private final String model;
+        private final long submittedAt;
+        private long startedAt = -1L;
+        private long identityNanos = -1L;
+        private long readNanos = -1L;
+        private long decryptNanos = -1L;
+        private long deserializeNanos = -1L;
+        private long bridgeNanos = -1L;
+        private long publishNanos = -1L;
+        private long bytes = -1L;
+        private String source = "unknown";
+        private boolean published;
+
+        private CatalogReloadProfile(ResourceLocation modelId) {
+            this.model = String.valueOf(modelId);
+            this.submittedAt = System.nanoTime();
+        }
+
+        private long queueNanos() {
+            return startedAt < 0L ? -1L : Math.max(0L, startedAt - submittedAt);
+        }
+
+        private long totalNanos() {
+            long total = 0L;
+            long[] stages = { queueNanos(), identityNanos, readNanos, decryptNanos, deserializeNanos, bridgeNanos,
+                publishNanos };
+            for (long stage : stages) {
+                if (stage >= 0L) {
+                    total += stage;
+                }
+            }
+            return total;
+        }
+    }
+
+    /** Read-only view of the last finished catalog reload, for the offline fixture. */
+    record CatalogReloadProfileSnapshot(String model, String source, long queueNanos, long identityNanos,
+        long readNanos, long decryptNanos, long deserializeNanos, long bridgeNanos, long publishNanos,
+        long totalNanos, long bytes, String result) {}
+
+    private static final ThreadLocal<CatalogReloadProfile> CATALOG_RELOAD_PROFILE = new ThreadLocal<>();
+    @Nullable
+    private static volatile CatalogReloadProfileSnapshot lastCatalogReloadProfile;
+
+    @Nullable
+    static CatalogReloadProfileSnapshot lastCatalogReloadProfileForTest() {
+        return lastCatalogReloadProfile;
+    }
+
+    private static final class CatalogReloadTask {
+
+        private final long generation;
+        private final long epoch;
+        private final ResourceLocation cacheKey;
+        private final String cachePath;
+        private final CatalogReloadProfile profile;
+        /** Captured once on the loader thread, before the model is read. */
+        @Nullable
+        private volatile CacheFileIdentity identity;
+
+        private CatalogReloadTask(ResourceLocation modelId, long generation, long epoch, ResourceLocation cacheKey,
+            String cachePath) {
+            this.generation = generation;
+            this.epoch = epoch;
+            this.cacheKey = cacheKey;
+            this.cachePath = cachePath;
+            this.profile = new CatalogReloadProfile(modelId);
+        }
+
+        private void captureIdentity() {
+            if (identity != null) {
+                return;
+            }
+            long startedAt = System.nanoTime();
+            Path root = ServerModelManager.CACHE_CLIENT.toAbsolutePath()
+                .normalize();
+            Path file = root.resolve(cachePath)
+                .normalize();
+            Object lock = cacheFileLockFor(file);
+            synchronized (lock) {
+                if (identity == null) {
+                    identity = readCacheFileIdentity(cachePath);
+                }
+            }
+            profile.identityNanos = System.nanoTime() - startedAt;
+        }
+    }
+
+    /**
+     * Test seams for the catalog reload lane: a headless fixture can drive the reload task through a fence and
+     * observe its ownership without touching Minecraft, GL or the real model loader.
+     */
+    @Nullable
+    private static volatile Function<ResourceLocation, ModelData> catalogReloadLoaderForTest;
+    @Nullable
+    private static volatile ExecutorService catalogReloadExecutorForTest;
+    @Nullable
+    private static volatile ExecutorService modelLoaderForTest;
+    private static final AtomicInteger CATALOG_RELOAD_COMPLETED = new AtomicInteger();
+
+    static void installCatalogReloadHooksForTest(
+        @Nullable Function<ResourceLocation, ModelData> loader,
+        @Nullable ExecutorService executor) {
+        catalogReloadLoaderForTest = loader;
+        catalogReloadExecutorForTest = executor;
+    }
+
+    static void installModelLoaderForTest(@Nullable ExecutorService loader) {
+        synchronized (ClientModelManager.class) {
+            modelLoaderForTest = loader;
+        }
+    }
+
+    static boolean catalogReloadInFlightForTest(ResourceLocation modelId) {
+        return modelId != null && CATALOG_RELOADING.containsKey(modelId);
+    }
+
+    static boolean catalogReloadFailedForTest(ResourceLocation modelId) {
+        return modelId != null && CATALOG_RELOAD_FAILED.contains(modelId);
+    }
+
+    static int catalogReloadCompletedForTest() {
+        return CATALOG_RELOAD_COMPLETED.get();
+    }
+
+    @Nullable
+    static ModelData catalogContentForTest(ResourceLocation modelId) {
+        return modelId == null ? null : CATALOG_CONTENT.get(modelId);
+    }
+
+    @Nullable
+    static Long geometryRequestGenerationForTest(ResourceLocation modelId) {
+        return modelId == null ? null : GEOMETRY_REQUESTED.get(modelId);
+    }
+
+    /** Test seam: replaces the real GL upload of one texture for headless budget checks. */
+    interface TextureUploadProbe {
+
+        boolean upload(ResourceLocation modelId, String textureKey);
+    }
+
+    @Nullable
+    private static volatile TextureUploadProbe textureUploadProbeForTest;
+    /** Test seam: answers whether the publish may treat a built model as having main geometry. */
+    @Nullable
+    private static volatile Predicate<ResourceLocation> mainGeometryPresentForTest;
+
+    static void installTextureUploadProbeForTest(@Nullable TextureUploadProbe probe) {
+        textureUploadProbeForTest = probe;
+    }
+
+    static void installMainGeometryPresentForTest(@Nullable Predicate<ResourceLocation> present) {
+        mainGeometryPresentForTest = present;
+    }
+
+    /** Test seam: lets a fixture make the corrupt-cache deletion throw without filesystem tricks. */
+    interface CacheFileDeleter {
+
+        boolean delete(Path file) throws IOException;
+    }
+
+    @Nullable
+    private static volatile CacheFileDeleter cacheFileDeleterForTest;
+
+    static void installCacheFileDeleterForTest(@Nullable CacheFileDeleter deleter) {
+        cacheFileDeleterForTest = deleter;
+    }
+
+    private static boolean deleteCacheFile(Path file) throws IOException {
+        CacheFileDeleter deleter = cacheFileDeleterForTest;
+        return deleter != null ? deleter.delete(file) : Files.deleteIfExists(file);
+    }
+
+    static long inFlightCompressedBytesForTest() {
+        return IN_FLIGHT_COMPRESSED_BYTES.get();
+    }
+
+    static long inFlightPixelsForTest() {
+        return IN_FLIGHT_PIXELS.get();
+    }
+
+    static int outstandingBuildsForTest() {
+        return OUTSTANDING_BUILDS.get();
+    }
+
+    static int completedBuildsForTest() {
+        return COMPLETED_BUILDS.size();
+    }
+
+    static int pendingTextureUploadsForTest() {
+        return PENDING_TEXTURE_UPLOADS.size();
+    }
+
+    /** Creates a finished build with a reserved lease, as if the loader had just handed it to the client thread. */
+    static Object reserveBuiltModelForTest(ResourceLocation modelId, Map<String, byte[]> textures,
+        Map<String, BufferedImage> images, ModelData data, long generation, long compressedBytes, long pixels) {
+        BuildBudgetLease lease = new BuildBudgetLease(compressedBytes, pixels);
+        return new BuiltModel(modelId, new ArrayList<>(), textures, images, new LinkedHashMap<>(), data, generation,
+            lease);
+    }
+
+    static void enqueueCompletedBuildForTest(Object built) {
+        if (built instanceof BuiltModel) {
+            COMPLETED_BUILDS.add((BuiltModel) built);
+        }
+    }
+
+    /** Test seam: parks a payload without scheduling a loader task (publish needs the identity match). */
+    static void parkGeometryForTest(ModelData data) {
+        if (data != null) {
+            PENDING_GEOMETRY.put(getModelId(data), data);
+        }
+    }
+
+    static void requestBuildForTest(ModelData data, boolean urgent) {
+        requestBuild(data, urgent);
+    }
+
+    /** Test seam for the two queue-clearing paths; also used by clearRuntimeModelCaches. */
+    static void clearBuildQueuesForTest() {
+        releaseCompletedBuilds();
+        releasePendingTextureUploads();
+    }
+
+    @Nullable
+    private static volatile Runnable rawCacheReadFenceForTest;
+
+    static void installRawCacheReadFenceForTest(@Nullable Runnable fence) {
+        rawCacheReadFenceForTest = fence;
+    }
+
+    private static void passRawCacheReadFenceForTest() {
+        Runnable fence = rawCacheReadFenceForTest;
+        if (fence != null) {
+            fence.run();
+        }
+    }
 
     /**
      * Models whose geometry and textures are installed and drawable. Read from the render path, written by the tick.
      */
     private static final Set<ResourceLocation> GEOMETRY_READY = ConcurrentHashMap.newKeySet();
 
-    /** Models already handed to the loader, so one model is not built twice while its first build is in flight. */
-    private static final Set<ResourceLocation> GEOMETRY_REQUESTED = ConcurrentHashMap.newKeySet();
+    /**
+     * Models already handed to the loader, so one model is not built twice while its first build is in flight. The
+     * value is the connection generation that requested it: a build from an ended connection must not remove the
+     * request marker a replacement round has already set for the same id.
+     */
+    private static final Map<ResourceLocation, Long> GEOMETRY_REQUESTED = Maps.newConcurrentMap();
 
     /**
      * Builds finished on the loader thread and waiting to be installed.
@@ -608,11 +1019,95 @@ public class ClientModelManager {
     private static final int MAX_PUBLISH_PER_TICK = 4;
 
     /**
+     * 评审 11b：多纹理模型的 GL 上传按 tick 预算排队。单纹理模型仍同步上传（见
+     * {@link #publishBuiltModelChecked}），所以“模型只有一张皮肤”的常见路径不增加一帧延迟；多纹理模型把
+     * 上传拆到后续 tick，避免一个模型的所有大图在同一次发布里占满一帧。像素预算按解码后的尺寸计，避免
+     * 两张 2048² 在同一个 tick 上传；计数预算保证小图不会拖太多 tick。
+     */
+    private static final int MAX_TEXTURE_UPLOADS_PER_TICK = 2;
+    private static final long MAX_TEXTURE_UPLOAD_PIXELS_PER_TICK = 4L * 1024 * 1024;
+    /**
+     * Only multi-texture models above this decoded-pixel total are batched. The built-in corpus' 6×512² models
+     * upload in one tick with no measurable p99 cost, so queueing them would only add a first-draw delay; the
+     * budget is for the large multi-skin packs where the same tick can otherwise carry several 2048²/4096² uploads.
+     */
+    private static final long MIN_BATCHED_TEXTURE_PIXELS = 8L * 1024 * 1024;
+    /** 队列里最多挂多少个模型；满了就先暂停发布，避免已发布几何的模型把解码图无限期留在堆里。 */
+    private static final int MAX_PENDING_TEXTURE_MODELS = 8;
+    /**
+     * Build sub-stage timing, opt-in and diagnostics-only. Enable with {@code -Dysmu.perf.buildStages=true},
+     * {@code YSMU_PERF_BUILD_STAGES=1} or {@code Config.DEBUG_MODEL_LOAD}; off by default so a normal client emits
+     * nothing. The env var is read once because it cannot change at runtime, while the property/Config are consulted
+     * per build so a config toggle takes effect without a restart.
+     */
+    private static final String BUILD_STAGES_PROPERTY = "ysmu.perf.buildStages";
+    private static final boolean BUILD_STAGES_ENV_ENABLED = "1".equals(System.getenv("YSMU_PERF_BUILD_STAGES"));
+    /** Client thread only: publishBuiltModelChecked enqueues, tick drains. */
+    private static final Deque<PendingTextureUpload> PENDING_TEXTURE_UPLOADS = new ArrayDeque<>();
+
+    /**
      * How far the loader may run ahead of the publisher, derived from the publish budget rather than chosen: four
      * ticks of slack, so the loader never idles waiting for the publisher, while a finished build's decoded textures
      * cannot accumulate without bound. See {@link #requestBuild}, which rejects transiently at this limit.
      */
     private static final int MAX_COMPLETED_BUILDS = MAX_PUBLISH_PER_TICK * 4;
+
+    /**
+     * 评审 10：排队 + 正在构建的模型上限。旧路径只数已经完成的队列，排队中和正在解图的任务不在内，
+     * 一次大目录请求可以把所有载荷同时推进 loader 队列。取与完成队列相同的 16，总在途上限约 32 个模型；
+     * 被拒绝的请求不写 {@code GEOMETRY_REQUESTED}，渲染路径/界面下一帧会重新请求。
+     */
+    private static final int MAX_OUTSTANDING_BUILDS = MAX_COMPLETED_BUILDS;
+    private static final AtomicInteger OUTSTANDING_BUILDS = new AtomicInteger();
+    /**
+     * 评审 10：在途压缩字节与解码像素预算。大小为 0 表示不启用（测试/诊断可关）。压缩字节按载荷 map 求和；
+     * 像素按 PNG IHDR 的 w·h·4 估算，未知格式按压缩字节的保守倍数。单个超过预算的模型在队列为空时允许
+     * 独占前进，避免一个合法大模型永远被自己的大小挡住。
+     */
+    private static final long MAX_IN_FLIGHT_COMPRESSED_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_IN_FLIGHT_PIXELS = 512L * 1024 * 1024;
+    private static final AtomicLong IN_FLIGHT_COMPRESSED_BYTES = new AtomicLong();
+    private static final AtomicLong IN_FLIGHT_PIXELS = new AtomicLong();
+
+    /**
+     * One build's reservation of the in-flight byte/pixel budgets. The loader no longer returns the reservation when
+     * its task ends: the finished {@link BuiltModel} carries this lease through the publish and texture-upload stages,
+     * and the first terminal outcome (published after the last upload, refused, stale, or cleared with its queue)
+     * releases it. {@link AtomicBoolean} makes release idempotent, so a failure path that races a publish cannot
+     * subtract the reservation twice.
+     */
+    private static final class BuildBudgetLease {
+
+        private final long compressedBytes;
+        private final long pixels;
+        private final AtomicBoolean released = new AtomicBoolean();
+
+        private BuildBudgetLease(long compressedBytes, long pixels) {
+            this.compressedBytes = compressedBytes;
+            this.pixels = pixels;
+            IN_FLIGHT_COMPRESSED_BYTES.addAndGet(compressedBytes);
+            IN_FLIGHT_PIXELS.addAndGet(pixels);
+        }
+
+        private boolean release() {
+            if (!released.compareAndSet(false, true)) {
+                return false;
+            }
+            long compressedAfter = IN_FLIGHT_COMPRESSED_BYTES.addAndGet(-compressedBytes);
+            long pixelsAfter = IN_FLIGHT_PIXELS.addAndGet(-pixels);
+            if (compressedAfter < 0L || pixelsAfter < 0L) {
+                // The lease is idempotent, so this means an accounting bug elsewhere. Clamp so the published counters
+                // stay non-negative, but keep the evidence in the log.
+                ysmu.LOG.error(
+                    "YSM build budget went negative (compressed={}, pixels={}); the counters were clamped to zero",
+                    compressedAfter,
+                    pixelsAfter);
+                IN_FLIGHT_COMPRESSED_BYTES.updateAndGet(value -> Math.max(0L, value));
+                IN_FLIGHT_PIXELS.updateAndGet(value -> Math.max(0L, value));
+            }
+            return true;
+        }
+    }
 
     /** Animation-install budget per tick, for the same reason as {@link #MAX_PUBLISH_PER_TICK}. */
     private static final int MAX_ANIMATION_INSTALL_PER_TICK = 4;
@@ -666,6 +1161,22 @@ public class ClientModelManager {
     /** Bedrock cache files are named after the hex MD5 of their bytes, which is always 32 characters long. */
     private static final int MD5_HEX_LENGTH = 32;
     private static final int CACHE_HASH_BUFFER_BYTES = 8192;
+    /**
+     * 评审 15：客户端缓存文件的内容校验结果。文件按 MD5 命名且写入是原子的，路径/长度/mtime 未变时
+     * 不需要每次进服都重读整份模型；文件被替换或截断会改变 mtime/length，下一次自然重验。
+     */
+    private static final Map<String, CacheVerification> CACHE_VERIFICATIONS = new ConcurrentHashMap<>();
+
+    private static final class CacheVerification {
+
+        private final long length;
+        private final long modified;
+
+        private CacheVerification(long length, long modified) {
+            this.length = length;
+            this.modified = modified;
+        }
+    }
     /** How long a model sync waits for the client world before it gives up instead of blocking a thread. */
     private static final long SYNC_WORLD_WAIT_MILLIS = 30000L;
     /** Bumped on every sync request and on disconnect, so a superseded verification never sends its reply. */
@@ -679,7 +1190,7 @@ public class ClientModelManager {
     private static final AtomicBoolean SYNC_RETRY_QUEUED = new AtomicBoolean();
 
     public static void registerAll(ModelData data) {
-        registerAll(data, null, false);
+        registerAll(data, null, false, true);
     }
 
     /**
@@ -690,29 +1201,35 @@ public class ClientModelManager {
      * OpenYSM binary channel gets {@code hash1/hash2} from the server (a content hash of the model plus the bake
      * version), the legacy encrypted-cache channel has the cache file's MD5 name. A channel that has none passes
      * {@code null} and this method falls back to hashing the payload, exactly as before.
+     * <p>
+     * This overload is the legacy encrypted-cache funnel, whose only producer is the connection, so it records the
+     * payload as connection-delivered. Local callers use the overloads below.
      */
     public static void registerAll(ModelData data, @Nullable String identity) {
-        registerAll(data, identity, false);
+        registerAll(data, identity, false, true);
     }
 
     public static void registerAll(ModelData data, boolean eager) {
-        registerAll(data, null, eager);
+        registerAll(data, null, eager, false);
+    }
+
+    public static void registerAll(ModelData data, @Nullable String identity, boolean eager) {
+        registerAll(data, identity, eager, false);
     }
 
     /**
-     * Takes a synced payload.
-     * <p>
-     * With {@code eager} false - the path every synced model takes - nothing is parsed here. The model is indexed
-     * so the model-selection screen can list it, its animations are parked for first use, and its geometry and
-     * textures are parked to be built on the loader thread the first time something asks to draw it. What
-     * registration does cost, on the client thread, is hashing the whole payload for the duplicate check; the parse
-     * is what it avoids, and that is what removes the nine second freeze at join.
-     * <p>
-     * With {@code eager} true the payload is installed before returning. Only the built-in default model uses that,
-     * because it is the substitute every not-yet-built model falls back to.
+     * @param connectionDelivered whether the connected server delivered this payload. A local id may also be
+     *                            delivered by a server; the disconnect must withdraw that payload even though the id
+     *                            belongs to the client's own catalogue.
      */
-    public static void registerAll(ModelData data, @Nullable String identity, boolean eager) {
+    public static void registerAll(ModelData data, @Nullable String identity, boolean eager,
+        boolean connectionDelivered) {
         ResourceLocation modelId = getModelId(data);
+        if (connectionDelivered) {
+            CONNECTION_REGISTERED_MODELS.add(modelId);
+        } else {
+            CONNECTION_REGISTERED_MODELS.remove(modelId);
+        }
         if (identity != null) {
             data.setBakeIdentity(identity);
         }
@@ -726,14 +1243,27 @@ public class ClientModelManager {
             ysmu.LOG.info("YSM client skipping model {}: identical content is already registered", modelId);
             return;
         }
-        ysmu.LOG.info(
-            "YSM client registering model {}: geometry={}, textures={}, animations={}",
-            modelId,
-            geometryKeys(data),
-            data.getTexture()
-                .keySet(),
-            AnimationPayload.of(data)
-                .keys());
+        // A non-duplicate registration is a replacement even when the sync layer has not reached remember* yet.
+        // Bump the registration epoch before the new payload becomes visible, so an old reload task that is already in
+        // its publish section either finishes before this point or observes the new epoch and discards its result.
+        synchronized (GEOMETRY_STATE_LOCK) {
+            bumpRegistrationEpochLocked(modelId);
+            // A non-duplicate registration is a real payload replacement. Retire the old payload's runtime lifecycle
+            // here, before the new catalog entry becomes visible. A finished BuiltModel for the old bytes is left in
+            // COMPLETED_BUILDS/PENDING_TEXTURE_UPLOADS; its ownership check will fail and it will only release its
+            // lease. The new payload is not parked here - it builds on its first ensureGeometry.
+            retireReplacedGeometryLocked(modelId);
+        }
+        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
+            ysmu.LOG.info(
+                "YSM client registering model {}: geometry={}, textures={}, animations={}",
+                modelId,
+                geometryKeys(data),
+                data.getTexture()
+                    .keySet(),
+                AnimationPayload.of(data)
+                    .keys());
+        }
         // The texture *list* is the model index the selection screen builds its tiles from, so it stays here; only
         // the uploads are deferred.
         indexTextures(modelId, data.getTexture());
@@ -742,6 +1272,7 @@ public class ClientModelManager {
         indexGuiImages(modelId, data.getGuiImages());
         com.fox.ysmu.data.WheelDeclarations.Values declarations = data.getWheelDeclarations()
             .values();
+        ModelIdentities.accept(modelId, declarations, data);
         com.fox.ysmu.client.gui.ModelConfigRegistry
             .accept(modelId, declarations.buttons, declarations.classifies, declarations.animations);
         com.fox.ysmu.client.roaming.ClientRoamingKeys.accept(modelId, declarations.sha256);
@@ -779,10 +1310,10 @@ public class ClientModelManager {
         if (eager) {
             installNow(data);
         } else {
-            parkGeometry(modelId, data);
-            // The animations are the largest part of the payload and the only part nothing needs in order to list
-            // the models, so they are parked and installed on the first request for one of them.
-            deferAnimations(modelId, data);
+            // 评审 16：目录投影只保存不可变内容；几何/动画在第一次实际展示时才 park+构建。
+            CATALOG_CONTENT.put(modelId, data);
+            CATALOG_ANIMATIONS_ACTIVATED.remove(modelId);
+            CATALOG_RELOAD_FAILED.remove(modelId);
         }
         if (com.fox.ysmu.Config.DEBUG_MODEL_LOAD && com.fox.ysmu.Config.DEBUG_MODEL_PARSE) {
             ysmu.LOG.info(
@@ -936,7 +1467,30 @@ public class ClientModelManager {
      * same answer in every reachable state - so a second name for it would only invite the two to drift apart.
      */
     public static boolean isModelAvailable(@Nullable ResourceLocation id) {
-        return id != null && (isModelPublished(id) || PENDING_GEOMETRY.containsKey(id));
+        if (id == null) {
+            return false;
+        }
+        if (isModelPublished(id) || PENDING_GEOMETRY.containsKey(id)) {
+            return true;
+        }
+        ResourceLocation baseId = MODELS.containsKey(id) ? id : ModelIdUtil.getParentModelId(id);
+        if (GEOMETRY_FAILED.contains(baseId)) {
+            return false;
+        }
+        if (isConnectionDeliveredModel(baseId)) {
+            // A model the connection delivered is re-delivered by the next sync round, so the renderer keeps waiting
+            // while the list entry exists even if this round's payload was dropped after being made reloadable.
+            return CATALOG_CONTENT.containsKey(baseId) || MODELS.containsKey(baseId);
+        }
+        // Client-local models have no next sync to rebuild them. Answer "available" only while this client really
+        // holds something buildable or points at a readable cache file; otherwise LocalModelLoader may register the
+        // same id again, which is the only way a never-displayed local model survives a disconnect to a peer without
+        // this mod.
+        if (CATALOG_CONTENT.containsKey(baseId) || GEOMETRY_READY.contains(baseId)) {
+            return true;
+        }
+        return CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.contains(baseId)
+            && hasReloadableClientCache(baseId);
     }
 
     /**
@@ -994,6 +1548,15 @@ public class ClientModelManager {
         // The texture list is keyed by the model's own id, so a sub-model id is answered by its parent - while an id
         // that already is the model's own is answered directly (its path may itself contain segments).
         return MODELS.containsKey(modelOrSubId) || MODELS.containsKey(ModelIdUtil.getParentModelId(modelOrSubId));
+    }
+
+    /**
+     * Whether the connected server delivered the payload currently registered for this id. Local registration uses
+     * this at publication time so a server catalog that arrived while the local cache was being read keeps ownership
+     * of a shared id.
+     */
+    public static boolean isModelRegisteredByConnection(@Nullable ResourceLocation modelOrSubId) {
+        return isConnectionRegistered(modelOrSubId);
     }
 
     /** Whether this model's build failed, so it is treated as one this client never received. */
@@ -1059,14 +1622,105 @@ public class ClientModelManager {
         }
         ModelData data = PENDING_GEOMETRY.get(id);
         if (data == null) {
-            // Not a model this manager knows about; nothing to wait for, so do not hold the caller back.
-            return true;
+            ResourceLocation baseId = MODELS.containsKey(id) ? id : ModelIdUtil.getParentModelId(id);
+            data = CATALOG_CONTENT.get(baseId);
+            if (data == null) {
+                // The reload marker alone is not enough: a disconnect can drop the file association that made the
+                // model reloadable (a remote payload had replaced the local one). Scheduling a task that cannot read
+                // its file would quarantine the id for the rest of the connection.
+                if (CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.contains(baseId)
+                    && hasReloadableClientCache(baseId)) {
+                    scheduleCatalogReload(baseId);
+                    return false;
+                }
+                // Not a model this manager knows about; nothing to wait for, so do not hold the caller back.
+                return true;
+            }
+            if (geometryKeys(data).isEmpty()) {
+                // Nothing to build for this payload; drop the catalog entry so the render path stops asking.
+                CATALOG_CONTENT.remove(baseId);
+                return true;
+            }
+            parkGeometry(baseId, data);
+            if (!isAnimationStoreInstalled(ModelIdUtil.getMainId(baseId))) {
+                deferAnimations(baseId, data);
+            }
+            CATALOG_ANIMATIONS_ACTIVATED.add(baseId);
         }
         requestBuild(data);
         return false;
     }
 
+    /**
+     * 评审 10：一个待构建模型在 loader 队列里会占用的压缩字节（纹理、几何、动画、GUI 图与 PBR）。
+     * 这些字节本来就随 ModelData 驻留，预算只限制“同时在途”的数量，不改变单个模型的内容。
+     */
+    private static long estimateCompressedBytes(ModelData data) {
+        long total = sumBytes(data.getModel());
+        total += sumBytes(data.getTexture());
+        total += sumBytes(data.getAnimation());
+        total += sumBytes(data.getGuiImages());
+        for (Map<Integer, byte[]> roles : data.getPbrComponents()
+            .values()) {
+            total += sumBytes(roles);
+        }
+        return total;
+    }
+
+    private static long sumBytes(Map<?, byte[]> files) {
+        long total = 0L;
+        for (byte[] bytes : files.values()) {
+            if (bytes != null) total += bytes.length;
+        }
+        return total;
+    }
+
+    /**
+     * 评审 10：解码后的 ARGB 估算。PNG 只读 IHDR（不解像素）；其他格式无法廉价得到尺寸时用压缩字节的保守
+     * 倍数。预算只用于限流，纹理真正上传前的尺寸检查仍由 {@code OuterFileTexture} 负责。
+     */
+    private static long estimatePixelBytes(ModelData data) {
+        long total = 0L;
+        for (byte[] bytes : data.getTexture()
+            .values()) {
+            total += estimatePixelBytes(bytes);
+        }
+        for (Map<Integer, byte[]> roles : data.getPbrComponents()
+            .values()) {
+            for (byte[] bytes : roles.values()) {
+                total += estimatePixelBytes(bytes);
+            }
+        }
+        for (byte[] bytes : data.getGuiImages()
+            .values()) {
+            total += estimatePixelBytes(bytes);
+        }
+        return total;
+    }
+
+    private static long estimatePixelBytes(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return 0L;
+        }
+        if (YSMFolderDeserializer.detectFormat(bytes) == ModelImageConverter.FORMAT_PNG) {
+            int[] size = ModelImageConverter.pngSize(bytes);
+            if (size[0] > 0 && size[1] > 0) {
+                return 4L * size[0] * size[1];
+            }
+        }
+        // Non-PNG is normalised to PNG before it reaches this path; this branch is only a safe fallback.
+        return Math.max(4L, 4L * bytes.length);
+    }
+
     private static void requestBuild(ModelData data) {
+        requestBuild(data, false);
+    }
+
+    /**
+     * @param urgent 评审 14：内置 default 必须抢在普通目录之前发布。urgent 请求绕过在途任务/字节/像素上限，
+     *               但仍登记实际预留量并在构建结束后归还；普通请求维持原来的瞬态拒绝语义。
+     */
+    private static void requestBuild(ModelData data, boolean urgent) {
         ResourceLocation modelId = getModelId(data);
         // Transient rejection, which is upstream's shape for the same problem: it caps how much work may be
         // outstanding and refuses to add more until the publisher catches up. It matters here because a finished build
@@ -1075,21 +1729,65 @@ public class ClientModelManager {
         // would hold decoded images for every model the loader ran ahead on. Four ticks of slack is enough that the
         // loader never idles waiting for the publisher, and a rejected request is not lost: the render path and the
         // GUI ask every frame, and the request marker is deliberately not set here so that they can.
-        if (COMPLETED_BUILDS.size() >= MAX_COMPLETED_BUILDS) {
+        if (!urgent && COMPLETED_BUILDS.size() >= MAX_COMPLETED_BUILDS) {
             return;
         }
+        long estimatedCompressed = estimateCompressedBytes(data);
+        long estimatedPixels = estimatePixelBytes(data);
+        long reserveCompressed;
+        long reservePixels;
         // The marker is written under the same lock as every other transition, so the generation drop below cannot
-        // clear a marker another request has just set and cost a duplicate build.
+        // clear a marker another request has just set and cost a duplicate build. The marker carries the generation
+        // that requested it, so an ended connection's build cannot clear a replacement round's marker.
+        final long generation;
+        final BuildBudgetLease lease;
         synchronized (GEOMETRY_STATE_LOCK) {
-            if (!GEOMETRY_REQUESTED.add(modelId)) {
+            generation = SYNC_GENERATION;
+            if (!urgent && OUTSTANDING_BUILDS.get() >= MAX_OUTSTANDING_BUILDS) {
                 return;
             }
+            boolean oversized = estimatedCompressed > MAX_IN_FLIGHT_COMPRESSED_BYTES
+                || estimatedPixels > MAX_IN_FLIGHT_PIXELS;
+            // Outstanding tasks are not the whole story: a finished build waiting in COMPLETED_BUILDS or in the
+            // texture-upload queue still holds its lease. An oversized task may bypass the ordinary caps only when no
+            // reservation survives anywhere, otherwise it would stack on top of a completed 128 MiB payload.
+            boolean anyLiveLease = IN_FLIGHT_COMPRESSED_BYTES.get() > 0L || IN_FLIGHT_PIXELS.get() > 0L;
+            if (!urgent && oversized && anyLiveLease) {
+                return;
+            }
+            reserveCompressed = Math.min(estimatedCompressed, MAX_IN_FLIGHT_COMPRESSED_BYTES);
+            reservePixels = Math.min(estimatedPixels, MAX_IN_FLIGHT_PIXELS);
+            if (!urgent && !oversized && (IN_FLIGHT_COMPRESSED_BYTES.get() + reserveCompressed
+                > MAX_IN_FLIGHT_COMPRESSED_BYTES
+                || IN_FLIGHT_PIXELS.get() + reservePixels > MAX_IN_FLIGHT_PIXELS)) {
+                return;
+            }
+            if (GEOMETRY_REQUESTED.putIfAbsent(modelId, generation) != null) {
+                return;
+            }
+            OUTSTANDING_BUILDS.incrementAndGet();
+            // The reservation now belongs to the build, not to the loader task: the task keeps it only until the
+            // finished BuiltModel is on COMPLETED_BUILDS, and the publish/upload/clear paths release it from there.
+            lease = new BuildBudgetLease(reserveCompressed, reservePixels);
         }
-        // Remember which connection asked for this build. A build outlives the connection it was queued on - the
-        // loader has a queue - so without this the next server could have its model replaced by the previous
-        // server's geometry, simply because it happens to use the same model id.
-        long generation = SYNC_GENERATION;
-        modelLoader().submit(() -> buildModel(modelId, data, generation));
+        try {
+            ClientPerfTimeline.markBuildQueued(modelId, geometryKeys(data).size(), data.getTexture().size());
+            modelLoader().submit(() -> {
+                try {
+                    buildModel(modelId, data, generation, lease);
+                } finally {
+                    OUTSTANDING_BUILDS.decrementAndGet();
+                }
+            });
+        } catch (RuntimeException rejected) {
+            synchronized (GEOMETRY_STATE_LOCK) {
+                GEOMETRY_REQUESTED.remove(modelId, generation);
+                OUTSTANDING_BUILDS.decrementAndGet();
+                lease.release();
+            }
+            ysmu.LOG.warn("YSM client could not schedule geometry build for {}", modelId, rejected);
+            return;
+        }
         // The model is now actually wanted for drawing, so this is the moment its animations become worth preparing;
         // see requestAnimationPreparation. Submitted after the geometry build so the loader's other threads take the
         // parse that is on the critical path (the geometry the player is waiting for) before the animation graph,
@@ -1159,11 +1857,22 @@ public class ClientModelManager {
      * result is handed to the client thread through {@link #COMPLETED_BUILDS}. That is also why the engine's caches
      * are still plain maps - the client thread remains their only writer.
      */
-    private static void buildModel(ResourceLocation modelId, ModelData data, long generation) {
+    private static void buildModel(ResourceLocation modelId, ModelData data, long generation, BuildBudgetLease lease) {
+        ClientPerfTimeline.markBuildStarted(modelId);
+        boolean stageTiming = buildStageTimingEnabled();
+        long buildStartedAt = stageTiming ? System.nanoTime() : 0L;
+        long geometryNanos = 0L;
+        long decodeNanos = 0L;
+        long pbrNanos = 0L;
+        boolean handedOff = false;
         try {
             List<BuiltGeo> built = new ArrayList<>();
             for (String key : geometryKeys(data)) {
+                long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
                 built.add(buildGeometry(modelId, data, key));
+                if (stageTiming) {
+                    geometryNanos += System.nanoTime() - stageStartedAt;
+                }
             }
             // Decode the textures here too, on the loader thread. Reading a PNG header, checking the limits against a
             // decompression bomb and decoding the image are all CPU work; only the upload that follows is a GL call,
@@ -1174,7 +1883,11 @@ public class ClientModelManager {
             for (Map.Entry<String, byte[]> entry : data.getTexture()
                 .entrySet()) {
                 try {
+                    long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
                     images.put(entry.getKey(), OuterFileTexture.decode(entry.getValue()));
+                    if (stageTiming) {
+                        decodeNanos += System.nanoTime() - stageStartedAt;
+                    }
                 } catch (Exception failure) {
                     // Leave it to the client thread, which registers the id and lets the texture manager substitute
                     // its shared missing texture - the behaviour this had before the decode moved here.
@@ -1189,25 +1902,32 @@ public class ClientModelManager {
                         .report(modelId, com.fox.ysmu.client.render.ModelFailureNotifier.Outcome.PARTIAL);
                 }
             }
-            // PBR components (normal/specular images) are decoded only when a host will consume them: the only caller
-            // of OuterFileTexture.preparePbr is the loader AngelicaPbrCompat registers with the host's PBR texture
-            // manager (client/compat/AngelicaPbrCompat.java:30-43), and without a host those pixels have no reader.
-            // They are also the largest thing a PBR texture adds to the heap (2 × w·h·4 per texture, wine_fox
-            // 01/11/15 and others ship PBR), and the published texture keeps them for the whole session - so decoding
-            // them for nobody is pure residency. The compressed bytes still travel with the texture (they are passed
-            // to uploadTextures as data.getPbrComponents() below), so preparePbr can decode them on demand if a host
-            // ever asks and the non-empty component map keeps uploadImage from treating a PBR texture as an ordinary
-            // one (it does not downscale when components are present). See AngelicaPbrCompat#isAvailable for why the
-            // answer is fixed before the first decode.
+            // PBR components (normal/specular images) are decoded only when a shader pack will consume them: the only
+            // caller of OuterFileTexture.preparePbr is the loader AngelicaPbrCompat registers with the host's PBR
+            // texture manager, and Angelica routes textures through that loader only while a shader pack is in use.
+            // With shaders off the host renders fixed-function and never asks for normal/specular maps, so decoding
+            // them in the build is pure work and pure residency - the largest thing a PBR texture adds to the heap
+            // (2 × w·h·4 per texture; a 4096² specular map alone is 64 MiB), kept by the published texture for the
+            // whole session. A host that cannot answer (old Angelica without IrisApi) stays on the eager path:
+            // isConsumingPbr returns true for "unknown" rather than moving the decode to the render thread.
+            // The compressed bytes still travel with the texture (they are passed to uploadTextures as
+            // data.getPbrComponents() below), so preparePbr can decode them on demand when a shader pack is enabled
+            // later, and the non-empty component map keeps uploadImage from treating a PBR texture as an ordinary one
+            // (it does not downscale when components are present). See AngelicaPbrCompat#isConsumingPbr for why the
+            // host answer is fixed before the first decode.
             Map<String, Map<Integer, BufferedImage>> components = new LinkedHashMap<>();
-            if (AngelicaPbrCompat.isAvailable()) {
+            if (AngelicaPbrCompat.isConsumingPbr()) {
                 for (Map.Entry<String, Map<Integer, byte[]>> base : data.getPbrComponents()
                     .entrySet()) {
                     Map<Integer, BufferedImage> roles = new LinkedHashMap<>();
                     for (Map.Entry<Integer, byte[]> role : base.getValue()
                         .entrySet()) {
                         try {
+                            long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
                             roles.put(role.getKey(), OuterFileTexture.decode(role.getValue()));
+                            if (stageTiming) {
+                                pbrNanos += System.nanoTime() - stageStartedAt;
+                            }
                         } catch (Exception failure) {
                             ysmu.LOG
                                 .warn("Could not decode PBR component {} of {}", role.getKey(), base.getKey(), failure);
@@ -1217,7 +1937,21 @@ public class ClientModelManager {
                 }
             }
             COMPLETED_BUILDS
-                .add(new BuiltModel(modelId, built, data.getTexture(), images, components, data, generation));
+                .add(new BuiltModel(modelId, built, data.getTexture(), images, components, data, generation, lease));
+            handedOff = true;
+            if (stageTiming) {
+                long totalNanos = System.nanoTime() - buildStartedAt;
+                long otherNanos = totalNanos - geometryNanos - decodeNanos - pbrNanos;
+                ysmu.LOG.info(
+                    "[YSMU-PERF] build stages model={} geoMs={} decodeMs={} pbrMs={} otherMs={} totalMs={}",
+                    modelId,
+                    geometryNanos / 1_000_000.0,
+                    decodeNanos / 1_000_000.0,
+                    pbrNanos / 1_000_000.0,
+                    otherNanos / 1_000_000.0,
+                    totalNanos / 1_000_000.0);
+            }
+            ClientPerfTimeline.markBuildFinished(modelId);
         } catch (Throwable failure) {
             if (isTransientBuildFailure(failure)) {
                 // Environmental, not content: an OOM or a linkage error says nothing about the bytes, and the same
@@ -1245,7 +1979,21 @@ public class ClientModelManager {
             // failures; retrying here would re-parse the same input on every frame that draws the model. The payload
             // is passed along because this task may already have been superseded.
             markGeometryFailed(modelId, data);
+        } finally {
+            // The loader task's budget is transferred to the BuiltModel on success and released here only when no
+            // build reached COMPLETED_BUILDS (throw, environmental failure, or a failed enqueue).
+            if (!handedOff) {
+                lease.release();
+            }
         }
+    }
+
+    /**
+     * E1: whether the loader should emit the per-build sub-stage line. Diagnostics only - it changes no build or
+     * publish decision, and the timestamps are skipped entirely while it is off.
+     */
+    private static boolean buildStageTimingEnabled() {
+        return BUILD_STAGES_ENV_ENABLED || Boolean.getBoolean(BUILD_STAGES_PROPERTY) || Config.DEBUG_MODEL_LOAD;
     }
 
     /**
@@ -1278,6 +2026,8 @@ public class ClientModelManager {
      * texture upload, animation merge) is spread over frames.
      */
     public static void tick() {
+        // 评审 14：默认模型的后台解析结果先转成客户端线程上的登记+urgent 构建请求，再由本 tick 的发布循环安装。
+        installPreparedDefaultModel();
         // Reference wiring: the reference drives AssetManager.tick() from its periodic cache sweep,
         // which runs every 60 s (reference ClientModelManager.java:1750, called from
         // unloadUnusedCaches). This port's client tick is the equivalent hook; AssetManager
@@ -1289,12 +2039,31 @@ public class ClientModelManager {
         // the same call from its client tick (upstream client/event/ClientTickEvent.java:28 ->
         // CustomTextureManager.tick, upstream :38-41). No-op when nothing is registered.
         ModelTextureRegistry.tick();
-        for (int published = 0; published < MAX_PUBLISH_PER_TICK; published++) {
-            BuiltModel built = COMPLETED_BUILDS.poll();
-            if (built == null) {
-                break;
+        // Drain last tick's queued uploads before publishing new models, so a multi-texture publish cannot spend
+        // this tick's whole texture budget on the model it just installed.
+        long uploadStarted = System.nanoTime();
+        int uploaded = 0;
+        try {
+            uploaded = uploadPendingTextures();
+        } finally {
+            ClientPerfTimeline
+                .markTextureUploads(System.nanoTime() - uploadStarted, uploaded, PENDING_TEXTURE_UPLOADS.size());
+        }
+        long publishStarted = System.nanoTime();
+        int published = 0;
+        try {
+            for (; published < MAX_PUBLISH_PER_TICK; published++) {
+                if (PENDING_TEXTURE_UPLOADS.size() >= MAX_PENDING_TEXTURE_MODELS) {
+                    break;
+                }
+                BuiltModel built = COMPLETED_BUILDS.poll();
+                if (built == null) {
+                    break;
+                }
+                publishBuiltModel(built);
             }
-            publishBuiltModel(built);
+        } finally {
+            ClientPerfTimeline.markPublish(System.nanoTime() - publishStarted, published);
         }
         installPreparedAnimations();
     }
@@ -1345,16 +2114,48 @@ public class ClientModelManager {
         try {
             publishBuiltModelChecked(built);
         } catch (Throwable failure) {
-            // Publication is all-or-nothing, which is also upstream's rule: its cache publishes a candidate and only
-            // then commits the Ready entry, and a failure at any step - a texture component, the host adoption check -
-            // rejects the candidate and leaves the previous Ready target and the intrinsic fallback untouched. So a
-            // throw part-way through here must take back what it already installed rather than refusing a model whose
-            // geometry and tables are still there for the readers that do not ask the markers.
-            ysmu.LOG.warn("Failed to publish model {}; it is quarantined", built.modelId, failure);
-            rollbackPublishedGeometry(built.modelId);
-            discardBuiltGeometry(built.geometry);
-            refuseGeometry(built.modelId);
+            boolean stale = true;
+            try {
+                synchronized (GEOMETRY_STATE_LOCK) {
+                    stale = !isPublishStillOwned(built);
+                    if (!stale) {
+                        // Publication is all-or-nothing, which is also upstream's rule: its cache publishes a
+                        // candidate and only then commits the Ready entry, and a failure at any step - a texture
+                        // component, the host adoption check - rejects the candidate and leaves the previous Ready
+                        // target and the intrinsic fallback untouched. So a throw part-way through here must take back
+                        // what it already installed rather than refusing a model whose geometry and tables are still
+                        // there for the readers that do not ask the markers.
+                        ysmu.LOG.warn("Failed to publish model {}; it is quarantined", built.modelId, failure);
+                        rollbackPublishedGeometry(built.modelId);
+                        refuseGeometry(built.modelId);
+                    }
+                }
+            } finally {
+                // A stale build may already have put its geometry into the engine cache; only a build that never
+                // reached that step owns native handles nobody else can release.
+                if (!built.geometryPublished) {
+                    discardBuiltGeometry(built.geometry);
+                }
+                built.releaseBudget();
+            }
+            if (stale) {
+                ysmu.LOG.warn(
+                    "Discarding a failed publish of {} from a superseded payload/connection: {}",
+                    built.modelId,
+                    failure.toString());
+            }
         }
+    }
+
+    /**
+     * The single final-commit predicate. Callers must hold {@link #GEOMETRY_STATE_LOCK}; the default model keeps its
+     * existing generation exception, but every build still has to be the payload currently parked for that id.
+     */
+    private static boolean isPublishStillOwned(BuiltModel built) {
+        if (!isDefaultModelId(built.modelId) && built.generation != SYNC_GENERATION) {
+            return false;
+        }
+        return PENDING_GEOMETRY.get(built.modelId) == built.data;
     }
 
     private static void publishBuiltModelChecked(BuiltModel built) {
@@ -1363,20 +2164,24 @@ public class ClientModelManager {
         // would install the wrong model *and*, because the id then looks installed, stop the right one from ever
         // being built on this connection. The generation is the only thing that can tell the two apart: the id alone
         // cannot, since the next server is free to reuse it.
-        if (built.generation != SYNC_GENERATION) {
+        if (!isDefaultModelId(built.modelId) && built.generation != SYNC_GENERATION) {
             // The build belonged to a connection that has ended. Dropping it is not enough: the request marker was set
             // for this build and nothing else clears it while the payload stays parked, so leaving it would make every
             // later frame ask for a build that can never be submitted again. Clearing it lets the id be requested
-            // afresh, and the new request carries the new generation.
+            // afresh, and the new request carries the new generation. Remove only this build's marker: the
+            // replacement round may already have queued a build for the same id, and removing that one would let a
+            // duplicate build through.
             synchronized (GEOMETRY_STATE_LOCK) {
-                GEOMETRY_REQUESTED.remove(built.modelId);
+                GEOMETRY_REQUESTED.remove(built.modelId, built.generation);
             }
             // 这次构建不会被发布：原生 handle 随它一起丢弃（原生几何不进入引擎缓存，releaseEngineCaches 看不到）。
             discardBuiltGeometry(built.geometry);
+            built.releaseBudget();
             return;
         }
         if (!PENDING_GEOMETRY.containsKey(built.modelId)) {
             discardBuiltGeometry(built.geometry);
+            built.releaseBudget();
             return;
         }
         // A newer payload for this id may have replaced the bytes this build was made from - both sync channels can
@@ -1384,17 +2189,22 @@ public class ClientModelManager {
         // the id then looks ready, stop the newer payload from ever being built.
         if (PENDING_GEOMETRY.get(built.modelId) != built.data) {
             discardBuiltGeometry(built.geometry);
+            built.releaseBudget();
             return;
         }
         // A model is drawable only when its *main* geometry is, because that is the file the player renderer looks
         // up; a build that produced only the arm would otherwise be reported ready and then render nothing at all.
         // This also covers the case where every file was refused.
-        if (findMainGeometry(built.geometry, built.modelId) == null) {
+        Predicate<ResourceLocation> mainGeometryProbe = mainGeometryPresentForTest;
+        boolean mainGeometryPresent = mainGeometryProbe != null ? mainGeometryProbe.test(built.modelId)
+            : findMainGeometry(built.geometry, built.modelId) != null;
+        if (!mainGeometryPresent) {
             ysmu.LOG.warn(
                 "YSM client cannot draw model {}: its main geometry could not be built; it is quarantined",
                 built.modelId);
             discardBuiltGeometry(built.geometry);
             markGeometryFailed(built.modelId, built.data);
+            built.releaseBudget();
             return;
         }
         for (BuiltGeo geo : built.geometry) {
@@ -1402,29 +2212,202 @@ public class ClientModelManager {
                 publishGeo(geo);
             }
         }
+        built.geometryPublished = true;
+        ClientPerfTimeline.markGeometryPublished(built.modelId);
         // A texture that could not be uploaded must stop the publish, because the ready marker is the promise that
         // every texture of this model can be bound: marking it ready anyway would let the renderer bind an id that
         // never reached the texture manager, which is the resource-pack fallback and the shared missing texture.
         // TextureManager absorbs an ordinary bad image by substituting the missing texture and still registering the
         // id, so this only triggers on something abnormal.
-        if (!uploadTextures(
-            built.modelId,
-            built.textures,
-            built.textureImages,
-            built.data.getPbrComponents(),
-            built.componentImages)) {
-            ysmu.LOG.warn(
-                "YSM client cannot draw model {}: one of its textures could not be uploaded; it is quarantined",
-                built.modelId);
-            rollbackPublishedGeometry(built.modelId);
-            refuseGeometry(built.modelId);
+        //
+        // 评审 11b: a model with one texture keeps the synchronous path, so the common "one skin" case is drawable in
+        // this tick. A multi-texture model is queued only when its decoded pixels exceed the threshold; it is not
+        // marked ready until the last texture has reached the texture manager.
+        long totalTexturePixels = 0L;
+        for (Map.Entry<String, byte[]> entry : built.textures.entrySet()) {
+            totalTexturePixels += texturePixels(built, entry);
+        }
+        if (!shouldBatchTextures(built.textures.size(), totalTexturePixels)) {
+            if (!uploadTextures(
+                built.modelId,
+                built.textures,
+                built.textureImages,
+                built.data.getPbrComponents(),
+                built.componentImages)) {
+                failTextureUpload(built);
+                return;
+            }
+            finishPublishedModel(built);
+        } else {
+            PENDING_TEXTURE_UPLOADS.addLast(new PendingTextureUpload(built));
+            ClientPerfTimeline.markUploadQueued(built.modelId);
+            ysmu.LOG.info(
+                "[YSMU-PERF] texture upload queued model={} textures={} pendingModels={}",
+                built.modelId,
+                built.textures.size(),
+                PENDING_TEXTURE_UPLOADS.size());
+        }
+    }
+
+    /**
+     * 评审 11b：按 tick 预算上传队列里的纹理。队首模型不抢占新发布模型的预算：本方法在发布循环之前运行，
+     * 所以这一 tick 新入队的模型最早下一 tick 才开始上传。一个纹理即使超过像素预算也至少上传一个，保证
+     * 队列不会因为单张大图停滞。
+     */
+    private static int uploadPendingTextures() {
+        int uploads = 0;
+        long pixelBudget = MAX_TEXTURE_UPLOAD_PIXELS_PER_TICK;
+        while (!PENDING_TEXTURE_UPLOADS.isEmpty() && uploads < MAX_TEXTURE_UPLOADS_PER_TICK) {
+            PendingTextureUpload pending = PENDING_TEXTURE_UPLOADS.peekFirst();
+            if (pending.isStale()) {
+                PENDING_TEXTURE_UPLOADS.removeFirst();
+                pending.releaseBudget();
+                continue;
+            }
+            if (pending.index >= pending.entries.size()) {
+                PENDING_TEXTURE_UPLOADS.removeFirst();
+                finishPendingTextureUpload(pending);
+                continue;
+            }
+            Map.Entry<String, byte[]> entry = pending.entries.get(pending.index);
+            long pixels = texturePixels(pending.built, entry);
+            if (uploads > 0 && pixels > pixelBudget) {
+                break;
+            }
+            if (!uploadTexture(
+                pending.built.modelId,
+                entry,
+                pending.built.textureImages,
+                pending.built.data.getPbrComponents(),
+                pending.built.componentImages)) {
+                pending.failed = true;
+            }
+            pending.index++;
+            uploads++;
+            pixelBudget = Math.max(0L, pixelBudget - pixels);
+            if (pending.index >= pending.entries.size()) {
+                PENDING_TEXTURE_UPLOADS.removeFirst();
+                finishPendingTextureUpload(pending);
+            }
+        }
+        return uploads;
+    }
+
+    /** 评审 11b policy: single-texture models stay synchronous; only large multi-texture sets are queued. */
+    static boolean shouldBatchTextures(int textureCount, long totalPixels) {
+        return textureCount > 1 && totalPixels >= MIN_BATCHED_TEXTURE_PIXELS;
+    }
+
+    private static long texturePixels(BuiltModel built, Map.Entry<String, byte[]> entry) {
+        BufferedImage image = built.textureImages.get(entry.getKey());
+        if (image != null) {
+            return (long) image.getWidth() * image.getHeight();
+        }
+        return estimatePixelBytes(entry.getValue());
+    }
+
+    private static void finishPendingTextureUpload(PendingTextureUpload pending) {
+        if (pending.isStale()) {
+            pending.releaseBudget();
             return;
         }
-        // Which of this model's textures upstream would draw as translucent, decided from the same input its bake uses
-        // (the texture's pixels). Assigned, not merely added, so a re-registration that changes the art corrects it.
-        indexTranslucentTextures(built);
-        markGeometryReady(built.modelId);
-        ysmu.LOG.info("YSM client built model {} on demand: pending={}", built.modelId, PENDING_GEOMETRY.size());
+        if (pending.failed) {
+            failTextureUpload(pending.built);
+            return;
+        }
+        ysmu.LOG.info(
+            "[YSMU-PERF] texture upload complete model={} textures={}",
+            pending.built.modelId,
+            pending.entries.size());
+        finishPublishedModel(pending.built);
+    }
+
+    private static void failTextureUpload(BuiltModel built) {
+        try {
+            synchronized (GEOMETRY_STATE_LOCK) {
+                if (isPublishStillOwned(built)) {
+                    ysmu.LOG.warn(
+                        "YSM client cannot draw model {}: one of its textures could not be uploaded; it is quarantined",
+                        built.modelId);
+                    rollbackPublishedGeometry(built.modelId);
+                    refuseGeometry(built.modelId);
+                } else {
+                    // A replacement payload or a disconnect owns the id now. Do not roll back its tables or remove
+                    // its parked payload; the stale build only returns its own budget.
+                    ysmu.LOG.info(
+                        "Discarding a failed texture upload for superseded model {}; its replacement is untouched",
+                        built.modelId);
+                }
+            }
+        } finally {
+            if (!built.geometryPublished) {
+                discardBuiltGeometry(built.geometry);
+            }
+            built.releaseBudget();
+        }
+    }
+
+    private static void finishPublishedModel(BuiltModel built) {
+        // Expensive face sampling happens outside the state lock. The result is applied only after the final ownership
+        // check, so a disconnect or a same-id replacement during the upload can never write READY for this payload.
+        Map<ResourceLocation, Boolean> translucent = computeTranslucentTextures(built);
+        boolean committed = false;
+        try {
+            synchronized (GEOMETRY_STATE_LOCK) {
+                if (!isPublishStillOwned(built)) {
+                    ysmu.LOG.info(
+                        "Discarding a publish of model {} finished after a disconnect/replacement",
+                        built.modelId);
+                    return;
+                }
+                for (Map.Entry<ResourceLocation, Boolean> entry : translucent.entrySet()) {
+                    if (entry.getValue()) {
+                        TRANSLUCENT_TEXTURES.add(entry.getKey());
+                    } else {
+                        TRANSLUCENT_TEXTURES.remove(entry.getKey());
+                    }
+                }
+                markGeometryReady(built.modelId);
+                committed = true;
+            }
+            if (committed) {
+                ClientPerfTimeline.markUploadComplete(built.modelId);
+            }
+            if (committed && isDefaultModelId(built.modelId)) {
+                // 评审 14：默认模型的动画仍在安装半边补齐；有后台准备包时直接安装，否则走原来的 inline 回退。
+                ensureAnimationsImmediately(ModelIdUtil.getMainId(built.modelId));
+            }
+            ysmu.LOG.info("YSM client built model {} on demand: pending={}", built.modelId, PENDING_GEOMETRY.size());
+        } finally {
+            // The lease covers the geometry and decoded textures this build carried; both are now installed (or the
+            // install was rejected) and the publish path owns the bytes, so this is the final terminal state.
+            built.releaseBudget();
+        }
+    }
+
+    /** 评审 11b：一个已发布几何、等待纹理上传完成的模型。Client thread only. */
+    private static final class PendingTextureUpload {
+
+        private final BuiltModel built;
+        private final List<Map.Entry<String, byte[]>> entries;
+        private int index;
+        private boolean failed;
+
+        private PendingTextureUpload(BuiltModel built) {
+            this.built = built;
+            this.entries = new ArrayList<>(built.textures.entrySet());
+        }
+
+        private boolean isStale() {
+            if (!isDefaultModelId(built.modelId) && built.generation != SYNC_GENERATION) {
+                return true;
+            }
+            return PENDING_GEOMETRY.get(built.modelId) != built.data;
+        }
+
+        private void releaseBudget() {
+            built.releaseBudget();
+        }
     }
 
     /**
@@ -1441,15 +2424,13 @@ public class ClientModelManager {
      * Sampling the faces matters: these atlases are 58-65% transparent overall because that space is unused, and a
      * whole-image test would mark every model translucent.
      */
-    private static void indexTranslucentTextures(BuiltModel built) {
+    private static Map<ResourceLocation, Boolean> computeTranslucentTextures(BuiltModel built) {
+        Map<ResourceLocation, Boolean> result = new LinkedHashMap<>();
         for (Map.Entry<String, BufferedImage> entry : built.textureImages.entrySet()) {
             ResourceLocation textureId = ModelIdUtil.getSubModelId(built.modelId, entry.getKey());
-            if (samplesTranslucentTexel(entry.getValue(), built.geometry)) {
-                TRANSLUCENT_TEXTURES.add(textureId);
-            } else {
-                TRANSLUCENT_TEXTURES.remove(textureId);
-            }
+            result.put(textureId, samplesTranslucentTexel(entry.getValue(), built.geometry));
         }
+        return result;
     }
 
     /**
@@ -1460,12 +2441,37 @@ public class ClientModelManager {
         if (image == null || geometry == null) {
             return false;
         }
+        boolean hasNativeGeometry = false;
         for (BuiltGeo geo : geometry) {
-            if (geo != null && samplesTranslucentTexel(image, geo.model)) {
-                return true;
+            if (geo != null && geo.model != null && geo.model.nativeHandle != 0L) {
+                hasNativeGeometry = true;
+                break;
             }
         }
-        return false;
+        if (!hasNativeGeometry) {
+            for (BuiltGeo geo : geometry) {
+                if (geo != null && samplesTranslucentTexel(image, geo.model)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // 评审 11a：同一张图的 Pixels 在本次多几何采样中只建立一次。旧路径每个 native 几何都新建/关闭一份
+        // 4·w·h 的纹理副本；一张 4096² 图一次就是 64 MiB 的临时 ARGB。
+        try (NativeFaces.Pixels pixels = new NativeFaces.Pixels(image)) {
+            for (BuiltGeo geo : geometry) {
+                if (geo == null || geo.model == null) {
+                    continue;
+                }
+                boolean translucent = geo.model.nativeHandle != 0L
+                    ? NativeFaces.samplesTranslucent(geo.model.nativeHandle, pixels)
+                    : samplesTranslucentTexel(image, geo.model);
+                if (translucent) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /**
@@ -1638,7 +2644,11 @@ public class ClientModelManager {
     }
 
     private static ExecutorService modelLoader() {
-        ExecutorService loader = modelLoader;
+        ExecutorService loader = modelLoaderForTest;
+        if (loader != null) {
+            return loader;
+        }
+        loader = modelLoader;
         if (loader != null) {
             return loader;
         }
@@ -2079,6 +3089,14 @@ public class ClientModelManager {
             return;
         }
         AnimationPayload animations = PENDING_ANIMATIONS.get(mainId);
+        if (animations == null && !isAnimationStoreInstalled(mainId)) {
+            ResourceLocation baseId = ModelIdUtil.getParentModelId(mainId);
+            ModelData catalogData = CATALOG_CONTENT.get(baseId);
+            if (catalogData != null && CATALOG_ANIMATIONS_ACTIVATED.add(baseId)) {
+                deferAnimations(baseId, catalogData);
+                animations = PENDING_ANIMATIONS.get(mainId);
+            }
+        }
         if (animations == null) {
             // Nothing parked: either this model's animations are already installed, or it declares none of its own
             // and reads the built-in default. The eviction seam is the animation half of ensureGeometry's.
@@ -2380,10 +3398,29 @@ public class ClientModelManager {
         private final ModelData data;
         /** The connection this build was queued on; see {@link #publishBuiltModel}. */
         private final long generation;
+        /** Whether this build's geometry was handed to the engine cache (used to avoid double native release). */
+        private boolean geometryPublished;
+        /** The in-flight byte/pixel reservation carried until this build reaches a terminal state. */
+        @Nullable
+        private final BuildBudgetLease budget;
 
         private BuiltModel(ResourceLocation modelId, List<BuiltGeo> geometry, Map<String, byte[]> textures,
             Map<String, BufferedImage> textureImages, Map<String, Map<Integer, BufferedImage>> componentImages,
             ModelData data, long generation) {
+            this(
+                modelId,
+                geometry,
+                textures,
+                textureImages,
+                componentImages,
+                data,
+                generation,
+                null);
+        }
+
+        private BuiltModel(ResourceLocation modelId, List<BuiltGeo> geometry, Map<String, byte[]> textures,
+            Map<String, BufferedImage> textureImages, Map<String, Map<Integer, BufferedImage>> componentImages,
+            ModelData data, long generation, @Nullable BuildBudgetLease budget) {
             this.modelId = modelId;
             this.geometry = geometry;
             this.textures = textures;
@@ -2391,6 +3428,14 @@ public class ClientModelManager {
             this.componentImages = componentImages;
             this.data = data;
             this.generation = generation;
+            this.budget = budget;
+        }
+
+        /** Exactly one terminal path releases the lease; subsequent calls are no-ops through the lease's CAS. */
+        private void releaseBudget() {
+            if (budget != null) {
+                budget.release();
+            }
         }
     }
 
@@ -2960,34 +4005,76 @@ public class ClientModelManager {
         Map<String, Map<Integer, BufferedImage>> componentImages) {
         boolean complete = true;
         for (Map.Entry<String, byte[]> entry : mapData.entrySet()) {
-            ResourceLocation textureId = ModelIdUtil.getSubModelId(id, entry.getKey());
-            try {
-                BufferedImage base = decoded.get(entry.getKey());
-                if (base != null && componentImages.containsKey(entry.getKey())) {
-                    ModelTextureRegistry
-                        .register(textureId, new OuterFileTexture(base, componentImages.get(entry.getKey())));
-                } else if (base != null && components.containsKey(entry.getKey())) {
-                    // A decoded base with only compressed PBR components: the no-host case (buildModel skipped the
-                    // component decode) or a component that failed to decode. Hand the texture its base image so it is
-                    // not decoded a second time, and keep the compressed bytes so the texture stays PBR-classified -
-                    // OuterFileTexture.uploadImage does not downscale while either component map is non-empty, and
-                    // preparePbr can still decode them if a host asks.
-                    OuterFileTexture texture = new OuterFileTexture(base);
-                    texture.setComponentData(components.get(entry.getKey()));
-                    ModelTextureRegistry.register(textureId, texture);
-                } else if (components.containsKey(entry.getKey())) {
-                    ModelTextureRegistry
-                        .register(textureId, new OuterFileTexture(entry.getValue(), components.get(entry.getKey())));
-                } else registerTexture(textureId, entry.getValue(), base);
-            } catch (Throwable failure) {
-                // Throwable, like the other publish steps: an Error escaping into the client tick would take the tick
-                // down, and there is nothing to do with this texture either way.
+            if (!uploadTexture(id, entry, decoded, components, componentImages)) {
                 complete = false;
-                ysmu.LOG.warn("Failed to register texture {} for model {}", textureId, id, failure);
             }
         }
         ysmu.LOG.info("YSM client registered textures for {}: {}", id, MODELS.get(id));
         return complete;
+    }
+
+    /**
+     * Whether {@link #uploadTexture} keeps a decoded base texture's <em>compressed</em> PBR components attached
+     * ({@code componentData}) instead of registering a plain texture.
+     * <p>
+     * That is the route when {@code buildModel} skipped the component decode - no shader pack, no host, or the eager
+     * default path - so the texture must keep the compressed bytes rather than fall through to
+     * {@link #registerTexture}. Keeping them matters twice: {@link OuterFileTexture#uploadImage} skips the
+     * {@code TEXTURE_TARGET_SIZE} downscale while either component map is non-empty, and
+     * {@link OuterFileTexture#preparePbr} can decode them on demand if a shader pack is enabled later.
+     * <p>
+     * Pure and package-visible so the headless fixture can pin the route without constructing a texture or touching GL.
+     *
+     * @param hasDecodedBase     whether the loader thread already decoded the base image
+     * @param hasComponentImages whether decoded PBR component images are present
+     * @param hasComponents      whether compressed PBR component bytes are present
+     */
+    static boolean pbrComponentDataRoute(boolean hasDecodedBase, boolean hasComponentImages, boolean hasComponents) {
+        return hasDecodedBase && !hasComponentImages && hasComponents;
+    }
+
+    /** One texture of {@link #uploadTextures}; split out so the tick-budgeted queue uses the same rules. */
+    private static boolean uploadTexture(ResourceLocation id, Map.Entry<String, byte[]> entry,
+        Map<String, BufferedImage> decoded, Map<String, Map<Integer, byte[]>> components,
+        Map<String, Map<Integer, BufferedImage>> componentImages) {
+        TextureUploadProbe probe = textureUploadProbeForTest;
+        if (probe != null) {
+            try {
+                return probe.upload(id, entry.getKey());
+            } catch (Throwable failure) {
+                ysmu.LOG.warn("Fixture texture upload probe failed for {} of {}", entry.getKey(), id, failure);
+                return false;
+            }
+        }
+        ResourceLocation textureId = ModelIdUtil.getSubModelId(id, entry.getKey());
+        try {
+            BufferedImage base = decoded.get(entry.getKey());
+            if (base != null && componentImages.containsKey(entry.getKey())) {
+                ModelTextureRegistry
+                    .register(textureId, new OuterFileTexture(base, componentImages.get(entry.getKey())));
+            } else if (pbrComponentDataRoute(
+                base != null,
+                componentImages.containsKey(entry.getKey()),
+                components.containsKey(entry.getKey()))) {
+                // A decoded base with only compressed PBR components: the no-shader/no-host case, where buildModel
+                // deliberately skipped the component decode. Hand the texture its base image so it is
+                // not decoded a second time, and keep the compressed bytes so the texture stays PBR-classified -
+                // OuterFileTexture.uploadImage does not downscale while either component map is non-empty, and
+                // preparePbr can still decode them if a host asks.
+                OuterFileTexture texture = new OuterFileTexture(base);
+                texture.setComponentData(components.get(entry.getKey()));
+                ModelTextureRegistry.register(textureId, texture);
+            } else if (components.containsKey(entry.getKey())) {
+                ModelTextureRegistry
+                    .register(textureId, new OuterFileTexture(entry.getValue(), components.get(entry.getKey())));
+            } else registerTexture(textureId, entry.getValue(), base);
+            return true;
+        } catch (Throwable failure) {
+            // Throwable, like the other publish steps: an Error escaping into the client tick would take the tick
+            // down, and there is nothing to do with this texture either way.
+            ysmu.LOG.warn("Failed to register texture {} for model {}", textureId, id, failure);
+            return false;
+        }
     }
 
     /**
@@ -3672,52 +4759,441 @@ public class ClientModelManager {
     }
 
     public static void loadDefaultModel() {
+        // 评审 14：资源拼接下来时只投递一次后台解析；几何/贴图上传、动画安装和失败回滚由客户端 tick 完成。
+        // 同一轮重复调用（资源重载/初始化各一次）合并，下一次 tick 拿到结果后 pending 自动清空。
+        if (!DEFAULT_PREPARE_IN_FLIGHT.compareAndSet(false, true)) {
+            ysmu.LOG.info("Default model preparation already in flight; reusing its result");
+            return;
+        }
+        ThreadTools.THREAD_POOL.submit(() -> {
+            try {
+                ModelData data = loadDefaultModelData();
+                if (data != null) {
+                    pendingDefaultData = data;
+                    ysmu.LOG.info("Default model prepared off-thread; waiting for the client tick to install it");
+                } else {
+                    ysmu.LOG.warn("Failed to load default model from any format");
+                }
+            } catch (Throwable failure) {
+                ysmu.LOG.warn("Failed to prepare the default model off-thread", failure);
+            } finally {
+                DEFAULT_PREPARE_IN_FLIGHT.set(false);
+            }
+        });
+    }
+
+    /**
+     * 评审 14：只读解析/桥接半边。运行在后台线程，不触碰引擎缓存、GL、纹理表或客户端线程状态。
+     * 内置 default 的解析结果按进程缓存；用户 {@code custom/default} 仍每次重新读取。
+     */
+    @Nullable
+    private static ModelData loadDefaultModelData() {
+        DEFAULT_PARSE_COUNT.incrementAndGet();
         // M1/D7:内置 default 现在是 config/ysmu/builtin/default 下的现代 ysm.json 包，config/ysmu/custom 只是用户
         // 自己的根目录，新装机器上并没有 custom/default；仅按旧位置读会让这个方法在全新安装上直接抛
         // FileNotFoundException，内置 default 于是完全不可用。形状照 SOURCE
         // ClientModelManager:1319-1348：先试旧布局，再回退到内置包。
-        ModelData data = null;
         try {
-            data = FolderFormat.getModelData(ServerModelManager.CUSTOM, "default");
-        } catch (IOException e) {
-            ysmu.LOG.info("Legacy default model not found at CUSTOM/default, trying the built-in OpenYSM pack...");
+            return FolderFormat.getModelData(ServerModelManager.CUSTOM, "default");
+        } catch (Exception | LinkageError e) {
+            ysmu.LOG.info(
+                "Legacy default model not found or invalid at CUSTOM/default, trying the built-in OpenYSM pack: {}",
+                e.getMessage());
         }
-        if (data == null) {
-            // 新装机器走的就是这一支。
-            Path builtinDefault = ServerModelManager.BUILT.resolve("default");
-            if (Files.isDirectory(builtinDefault)) {
-                try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(builtinDefault)) {
-                    RawYsmModel raw = deserializer.deserialize();
-                    raw.modelId = "default";
-                    // SOURCE 在 :1336-1340 手动把 default_texture 填进它自己的 DEFAULT_TEXTURE 表，因为它这条路径
-                    // 绕开了会登记该字段的 OpenYSM 同步路径。本端不需要这一步：RawYsmModelAdapter 把
-                    // default_texture 写进几何的 ysm_default_texture，下面的 registerAll(eager) -> publishGeo 会
-                    // 照常把它读进 DECLARED_DEFAULT_TEXTURES。
-                    if (RawYsmModelAdapter.isBridgeable(raw)) {
-                        data = RawYsmModelAdapter.toLegacyModelData(raw, "default");
-                    }
-                } catch (Exception e2) {
-                    ysmu.LOG.warn("Failed to load default model from the built-in OpenYSM pack", e2);
+        // 新装机器走的就是这一支。
+        ModelData cached = cachedBuiltinDefault;
+        if (cached != null) {
+            DEFAULT_CACHE_REUSE_COUNT.incrementAndGet();
+            ysmu.LOG.info("Reusing cached built-in default model parse for this resource reload");
+            return cached;
+        }
+        Path builtinDefault = ServerModelManager.BUILT.resolve("default");
+        if (Files.isDirectory(builtinDefault)) {
+            try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(builtinDefault)) {
+                RawYsmModel raw = deserializer.deserialize();
+                raw.modelId = "default";
+                // SOURCE 在 :1336-1340 手动把 default_texture 填进它自己的 DEFAULT_TEXTURE 表，因为它这条路径
+                // 绕开了会登记该字段的 OpenYSM 同步路径。本端不需要这一步：RawYsmModelAdapter 把
+                // default_texture 写进几何的 ysm_default_texture，下面的 registerAll(eager) -> publishGeo 会
+                // 照常把它读进 DECLARED_DEFAULT_TEXTURES。
+                if (RawYsmModelAdapter.isBridgeable(raw)) {
+                    ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, "default");
+                    cachedBuiltinDefault = data;
+                    return data;
                 }
+            } catch (Exception e2) {
+                ysmu.LOG.warn("Failed to load default model from the built-in OpenYSM pack", e2);
             }
         }
-        if (data != null) {
-            // Eager: this is the substitute every not-yet-built model is drawn with, so it has to exist before any
-            // other model asks for it. The identity is a constant: the content is the jar's own built-in default, so
-            // it cannot change without a mod update - which the baked-cache ABI tag already includes.
-            //
-            // The built-in default's clips are published as the pinned per-domain stores every other model's store
-            // falls back to (see installAnimationStores and DefaultAnimationStores); the eager install below is what
-            // creates them.
-            ClientModelManager.registerAll(data, "b:default", true);
-            // Eager, and the only eager animation set: every other model's store falls back to these pinned stores, so
-            // they have to exist before any model store is created (see animationStoreFor). Upstream's default target
-            // is likewise the one set that is fully bound up front (ModelRenderTargetLoader.java:370-374,
-            // .agent/perf-audit-memory.md:268-270); everything else binds per clip on demand.
-            ensureAnimationsImmediately(ModelIdUtil.getMainId(new ResourceLocation(ysmu.MODID, "default")));
-        } else {
-            ysmu.LOG.warn("Failed to load default model from any format");
+        return null;
+    }
+
+    /**
+     * 客户端 tick 的安装半边（评审 14）：把后台解析好的 default 重新登记、park，并请求一次 urgent 构建；
+     * 真正的 publish 仍由同一 tick 的 {@code COMPLETED_BUILDS} 队列完成。失败由 publish/refuse 路径回滚，
+     * 不会把坏 default 直接塞进引擎缓存。
+     */
+    private static void installPreparedDefaultModel() {
+        ModelData data = pendingDefaultData;
+        if (data == null) {
+            return;
         }
+        pendingDefaultData = null;
+        ResourceLocation modelId = getModelId(data);
+        // 资源重载要重新上传纹理并重建引擎几何；content signature 只用于同一连接内的去重，所以安装前显式清掉。
+        REGISTERED_MODEL_CONTENT.remove(modelId);
+        registerAll(data, "b:default", false);
+        // Default must install this tick, so activate its catalog entry explicitly instead of waiting for a draw.
+        CATALOG_CONTENT.remove(modelId);
+        parkGeometry(modelId, data);
+        deferAnimations(modelId, data);
+        requestBuild(data, true);
+        DEFAULT_INSTALL_REQUEST_COUNT.incrementAndGet();
+        ysmu.LOG.info("Queued built-in default model for client-tick installation");
+    }
+
+    /**
+     * 评审 16：目录内容已经记下可从客户端缓存重读的 ID，允许把压缩载荷从内存目录里丢掉。
+     * OpenYSM 缓存和 legacy 加密缓存都通过各自的 {@code remember*ModelCache} 记录文件关联；
+     * 没有文件关联、无法重建的来源不调用这里，继续保留载荷。
+     */
+    public static void markCatalogContentReloadable(@Nullable ModelData data) {
+        if (data == null) {
+            return;
+        }
+        markCatalogContentReloadable(getModelId(data));
+    }
+
+    public static void markCatalogContentReloadable(ResourceLocation modelId) {
+        if (modelId == null) {
+            return;
+        }
+        CATALOG_RELOADABLE.add(modelId);
+        if (!PENDING_GEOMETRY.containsKey(modelId) && !GEOMETRY_READY.contains(modelId)) {
+            CATALOG_CONTENT.remove(modelId);
+        }
+    }
+
+    private static void scheduleCatalogReload(ResourceLocation modelId) {
+        if (modelId == null) {
+            return;
+        }
+        // This is the per-frame path. A task already owns the id, so do not even resolve/stat the cache file again;
+        // the loader thread captures the file identity once when it actually starts.
+        if (CATALOG_RELOADING.containsKey(modelId)) {
+            return;
+        }
+        final long generation = currentGeneration();
+        ResourceLocation cacheKey = clientCacheKey(modelId);
+        if (cacheKey == null) {
+            return;
+        }
+        String cachePath = CACHED_MODEL_MD5.get(cacheKey);
+        if (cachePath == null || cachePath.isEmpty()) {
+            return;
+        }
+        final long epoch = registrationEpoch(cacheKey);
+        final CatalogReloadTask task = new CatalogReloadTask(modelId, generation, epoch, cacheKey, cachePath);
+        synchronized (GEOMETRY_STATE_LOCK) {
+            if (generation != SYNC_GENERATION || registrationEpoch(cacheKey) != epoch
+                || !CATALOG_RELOADABLE.contains(modelId) || CATALOG_RELOAD_FAILED.contains(modelId)
+                || !cachePath.equals(CACHED_MODEL_MD5.get(cacheKey))) {
+                return;
+            }
+            if (CATALOG_RELOADING.putIfAbsent(modelId, task) != null) {
+                // Another task owns this id. Do not replace it: its finally block is allowed to clear only its own
+                // marker, and a second concurrent read would double the parse and allocation for one model.
+                return;
+            }
+        }
+        try {
+            catalogReloadExecutor().submit(() -> runCatalogReload(modelId, task));
+        } catch (RuntimeException rejected) {
+            boolean current;
+            synchronized (GEOMETRY_STATE_LOCK) {
+                current = isCurrentCatalogReload(modelId, task);
+                if (current) {
+                    // Submission rejection is terminal for this connection: leaving the id retryable would make the
+                    // render path resubmit every frame. A new payload or a reconnect clears the failure set.
+                    CATALOG_RELOAD_FAILED.add(modelId);
+                }
+                CATALOG_RELOADING.remove(modelId, task);
+            }
+            ysmu.LOG.warn(
+                "YSM client could not schedule a catalog reload for {}{}",
+                modelId,
+                current ? "; it stays failed for this connection" : " from an ended connection",
+                rejected);
+        }
+    }
+
+    private static long registrationEpoch(ResourceLocation mainId) {
+        Long epoch = REGISTRATION_EPOCH.get(mainId);
+        return epoch == null ? 0L : epoch;
+    }
+
+    /**
+     * Loader-thread half of the catalog reload. The result is published only while this task still owns the id on the
+     * generation it was started with: an ended round may neither overwrite a newer round's content nor add its own
+     * failure, and its cleanup must not remove the newer task's in-flight marker.
+     */
+    private static void runCatalogReload(ResourceLocation modelId, CatalogReloadTask task) {
+        CatalogReloadProfile profile = task.profile;
+        try {
+            runCatalogReloadBody(modelId, task);
+        } finally {
+            try {
+                logCatalogReloadProfile(profile);
+            } finally {
+                CATALOG_RELOAD_COMPLETED.incrementAndGet();
+            }
+        }
+    }
+
+    private static void runCatalogReloadBody(ResourceLocation modelId, CatalogReloadTask task) {
+        CatalogReloadProfile profile = task.profile;
+        profile.startedAt = System.nanoTime();
+        CATALOG_RELOAD_PROFILE.set(profile);
+        try {
+            task.captureIdentity();
+            ModelData loaded = null;
+            Throwable failure = null;
+            try {
+                loaded = loadCatalogContent(modelId);
+            } catch (Throwable thrown) {
+                failure = thrown;
+            }
+            boolean current;
+            boolean published = false;
+            long publishStartedAt = System.nanoTime();
+            synchronized (GEOMETRY_STATE_LOCK) {
+                current = isCurrentCatalogReload(modelId, task);
+                if (current) {
+                    if (loaded != null) {
+                        CATALOG_CONTENT.put(modelId, loaded);
+                        CATALOG_RELOAD_FAILED.remove(modelId);
+                        published = true;
+                    } else {
+                        CATALOG_RELOAD_FAILED.add(modelId);
+                    }
+                }
+                // remove(key, value) keeps a newer round's marker for the same id intact.
+                CATALOG_RELOADING.remove(modelId, task);
+            }
+            profile.publishNanos = System.nanoTime() - publishStartedAt;
+            profile.published = published;
+            if (!current) {
+                return;
+            }
+            if (published) {
+                return;
+            }
+            if (failure != null) {
+                ysmu.LOG.warn("Failed to reload catalog content for {}", modelId, failure);
+            } else {
+                ysmu.LOG.warn("Catalog content for {} could not be re-read from the client cache", modelId);
+            }
+            // The sync round that delivered this id may already be complete, so no packet-04 may be sent from here.
+            // Drop the unreadable cache entry instead: that is the durable signal the next round reads as a cache miss.
+            // An Error (OOM, linkage) says nothing about the file's content, so a transient environment failure keeps
+            // it for the next round's normal sidecar path instead of forcing a re-download.
+            if (task.generation == SYNC_GENERATION && CATALOG_RELOAD_FAILED.contains(modelId)
+                && (failure == null || !(failure instanceof Error))) {
+                invalidateClientCacheFile(modelId, task);
+            }
+        } finally {
+            CATALOG_RELOAD_PROFILE.remove();
+        }
+    }
+
+    private static void logCatalogReloadProfile(CatalogReloadProfile profile) {
+        CatalogReloadProfileSnapshot snapshot = new CatalogReloadProfileSnapshot(
+            profile.model,
+            profile.source,
+            profile.queueNanos(),
+            profile.identityNanos,
+            profile.readNanos,
+            profile.decryptNanos,
+            profile.deserializeNanos,
+            profile.bridgeNanos,
+            profile.publishNanos,
+            profile.totalNanos(),
+            profile.bytes,
+            profile.published ? "ok" : "fail");
+        // Publish the read-only snapshot before the completion counter so a fixture that waits on the counter sees it.
+        lastCatalogReloadProfile = snapshot;
+        ysmu.LOG.info(
+            "[YSMU-PERF] catalog reload phases model={} source={} queueMs={} identityMs={} readMs={} decryptMs={} deserializeMs={} bridgeMs={} publishMs={} totalMs={} bytes={} result={}",
+            profile.model,
+            profile.source,
+            catalogMillis(snapshot.queueNanos()),
+            catalogMillis(snapshot.identityNanos()),
+            catalogMillis(snapshot.readNanos()),
+            catalogMillis(snapshot.decryptNanos()),
+            catalogMillis(snapshot.deserializeNanos()),
+            catalogMillis(snapshot.bridgeNanos()),
+            catalogMillis(snapshot.publishNanos()),
+            catalogMillis(snapshot.totalNanos()),
+            snapshot.bytes(),
+            snapshot.result());
+    }
+
+    private static double catalogMillis(long nanos) {
+        return nanos < 0L ? -1.0 : nanos / 1_000_000.0;
+    }
+
+    @Nullable
+    private static ModelData loadCatalogContent(ResourceLocation modelId) {
+        Function<ResourceLocation, ModelData> loader = catalogReloadLoaderForTest;
+        if (loader != null) {
+            return loader.apply(modelId);
+        }
+        return loadLegacyModelData(ModelIdUtil.getMainId(modelId));
+    }
+
+    private static ExecutorService catalogReloadExecutor() {
+        ExecutorService executor = catalogReloadExecutorForTest;
+        return executor != null ? executor : modelLoader();
+    }
+
+    private static boolean isCurrentCatalogReload(ResourceLocation modelId, CatalogReloadTask task) {
+        return task != null && task.generation == SYNC_GENERATION && registrationEpoch(task.cacheKey) == task.epoch
+            && CATALOG_RELOADING.get(modelId) == task;
+    }
+
+    /**
+     * Forgets one cache association whose payload the task confirmed unreadable. The task captured the exact file
+     * path and its size/mtime at submission, so this never re-resolves the model id to whatever file is current now:
+     * a replacement binding (or a same-path rewrite with different bytes) is left alone. Mapping cleanup still runs
+     * when deletion itself fails, so a locked file cannot keep the failure state and its old associations forever.
+     */
+    private static void invalidateClientCacheFile(ResourceLocation modelId, CatalogReloadTask task) {
+        if (modelId == null || task == null || task.cachePath == null || task.cachePath.isEmpty()) {
+            return;
+        }
+        Path root = ServerModelManager.CACHE_CLIENT.toAbsolutePath()
+            .normalize();
+        Path file = root.resolve(task.cachePath)
+            .normalize();
+        if (!file.startsWith(root)) {
+            ysmu.LOG.warn(
+                "[YSMU-CACHE] refusing to invalidate out-of-root path {} for {}",
+                task.cachePath,
+                modelId);
+            return;
+        }
+        synchronized (GEOMETRY_STATE_LOCK) {
+            if (!isStillMappedToTask(modelId, task)) {
+                ysmu.LOG.info("[YSMU-CACHE] {} was re-registered; skipping invalidation", modelId);
+                return;
+            }
+        }
+
+        Object fileLock = cacheFileLockFor(file);
+        synchronized (fileLock) {
+            // The writer takes this same lock around the atomic move, so the identity read, delete and any writer see
+            // one stable file version. Neither the digest nor the delete runs under GEOMETRY_STATE_LOCK; only the
+            // cheap mapping checks and cleanup do.
+            CacheFileIdentity current = readCacheFileIdentity(task.cachePath);
+            synchronized (GEOMETRY_STATE_LOCK) {
+                if (!isStillMappedToTask(modelId, task)) {
+                    ysmu.LOG.info("[YSMU-CACHE] {} was re-registered during invalidation; skipping", modelId);
+                    return;
+                }
+                if (task.identity == null || task.identity == CacheFileIdentity.UNKNOWN
+                    || current == CacheFileIdentity.UNKNOWN || !task.identity.equals(current)) {
+                    // UNKNOWN is absence of proof, not proof of the same version: never delete on two failed reads.
+                    ysmu.LOG.info(
+                        "[YSMU-CACHE] {} changed content (or its identity is unreadable) after the failed read; skipping invalidation",
+                        task.cachePath);
+                    return;
+                }
+            }
+            boolean deleted = false;
+            IOException deleteFailure = null;
+            try {
+                deleted = deleteCacheFile(file);
+            } catch (IOException failure) {
+                deleteFailure = failure;
+            }
+            synchronized (GEOMETRY_STATE_LOCK) {
+                if (!isStillMappedToTask(modelId, task)) {
+                    // A replacement binding appeared while the file lock was held. Do not remove the new path's
+                    // mapping; the path-level writer will publish the new complete file.
+                    ysmu.LOG.info("[YSMU-CACHE] {} was re-registered during invalidation; mappings kept", modelId);
+                    return;
+                }
+                // The path+digest identified one file version, so every mapping to this path is the same failed copy.
+                CACHED_MODEL_MD5.entrySet()
+                    .removeIf(entry -> task.cachePath.equals(entry.getValue()));
+                OPENYSM_CACHE_FORMAT.removeIf(id -> !CACHED_MODEL_MD5.containsKey(id));
+                CLIENT_LOCAL_CACHE_MODELS.removeIf(id -> !CACHED_MODEL_MD5.containsKey(id));
+            }
+            if (deleteFailure != null) {
+                ysmu.LOG.warn(
+                    "[YSMU-CACHE] failed to delete unreadable client cache {} for {}; old associations were dropped",
+                    task.cachePath,
+                    modelId,
+                    deleteFailure);
+            } else {
+                ysmu.LOG.warn(
+                    "[YSMU-CACHE] dropped unreadable client cache {} for {} (deleted={}); the next sync will request it",
+                    task.cachePath,
+                    modelId,
+                    deleted);
+            }
+        }
+    }
+
+    /** Caller holds {@link #GEOMETRY_STATE_LOCK}. */
+    private static boolean isStillMappedToTask(ResourceLocation modelId, CatalogReloadTask task) {
+        return registrationEpoch(task.cacheKey) == task.epoch
+            && task.cachePath.equals(CACHED_MODEL_MD5.get(task.cacheKey));
+    }
+
+    /** Test hook: number of off-thread default parse attempts and tick install requests. */
+    static int defaultParseCount() {
+        return DEFAULT_PARSE_COUNT.get();
+    }
+
+    static int defaultInstallRequestCount() {
+        return DEFAULT_INSTALL_REQUEST_COUNT.get();
+    }
+
+    static int defaultCacheReuseCount() {
+        return DEFAULT_CACHE_REUSE_COUNT.get();
+    }
+
+    static boolean catalogHasContentForTest(ResourceLocation id) {
+        return id != null && CATALOG_CONTENT.containsKey(id);
+    }
+
+    static boolean pendingGeometryForTest(ResourceLocation id) {
+        return id != null && PENDING_GEOMETRY.containsKey(id);
+    }
+
+    static boolean hasPendingDefaultModelForTest() {
+        return pendingDefaultData != null;
+    }
+
+    static boolean defaultPreparationInFlightForTest() {
+        return DEFAULT_PREPARE_IN_FLIGHT.get();
+    }
+
+    @Nullable
+    static ModelData takePendingDefaultModelForTest() {
+        ModelData data = pendingDefaultData;
+        pendingDefaultData = null;
+        return data;
+    }
+
+    /** Test isolation only: forget the process-wide default parse/install state. */
+    static void resetDefaultModelStateForTest() {
+        cachedBuiltinDefault = null;
+        pendingDefaultData = null;
+        DEFAULT_PARSE_COUNT.set(0);
+        DEFAULT_CACHE_REUSE_COUNT.set(0);
+        DEFAULT_INSTALL_REQUEST_COUNT.set(0);
     }
 
     /**
@@ -3738,6 +5214,8 @@ public class ClientModelManager {
 
     /** Client thread: resets the sync state, clears the runtime caches, then reads the cache directory. */
     private static void prepareModelSync() {
+        boolean tracing = ClientPerfTimeline.perfTraceEnabled();
+        long prepareStart = tracing ? System.nanoTime() : 0L;
         final long generation;
         synchronized (com.fox.ysmu.network.message.RequestLoadModel.class) {
             generation = SYNC_GENERATION + 1L;
@@ -3746,39 +5224,124 @@ public class ClientModelManager {
             PASSWORD_UUID = null;
             com.fox.ysmu.network.message.RequestLoadModel.clearPendingLoads();
         }
+        long generationDone = tracing ? System.nanoTime() : 0L;
         pendingModelSync = null;
         ysmu.LOG.info(
             "YSM client starting model sync: currentModels={}, rememberedCachedModels={}",
             MODELS.size(),
             CACHE_MD5.size());
         clearCachedModelMd5(false);
+        long md5Cleared = tracing ? System.nanoTime() : 0L;
         // CUI-01: the cache reset and the cache-directory listing run in this one client task, in this order, so
         // the reply describes the state the client is actually in when it is built.
         clearRuntimeModelCaches();
-        String[] candidates = getMd5Info();
+        long cachesCleared = tracing ? System.nanoTime() : 0L;
         long deadline = System.currentTimeMillis() + SYNC_WORLD_WAIT_MILLIS;
-        // M-10: a name is only a claim until the bytes behind it are checked, and that is file IO. Verify on the
-        // model pool - without ever waiting there - and reschedule the reply instead of blocking the client thread.
-        Runnable verification = () -> verifyCachedModelFiles(candidates, generation, deadline);
+        // M-10: a name is only a claim until the bytes behind it are checked, and that is file IO. 评审 15 moves the
+        // directory listing into the same pool task, so the client thread no longer walks the cache root.
+        final boolean traceEnabled = tracing;
+        final long generationNanos = tracing ? generationDone - prepareStart : -1L;
+        final long md5Nanos = tracing ? md5Cleared - generationDone : -1L;
+        final long clearNanos = tracing ? cachesCleared - md5Cleared : -1L;
+        Runnable verification = () -> {
+            long listingStart = traceEnabled ? System.nanoTime() : 0L;
+            String[] candidates = getMd5Info();
+            long listingNanos = traceEnabled ? System.nanoTime() - listingStart : -1L;
+            LegacyVerificationTrace verifyTrace = traceEnabled ? new LegacyVerificationTrace() : null;
+            verifyCachedModelFiles(candidates, generation, deadline, verifyTrace);
+            if (traceEnabled) {
+                ysmu.LOG.info(
+                    "[YSMU-PERF] model sync prepare generationMs={} md5ClearMs={} runtimeClearMs={} listingMs={} verifyMs={} candidates={} checked={} verified={} hashed={} hashMs={} aborted={}",
+                    millisOf(generationNanos),
+                    millisOf(md5Nanos),
+                    millisOf(clearNanos),
+                    millisOf(listingNanos),
+                    millisOf(verifyTrace.verifyNanos),
+                    verifyTrace.total,
+                    verifyTrace.checked,
+                    verifyTrace.verified,
+                    verifyTrace.hashed,
+                    millisOf(verifyTrace.hashNanos),
+                    verifyTrace.aborted);
+            }
+        };
         ThreadTools.THREAD_POOL.submit(verification);
     }
 
+    /**
+     * Diagnostics for one legacy cache verification pass; only allocated when the opt-in stage trace is on, so the
+     * production pass records nothing.
+     */
+    private static final class LegacyVerificationTrace {
+
+        private int total;
+        private int checked;
+        private int verified;
+        private int hashed;
+        private long hashNanos;
+        private long verifyNanos = -1L;
+        private boolean aborted;
+    }
+
+    private static double millisOf(long nanos) {
+        return nanos < 0L ? -1.0D : nanos / 1_000_000.0D;
+    }
+
     /** Pool thread: keeps the names whose file content really hashes to them, then reschedules the reply. */
-    private static void verifyCachedModelFiles(String[] candidates, long generation, long deadline) {
+    private static void verifyCachedModelFiles(String[] candidates, long generation, long deadline,
+        @Nullable LegacyVerificationTrace trace) {
         List<String> verified = new ArrayList<>(candidates.length);
-        for (String name : candidates) {
-            if (generation != SYNC_GENERATION || Thread.currentThread()
-                .isInterrupted()) {
-                return;
+        if (trace != null) {
+            trace.total = candidates.length;
+        }
+        long verifyStart = trace == null ? 0L : System.nanoTime();
+        try {
+            for (String name : candidates) {
+                if (generation != SYNC_GENERATION || Thread.currentThread()
+                    .isInterrupted()) {
+                    if (trace != null) {
+                        trace.aborted = true;
+                    }
+                    return;
+                }
+                if (trace != null) {
+                    trace.checked++;
+                }
+                File file = ServerModelManager.CACHE_CLIENT.resolve(name)
+                    .toFile();
+                if (cacheFileStillVerified(file, name)) {
+                    verified.add(name);
+                    if (trace != null) {
+                        trace.verified++;
+                    }
+                } else {
+                    long hashStart = trace == null ? 0L : System.nanoTime();
+                    boolean matches = contentMatchesFileName(file, name);
+                    if (trace != null) {
+                        trace.hashed++;
+                        trace.hashNanos += System.nanoTime() - hashStart;
+                    }
+                    if (matches) {
+                        rememberCacheVerified(file);
+                        verified.add(name);
+                        if (trace != null) {
+                            trace.verified++;
+                        }
+                    } else {
+                        // A crash or a disconnect can leave a half-written file under a full MD5 name; reporting it
+                        // would make the server grant a load request that can never succeed, and it would never
+                        // resend the file.
+                        CACHE_VERIFICATIONS.remove(cacheVerificationKey(file));
+                        ysmu.LOG.warn(
+                            "YSM client discarding stale model cache file {}: its content is not {}",
+                            file,
+                            name);
+                    }
+                }
             }
-            File file = ServerModelManager.CACHE_CLIENT.resolve(name)
-                .toFile();
-            if (contentMatchesFileName(file, name)) {
-                verified.add(name);
-            } else {
-                // A crash or a disconnect can leave a half-written file under a full MD5 name; reporting it would
-                // make the server grant a load request that can never succeed, and it would never resend the file.
-                ysmu.LOG.warn("YSM client discarding stale model cache file {}: its content is not {}", file, name);
+        } finally {
+            if (trace != null) {
+                trace.verifyNanos = System.nanoTime() - verifyStart;
             }
         }
         String[] md5Info = verified.toArray(new String[0]);
@@ -3911,6 +5474,27 @@ public class ClientModelManager {
         return true;
     }
 
+    private static boolean cacheFileStillVerified(File file, String name) {
+        if (!file.isFile() || !isCacheMd5Name(name)) {
+            return false;
+        }
+        CacheVerification verified = CACHE_VERIFICATIONS.get(cacheVerificationKey(file));
+        return verified != null && verified.length == file.length()
+            && verified.modified == file.lastModified();
+    }
+
+    private static void rememberCacheVerified(File file) {
+        CACHE_VERIFICATIONS.put(
+            cacheVerificationKey(file),
+            new CacheVerification(
+                file.length(),
+                file.lastModified()));
+    }
+
+    private static String cacheVerificationKey(File file) {
+        return file.getAbsolutePath();
+    }
+
     /** Whether the file's bytes hash to the name they are stored under, which is the criterion the writer used. */
     private static boolean contentMatchesFileName(File file, String name) {
         if (!file.isFile() || file.length() == 0L) {
@@ -3950,6 +5534,10 @@ public class ClientModelManager {
      */
     @Nullable
     public static com.fox.ysmu.model.resource.pojo.RawYsmModel loadRawModelFromCache(ResourceLocation mainModelId) {
+        // The cache file is re-read for lazy sound playback and for the catalog reload. Both may start before a
+        // disconnect and finish after the next round has replaced the same id; the generation captured here is what
+        // keeps that old read from repopulating the sound registry of the new connection.
+        long generation = currentGeneration();
         if (!OPENYSM_CACHE_FORMAT.contains(mainModelId)) {
             return null;
         }
@@ -3959,9 +5547,35 @@ public class ClientModelManager {
             java.io.File cacheFile = ServerModelManager.CACHE_CLIENT.resolve(path)
                 .toFile();
             if (!cacheFile.isFile()) return null;
-            byte[] fileBytes = org.apache.commons.io.FileUtils.readFileToByteArray(cacheFile);
-            byte[] clearBytes = com.fox.ysmu.client.sync.OpenYsmModelSyncClient.readClientCacheToClearBytes(fileBytes);
+            CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
+            byte[] fileBytes;
+            long readStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                fileBytes = org.apache.commons.io.FileUtils.readFileToByteArray(cacheFile);
+            } finally {
+                if (profile != null) {
+                    profile.readNanos = System.nanoTime() - readStartedAt;
+                }
+            }
+            if (profile != null) {
+                profile.bytes = fileBytes.length;
+            }
+            passRawCacheReadFenceForTest();
+            if (generation != currentGeneration()) {
+                return null;
+            }
+            byte[] clearBytes;
+            long decryptStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                clearBytes = com.fox.ysmu.client.sync.OpenYsmModelSyncClient
+                    .readClientCacheToClearBytes(fileBytes);
+            } finally {
+                if (profile != null) {
+                    profile.decryptNanos = System.nanoTime() - decryptStartedAt;
+                }
+            }
             if (clearBytes == null) return null;
+            long deserializeStartedAt = profile == null ? -1L : System.nanoTime();
             try (
                 com.fox.ysmu.model.resource.YSMBinaryDeserializer deserializer = new com.fox.ysmu.model.resource.YSMBinaryDeserializer(
                     clearBytes,
@@ -3970,10 +5584,19 @@ public class ClientModelManager {
                 deserializer.parseYSMFooter(raw);
                 raw.modelId = com.fox.ysmu.util.ModelIdUtil.getModelIdFromMainId(mainModelId)
                     .getResourcePath();
+                if (generation != currentGeneration()) {
+                    // The payload was read for a connection that is no longer current. Returning it would let its
+                    // sound bytes land in the new round's registry under the same model id.
+                    return null;
+                }
                 // 后台线程预暖音效：模型首次使用时顺带把音效字节填入内存缓存，
                 // 使首播不再在主线程解密（消除 ~0.5s 卡顿）。
                 com.fox.ysmu.client.audio.YSMSoundManager.cacheModelSounds(mainModelId, raw);
                 return raw;
+            } finally {
+                if (profile != null) {
+                    profile.deserializeNanos = System.nanoTime() - deserializeStartedAt;
+                }
             }
         } catch (Exception e) {
             ysmu.LOG.warn("Failed to load raw model from cache for {}: {}", mainModelId, e.getMessage());
@@ -4000,21 +5623,95 @@ public class ClientModelManager {
         if (mainModelId == null) {
             return null;
         }
+        String cachePath = CACHED_MODEL_MD5.get(mainModelId);
+        CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
+        boolean openYsmCache = OPENYSM_CACHE_FORMAT.contains(mainModelId);
+        if (profile != null) {
+            profile.source = cachePath != null && !openYsmCache ? "legacy" : openYsmCache ? "openysm" : "unknown";
+        }
+        if (cachePath != null && !openYsmCache) {
+            ModelData legacy = loadLegacyCachedModelData(mainModelId, cachePath);
+            if (legacy != null) {
+                return legacy;
+            }
+        }
         com.fox.ysmu.model.resource.pojo.RawYsmModel raw = loadRawModelFromCache(mainModelId);
         if (raw == null) {
             return null;
         }
         try {
-            ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, raw.modelId, true);
+            ModelData data;
+            long bridgeStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                data = RawYsmModelAdapter.toLegacyModelData(raw, raw.modelId, true);
+            } finally {
+                if (profile != null) {
+                    profile.bridgeNanos = System.nanoTime() - bridgeStartedAt;
+                }
+            }
             // Give the reload the same content identity the original registration used, so an evicted-then-reloaded
             // geometry can come back from the baked cache instead of being rebuilt from the payload.
-            String cachePath = CACHED_MODEL_MD5.get(mainModelId);
             if (cachePath != null) {
                 data.setBakeIdentity("l:" + cachePath);
             }
             return data;
         } catch (Exception e) {
             ysmu.LOG.warn("Failed to bridge cached model data for {}: {}", mainModelId, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 评审 16：legacy 加密客户端缓存的按需重读。密码/UUID 由同一次连接的 SendModelPassword 提供，
+     * 文件本身按 MD5 内容命名；这一条路径只运行在模型 loader 后台线程。
+     */
+    @Nullable
+    private static ModelData loadLegacyCachedModelData(ResourceLocation mainModelId, String cachePath) {
+        byte[] password = PASSWORD;
+        UUID passwordUuid = PASSWORD_UUID;
+        if (password == null || passwordUuid == null) {
+            return null;
+        }
+        try {
+            File cacheFile = ServerModelManager.CACHE_CLIENT.resolve(cachePath)
+                .toFile();
+            if (!cacheFile.isFile()) {
+                return null;
+            }
+            CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
+            byte[] fileBytes;
+            long readStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                fileBytes = FileUtils.readFileToByteArray(cacheFile);
+            } finally {
+                if (profile != null) {
+                    profile.readNanos = System.nanoTime() - readStartedAt;
+                }
+            }
+            if (profile != null) {
+                profile.bytes = fileBytes.length;
+            }
+            ModelData data;
+            // EncryptTools.decryptModel performs AES, inflate and the container deserialization in one call and is
+            // outside this file's instrumentation scope. decryptNanos is that whole call; deserializeNanos stays -1
+            // rather than being guessed.
+            long decryptStartedAt = profile == null ? -1L : System.nanoTime();
+            try {
+                data = EncryptTools.decryptModel(UuidUtils.asBytes(passwordUuid), password, fileBytes);
+            } finally {
+                if (profile != null) {
+                    profile.decryptNanos = System.nanoTime() - decryptStartedAt;
+                }
+            }
+            if (data == null) {
+                return null;
+            }
+            ResourceLocation baseId = ModelIdUtil.getModelIdFromMainId(mainModelId);
+            ModelData rebound = data.withModelId(baseId.getResourcePath());
+            rebound.setBakeIdentity("l:" + cachePath);
+            return rebound;
+        } catch (Exception e) {
+            ysmu.LOG.warn("Failed to reload legacy cached model {}: {}", mainModelId, e.getMessage());
             return null;
         }
     }
@@ -4087,7 +5784,29 @@ public class ClientModelManager {
      * The reporter is re-baselined here: the engine scopes it samples were just cleared, so its next tick
      * re-installs {@code RemoteAnimationVariables} from the (kept) authority copy and sends a FULL for the current key.
      */
+    /** Releases every finished build still waiting for its publish, including builds a sync or disconnect drops. */
+    private static void releaseCompletedBuilds() {
+        BuiltModel built;
+        while ((built = COMPLETED_BUILDS.poll()) != null) {
+            built.releaseBudget();
+        }
+    }
+
+    /**
+     * Releases every queued batch still waiting for its texture upload. Client thread only: the deque is not
+     * concurrent, and {@link #clearConnectionState} deliberately leaves it to the next tick (see there).
+     */
+    private static void releasePendingTextureUploads() {
+        PendingTextureUpload pending;
+        while ((pending = PENDING_TEXTURE_UPLOADS.pollFirst()) != null) {
+            pending.releaseBudget();
+        }
+    }
+
     private static void clearRuntimeModelCaches() {
+        boolean tracing = ClientPerfTimeline.perfTraceEnabled();
+        long clearStart = tracing ? System.nanoTime() : 0L;
+        int modelsBefore = tracing ? MODELS.size() : 0;
         ysmu.LOG.info(
             "YSM client clearing runtime model caches: models={}, scales={}, extraInfo={}, extraAnimations={}",
             MODELS.size(),
@@ -4095,6 +5814,7 @@ public class ClientModelManager {
             EXTRA_INFO.size(),
             EXTRA_ANIMATION_NAME.size());
         MODELS.clear();
+        ModelIdentities.clear();
         // The geometry state and the tables it produces are serialised against the loader thread, which can be inside
         // a refusal while this runs; a refusal landing after the clear would leave GEOMETRY_FAILED entries describing
         // a connection that has ended.
@@ -4110,7 +5830,13 @@ public class ClientModelManager {
             ANIMATION_PREPARATION_IN_FLIGHT.clear();
             ANIMATION_PREPARATION_FAILED.clear();
             PENDING_GEOMETRY.clear();
-            COMPLETED_BUILDS.clear();
+            CATALOG_CONTENT.clear();
+            CATALOG_ANIMATIONS_ACTIVATED.clear();
+            CATALOG_RELOADABLE.clear();
+            CATALOG_RELOADING.clear();
+            CATALOG_RELOAD_FAILED.clear();
+            releaseCompletedBuilds();
+            releasePendingTextureUploads();
             GEOMETRY_REQUESTED.clear();
             GEOMETRY_READY.clear();
             GEOMETRY_FAILED.clear();
@@ -4118,6 +5844,7 @@ public class ClientModelManager {
         // The content signatures describe exactly the models being dropped here, so they go with them; otherwise a
         // model that is still identical to the previous server's copy would be skipped into an empty cache.
         REGISTERED_MODEL_CONTENT.clear();
+        CONNECTION_REGISTERED_MODELS.clear();
         // The pack table belongs to the server whose models are being dropped; keeping it would label the next
         // server's folders with the previous server's names and cover art.
         ClientPackRegistry.clear();
@@ -4200,6 +5927,12 @@ public class ClientModelManager {
         // The engine's two caches are the last piece: they outlive every table above and are not cleared by anything
         // else in this method. See releaseEngineCaches.
         releaseEngineCaches();
+        if (tracing) {
+            ysmu.LOG.info(
+                "[YSMU-PERF] runtime cache clear models={} ms={}",
+                modelsBefore,
+                millisOf(System.nanoTime() - clearStart));
+        }
     }
 
     /**
@@ -4301,12 +6034,84 @@ public class ClientModelManager {
      * that carried them is gone. Called from the sync parse path with the relative path
      * the payload's file was written under.
      */
+    /** 评审 16：legacy 加密缓存路径；与 OpenYSM 格式分开，loadLegacyModelData 才能走对应解密器。 */
+    public static void rememberLegacyModelCache(ResourceLocation modelId, String cachePath) {
+        if (modelId != null && cachePath != null && !cachePath.isEmpty()) {
+            ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
+            CACHED_MODEL_MD5.put(mainId, cachePath);
+            OPENYSM_CACHE_FORMAT.remove(mainId);
+            CLIENT_LOCAL_CACHE_MODELS.remove(mainId);
+            onCacheBindingChanged(modelId, mainId);
+        }
+    }
+
     public static void rememberOpenYsmModelCache(ResourceLocation modelId, String cachePath) {
+        rememberOpenYsmModelCache(modelId, cachePath, false);
+    }
+
+    /**
+     * @param clientLocal whether the association was written by {@code LocalModelLoader}; a later remote payload for
+     *                    the same id replaces the association and clears the mark, so a disconnect cannot keep the
+     *                    server's file as if it belonged to the local model.
+     */
+    public static void rememberOpenYsmModelCache(ResourceLocation modelId, String cachePath, boolean clientLocal) {
         if (modelId != null && cachePath != null && !cachePath.isEmpty()) {
             ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
             CACHED_MODEL_MD5.put(mainId, cachePath);
             OPENYSM_CACHE_FORMAT.add(mainId);
+            if (clientLocal) {
+                CLIENT_LOCAL_CACHE_MODELS.add(mainId);
+            } else {
+                CLIENT_LOCAL_CACHE_MODELS.remove(mainId);
+            }
+            onCacheBindingChanged(modelId, mainId);
         }
+    }
+
+    /**
+     * A cache binding is a new registration's file identity. Bump its epoch, retire the reload task that was reading
+     * the previous binding, and clear the previous failure so this binding gets exactly one fresh attempt. This runs
+     * on the client thread from the registration callback, after {@code registerAll}; the retired task may still be
+     * running, but its generation/epoch checks will discard its result and it will not delete the new file.
+     */
+    private static void onCacheBindingChanged(ResourceLocation modelId, ResourceLocation mainId) {
+        synchronized (GEOMETRY_STATE_LOCK) {
+            long nextEpoch = REGISTRATION_EPOCH.merge(mainId, 1L, Long::sum);
+            CatalogReloadTask existing = CATALOG_RELOADING.get(modelId);
+            if (existing != null && existing.epoch < nextEpoch) {
+                CATALOG_RELOADING.remove(modelId, existing);
+            }
+            CATALOG_RELOAD_FAILED.remove(modelId);
+        }
+    }
+
+    /** Caller holds {@link #GEOMETRY_STATE_LOCK}. */
+    private static void bumpRegistrationEpochLocked(ResourceLocation modelId) {
+        long nextEpoch = REGISTRATION_EPOCH.merge(ModelIdUtil.getMainId(modelId), 1L, Long::sum);
+        CatalogReloadTask existing = CATALOG_RELOADING.get(modelId);
+        if (existing != null && existing.epoch < nextEpoch) {
+            CATALOG_RELOADING.remove(modelId, existing);
+        }
+        CATALOG_RELOAD_FAILED.remove(modelId);
+    }
+
+    /** Caller holds {@link #GEOMETRY_STATE_LOCK}. Drops the old payload's runtime state, not the new catalog entry. */
+    private static void retireReplacedGeometryLocked(ResourceLocation modelId) {
+        ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
+        for (ResourceLocation id : allIdsOf(modelId)) {
+            PENDING_GEOMETRY.remove(id);
+            GEOMETRY_READY.remove(id);
+            GEOMETRY_FAILED.remove(id);
+            GEOMETRY_REQUESTED.remove(id);
+            CATALOG_ANIMATIONS_ACTIVATED.remove(id);
+        }
+        PENDING_ANIMATIONS.remove(mainId);
+        PREPARED_ANIMATIONS.remove(mainId);
+        ANIMATION_PREPARATION_FAILED.remove(mainId);
+        // Texture ids are sub-ids of the model (model/skin.png), so their parent is the model id.
+        TRANSLUCENT_TEXTURES
+            .removeIf(textureId -> modelId.equals(ModelIdUtil.getParentModelId(textureId)));
+        CATALOG_CONTENT.remove(modelId);
     }
 
     public static List<String> getCachedModelSnapshot() {
@@ -4354,6 +6159,7 @@ public class ClientModelManager {
      * reload does not change the server (see {@link #clearRuntimeModelCaches}, review RB-2).
      */
     public static void clearConnectionState() {
+        lastCatalogReloadProfile = null;
         PASSWORD = null;
         PASSWORD_UUID = null;
         // A reply still waiting for a world belongs to the connection that just ended, so drop it and invalidate the
@@ -4364,12 +6170,22 @@ public class ClientModelManager {
         // These structures are all concurrent, so writing them from whichever thread raises the disconnect is safe.
         synchronized (GEOMETRY_STATE_LOCK) {
             dropConnectionDelivered(PENDING_GEOMETRY);
+            dropConnectionDelivered(CATALOG_CONTENT);
+            CATALOG_ANIMATIONS_ACTIVATED.clear();
+            // A local model's payload may still be re-read from its own cache after the connection ends, while a
+            // server-delivered model is re-delivered by the next sync. Keep the marker only where a file association
+            // actually survived the clear above: a local id whose association belonged to the remote round has
+            // nothing to reload.
+            CATALOG_RELOADABLE.removeIf(ClientModelManager::isConnectionRegistered);
+            CATALOG_RELOADABLE.removeIf(id -> !hasReloadableClientCache(id));
+            CATALOG_RELOADING.clear();
+            CATALOG_RELOAD_FAILED.clear();
             dropConnectionDelivered(PENDING_ANIMATIONS);
             dropConnectionDelivered(PREPARED_ANIMATIONS);
             // Per-connection bookkeeping: a new connection gets a new preparation attempt, and a task still running
             // for the old payload is discarded by prepareAnimations' PENDING identity check.
             ANIMATION_PREPARATION_FAILED.clear();
-            GEOMETRY_READY.removeIf(ClientModelManager::isConnectionDeliveredModel);
+            GEOMETRY_READY.removeIf(ClientModelManager::isConnectionRegistered);
             // The request marker goes for every model: a build that was in flight when the connection ended is
             // discarded by publishBuiltModelChecked's generation check, and the marker is what would stop the model
             // from ever being requested again.
@@ -4380,7 +6196,13 @@ public class ClientModelManager {
             GEOMETRY_FAILED.clear();
             // A finished build's payload is either still parked above (and is then built again on demand) or belonged
             // to the connection, so publishing it is neither possible - the generation no longer matches - nor wanted.
-            COMPLETED_BUILDS.clear();
+            releaseCompletedBuilds();
+            // PENDING_TEXTURE_UPLOADS is a client-thread ArrayDeque. This method can run on the disconnect thread, so
+            // it must not clear or poll it here; the next tick's uploadPendingTextures sees the generation no longer
+            // match, removes each stale entry and releases its lease. The completed queue above is a concurrent queue
+            // and can be drained safely from this thread.
+            // The ownership mark has done its work for this boundary; the next registration describes its own source.
+            CONNECTION_REGISTERED_MODELS.clear();
         }
         // The plain HashMaps are deliberately not touched here - MODELS, SCALE_INFO, RENDER_LAYERS_FIRST, EXTRA_INFO
         // and EXTRA_ANIMATION_NAME are read by the render thread and this method runs on the thread that raises the
@@ -4462,15 +6284,33 @@ public class ClientModelManager {
         if (modelOrSubId == null) {
             return true;
         }
+        // The catalogue is keyed by the model's own id, which may itself contain slashes (a model inside a pack
+        // folder). Check the id itself before stripping a sub-model segment, otherwise a local pack model would be
+        // mistaken for a connection payload because only its parent directory name is absent from the catalogue.
+        if (ServerModelManager.OPEN_YSM_SYNC_INFO.containsKey(modelOrSubId.getResourcePath())) {
+            return false;
+        }
         return !ServerModelManager.OPEN_YSM_SYNC_INFO.containsKey(
             ModelIdUtil.getParentModelId(modelOrSubId)
                 .getResourcePath());
     }
 
-    /** Drops every entry of {@code table} whose payload a connection delivered, i.e. keeps this client's own. */
+    /** Drops every entry of {@code table} whose payload the connection registered, i.e. keeps this client's own. */
     private static <T> void dropConnectionDelivered(Map<ResourceLocation, T> table) {
         table.keySet()
-            .removeIf(ClientModelManager::isConnectionDeliveredModel);
+            .removeIf(ClientModelManager::isConnectionRegistered);
+    }
+
+    /**
+     * Whether the last registration for this id came from the connected server. Accepts a base id or a sub-model id
+     * because the payload tables are keyed both ways.
+     */
+    private static boolean isConnectionRegistered(@Nullable ResourceLocation modelOrSubId) {
+        if (modelOrSubId == null) {
+            return false;
+        }
+        return CONNECTION_REGISTERED_MODELS.contains(modelOrSubId)
+            || CONNECTION_REGISTERED_MODELS.contains(ModelIdUtil.getParentModelId(modelOrSubId));
     }
 
     /**
@@ -4490,13 +6330,18 @@ public class ClientModelManager {
         // The "model → encrypted cache file" map describes the models of the connection that just ended (or that is
         // about to start a new sync round), and so does the format flag beside it.
         if (keepClientLocalModels) {
+            // Keep only associations LocalModelLoader wrote. A local model can share its id with a model the server
+            // delivered; that remote payload replaced the file association, and keeping it would make the client
+            // reload the remote content as if it were the local model after the disconnect.
             CACHED_MODEL_MD5.keySet()
-                .removeIf(ClientModelManager::isConnectionDeliveredModel);
-            OPENYSM_CACHE_FORMAT.removeIf(ClientModelManager::isConnectionDeliveredModel);
+                .removeIf(id -> isConnectionDeliveredModel(id) || !CLIENT_LOCAL_CACHE_MODELS.contains(id));
+            OPENYSM_CACHE_FORMAT.removeIf(id -> !CACHED_MODEL_MD5.containsKey(id));
+            CLIENT_LOCAL_CACHE_MODELS.retainAll(CACHED_MODEL_MD5.keySet());
             return;
         }
         CACHED_MODEL_MD5.clear();
         OPENYSM_CACHE_FORMAT.clear();
+        CLIENT_LOCAL_CACHE_MODELS.clear();
     }
 
     private static byte[] getBytes(Path root, String fileName) throws IOException {

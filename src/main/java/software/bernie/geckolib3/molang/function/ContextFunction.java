@@ -1,13 +1,14 @@
 package software.bernie.geckolib3.molang.function;
 
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+
 import software.bernie.geckolib3.molang.context.IContext;
 import software.bernie.geckolib3.molang.runtime.ExecutionContext;
 import software.bernie.geckolib3.molang.runtime.Function;
 
-import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
-
 public abstract class ContextFunction<TEntity> implements Function {
+
     protected boolean validateContext(IContext<?> context) {
         return true;
     }

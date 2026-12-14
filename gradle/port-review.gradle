@@ -42,6 +42,217 @@ tasks.register('reloadConnectionCheck', JavaExec) {
     workingDir = projectDir
 }
 
+tasks.register('selectionAuthorityCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks out-of-order same-producer texture sync against pending and committed selections.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.data.selection.SelectionAuthorityCheck')
+    workingDir = projectDir
+}
+
+tasks.register('loadingPerfCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks 03/04/06a/07 cache identity, source-read routing and lazy images.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.format.LoadingPerfCheck')
+    maxHeapSize = '1024m'
+    workingDir = projectDir
+}
+
+tasks.register('defaultModelLoadCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks off-thread default parsing, resource reload reuse, bad default and disconnect reload.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.DefaultModelLoadCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/default-model-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('projectionCacheCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks content projections are source-scoped and aliases share immutable payload maps.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.sync.ProjectionCacheCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/projection-cache-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('catalogProjectionCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks catalog registration stays lazy until the first ensureGeometry call.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.CatalogProjectionCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/catalog-projection-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('catalogSidecarCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks encrypted catalog sidecar round trips and lightweight catalog data.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.sync.CatalogSidecarCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/catalog-sidecar-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('sameHashHotReconnectCheck', JavaExec) {
+    group = 'verification'
+    description = 'B1: same-hash A/B cold download then sidecar-hot reconnect settles every logical ID.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.sync.SameHashHotReconnectCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/same-hash-hot-reconnect-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('clientPerfTimelineCheck', JavaExec) {
+    group = 'verification'
+    description = 'B3a: client loading-window measurement state machine, without Minecraft/GL.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.ClientPerfTimelineCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/client-perf-timeline-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('catalogLifecycleCheck', JavaExec) {
+    group = 'verification'
+    description = 'B2: catalog reload ownership, content recovery and local model reconnect.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.CatalogLifecycleCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/catalog-lifecycle-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('imageDecodeReuseCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks review 08 image decode/encode reuse for JPEG validation and binary RGBA, native on/off.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.ImageDecodeReuseCheck')
+    systemProperty 'ysmu.repoRoot', projectDir.absolutePath
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/image-decode-reuse-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('startupAsyncCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks dedicated-server startup returns before the background catalog scan and publishes it.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.StartupAsyncCheck')
+    systemProperty 'ysmu.repoRoot', projectDir.absolutePath
+    maxHeapSize = '1536m'
+    workingDir = file('tmp/startup-async-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('coldBakeCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks cold reload bakes client payload caches, hot reload reuses them, and source changes re-bake.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.format.ColdBakeCheck')
+    systemProperty 'ysmu.repoRoot', projectDir.absolutePath
+    maxHeapSize = '1536m'
+    workingDir = file('tmp/cold-bake-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('indexLockScalingCheck', JavaExec) {
+    group = 'verification'
+    description = 'Measures ModelIndexCache record/hit wall time, lock wait and allocations at 1/2/4/8 threads.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.format.IndexLockScalingCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/index-lock-scaling-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('decryptWorkspaceCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks review 12 decrypt/decompress workspace reuse, boundaries and allocations.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.security.DecryptWorkspaceCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/decrypt-workspace-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('textureUploadBatchCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks the review 11b texture batching policy boundary without GL.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.TextureUploadBatchCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/texture-upload-batch-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('legacyCatalogReloadCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks legacy and OpenYSM cache associations drop catalog content only when reloadable.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.LegacyCatalogReloadCheck')
+    maxHeapSize = '1024m'
+    workingDir = file('tmp/legacy-catalog-reload-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('generateModernBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Generates modern .ysm fixtures for baseline/candidate scan timing.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.perf.ModernModelFixtureGenerator')
+    maxHeapSize = '1024m'
+    workingDir = projectDir
+    doFirst {
+        args file(providers.gradleProperty('benchDir').get()).absolutePath,
+            providers.gradleProperty('benchCount').orElse('64').get()
+    }
+}
+
+tasks.register('scanBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Measures cold/hot reloadPacks wall clock on the configured benchmark directory.'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.perf.ScanBenchmark')
+    maxHeapSize = '1536m'
+    workingDir = file(providers.gradleProperty('benchWorkDir').orElse('tmp/scan-benchmark').get())
+    doFirst {
+        workingDir.mkdirs()
+        systemProperty 'ysmu.scanPhases.detail',
+            providers.gradleProperty('scanPhaseDetail').orElse('false').get()
+        def recording = providers.gradleProperty('scanJfr').orNull
+        if (recording != null && !recording.isBlank()) {
+            def target = file(recording)
+            target.parentFile.mkdirs()
+            jvmArgs "-XX:StartFlightRecording=filename=${target.absolutePath},settings=profile,dumponexit=true,maxsize=256m"
+        }
+    }
+}
+
 tasks.register('keepAliveCheck', JavaExec) {
     group = 'verification'
     dependsOn compileReview, 'processResources'

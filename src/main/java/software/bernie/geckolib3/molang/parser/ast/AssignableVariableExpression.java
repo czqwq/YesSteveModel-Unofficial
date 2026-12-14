@@ -1,11 +1,13 @@
 package software.bernie.geckolib3.molang.parser.ast;
 
-import software.bernie.geckolib3.molang.runtime.AssignableVariable;
-
-import org.jetbrains.annotations.NotNull;
 import java.util.Objects;
 
+import org.jetbrains.annotations.NotNull;
+
+import software.bernie.geckolib3.molang.runtime.AssignableVariable;
+
 public class AssignableVariableExpression implements Expression {
+
     private final AssignableVariable target;
 
     public AssignableVariableExpression(AssignableVariable target) {

@@ -17,6 +17,7 @@ import com.fox.ysmu.ysmu;
 
 /** Opt-in actual command/network/HUD check in ModelDebugCapture's disposable integrated world. */
 final class ReloadDebugProbe {
+
     private final Minecraft mc;
     private final File output;
     private final List<String> results = new ArrayList<>();
@@ -45,14 +46,17 @@ final class ReloadDebugProbe {
             }
             ReloadProgress progress = ClientReloadProgress.current();
             if (stage == 1 && progress != null && progress.mode() == Mode.FULL) {
-                if (!fullShot && progress.phase() == Phase.PROCESSING && progress.total() > 0
+                if (!fullShot && progress.phase() == Phase.PROCESSING
+                    && progress.total() > 0
                     && progress.processed() >= Math.max(1, progress.total() / 4)) {
                     shot("reload-full-progress.png");
                     fullShot = true;
                 }
                 if (progress.phase() == Phase.COMPLETE) {
-                    results.add((progress.reused() == 0 && progress.total() == progress.processed() ? "PASS" : "FAIL")
-                        + "\tfull-complete\t" + progress);
+                    results.add(
+                        (progress.reused() == 0 && progress.total() == progress.processed() ? "PASS" : "FAIL")
+                            + "\tfull-complete\t"
+                            + progress);
                     results.add((fullShot ? "PASS" : "FAIL") + "\tfull-progress-visible");
                     mc.thePlayer.sendChatMessage("/ysm reload_status");
                     stage = 2;
@@ -63,14 +67,17 @@ final class ReloadDebugProbe {
                 mc.thePlayer.sendChatMessage("/ysm reload fast");
                 stage = 3;
             } else if (stage == 3 && progress != null && progress.mode() == Mode.FAST) {
-                if (!fastShot && progress.phase() == Phase.PROCESSING && progress.total() > 0
+                if (!fastShot && progress.phase() == Phase.PROCESSING
+                    && progress.total() > 0
                     && progress.processed() >= Math.max(1, progress.total() / 4)) {
                     shot("reload-fast-progress.png");
                     fastShot = true;
                 }
                 if (progress.phase() == Phase.COMPLETE) {
-                    results.add((progress.reused() > 0 && progress.processed() == progress.total() ? "PASS" : "FAIL")
-                        + "\tfast-complete\t" + progress);
+                    results.add(
+                        (progress.reused() > 0 && progress.processed() == progress.total() ? "PASS" : "FAIL")
+                            + "\tfast-complete\t"
+                            + progress);
                     results.add((fastShot ? "PASS" : "FAIL") + "\tfast-progress-visible");
                     mc.thePlayer.sendChatMessage("/ysm reload_status");
                     stage = 4;
@@ -94,7 +101,10 @@ final class ReloadDebugProbe {
 
     private boolean finish() {
         try {
-            Files.write(output.toPath().resolve("reload-check.tsv"), results);
+            Files.write(
+                output.toPath()
+                    .resolve("reload-check.tsv"),
+                results);
         } catch (Exception failure) {
             ysmu.LOG.error("Cannot write reload capture results", failure);
         }

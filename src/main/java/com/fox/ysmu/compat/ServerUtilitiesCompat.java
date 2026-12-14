@@ -24,7 +24,8 @@ import com.fox.ysmu.ysmu;
  * ServerUtilities（1.7.10，{@code tmp/ServerUtilities-master}）权限节点桥：把 {@code /ysm} 的每个子命令注册成
  * 独立的 rank 节点，并把玩家的 rank 判定暴露给 {@code YsmCommand} 的手工分派。
  *
- * <p><b>为什么需要这一层。</b>{@code /ysm} 是<b>一个</b> {@code CommandBase}，子命令在
+ * <p>
+ * <b>为什么需要这一层。</b>{@code /ysm} 是<b>一个</b> {@code CommandBase}，子命令在
  * {@code YsmCommand#processCommand} 里手工分派（参考分支同样是手工分派，本仓保留该形态）。而 ServerUtilities
  * 的命令权限是围绕 {@code ICommand} 注册表与 {@code CommandTreeBase} 子节点做的：它在
  * {@code CommandHandler.registerCommand} 时给<b>注册的每个命令</b>生成一个节点；如果命令是
@@ -32,9 +33,12 @@ import com.fox.ysmu.ysmu;
  * （{@code serverutils/ranks/ICommandWithPermission.java:46-53}）。{@code /ysm} 不是命令树，所以
  * ServerUtilities 只看得到根节点 {@code command.ysmu.ysm}。想让 {@code /ysm manage} 这类子命令能被 rank
  * 单独授权，必须由本仓自己注册子节点、并在手工分派处执行判定 —— 就是这个类 + {@code YsmCommand} 里的一小段
- * gate。</p>
+ * gate。
+ * </p>
  *
- * <p><b>ServerUtilities 侧的事实</b>（逐条对照 {@code tmp/ServerUtilities-master} 读过）：</p>
+ * <p>
+ * <b>ServerUtilities 侧的事实</b>（逐条对照 {@code tmp/ServerUtilities-master} 读过）：
+ * </p>
  * <ul>
  * <li><b>节点命名</b>：{@code MixinCommandHandler.java:60-69} 在 {@code registerCommand} 的 HEAD 注入，把
  * {@code command.<modid>.<commandName>} 小写化、再把 {@code [^a-zA-Z0-9._]} 每个字符替换为 {@code '_'}。
@@ -73,28 +77,35 @@ import com.fox.ysmu.ysmu;
  * 登记点重合，且早于任何 rank GUI 读取。</li>
  * </ul>
  *
- * <p><b>节点表与默认等级</b>：{@link Subcommand} 是注册与 gate 的唯一来源。每个节点带一个
+ * <p>
+ * <b>节点表与默认等级</b>：{@link Subcommand} 是注册与 gate 的唯一来源。每个节点带一个
  * {@link VanillaGate}，记录该子命令<b>今天</b>的原版等价门：{@link VanillaGate#OPEN} 对应 help / setgamepath /
  * welcome / buffer / sync（今天对所有玩家开放），{@link VanillaGate#LEVEL_TWO} 对应共享的 2 级门，
  * {@link VanillaGate#LEVEL_FOUR} 对应 debug / upload / manage 在方法体内额外复检的 4 级。注册用的
  * {@code DefaultPermissionLevel} 只有 ALL / OP / NONE 三档：OPEN 的子命令登记 ALL，其余登记 OP（4 级无法表达；
  * OP 与命令自身 {@code getRequiredPermissionLevel()==2} 会被 ServerUtilities 映射出的等级一致，真正的 4 级门
- * 仍留在方法体内，只有 rank 显式 ALLOW 时才跳过）。</p>
+ * 仍留在方法体内，只有 rank 显式 ALLOW 时才跳过）。
+ * </p>
  *
- * <p><b>未安装 ServerUtilities 时</b>：{@link #isLoaded()} 为 false，{@link #install()} 什么都不做，
+ * <p>
+ * <b>未安装 ServerUtilities 时</b>：{@link #isLoaded()} 为 false，{@link #install()} 什么都不做，
  * {@link #permissionResult(EntityPlayerMP, Subcommand)} 恒返回 {@link #PERMISSION_DEFAULT}，于是
  * {@code YsmCommand} 的 gate 全部退回今天的行为（共享 2 级门 + debug/upload/manage 的 4 级复检），一个字节都
  * 不变。本类对 ServerUtilities 的访问全部是 {@code Class.forName}/{@code Method}/{@code Field} 反射，
- * 没有 import、字段、签名或 catch 子句引用 ServerUtilities 的类型，所以 ServerUtilities 缺席时类照常加载。</p>
+ * 没有 import、字段、签名或 catch 子句引用 ServerUtilities 的类型，所以 ServerUtilities 缺席时类照常加载。
+ * </p>
  *
- * <p><b>网络侧复检也接在同一节点上</b>：{@code upload}/{@code manage} 的数据包处理器原本各自复检原版 4 级
+ * <p>
+ * <b>网络侧复检也接在同一节点上</b>：{@code upload}/{@code manage} 的数据包处理器原本各自复检原版 4 级
  * （{@code model/upload/ServerModelUploadManager#acceptChunk}、{@code network/message/RefreshModelManage.Handler}、
  * {@code network/message/HandleFile.Handler}）。只改命令入口会让被授权的非 OP 玩家进得去、随后每个分片/动作仍被
  * 拒绝，所以那三处现在也调用 {@link #isExplicitlyAllowed(EntityPlayerMP, Subcommand)}（upload → {@code UPLOAD}，
  * refresh/delete/move/rename → {@code MANAGE}）：rank 显式 ALLOW 时跳过原版 4 级复检，DEFAULT（未安装或无 rank
- * 条目）时行为与原版逐字节一致。{@code debug} 没有服务端数据包复检。</p>
+ * 条目）时行为与原版逐字节一致。{@code debug} 没有服务端数据包复检。
+ * </p>
  *
- * <p><b>rank GUI 可见性</b>：本类注册的节点带非空描述，所以会出现在
+ * <p>
+ * <b>rank GUI 可见性</b>：本类注册的节点带非空描述，所以会出现在
  * {@code getRegisteredNodes()}、{@code /dump permissions} 以及 {@code /ranks set_permission} 的补全里
  * （{@code Ranks.getPermissionNodes()} 只对“等级与该前缀默认等级相同且描述为空”的节点做隐藏过滤，
  * {@code Ranks.java:522-558}）。但这两条通道都不够：{@code command.*} 被 rank GUI 的通用权限列表整段跳过
@@ -113,9 +124,11 @@ import com.fox.ysmu.ysmu;
  * {@code Rank.setPermission(node, value)} → {@code Ranks.save()}），执行端读的仍是同一批节点名，所以 GUI 与
  * {@code /ranks set_permission} / ranks.txt 三条路等价。未装 ServerUtilities（或它改了 GUI 类形状）时
  * {@link #appendRankGuiCommandNodes()} 是空操作/只告警一次，机制见 {@code MixinMessageRanks} 的类注释。
- * 在 GUI 里把根节点 {@code command.ysmu.ysm} 置 true 仍会按点号父级继承开放整族（见上面的继承方向）。</p>
+ * 在 GUI 里把根节点 {@code command.ysmu.ysm} 置 true 仍会按点号父级继承开放整族（见上面的继承方向）。
+ * </p>
  *
- * <p><b>版本基准</b>：本文所有 ServerUtilities 的 {@code file:line} 都按两处核对过 —— 本仓参考快照
+ * <p>
+ * <b>版本基准</b>：本文所有 ServerUtilities 的 {@code file:line} 都按两处核对过 —— 本仓参考快照
  * {@code tmp/ServerUtilities-master}，与 GTNH 2.9.0 清单钉住的 <b>ServerUtilities 2.4.22</b>
  * （{@code build/elytra_conventions/2.9.0.json}；源码取自 gradle 缓存里的
  * {@code ServerUtilities-2.4.22-sources.jar}）。本文引用到的 13 个类（{@code MessageRanks}、{@code ConfigGroup}、
@@ -124,7 +137,8 @@ import com.fox.ysmu.ysmu;
  * {@code ICommandWithPermission} 等）在两版之间<b>字节相同</b>（SHA-256 比对），所以行号对两边都成立。
  * GUI 追加的反射句柄在 {@link RankGui} 里独立解析，一处缺失不会波及
  * {@link #permissionResult(EntityPlayerMP, Subcommand)} 的命令判定。开发环境里 ServerUtilities 只是运行期依赖
- * （不在 compileClasspath 上），本文的所有访问因此都是字符串类名 + 反射，编译期从不引用 {@code serverutils.*}。</p>
+ * （不在 compileClasspath 上），本文的所有访问因此都是字符串类名 + 反射，编译期从不引用 {@code serverutils.*}。
+ * </p>
  */
 public final class ServerUtilitiesCompat {
 
@@ -189,8 +203,7 @@ public final class ServerUtilitiesCompat {
      */
     private static volatile @Nullable RankGui rankGui;
 
-    private ServerUtilitiesCompat() {
-    }
+    private ServerUtilitiesCompat() {}
 
     /**
      * ServerUtilities 是否已安装。走 {@link ModAvailability}，与其它 compat 包装同一探测方式：查询异常 / 没有
@@ -223,7 +236,10 @@ public final class ServerUtilitiesCompat {
             int registered = 0;
             for (Subcommand subcommand : Subcommand.values()) {
                 try {
-                    Object level = resolved.levelValueOf.invoke(null, subcommand.defaultLevel().name());
+                    Object level = resolved.levelValueOf.invoke(
+                        null,
+                        subcommand.defaultLevel()
+                            .name());
                     resolved.registerNode.invoke(null, subcommand.node(), level, subcommand.description());
                     registered++;
                 } catch (Throwable t) {
@@ -245,20 +261,26 @@ public final class ServerUtilitiesCompat {
      * 把 {@link Subcommand} 的 15 行追加进 ServerUtilities rank GUI 的“命令”权限组，让管理员在 GUI 里点选
      * {@code command.ysmu.ysm.<sub>}（见类注释“rank GUI 可见性”）。
      *
-     * <p><b>调用点</b>：唯一调用者是 {@code mixin/MixinMessageRanks}，注入在
+     * <p>
+     * <b>调用点</b>：唯一调用者是 {@code mixin/MixinMessageRanks}，注入在
      * {@code serverutils.net.MessageRanks#writeData(DataOut)} 的 HEAD（{@code net/MessageRanks.java:165-170}）。
-     * 选择那个位置的理由写在 mixin 的类注释里：它是 GUI 数据包唯一的序列化入口，且只在服务器一侧执行。</p>
+     * 选择那个位置的理由写在 mixin 的类注释里：它是 GUI 数据包唯一的序列化入口，且只在服务器一侧执行。
+     * </p>
      *
-     * <p><b>幂等</b>：{@code MessageRanks.commandPermissions} 是 {@code private static} 且只构建一次
+     * <p>
+     * <b>幂等</b>：{@code MessageRanks.commandPermissions} 是 {@code private static} 且只构建一次
      * （{@code :138} 的 {@code if (commandPermissions == null)}），所以每次 GUI 数据包写出去都会再次进这个方法。
      * 已存在的节点用 {@code ConfigGroup.hasValue(String)}（{@code lib/config/ConfigGroup.java:186-188}）跳过，
      * 重复调用不会产生第二条条目。整个动作在 {@link #LOCK} 下进行：{@code writeData} 在 Netty 线程上跑
      * （{@code lib/net/MessageBase.java:15-17} 的 {@code toBytes} → {@code writeData}），两个 rank 数据包同时
-     * 序列化时不能让 {@code ConfigGroup.values} 被并发写。</p>
+     * 序列化时不能让 {@code ConfigGroup.values} 被并发写。
+     * </p>
      *
-     * <p><b>失败即降级</b>：ServerUtilities 缺席、{@link RankGui} 解析失败或那个静态字段还不存在（例如 GUI
+     * <p>
+     * <b>失败即降级</b>：ServerUtilities 缺席、{@link RankGui} 解析失败或那个静态字段还不存在（例如 GUI
      * 还没被打开过，字段仍是 null）时直接返回；任何反射异常只告警一次。命令判定
-     * （{@link #permissionResult(EntityPlayerMP, Subcommand)}）与本方法无依赖关系。</p>
+     * （{@link #permissionResult(EntityPlayerMP, Subcommand)}）与本方法无依赖关系。
+     * </p>
      */
     public static void appendRankGuiCommandNodes() {
         if (!isLoaded()) {
@@ -282,12 +304,7 @@ public final class ServerUtilitiesCompat {
                     // 与 MessageRanks:142-153 给真实命令的写法逐字对应：值/默认值都是"默认等级 == ALL"的布尔，
                     // id 用 FLAG_ID_PERIOD_DEFAULTS（否则 4 参重载会把节点名里的 '.' 换成 '_'）。
                     Object value = gui.booleanValue.newInstance(subcommand.defaultLevel() == DefaultLevel.ALL);
-                    Object entry = gui.add.invoke(
-                        group,
-                        subcommand.node(),
-                        value,
-                        value,
-                        gui.periodDefaultsFlag);
+                    Object entry = gui.add.invoke(group, subcommand.node(), value, value, gui.periodDefaultsFlag);
                     gui.setDisplayName.invoke(entry, new ChatComponentTranslation(subcommand.node()));
                     gui.setInfo.invoke(entry, rankGuiInfo(subcommand));
                 }
@@ -303,8 +320,7 @@ public final class ServerUtilitiesCompat {
      * 拆行显示（{@code client/gui/ranks/GuiAddPermission.java:68-77}）。
      */
     private static IChatComponent rankGuiInfo(Subcommand subcommand) {
-        return new ChatComponentText(
-            EnumChatFormatting.BLUE + "[" + ysmu.MODID + "]\n" + subcommand.description());
+        return new ChatComponentText(EnumChatFormatting.BLUE + "[" + ysmu.MODID + "]\n" + subcommand.description());
     }
 
     /**
@@ -325,9 +341,8 @@ public final class ServerUtilitiesCompat {
             } catch (Throwable t) {
                 warnOnce(
                     "rankgui-api",
-                    "ServerUtilities is installed but its rank GUI classes could not be reflected ("
-                        + t.getClass()
-                            .getSimpleName()
+                    "ServerUtilities is installed but its rank GUI classes could not be reflected (" + t.getClass()
+                        .getSimpleName()
                         + "); the /ysm subcommand nodes stay invisible in the rank GUI "
                         + "(they still work via /ranks set_permission and ranks.txt)");
             } finally {
@@ -341,18 +356,22 @@ public final class ServerUtilitiesCompat {
      * 一个 {@code /ysm} 子命令的 rank 判定，语义与 ServerUtilities 自己的命令判定一致
      * （{@code MixinICommand.java:44-52}）：ALLOW/DENY 来自 rank 条目，DEFAULT 表示没有条目。
      *
-     * <p>这里直接调用 {@code Ranks.INSTANCE.getPermissionResult(player, node, true)}，而不是
+     * <p>
+     * 这里直接调用 {@code Ranks.INSTANCE.getPermissionResult(player, node, true)}，而不是
      * {@code PermissionAPI.hasPermission}：后者会把 DEFAULT 折叠成默认等级（OP 档 = 看是不是 OP），丢掉调用方
      * 需要的三态。反射解析与方法选择见 {@link Api}。任何反射失败都降级为 {@link #PERMISSION_DEFAULT}（即调用方
-     * 退回原版判定），绝不让权限查询打断命令执行。</p>
+     * 退回原版判定），绝不让权限查询打断命令执行。
+     * </p>
      *
-     * <p><b>线程。</b>命令 gate 在服务端线程；两个管理包处理器（{@code RefreshModelManage} / {@code HandleFile}）
+     * <p>
+     * <b>线程。</b>命令 gate 在服务端线程；两个管理包处理器（{@code RefreshModelManage} / {@code HandleFile}）
      * 的判定与原文件操作一起放进 {@code DeferredWork.server}，因此也在服务端线程。<b>唯一还留在 Netty 线程上的
      * 调用点是上传分片路径</b>（{@code ServerModelUploadManager#acceptChunk}，由 {@code C2SUploadModelFile.Handler}
      * 在 Netty 线程调用；本任务没有重构该分片累加器）。ServerUtilities 的 rank 表不是为跨线程设计的，所以那里
      * 存在残余风险：合法上传一定先经 {@code /ysm upload} 命令 gate 在服务端线程预热同一 (玩家, UPLOAD) 的缓存，
      * 之后查询只读；但“绕过命令直接发分片”的客户端可能让首次 rank 查询落在 Netty 线程上，与 ServerUtilities
-     * 服务端线程上的 rank 写入并发。要清零该风险的后续动作是把分片权限判定也挪到服务端线程（未做，记录在此）。</p>
+     * 服务端线程上的 rank 写入并发。要清零该风险的后续动作是把分片权限判定也挪到服务端线程（未做，记录在此）。
+     * </p>
      */
     public static int permissionResult(@Nullable EntityPlayerMP player, @Nullable Subcommand subcommand) {
         if (player == null || subcommand == null || !isLoaded()) {
@@ -369,8 +388,7 @@ public final class ServerUtilitiesCompat {
                 return PERMISSION_DEFAULT;
             }
             Object firstArgument = resolved.playerArgument ? player : player.getGameProfile();
-            Object result = resolved.permissionResult
-                .invoke(ranks, firstArgument, subcommand.node(), Boolean.TRUE);
+            Object result = resolved.permissionResult.invoke(ranks, firstArgument, subcommand.node(), Boolean.TRUE);
             if (result instanceof Enum<?>) {
                 String verdict = ((Enum<?>) result).name();
                 if (ALLOW.equals(verdict)) {
@@ -419,7 +437,8 @@ public final class ServerUtilitiesCompat {
         }
         String normalized = commandName.toLowerCase(Locale.ROOT);
         for (Subcommand subcommand : Subcommand.values()) {
-            if (subcommand.commandName().equals(normalized)) {
+            if (subcommand.commandName()
+                .equals(normalized)) {
                 return subcommand;
             }
         }
@@ -442,8 +461,8 @@ public final class ServerUtilitiesCompat {
             try {
                 Class<?> permissionApiClass = Class.forName("serverutils.lib.util.permission.PermissionAPI");
                 Class<?> levelClass = Class.forName("serverutils.lib.util.permission.DefaultPermissionLevel");
-                Method registerNode = permissionApiClass.getMethod("registerNode", String.class, levelClass,
-                    String.class);
+                Method registerNode = permissionApiClass
+                    .getMethod("registerNode", String.class, levelClass, String.class);
                 Method levelValueOf = levelClass.getMethod("valueOf", String.class);
 
                 Class<?> ranksClass = Class.forName("serverutils.ranks.Ranks");
@@ -454,8 +473,8 @@ public final class ServerUtilitiesCompat {
             } catch (Throwable t) {
                 warnOnce(
                     "api",
-                    "ServerUtilities is installed but its permission API could not be reflected ("
-                        + t.getClass().getSimpleName() + "); /ysm keeps the vanilla permission levels");
+                    "ServerUtilities is installed but its permission API could not be reflected (" + t.getClass()
+                        .getSimpleName() + "); /ysm keeps the vanilla permission levels");
             } finally {
                 apiResolved = true;
             }
@@ -538,8 +557,10 @@ public final class ServerUtilitiesCompat {
         /**
          * {@code /ysm reload}：重扫模型目录并重新同步。
          */
-        RELOAD("reload", VanillaGate.LEVEL_TWO, DefaultLevel.OP, "Allow /ysm reload (rebuild and resync the model catalog)"),
-        RELOAD_STATUS("reload_status", VanillaGate.LEVEL_TWO, DefaultLevel.OP, "Allow /ysm reload_status (inspect model reload progress)"),
+        RELOAD("reload", VanillaGate.LEVEL_TWO, DefaultLevel.OP,
+            "Allow /ysm reload (rebuild and resync the model catalog)"),
+        RELOAD_STATUS("reload_status", VanillaGate.LEVEL_TWO, DefaultLevel.OP,
+            "Allow /ysm reload_status (inspect model reload progress)"),
 
         /**
          * {@code /ysm play <targets> <animation>}：上游 {@code PlayAnimationCommand} 的 2 级门。
@@ -554,7 +575,8 @@ public final class ServerUtilitiesCompat {
         /**
          * {@code /ysm setgamepath [path] [version]}：只转发给执行者客户端。
          */
-        SETGAMEPATH("setgamepath", VanillaGate.OPEN, DefaultLevel.ALL, "Allow /ysm setgamepath (set the client's high-version game path)"),
+        SETGAMEPATH("setgamepath", VanillaGate.OPEN, DefaultLevel.ALL,
+            "Allow /ysm setgamepath (set the client's high-version game path)"),
 
         /**
          * {@code /ysm buffer}：只转发给执行者客户端。
@@ -564,7 +586,8 @@ public final class ServerUtilitiesCompat {
         /**
          * {@code /ysm welcome [on|off]}：只转发给执行者客户端。
          */
-        WELCOME("welcome", VanillaGate.OPEN, DefaultLevel.ALL, "Allow /ysm welcome (toggle the client's welcome message)"),
+        WELCOME("welcome", VanillaGate.OPEN, DefaultLevel.ALL,
+            "Allow /ysm welcome (toggle the client's welcome message)"),
 
         /**
          * {@code /ysm sync}：请求服务器重新同步，服务端有限流。
@@ -589,22 +612,26 @@ public final class ServerUtilitiesCompat {
         /**
          * {@code /ysm molang execute <targets> <expression>}：上游 {@code MolangCommand} 的 2 级门。
          */
-        MOLANG("molang", VanillaGate.LEVEL_TWO, DefaultLevel.OP, "Allow /ysm molang (execute a Molang expression on players)"),
+        MOLANG("molang", VanillaGate.LEVEL_TWO, DefaultLevel.OP,
+            "Allow /ysm molang (execute a Molang expression on players)"),
 
         /**
          * {@code /ysm debug ...}：今天在命令体内额外复检 4 级。
          */
-        DEBUG("debug", VanillaGate.LEVEL_FOUR, DefaultLevel.OP, "Allow /ysm debug (rank grant replaces the vanilla level-4 re-check)"),
+        DEBUG("debug", VanillaGate.LEVEL_FOUR, DefaultLevel.OP,
+            "Allow /ysm debug (rank grant replaces the vanilla level-4 re-check)"),
 
         /**
          * {@code /ysm upload <auth|custom> <path>}：今天在命令体内额外复检 4 级。
          */
-        UPLOAD("upload", VanillaGate.LEVEL_FOUR, DefaultLevel.OP, "Allow /ysm upload (rank grant replaces the vanilla level-4 re-check)"),
+        UPLOAD("upload", VanillaGate.LEVEL_FOUR, DefaultLevel.OP,
+            "Allow /ysm upload (rank grant replaces the vanilla level-4 re-check)"),
 
         /**
          * {@code /ysm manage}：今天在命令体内额外复检 4 级。
          */
-        MANAGE("manage", VanillaGate.LEVEL_FOUR, DefaultLevel.OP, "Allow /ysm manage (rank grant replaces the vanilla level-4 re-check)");
+        MANAGE("manage", VanillaGate.LEVEL_FOUR, DefaultLevel.OP,
+            "Allow /ysm manage (rank grant replaces the vanilla level-4 re-check)");
 
         private final String commandName;
         private final VanillaGate vanillaGate;
@@ -667,8 +694,7 @@ public final class ServerUtilitiesCompat {
         private final @Nullable Method permissionResult;
         private final boolean playerArgument;
 
-        private Api(Method registerNode, Method levelValueOf, Field ranksInstance,
-                    @Nullable Method permissionResult) {
+        private Api(Method registerNode, Method levelValueOf, Field ranksInstance, @Nullable Method permissionResult) {
             this.registerNode = registerNode;
             this.levelValueOf = levelValueOf;
             this.ranksInstance = ranksInstance;
@@ -696,7 +722,9 @@ public final class ServerUtilitiesCompat {
      * 任何规范化，{@code :100-105}；我们的节点名本来就只有小写字母、数字与点）。</li>
      * </ul>
      *
-     * <p>这一组与 {@link Api} 分开解析：GUI 换了形状只该让 GUI 入口消失，不该让命令判定回落到原版等级。</p>
+     * <p>
+     * 这一组与 {@link Api} 分开解析：GUI 换了形状只该让 GUI 入口消失，不该让命令判定回落到原版等级。
+     * </p>
      */
     private static final class RankGui {
 
@@ -713,11 +741,13 @@ public final class ServerUtilitiesCompat {
             Class<?> configValue = Class.forName("serverutils.lib.config.ConfigValue");
             Class<?> configInstance = Class.forName("serverutils.lib.config.ConfigValueInstance");
 
-            this.commandGroup = Class.forName("serverutils.net.MessageRanks").getDeclaredField("commandPermissions");
+            this.commandGroup = Class.forName("serverutils.net.MessageRanks")
+                .getDeclaredField("commandPermissions");
             this.commandGroup.setAccessible(true);
             this.hasValue = configGroup.getMethod("hasValue", String.class);
             this.add = configGroup.getMethod("add", String.class, configValue, configValue, int.class);
-            this.booleanValue = Class.forName("serverutils.lib.config.ConfigBoolean").getConstructor(boolean.class);
+            this.booleanValue = Class.forName("serverutils.lib.config.ConfigBoolean")
+                .getConstructor(boolean.class);
             this.setDisplayName = configInstance.getMethod("setDisplayName", IChatComponent.class);
             this.setInfo = configInstance.getMethod("setInfo", IChatComponent.class);
             this.periodDefaultsFlag = resolvePeriodDefaultsFlag();

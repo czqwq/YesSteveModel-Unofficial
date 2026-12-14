@@ -28,18 +28,22 @@ public final class ClientKeepAlive extends ChannelInboundHandlerAdapter {
         if (channel == null || manager.isLocalChannel()) {
             return;
         }
-        channel.eventLoop().execute(() -> {
-            if (channel.isOpen() && channel.pipeline().get(HANDLER) == null) {
-                channel.pipeline().addBefore("packet_handler", HANDLER, new ClientKeepAlive());
-            }
-        });
+        channel.eventLoop()
+            .execute(() -> {
+                if (channel.isOpen() && channel.pipeline()
+                    .get(HANDLER) == null) {
+                    channel.pipeline()
+                        .addBefore("packet_handler", HANDLER, new ClientKeepAlive());
+                }
+            });
     }
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object message) throws Exception {
         if (message instanceof S00PacketKeepAlive) {
             S00PacketKeepAlive keepAlive = (S00PacketKeepAlive) message;
-            ctx.channel().writeAndFlush(new C00PacketKeepAlive(keepAlive.func_149134_c()))
+            ctx.channel()
+                .writeAndFlush(new C00PacketKeepAlive(keepAlive.func_149134_c()))
                 .addListener(ChannelFutureListener.FIRE_EXCEPTION_ON_FAILURE);
             return;
         }

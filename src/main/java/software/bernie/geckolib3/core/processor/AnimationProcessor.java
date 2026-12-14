@@ -40,14 +40,16 @@ public class AnimationProcessor<T extends IAnimatable> {
     /**
      * 每个 {@link GeoModel} 的骨骼登记结果（骨骼表 + 名字索引），按 GeoModel 身份缓存。
      *
-     * <p>为什么要缓存：模型预览页有十几个预览各自播不同的模型，而它们共用同一个
+     * <p>
+     * 为什么要缓存：模型预览页有十几个预览各自播不同的模型，而它们共用同一个
      * GeckoLib 模型实例（{@code CustomPlayerRenderer#getGeoModelProvider()}），于是
      * {@code AnimatedGeoModel#getModel()} 里的 {@code model != currentModel} 每次渲染都会成立
      * —— 旧实现每次都 {@code clearModelRendererList()} + 递归重走整棵骨骼树 +
      * {@code saveInitialSnapshot()}（VirtualBone 还会重新分配 BoneSnapshot）。
      * 纯净预览页采样里这条路径 self 约 350-600 ms，随模型数线性增长。
      *
-     * <p>用 {@link java.util.WeakHashMap}：GeoModel 由 {@code GeckoLibCache} 持有并且会被
+     * <p>
+     * 用 {@link java.util.WeakHashMap}：GeoModel 由 {@code GeckoLibCache} 持有并且会被
      * 资源生命周期淘汰，处理器不能强引用它们（否则淘汰失效）。
      */
     private final Map<GeoModel, ModelRegistration> registrations = new java.util.WeakHashMap<>();
@@ -63,16 +65,18 @@ public class AnimationProcessor<T extends IAnimatable> {
         /**
          * {@link #getBone(String)} 用的同名索引，保留**最先**登记的同名骨骼。
          *
-         * <p>不能复用 {@link #byName}：那个是 last-wins（控制器按它取骨骼，改语义风险大），
+         * <p>
+         * 不能复用 {@link #byName}：那个是 last-wins（控制器按它取骨骼，改语义风险大），
          * 而旧的 {@code getBone} 是 {@code modelRendererList.stream().filter(...).findFirst()}，
-         * 即 first-wins。同名骨骼极罕见，但两者行为不同，所以分开维护、各按各的语义。</p>
+         * 即 first-wins。同名骨骼极罕见，但两者行为不同，所以分开维护、各按各的语义。
+         * </p>
          */
         private final Map<String, IBone> byNameFirst = new HashMap<>();
         // Scratch follows this registration's lifetime, rather than a second global identity map.
         private TrackerSlot[] trackerSlots = new TrackerSlot[2];
         private long revision;
-        private final java.util.Set<AnimationData> consumers = java.util.Collections.newSetFromMap(
-            new java.util.WeakHashMap<AnimationData, Boolean>());
+        private final java.util.Set<AnimationData> consumers = java.util.Collections
+            .newSetFromMap(new java.util.WeakHashMap<AnimationData, Boolean>());
 
         private void clear() {
             java.util.Set<IBone> released = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
@@ -89,8 +93,10 @@ public class AnimationProcessor<T extends IAnimatable> {
         }
     }
 
-    /** YSMU: 切换当前模型。命中缓存（这个 GeoModel 登记过）就整体换上，
-     *  返回 true；未命中时装上空的登记结果并返回 false —— 调用方需要重新走一遍骨骼树。 */
+    /**
+     * YSMU: 切换当前模型。命中缓存（这个 GeoModel 登记过）就整体换上，
+     * 返回 true；未命中时装上空的登记结果并返回 false —— 调用方需要重新走一遍骨骼树。
+     */
     public boolean selectModel(GeoModel model) {
         ModelRegistration registration = registrations.get(model);
         if (registration == null) {
@@ -114,7 +120,8 @@ public class AnimationProcessor<T extends IAnimatable> {
      * 资源框架把某个 {@link GeoModel} 释放（{@code ReleaseMode.DROP_HEAP}）时调用：
      * 丢掉它的骨骼登记结果。
      *
-     * <p>为什么必须显式丢：弱键只保证"键不可达时条目会消失"，但只要还有别的地方强引用这份
+     * <p>
+     * 为什么必须显式丢：弱键只保证"键不可达时条目会消失"，但只要还有别的地方强引用这份
      * 几何（{@link software.bernie.geckolib3.model.AnimatedGeoModel#getCurrentModel()} 就是
      * 一个），条目就一直活着，骨骼表连同它引用的 cube 几何也跟着留在堆上 —— 这一侧的
      * 释放就白做了。释放后若再渲染到它，拿到的必然是重新解析出来的**新** GeoModel 对象，
@@ -137,10 +144,12 @@ public class AnimationProcessor<T extends IAnimatable> {
         }
     }
 
-    /** YSMU: Clear the per-frame deduplication cache so the next tickAnimation()
-     *  call is guaranteed to process animation even for the same entity+seekTime.
-     *  Used by GUI preview rendering (ModelButton FBOs) where multiple renders of
-     *  the same cached entity must each produce fresh bone values. */
+    /**
+     * YSMU: Clear the per-frame deduplication cache so the next tickAnimation()
+     * call is guaranteed to process animation even for the same entity+seekTime.
+     * Used by GUI preview rendering (ModelButton FBOs) where multiple renders of
+     * the same cached entity must each produce fresh bone values.
+     */
     public void clearAnimatedEntities() {
         animatedEntities.clear();
     }
@@ -196,8 +205,8 @@ public class AnimationProcessor<T extends IAnimatable> {
                 event.setController(controller);
 
                 // Process animations and add new values to the point queues
-                controller.process(seekTime, event, currentRegistration.byName, boneSnapshots, parser,
-                    crashWhenCantFindBone);
+                controller
+                    .process(seekTime, event, currentRegistration.byName, boneSnapshots, parser, crashWhenCantFindBone);
 
                 // Loop through every single bone and lerp each property
                 for (BoneAnimationQueue boneAnimation : controller.getActiveBoneAnimationQueues()) {
@@ -238,9 +247,12 @@ public class AnimationProcessor<T extends IAnimatable> {
                         continue;
                     }
                     if (rXPoint != null && rYPoint != null && rZPoint != null) {
-                        float valueX = MathUtil.lerpValues(rXPoint, controller.easingType, controller.customEasingMethod);
-                        float valueY = MathUtil.lerpValues(rYPoint, controller.easingType, controller.customEasingMethod);
-                        float valueZ = MathUtil.lerpValues(rZPoint, controller.easingType, controller.customEasingMethod);
+                        float valueX = MathUtil
+                            .lerpValues(rXPoint, controller.easingType, controller.customEasingMethod);
+                        float valueY = MathUtil
+                            .lerpValues(rYPoint, controller.easingType, controller.customEasingMethod);
+                        float valueZ = MathUtil
+                            .lerpValues(rZPoint, controller.easingType, controller.customEasingMethod);
                         // YSMU: wiki「并行动画」——`parallel` 族的旋转是"特殊的混合"：与低优先级层相加，
                         // 而不是覆盖（"这个混合仅会混合旋转，不会混合位移和缩放"；OpenYSM 对 parallel
                         // 注册 deprecatedMode=true，走 vector3f.add(value)）。position/scale 仍然覆盖。
@@ -278,9 +290,12 @@ public class AnimationProcessor<T extends IAnimatable> {
 
                     // If there's any scale points for this bone
                     if (sXPoint != null && sYPoint != null && sZPoint != null) {
-                        bone.setScaleX(MathUtil.lerpValues(sXPoint, controller.easingType, controller.customEasingMethod));
-                        bone.setScaleY(MathUtil.lerpValues(sYPoint, controller.easingType, controller.customEasingMethod));
-                        bone.setScaleZ(MathUtil.lerpValues(sZPoint, controller.easingType, controller.customEasingMethod));
+                        bone.setScaleX(
+                            MathUtil.lerpValues(sXPoint, controller.easingType, controller.customEasingMethod));
+                        bone.setScaleY(
+                            MathUtil.lerpValues(sYPoint, controller.easingType, controller.customEasingMethod));
+                        bone.setScaleZ(
+                            MathUtil.lerpValues(sZPoint, controller.easingType, controller.customEasingMethod));
                         snapshot.scaleValueX = bone.getScaleX();
                         snapshot.scaleValueY = bone.getScaleY();
                         snapshot.scaleValueZ = bone.getScaleZ();
@@ -330,11 +345,14 @@ public class AnimationProcessor<T extends IAnimatable> {
                         .min((seekTime - saveSnapshot.mostRecentResetRotationTick) / resetTickLength, 1);
 
                     model.setRotationX(
-                        MathUtil.lerpValues(percentageReset, saveSnapshot.rotationValueX, initialSnapshot.rotationValueX));
+                        MathUtil
+                            .lerpValues(percentageReset, saveSnapshot.rotationValueX, initialSnapshot.rotationValueX));
                     model.setRotationY(
-                        MathUtil.lerpValues(percentageReset, saveSnapshot.rotationValueY, initialSnapshot.rotationValueY));
+                        MathUtil
+                            .lerpValues(percentageReset, saveSnapshot.rotationValueY, initialSnapshot.rotationValueY));
                     model.setRotationZ(
-                        MathUtil.lerpValues(percentageReset, saveSnapshot.rotationValueZ, initialSnapshot.rotationValueZ));
+                        MathUtil
+                            .lerpValues(percentageReset, saveSnapshot.rotationValueZ, initialSnapshot.rotationValueZ));
 
                     if (percentageReset >= 1) {
                         saveSnapshot.rotationValueX = model.getRotationX();
@@ -368,14 +386,20 @@ public class AnimationProcessor<T extends IAnimatable> {
                         .min((seekTime - saveSnapshot.mostRecentResetPositionTick) / resetTickLength, 1);
 
                     model.setPositionX(
-                        MathUtil
-                            .lerpValues(percentageReset, saveSnapshot.positionOffsetX, initialSnapshot.positionOffsetX));
+                        MathUtil.lerpValues(
+                            percentageReset,
+                            saveSnapshot.positionOffsetX,
+                            initialSnapshot.positionOffsetX));
                     model.setPositionY(
-                        MathUtil
-                            .lerpValues(percentageReset, saveSnapshot.positionOffsetY, initialSnapshot.positionOffsetY));
+                        MathUtil.lerpValues(
+                            percentageReset,
+                            saveSnapshot.positionOffsetY,
+                            initialSnapshot.positionOffsetY));
                     model.setPositionZ(
-                        MathUtil
-                            .lerpValues(percentageReset, saveSnapshot.positionOffsetZ, initialSnapshot.positionOffsetZ));
+                        MathUtil.lerpValues(
+                            percentageReset,
+                            saveSnapshot.positionOffsetZ,
+                            initialSnapshot.positionOffsetZ));
 
                     if (percentageReset >= 1) {
                         saveSnapshot.positionOffsetX = model.getPositionX();
@@ -420,10 +444,12 @@ public class AnimationProcessor<T extends IAnimatable> {
     /**
      * YSMU: 一个骨骼的 rotation 通道被多个控制器依次写时的取值规则。
      *
-     * <p>wiki「并行动画」：{@code parallel} 族是"特殊的混合动画"——它的旋转与**低优先级层相加**，
+     * <p>
+     * wiki「并行动画」：{@code parallel} 族是"特殊的混合动画"——它的旋转与**低优先级层相加**，
      * 而不是覆盖（"这个混合仅会混合旋转，不会混合位移和缩放"）。OpenYSM 的实现同样是相加：
      * parallel 族注册 {@code deprecatedMode=true}，{@code AnimationProcessor} 对它们走
-     * {@code vector3f.add(value)}，其余控制器走覆盖。位移/缩放两条通道不走这个函数。</p>
+     * {@code vector3f.add(value)}，其余控制器走覆盖。位移/缩放两条通道不走这个函数。
+     * </p>
      *
      * @param previous 本帧已由低优先级控制器写下的 rotation 偏移分量
      * @param value    当前控制器这一帧的 rotation 偏移分量
@@ -438,6 +464,7 @@ public class AnimationProcessor<T extends IAnimatable> {
     private int trackerDepth;
 
     private static final class TrackerSlot {
+
         private final HashMap<String, DirtyTracker> trackers = new HashMap<>();
         private long builtRevision = -1;
         private HashMap<String, PointData> pointData;
@@ -489,7 +516,8 @@ public class AnimationProcessor<T extends IAnimatable> {
      * 本 tick 的 PointData 表，复用 {@link #createNewDirtyTracker()} 刚刚取到的那一层
      * 槽位（所以必须在它之后、{@link #releaseDirtyTracker()} 之前调用）。
      *
-     * <p>旧实现每 tick {@code new HashMap<>(capacityForBones(n))} + 每骨骼
+     * <p>
+     * 旧实现每 tick {@code new HashMap<>(capacityForBones(n))} + 每骨骼
      * {@code computeIfAbsent(…, k -> new PointData())}：堆快照里 493,170 个 PointData
      * 与 268,149 个 HashMap$Node[] 里的一部分就是它。PointData 携带的只是"本 tick 各控制器
      * 累加出来的旋转分量"，所以键集与对象都能跨 tick 留着，只把分量清零 ——
@@ -535,10 +563,12 @@ public class AnimationProcessor<T extends IAnimatable> {
     /**
      * Gets a bone by name.
      *
-     * <p>走 {@link ModelRegistration#byNameFirst}（first-wins，与旧的 stream+findFirst 一致）。
+     * <p>
+     * 走 {@link ModelRegistration#byNameFirst}（first-wins，与旧的 stream+findFirst 一致）。
      * 以前这里是 {@code modelRendererList.stream().filter(...).findFirst()} —— 每次调用都线性
      * 扫过整张骨骼表并逐个比较字符串；Molang 的骨骼查询函数（如 {@code ysm.bone_rotation}）
-     * 每次关键帧求值都会调它，实测独占客户端线程 2.0%。</p>
+     * 每次关键帧求值都会调它，实测独占客户端线程 2.0%。
+     * </p>
      *
      * @param boneName The bone name
      * @return the bone, or null when this model has no such bone
@@ -576,6 +606,7 @@ public class AnimationProcessor<T extends IAnimatable> {
     }
 
     private static final class AnimationRenderState {
+
         private final double seekTime;
         private final float limbSwing;
         private final float limbSwingAmount;
@@ -595,7 +626,8 @@ public class AnimationProcessor<T extends IAnimatable> {
             this.partialTick = event.getPartialTick();
             this.moving = event.isMoving();
             this.hasEntityModelData = entityModelData != null;
-            // EntityModelData is recreated per render call; its identity separates GUI and world poses at the same tick.
+            // EntityModelData is recreated per render call; its identity separates GUI and world poses at the same
+            // tick.
             this.entityModelDataIdentity = entityModelData == null ? 0 : System.identityHashCode(entityModelData);
             this.sitting = entityModelData != null && entityModelData.isSitting;
             this.child = entityModelData != null && entityModelData.isChild;
@@ -640,7 +672,8 @@ public class AnimationProcessor<T extends IAnimatable> {
 
         @Override
         public int hashCode() {
-            int result = (int) (Double.doubleToLongBits(this.seekTime) ^ (Double.doubleToLongBits(this.seekTime) >>> 32));
+            int result = (int) (Double.doubleToLongBits(this.seekTime)
+                ^ (Double.doubleToLongBits(this.seekTime) >>> 32));
             result = 31 * result + Float.floatToIntBits(this.limbSwing);
             result = 31 * result + Float.floatToIntBits(this.limbSwingAmount);
             result = 31 * result + Float.floatToIntBits(this.partialTick);

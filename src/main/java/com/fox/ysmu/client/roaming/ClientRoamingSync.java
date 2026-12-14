@@ -13,6 +13,7 @@ import net.minecraft.world.World;
 
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.input.ServerSwitchState;
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.roaming.ModelRoamingLimits;
 import com.fox.ysmu.network.NetworkHandler;
@@ -99,6 +100,8 @@ public final class ClientRoamingSync {
      * 采样本地玩家当前模型作用域里的 {@code v.roaming.*}，按 full/delta 规则上报；没有变化时什么都不发。
      */
     public static void tick() {
+        ClientSelectionOwner.get()
+            .tick();
         Minecraft mc = Minecraft.getMinecraft();
         EntityPlayer local = mc == null ? null : mc.thePlayer;
         World world = mc == null ? null : mc.theWorld;
@@ -112,17 +115,20 @@ public final class ClientRoamingSync {
             resetBaseline(world, null);
             return;
         }
-        // The key is only meaningful once the payload that carries the content hash has arrived; before that every value
+        // The key is only meaningful once the payload that carries the content hash has arrived; before that every
+        // value
         // the server holds lives under a namespace this client cannot name yet.
         boolean keyKnown = ClientRoamingKeys.isKnown(modelId);
         int key = ClientRoamingKeys.keyFor(modelId);
-        if (world != baselineWorld || !modelId.equals(baselineModel) || key != baselineKey
+        if (world != baselineWorld || !modelId.equals(baselineModel)
+            || key != baselineKey
             || keyKnown != baselineKeyKnown) {
             boolean modelChanged = baselineModel != null && !modelId.equals(baselineModel);
             resetBaseline(world, modelId);
             baselineKey = key;
             baselineKeyKnown = keyKnown;
-            if (modelChanged) {
+            if (modelChanged && !ClientSelectionOwner.get()
+                .ownsRoaming(local, modelId)) {
                 // 上游：换模型是一次新的安装，普通 v.* 的 Molang 内存随旧安装退休（docs/architecture/animation/
                 // entity-and-frame-state.md:35；EER:104-108,1373-1387 每次安装新建 State），所以"重登/换模型回包默认值"。
                 // 本仓的引擎作用域按 (player UUID, model) 键控、会跨模型切换存活，这里用已有的 clearPlayer 原语把该玩家
@@ -133,6 +139,12 @@ public final class ClientRoamingSync {
             restoreRuntimeFromStore(local, key, keyKnown);
         }
         if (!keyKnown) {
+            return;
+        }
+        Map<String, Double> current = sample(local, modelId, key);
+        ClientSelectionOwner.get()
+            .observed(modelId, current);
+        if (ClientSelectionOwner.isLocal()) {
             return;
         }
         if (!ServerSwitchState.isRemoteChannelPresent() || !ServerSwitchState.isRoamingSyncEnabled()) {
@@ -151,7 +163,6 @@ public final class ClientRoamingSync {
         if (!ClientRoamingStore.isAuthoritative(local.getUniqueID(), key)) {
             return;
         }
-        Map<String, Double> current = sample(local, modelId, key);
         long now = System.currentTimeMillis();
         boolean full = fullPending || lastFullMillis == 0L || now - lastFullMillis >= FULL_REFRESH_INTERVAL_MILLIS;
         if (full) {
@@ -167,7 +178,8 @@ public final class ClientRoamingSync {
             return;
         }
         if (now - lastDeltaMillis < DELTA_INTERVAL_MILLIS) {
-            // Throttled, not dropped: lastReported is not advanced, so the next tick that passes the interval reports it.
+            // Throttled, not dropped: lastReported is not advanced, so the next tick that passes the interval reports
+            // it.
             return;
         }
         if (send(key, false, delta)) {
@@ -177,9 +189,11 @@ public final class ClientRoamingSync {
     }
 
     /**
-     * Forces the next tick to report a FULL, even when nothing visible changed. Used by the client-side reset path after
+     * Forces the next tick to report a FULL, even when nothing visible changed. Used by the client-side reset path
+     * after
      * the engine scope's {@code v.roaming.*} keys were cleared: the cleared namespace has to reach the server as a FULL
-     * (an empty one is meaningful), and the ordinary delta logic would see "no change" because both snapshots are empty.
+     * (an empty one is meaningful), and the ordinary delta logic would see "no change" because both snapshots are
+     * empty.
      * This replaces a separate reset packet - the server's authority is expressed by the FULL it broadcasts back
      * ({@code network/forge/PlayerStateHandler.java:214-239}).
      */
@@ -282,7 +296,9 @@ public final class ClientRoamingSync {
         return values.isEmpty() ? Collections.emptyMap() : values;
     }
 
-    /** One sampled value: only {@code v.roaming.*} names the wire accepts, up to upstream's per-model variable bound. */
+    /**
+     * One sampled value: only {@code v.roaming.*} names the wire accepts, up to upstream's per-model variable bound.
+     */
     private static void putSample(Map<String, Double> values, @Nullable String fullName, @Nullable Double value) {
         if (values.size() >= ModelRoamingLimits.MAX_VARIABLES_PER_MODEL) {
             return;
@@ -316,10 +332,15 @@ public final class ClientRoamingSync {
     /** Sends one report; returns whether it was handed to the channel, so a failed send is retried by the next tick. */
     private static boolean send(int modelKey, boolean full, Map<String, Double> suffixValues) {
         try {
-            NetworkHandler.CHANNEL.sendToServer(C2SRoamingChanges.of(modelKey, full, suffixValues));
+            NetworkHandler.CHANNEL.sendToServer(
+                C2SRoamingChanges.of(modelKey, full, suffixValues)
+                    .forIntent(
+                        ClientSelectionOwner.get()
+                            .intentId()));
             return true;
         } catch (Exception failure) {
-            // best-effort like upstream (NetworkHandler.sendToServer has no replay): keep the state so the next tick tries
+            // best-effort like upstream (NetworkHandler.sendToServer has no replay): keep the state so the next tick
+            // tries
             // again while the connection is still there.
             ysmu.LOG.warn("Failed to report YSM roaming changes; they stay pending", failure);
             return false;

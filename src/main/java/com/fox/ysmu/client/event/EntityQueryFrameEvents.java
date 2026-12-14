@@ -11,7 +11,8 @@ import cpw.mods.fml.relauncher.Side;
  * The render-tick boundary of the entity-scoped {@code query.*} / {@code ysm.*} publication
  * ({@link EntityQueryScope}).
  *
- * <p>{@code MolangParser.VARIABLES} is one process-wide table, and the 61 names
+ * <p>
+ * {@code MolangParser.VARIABLES} is one process-wide table, and the 61 names
  * {@code EntityQueryBindings.apply} writes into it are suppliers closed over the entity of the draw that published
  * them. Before this pair existed nothing ever took them out again, so every reader that is not a draw - {@code /ysm
  * query}, the debug overlay, a pack's {@code @sync} script - read the last drawn entity's values: draw a vehicle or an
@@ -20,7 +21,8 @@ import cpw.mods.fml.relauncher.Side;
  * ({@code MolangDebugSnapshot#publishForRead}, {@code S2CMolangSync}); this is the structural half, so that a reader
  * nobody has patched answers the registered default instead of another entity's value.
  *
- * <p>Why the render tick and not a render event. 1.7.10 wraps the whole frame in
+ * <p>
+ * Why the render tick and not a render event. 1.7.10 wraps the whole frame in
  * {@code FMLCommonHandler.onRenderTickStart/End} around {@code EntityRenderer.updateCameraAndRender}
  * ({@code Minecraft.java:1065-1069}), and {@code updateCameraAndRender} is where the world pass, the HUD paperdoll and
  * the open screen's GUI previews all draw ({@code EntityRenderer.java:1111-1138}). START therefore runs before the

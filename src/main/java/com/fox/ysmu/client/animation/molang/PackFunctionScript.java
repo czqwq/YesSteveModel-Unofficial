@@ -21,10 +21,10 @@ import software.bernie.geckolib3.core.molang.MolangParser;
  * Pack scripts are controller-style code, not plain expressions: the Wine Fox pack's
  * {@code halo_battery_indicator.molang} is
  *
- *     t.halo_no=args[0];
- *     t.halo_no==4 ? {
- *         return ysm.food_level>10;
- *     } : { return 0; };
+ * t.halo_no=args[0];
+ * t.halo_no==4 ? {
+ * return ysm.food_level>10;
+ * } : { return 0; };
  *
  * which needs statement lists, assignments, {@code return} and Bedrock's block ternary
  * {@code cond ? { ... } : cond ? { ... } : { ... }}. This class parses exactly those, plus {@code //} comments, and
@@ -243,7 +243,9 @@ public final class PackFunctionScript {
             return null;
         }
         if (isReturn(trimmed)) {
-            return new Return(trimmed.substring(RETURN.length()).trim());
+            return new Return(
+                trimmed.substring(RETURN.length())
+                    .trim());
         }
         int question = indexOfTopLevel(trimmed, '?');
         if (question >= 0 && startsWithBlock(trimmed, question + 1)) {
@@ -442,7 +444,8 @@ public final class PackFunctionScript {
     }
 
     /** Removes {@code // ...} comments; quotes are respected. */
-    private static String stripComments(String source) {        StringBuilder out = new StringBuilder(source.length());
+    private static String stripComments(String source) {
+        StringBuilder out = new StringBuilder(source.length());
         char quote = 0;
         for (int i = 0; i < source.length(); i++) {
             char c = source.charAt(i);

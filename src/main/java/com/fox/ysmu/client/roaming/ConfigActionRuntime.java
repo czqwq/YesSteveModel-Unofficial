@@ -26,6 +26,7 @@ import com.fox.ysmu.network.message.C2SConfigAction;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
+import software.bernie.geckolib3.core.molang.MolangActionPermission;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.core.molang.RemoteAnimationVariables;
 
@@ -127,6 +128,7 @@ public final class ConfigActionRuntime {
         }
         ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
         try (MolangPhysicsRuntime.Scope scope = MolangPhysicsRuntime.pushScope(local, mainId);
+            MolangActionPermission action = MolangActionPermission.push(false);
             MolangSoundContext sound = soundContext(local, local, mainId)) {
             return program.evaluate();
         } catch (Exception failure) {
@@ -237,7 +239,8 @@ public final class ConfigActionRuntime {
             ClientRoamingKeys.contentHashFor(modelId));
         if (remote && !clientOnly) {
             try {
-                NetworkHandler.CHANNEL.sendToServer(new C2SConfigAction(ClientRoamingKeys.contentHashFor(modelId), action));
+                NetworkHandler.CHANNEL
+                    .sendToServer(new C2SConfigAction(ClientRoamingKeys.contentHashFor(modelId), action));
             } catch (Exception failure) {
                 // 连接正在消失等发送失败：上游 best-effort（NetworkHandler.sendToServer 无重放），这里同样丢弃。
                 ysmu.LOG.warn("Failed to submit YSM config action {}", action.buttonId, failure);
@@ -337,7 +340,10 @@ public final class ConfigActionRuntime {
         }
     }
 
-    /** {@code form.value + "=literal"}；空 value 的 checkbox/range 上游直接拒绝整个模型（{@code ModelInfoBuilder.java:158-160}），没有可写目标。 */
+    /**
+     * {@code form.value + "=literal"}；空 value 的 checkbox/range
+     * 上游直接拒绝整个模型（{@code ModelInfoBuilder.java:158-160}），没有可写目标。
+     */
     @Nullable
     private static String writeSource(RawYsmModel.ConfigForm form, String literal) {
         String target = form.defaultValue == null ? "" : form.defaultValue.trim();
@@ -429,4 +435,3 @@ public final class ConfigActionRuntime {
         }
     }
 }
-

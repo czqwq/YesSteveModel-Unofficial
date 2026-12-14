@@ -8,9 +8,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.data.EncryptTools;
@@ -26,6 +29,34 @@ import rip.ysm.security.YsmCrypt;
 public final class ModelCacheWriter {
 
     private static final int OPEN_YSM_SYNC_FORMAT = 32;
+    private static final AtomicLong LEGACY_WRITES = new AtomicLong();
+    private static final AtomicLong LEGACY_REUSES = new AtomicLong();
+    private static final AtomicLong OPEN_YSM_WRITES = new AtomicLong();
+    private static final AtomicLong OPEN_YSM_REUSES = new AtomicLong();
+
+    /** 评审 13：每轮 reload 的冷烘焙统计；reset 由 reload 起点调用，日志在发布后输出。 */
+    public static void resetBakeStats() {
+        LEGACY_WRITES.set(0L);
+        LEGACY_REUSES.set(0L);
+        OPEN_YSM_WRITES.set(0L);
+        OPEN_YSM_REUSES.set(0L);
+    }
+
+    public static long legacyWrites() {
+        return LEGACY_WRITES.get();
+    }
+
+    public static long legacyReuses() {
+        return LEGACY_REUSES.get();
+    }
+
+    public static long openYsmWrites() {
+        return OPEN_YSM_WRITES.get();
+    }
+
+    public static long openYsmReuses() {
+        return OPEN_YSM_REUSES.get();
+    }
 
     /**
      * Bump this whenever the baked payload changes meaning - the serializer, {@code RawYsmModelAdapter}, or which
@@ -90,6 +121,10 @@ public final class ModelCacheWriter {
     // rejected payload with a duplicate legacy origin field; invalidate it as well as pre-origin caches.
     // 15 -> 16: historical decoder now follows upstream v1..32 layouts, property order,
     // nullable resources and replacement match vectors; old baked meanings must be rebuilt.
+    // 16 stays: the Jackson boolean-coercion acceptance fix only widened the validation gate, while the folder bake
+    // keeps Gson's getBool for `mirror` (YSMFolderDeserializer.parseGeometry/parseCube). That makes the baked mirror
+    // geometry byte-identical to 86c8923 again; the intermediate Jackson-valued bake existed only on this unmerged
+    // branch, so a salt bump would force a full re-bake for no payload difference.
     static final int OPEN_YSM_BAKE_VERSION = 16;
 
     /**
@@ -129,10 +164,12 @@ public final class ModelCacheWriter {
             .toFile();
         // M-09:文件名就是内容 MD5,磁盘上已有同名且内容一致的文件时直接复用,不再重写。
         if (isStoredLegacyCacheValid(target, md5)) {
+            LEGACY_REUSES.incrementAndGet();
             return data.getInfo();
         }
 
         writeAtomically(target, dataBytes);
+        LEGACY_WRITES.incrementAndGet();
         return data.getInfo();
     }
 
@@ -150,6 +187,7 @@ public final class ModelCacheWriter {
         // M-09:复用磁盘上已通过签名校验(rip.ysm.security.YsmCrypt#verifyServerCache)的缓存,
         // 而不是每次 reload 都重算重写。
         if (isStoredOpenYsmCacheValid(target, hashes[0], hashes[1])) {
+            OPEN_YSM_REUSES.incrementAndGet();
             return new OpenYsmSyncInfo(modelId, cacheFileName, hashes[0], hashes[1], OPEN_YSM_SYNC_FORMAT, false);
         }
 
@@ -159,6 +197,7 @@ public final class ModelCacheWriter {
         }
         byte[] cacheBytes = YsmCrypt.encryptServerCache(clearBytes, OPEN_YSM_SERVER_KEY, hashes[0], hashes[1]);
         writeAtomically(target, cacheBytes);
+        OPEN_YSM_WRITES.incrementAndGet();
         return new OpenYsmSyncInfo(modelId, cacheFileName, hashes[0], hashes[1], OPEN_YSM_SYNC_FORMAT, false);
     }
 
@@ -263,7 +302,9 @@ public final class ModelCacheWriter {
         } else {
             content = modelId;
         }
-        return OPEN_YSM_BAKE_VERSION + "|" + OPEN_YSM_SYNC_FORMAT + "|" + content;
+        // 评审 03：声音开关会改变最终载荷（serializeForOpenYsmSync 按它剥离 soundFiles），但它此前不在
+        // 缓存身份里。把策略值加进 hash source，开关切换后文件名随之变化，第二层缓存不会再返回旧包。
+        return OPEN_YSM_BAKE_VERSION + "|" + OPEN_YSM_SYNC_FORMAT + "|sound=" + Config.ACCEPT_SOUND_FX + '|' + content;
     }
 
     /** M-09:供 {@code ServerModelManager.reloadPacks()} 判断某个缓存文件本次是否仍被登记。 */
@@ -285,6 +326,30 @@ public final class ModelCacheWriter {
     }
 
     /**
+     * 本轮登记的有效缓存文件名（小写）。{@link #isRegisteredCacheFile(String, Map, Map)} 保留给单文件查询；
+     * 清理整目录时先用这个集合，避免每个文件都全表扫一遍（评审 13）。
+     */
+    private static Set<String> registeredCacheFileNames(Map<String, ServerModelInfo> legacy,
+        Map<String, OpenYsmSyncInfo> openYsm) {
+        Set<String> names = new HashSet<>();
+        for (ServerModelInfo info : legacy.values()) {
+            if (info != null && info.getMd5() != null) {
+                names.add(
+                    info.getMd5()
+                        .toLowerCase(Locale.ROOT));
+            }
+        }
+        for (OpenYsmSyncInfo info : openYsm.values()) {
+            if (info != null && info.getCacheFileName() != null) {
+                names.add(
+                    info.getCacheFileName()
+                        .toLowerCase(Locale.ROOT));
+            }
+        }
+        return names;
+    }
+
+    /**
      * M-09:按本次 reload 的登记结果清理 {@code cache/server} 里的陈旧缓存,保留密码文件。
      * 只删除"32 位十六进制"这一种缓存命名,以及本类自己产生的 {@code *.tmp} 写入产物;
      * 其余文件可能是用户的其它数据,一律不动。
@@ -298,6 +363,8 @@ public final class ModelCacheWriter {
         if (files == null) {
             return 0;
         }
+        // 评审 13：旧路径对每个磁盘文件遍历全部登记（O(files × models)）。先把本轮有效文件名收成集合。
+        Set<String> registered = registeredCacheFileNames(legacy, openYsm);
         int removed = 0;
         for (File file : files) {
             String name = file.getName();
@@ -309,7 +376,8 @@ public final class ModelCacheWriter {
                 if ("PASSWORD".equals(name) || !ServerModelInfo.hasWellFormedCacheFileName(name)) {
                     continue;
                 }
-                if (isRegisteredCacheFile(name, legacy, openYsm)) {
+                if (registered.contains(
+                    name.toLowerCase(Locale.ROOT))) {
                     continue;
                 }
             }
