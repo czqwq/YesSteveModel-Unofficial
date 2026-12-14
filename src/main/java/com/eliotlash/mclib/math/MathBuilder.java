@@ -7,11 +7,11 @@ import java.util.List;
 import java.util.Map;
 
 import com.eliotlash.mclib.math.functions.Function;
-import com.eliotlash.mclib.math.functions.classic.Abs;
 import com.eliotlash.mclib.math.functions.classic.ACos;
 import com.eliotlash.mclib.math.functions.classic.ASin;
 import com.eliotlash.mclib.math.functions.classic.ATan;
 import com.eliotlash.mclib.math.functions.classic.ATan2;
+import com.eliotlash.mclib.math.functions.classic.Abs;
 import com.eliotlash.mclib.math.functions.classic.Cos;
 import com.eliotlash.mclib.math.functions.classic.Exp;
 import com.eliotlash.mclib.math.functions.classic.Ln;

@@ -1,11 +1,11 @@
 package software.bernie.geckolib3.molang.builtin;
 
 import software.bernie.geckolib3.molang.binding.ContextBinding;
-import software.bernie.geckolib3.molang.builtin.math.Abs;
 import software.bernie.geckolib3.molang.builtin.math.ACos;
 import software.bernie.geckolib3.molang.builtin.math.ASin;
-import software.bernie.geckolib3.molang.builtin.math.Atan;
 import software.bernie.geckolib3.molang.builtin.math.ATan2;
+import software.bernie.geckolib3.molang.builtin.math.Abs;
+import software.bernie.geckolib3.molang.builtin.math.Atan;
 import software.bernie.geckolib3.molang.builtin.math.Ceil;
 import software.bernie.geckolib3.molang.builtin.math.Clamp;
 import software.bernie.geckolib3.molang.builtin.math.Cos;

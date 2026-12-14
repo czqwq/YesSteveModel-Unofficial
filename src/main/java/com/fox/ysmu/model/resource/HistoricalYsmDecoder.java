@@ -17,7 +17,6 @@ import java.util.function.Supplier;
 import javax.imageio.ImageIO;
 
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
-import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawMetadata.Author;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.ConfigForm;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.ExtraAnimationButton;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.ExtraAnimationClassify;
@@ -41,7 +40,6 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawSoundEffect;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawSubEntity;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawTexture;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawTimelineEvent;
-import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawTexture.SubTexture;
 
 import io.netty.buffer.Unpooled;
 import rip.ysm.imagestream.avif.AvifDecoder;
