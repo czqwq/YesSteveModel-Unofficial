@@ -274,6 +274,23 @@ level 6:         geo=6.8 decode=142.8 pbr=123.7 total=273.4  sinceSync=2542
 几何只有 4–7ms，build 主要花在 **PNG 解码** 和 **PBR 组件解码**，不是几何。PBR `#sub2` 是 4096² specular；
 本轮 `shaderPack=` 为空、`gpuKb≈68MB`，说明它被预解码但没有上传/消费。
 
+### PBR 消费门控
+
+`AngelicaPbrCompat` 现在通过 `net.irisshaders.iris.api.v0.IrisApi#isShaderPackInUse()` 区分“host 存在”和“shader
+pack 正在消费 PBR”；旧 Angelica 没有该 API 或调用失败时保持 eager（安全回退）。无 shader pack 时 build 不再
+预解码 PBR，`componentData` 仍保留，`preparePbr` 可在之后启用 shader 时按需解码。
+
+真实 AK（无 shader pack）：
+
+```text
+before: pbrMs=146.8-188.4  buildMs=283-455  sinceSync=2179-2463
+after:  pbrMs=0.0           buildMs=135.8   sinceSync=1840 (68 frames, EXIT=0)
+gpuKb=70218 (base unchanged; PBR not uploaded)
+```
+
+`TextureUploadBatchCheck pass=152`，覆盖 host/shader 四行门控表和 componentData 路由。有 shader pack 的客户端未在
+本机实机复测，代码路径保持原 eager 行为；运行时中途开 shader 会走一次 lazy `preparePbr`。
+
 ### E2：NativeFaces ARGB 快路径
 
 `NativeFaces.Pixels` 对 sRGB `TYPE_INT_ARGB` + 单 bank `DataBufferInt` offset 0 直接复用 backing `int[]`，
