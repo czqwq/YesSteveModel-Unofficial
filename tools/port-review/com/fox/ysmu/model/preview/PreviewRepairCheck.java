@@ -11,6 +11,7 @@ import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import com.fox.ysmu.client.preview.PreviewCardCheck;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.network.message.PreviewPacket;
@@ -97,6 +98,7 @@ public final class PreviewRepairCheck {
             wire(key, encoded);
             embedded(root, store, legacy);
             budget();
+            PreviewCardCheck.verify(store, key);
         } finally {
             for (String file : List.of("ysm.json", "geo.json", "texture.png", key.cacheName(), legacy.cacheName()))
                 Files.deleteIfExists(root.resolve(file));

@@ -7,10 +7,12 @@ import javax.annotation.Nullable;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.NetworkManager;
+import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelAccess;
+import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.network.NetworkHandler;
@@ -56,7 +58,7 @@ import io.netty.util.AttributeKey;
  * the local-only settings path. A different connection has a different channel and never inherits registration.
  *
  * Configuration has no automatic server sync on 1.7.10, so S2CServerConfig still carries the two policy flags;
- * receivedFor ties those flags to their connection. The accepted reply also identifies a remote channel when the
+ * sessionConnection ties those flags to their connection. The accepted reply also identifies a remote channel when the
  * integrated transport has not emitted a registration event. An explicit UNREGISTER always takes precedence.
  */
 @EventBusSubscriber(side = Side.CLIENT)
@@ -67,29 +69,42 @@ public final class ServerSwitchState {
     private static final AttributeKey<Boolean> REMOTE_CHANNEL = new AttributeKey<>("ysmu:remote_channel");
     // ClientModelSession.java:65-87. Freeze the requested mode on the connection, including across world changes.
     private static final AttributeKey<Config.SessionMode> SESSION_MODE = new AttributeKey<>("ysmu:session_mode");
+
+    // ClientModelSession.java:65-71,109-121,256-271,496-512,529-539. Only a remote AUTO connection has a
+    // catalog state. ACCEPTED is NEGOTIATING with an admitted player session, before the first full offer.
+    private enum CatalogState {
+        NEGOTIATING,
+        ACCEPTED,
+        ACTIVE,
+        INTRINSIC_DEFAULT_ONLY
+    }
+
+    private static final AttributeKey<CatalogState> CATALOG_STATE = new AttributeKey<>("ysmu:catalog_state");
     private static final AttributeKey<RuntimePermissionPublication.Receiver> PERMISSIONS = new AttributeKey<>(
         "ysmu:runtime_permissions");
 
-    /**
-     * The connection the last {@link com.fox.ysmu.network.message.S2CServerConfig} reply arrived for, or {@code null}
-     * when
-     * no server has answered for the current connection.
-     */
-    private static volatile NetworkManager receivedFor;
+    /** ClientModelService.java:365-381,614-618. LOCAL and negotiating connections also own their teardown. */
+    private static volatile NetworkManager sessionConnection;
 
     /**
-     * The server's roaming-sync switch, as delivered for {@link #receivedFor}. Default {@code true}: a server that
+     * The server's roaming-sync switch, as delivered for {@link #sessionConnection}. Default {@code true}: a server
+     * that
      * never answered has no roaming state to sync, and the "no remote channel" gate already stops the reporter.
      */
     private static volatile boolean roamingSyncEnabled = true;
 
-    /** The server's model-selection policy, scoped to the connection that supplied {@link #receivedFor}. */
+    /** The server's model-selection policy for {@link #sessionConnection}. */
     private static volatile boolean canSwitchModel = true;
     private static volatile Set<String> hiddenPaths = Collections.emptySet();
 
     private ServerSwitchState() {}
 
-    public static void beginConnection(NetworkManager connection) {
+    /** Returns the previous owner only when a new connection replaces one whose logout is still pending. */
+    @Nullable
+    public static synchronized NetworkManager beginConnection(NetworkManager connection) {
+        var previous = sessionConnection;
+        if (previous == connection) return null;
+        reset();
         var channel = connection.channel();
         channel.attr(SESSION_MODE)
             .setIfAbsent(Config.SESSION_MODE);
@@ -97,6 +112,19 @@ public final class ServerSwitchState {
             .get() == Config.SessionMode.LOCAL)
             channel.attr(PERMISSIONS)
                 .setIfAbsent(new RuntimePermissionPublication.Receiver());
+        sessionConnection = connection;
+        // FML can deliver REGISTER before ClientConnectedToServerEvent. Both can run on Netty, so only
+        // the client FIFO (or the join event, if earlier) may withdraw the previous render tables.
+        if (isNegotiating()) DeferredWork.client(() -> beginCatalogNegotiation(connection));
+        return previous;
+    }
+
+    private static boolean receivedFor(@Nullable NetworkManager connection) {
+        if (connection == null || connection != sessionConnection) return false;
+        var state = connection.channel()
+            .attr(CATALOG_STATE)
+            .get();
+        return state != null && state != CatalogState.NEGOTIATING;
     }
 
     public static boolean explicitLocal() {
@@ -111,17 +139,78 @@ public final class ServerSwitchState {
         return (mode == null ? Config.SESSION_MODE : mode) == Config.SessionMode.LOCAL;
     }
 
-    /** Both 1.7 download channels and all server-player business reports belong to this exact AUTO connection. */
+    /** Gate both 1.7 download channels, including cache hits, on one accepted default animation table. */
     public static boolean acceptsCatalog(@Nullable NetworkManager connection) {
-        return connection != null && connection == currentConnection()
+        if (!acceptsPlayerState(connection)) return false;
+        var state = connection.channel()
+            .attr(CATALOG_STATE)
+            .get();
+        return state == CatalogState.ACCEPTED || state == CatalogState.ACTIVE;
+    }
+
+    /**
+     * ClientModelSession.java:65-71,529-539. On the client thread, before the first AUTO hello, replace
+     * the previous projection with the intrinsic model. A world change keeps the same connection and state.
+     */
+    public static synchronized void beginCatalogNegotiation(NetworkManager connection) {
+        if (connection == null || connection != sessionConnection || !negotiating(connection)) return;
+        if (connection.channel()
+            .attr(CATALOG_STATE)
+            .setIfAbsent(CatalogState.NEGOTIATING) == null) ClientModelManager.beginRemoteCatalog();
+    }
+
+    // ClientModelSession.java:255-280,302-312. The server may finish scanning long after its hello.
+    // On 1.7 both transports share the first RequestSyncModel as the publication boundary.
+    public static void acceptCatalogPublication(NetworkManager connection) {
+        if (connection == sessionConnection && connection != null) connection.channel()
+            .attr(CATALOG_STATE)
+            .compareAndSet(CatalogState.ACCEPTED, CatalogState.ACTIVE);
+    }
+
+    public static boolean isNegotiating() {
+        var connection = sessionConnection;
+        return connection != null && negotiating(connection);
+    }
+
+    private static boolean negotiating(NetworkManager connection) {
+        if (!connection.isChannelOpen() || explicitLocal(connection) || !isRemoteChannelPresent(connection))
+            return false;
+        var state = connection.channel()
+            .attr(CATALOG_STATE)
+            .get();
+        return state == null || state == CatalogState.NEGOTIATING || state == CatalogState.ACCEPTED;
+    }
+
+    /** ClientModelSession.java:529-539. Neither negotiating nor rejected sessions expose ordinary models. */
+    public static boolean isIntrinsicDefaultOnly() {
+        var connection = sessionConnection;
+        return connection != null && connection.isChannelOpen()
+            && (connection.channel()
+                .attr(CATALOG_STATE)
+                .get() == CatalogState.INTRINSIC_DEFAULT_ONLY || negotiating(connection));
+    }
+
+    /** ClientModelSession.java:496-512 keeps the admitted player-state session alive after a catalog rejection. */
+    public static boolean acceptsPlayerState(@Nullable NetworkManager connection) {
+        return receivedFor(connection) && connection == currentConnection()
             && connection.isChannelOpen()
             && !explicitLocal(connection)
             && isRemoteChannelPresent(connection);
     }
 
+    /**
+     * ClientNetworkIngress.java:100-125 and ClientSessionScope.java:169-174. The server sends the AUTO
+     * configuration before the first player snapshot. Drain both on the same client FIFO and check the
+     * originating connection there, even when the snapshot arrived before the client processed the hello.
+     */
+    public static void submitPlayerState(NetworkManager connection, Runnable apply) {
+        DeferredWork.client(() -> { if (acceptsPlayerState(connection)) apply.run(); });
+    }
+
     public static void acceptRuntimePermissions(NetworkManager connection, RuntimePermissionPublication packet) {
-        if (connection != currentConnection() || !connection.isChannelOpen()
-            || !explicitLocal()
+        if (connection != sessionConnection || connection != currentConnection()
+            || !connection.isChannelOpen()
+            || !explicitLocal(connection)
             || Boolean.FALSE.equals(
                 connection.channel()
                     .attr(REMOTE_CHANNEL)
@@ -135,7 +224,7 @@ public final class ServerSwitchState {
     }
 
     public static void retireRuntimePermissions(NetworkManager connection) {
-        if (connection == null || connection != currentConnection()) return;
+        if (connection == null || connection != sessionConnection || connection != currentConnection()) return;
         var receiver = connection.channel()
             .attr(PERMISSIONS)
             .get();
@@ -150,9 +239,17 @@ public final class ServerSwitchState {
     @Nullable
     public static ResourceLocation resolveServerModel(@Nullable ResourceLocation serverPath,
         @Nullable String stableModelId, WorldUse use) {
-        if (!explicitLocal()) return ClientModelAccess.permitsRuntimeContent(serverPath) ? serverPath : null;
         var connection = currentConnection();
-        if (connection == null || !connection.isChannelOpen()
+        // ClientModelSession.java:155-166. Pending and intrinsic-default-only sessions have no ordinary
+        // server model authority. An empty grant view after retirement cannot grant a vehicle or projectile.
+        if (!explicitLocal(connection)) {
+            return acceptsPlayerState(connection) && connection.channel()
+                .attr(CATALOG_STATE)
+                .get() == CatalogState.ACTIVE && ClientModelAccess.permitsRuntimeContent(serverPath) ? serverPath
+                    : null;
+        }
+        if (connection == null || connection != sessionConnection
+            || !connection.isChannelOpen()
             || stableModelId == null
             || stableModelId.isEmpty()
             || Boolean.FALSE.equals(
@@ -176,24 +273,34 @@ public final class ServerSwitchState {
     @SubscribeEvent
     public static void onChannelRegistration(FMLNetworkEvent.CustomPacketRegistrationEvent<?> event) {
         if (event.side == Side.CLIENT && event.registrations.contains(NetworkHandler.CHANNEL_NAME)) {
-            var channel = event.manager.channel();
-            boolean registered = "REGISTER".equals(event.operation);
-            channel.attr(REMOTE_CHANNEL)
-                .set(registered);
-            if (!registered) {
-                // FML can post this on the network thread. World uses are owned by the client thread.
-                var receiver = channel.attr(PERMISSIONS)
-                    .get();
-                if (receiver != null) DeferredWork.client(receiver::retire);
+            var connection = event.manager;
+            var channel = connection.channel();
+            var present = channel.attr(REMOTE_CHANNEL);
+            // ClientModelSession.java:550-560. The 1.7 server closes ModelSession on UNREGISTER.
+            // A second registration on that physical connection cannot restart the retired publication.
+            if ("REGISTER".equals(event.operation)) {
+                if (present.setIfAbsent(true) == null && connection == sessionConnection && negotiating(connection))
+                    DeferredWork.client(() -> beginCatalogNegotiation(connection));
+                return;
             }
+            if (!"UNREGISTER".equals(event.operation) || Boolean.FALSE.equals(present.getAndSet(false))) return;
+            // FML can post this on the network thread. World uses and catalog retirement belong to the client.
+            var receiver = channel.attr(PERMISSIONS)
+                .get();
+            if (receiver != null) DeferredWork.client(receiver::retire);
+            else DeferredWork.client(() -> {
+                if (connection != sessionConnection) return;
+                var state = channel.attr(CATALOG_STATE);
+                if (state.compareAndSet(CatalogState.ACTIVE, null) || state.compareAndSet(CatalogState.ACCEPTED, null))
+                    ClientModelManager.retireRemoteCatalog();
+            });
         }
     }
 
     private static NetworkManager currentConnection() {
         Minecraft mc = Minecraft.getMinecraft();
-        return mc == null || mc.getNetHandler() == null ? null
-            : mc.getNetHandler()
-                .getNetworkManager();
+        var handler = mc == null ? null : mc.getNetHandler();
+        return handler == null ? null : handler.getNetworkManager();
     }
 
     /**
@@ -204,25 +311,51 @@ public final class ServerSwitchState {
      * @param roamingSyncEnabled upstream's "roaming is part of the report policy" bit
      *                           ({@code ServerHello.sync_roaming} = {@code !LOW_BANDWIDTH_USAGE})
      */
-    public static void accept(NetworkManager connection, boolean canSwitchModel, boolean roamingSyncEnabled) {
-        accept(connection, canSwitchModel, roamingSyncEnabled, Collections.emptySet());
-    }
-
-    public static void accept(NetworkManager connection, boolean canSwitchModel, boolean roamingSyncEnabled,
-        Set<String> hiddenPaths) {
-        if (connection == null || connection != currentConnection() || explicitLocal()) {
+    public static synchronized void accept(NetworkManager connection, boolean canSwitchModel,
+        boolean roamingSyncEnabled, Set<String> hiddenPaths, boolean matchingAnimations) {
+        if (connection == null || connection != sessionConnection
+            || connection != currentConnection()
+            || !connection.isChannelOpen()
+            || explicitLocal(connection)
+            || Boolean.FALSE.equals(
+                connection.channel()
+                    .attr(REMOTE_CHANNEL)
+                    .get())) {
             return;
         }
-        receivedFor = connection;
         ServerSwitchState.canSwitchModel = canSwitchModel;
         ServerSwitchState.roamingSyncEnabled = roamingSyncEnabled;
-        ServerSwitchState.hiddenPaths = Set.copyOf(hiddenPaths);
+        // A hello can itself establish remote presence on transports which never posted REGISTER.
+        boolean firstContact = connection.channel()
+            .attr(CATALOG_STATE)
+            .get() == null;
+        if (!recordAnimationContract(connection, matchingAnimations)) return;
+        if (firstContact && matchingAnimations) ClientModelManager.beginRemoteCatalog();
+        ServerSwitchState.hiddenPaths = matchingAnimations ? Set.copyOf(hiddenPaths) : Collections.emptySet();
+        if (!matchingAnimations) {
+            ysmu.LOG.warn("Rejecting remote YSM catalog: missing or mismatched default animation table");
+            ClientModelManager.retireRemoteCatalog();
+            var player = Minecraft.getMinecraft().thePlayer;
+            if (player != null) player
+                .addChatMessage(new ChatComponentTranslation("message.yes_steve_model.client.catalog_delta_invalid"));
+        }
+    }
+
+    // A later /ysm ping also returns the hello. ClientSessionScope.java:103-134,200-210 retires the
+    // catalog once and never reactivates it on the same connection after an invalid publication.
+    private static boolean recordAnimationContract(NetworkManager connection, boolean matchingAnimations) {
+        if (connection != sessionConnection) return false;
+        var state = connection.channel()
+            .attr(CATALOG_STATE);
+        if (state.get() == CatalogState.INTRINSIC_DEFAULT_ONLY) return false;
+        if (!matchingAnimations) state.set(CatalogState.INTRINSIC_DEFAULT_ONLY);
+        else if (state.get() != CatalogState.ACTIVE) state.set(CatalogState.ACCEPTED);
+        return true;
     }
 
     /** PlayerModelScreen.java:76-82 receives the remote configuration only while its channel is present. */
     public static Set<String> hiddenModelPaths() {
-        return receivedFor != null && receivedFor == currentConnection() && isRemoteChannelPresent() ? hiddenPaths
-            : Collections.emptySet();
+        return acceptsCatalog(currentConnection()) ? hiddenPaths : Collections.emptySet();
     }
 
     /**
@@ -231,7 +364,7 @@ public final class ServerSwitchState {
      */
     public static boolean canSwitchModel() {
         NetworkManager connection = currentConnection();
-        return connection == null || connection != receivedFor || canSwitchModel;
+        return !receivedFor(connection) || canSwitchModel;
     }
 
     /** Whether the model picker should route to settings for the active, non-local selection session. */
@@ -244,9 +377,15 @@ public final class ServerSwitchState {
         return !explicitLocal() && isRemoteChannelPresent() && !canSwitchModel();
     }
 
-    /** Retire connection-scoped server policy when that connection closes. */
-    public static void reset() {
-        receivedFor = null;
+    /** ClientModelService.java:614-618. A late logout must never dispose a replacement session. */
+    public static synchronized boolean disconnect(NetworkManager connection) {
+        if (connection == null || connection != sessionConnection) return false;
+        reset();
+        return true;
+    }
+
+    private static void reset() {
+        sessionConnection = null;
         hiddenPaths = Collections.emptySet();
         canSwitchModel = true;
         roamingSyncEnabled = true;
@@ -267,7 +406,7 @@ public final class ServerSwitchState {
         Boolean registered = connection.channel()
             .attr(REMOTE_CHANNEL)
             .get();
-        return registered != null ? registered : connection == receivedFor || connection.isLocalChannel();
+        return registered != null ? registered : receivedFor(connection) || connection.isLocalChannel();
     }
 
     /**
@@ -282,6 +421,6 @@ public final class ServerSwitchState {
      */
     public static boolean isRoamingSyncEnabled() {
         NetworkManager connection = currentConnection();
-        return connection == null || connection != receivedFor || roamingSyncEnabled;
+        return !receivedFor(connection) || roamingSyncEnabled;
     }
 }

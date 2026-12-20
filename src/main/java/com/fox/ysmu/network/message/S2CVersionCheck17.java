@@ -1,6 +1,5 @@
 package com.fox.ysmu.network.message;
 
-import com.fox.ysmu.Config;
 import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
 import com.fox.ysmu.network.NetworkHandler;
@@ -49,7 +48,9 @@ public class S2CVersionCheck17 implements IMessage {
 
         @Override
         public IMessage onMessage(S2CVersionCheck17 message, MessageContext ctx) {
-            if (ctx.side == Side.CLIENT && Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
+            // ClientConfig.java:89-92 and SessionCollectionPublication.java:58-87. AUTO accepts the
+            // server's whole catalog. Only the 1.7 server knows which entries it omitted from legacy.
+            if (ctx.side == Side.CLIENT) {
                 var connection = ctx.getClientHandler()
                     .getNetworkManager();
                 // Serialize this response with grants and the legacy index refresh on the same connection.

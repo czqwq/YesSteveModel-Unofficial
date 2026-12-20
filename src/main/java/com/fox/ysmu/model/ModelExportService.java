@@ -406,10 +406,7 @@ public final class ModelExportService {
                 if (!active()) throw new CancellationException("Integrated environment ended");
             }
 
-            private byte[] preview(RawYsmModel raw) throws IOException, InterruptedException, ExecutionException {
-                if (raw.previewImage != null) return raw.previewImage;
-                byte[] cached = previews.read(source.key);
-                if (cached != null) return cached;
+            private byte[] renderPreview(RawYsmModel raw) throws IOException, InterruptedException, ExecutionException {
                 requireActive();
                 var rendering = renderer.render(source.key, PreviewSource.project(raw), this::active);
                 BufferedImage image;
@@ -433,7 +430,12 @@ public final class ModelExportService {
                     requireActive();
                     Path destination = outputPath(root, source.location);
                     var opened = source.read();
-                    byte[] image = preview(opened.raw);
+                    // ModelExportService.java:82-100. The captured source owns the preview binding.
+                    var store = previews.forCatalog(source.location);
+                    byte[] image = opened.raw.previewImage;
+                    if (image == null) image = store.read(source.key);
+                    boolean generated = image == null;
+                    if (generated) image = renderPreview(opened.raw);
                     requireActive();
                     checkDestination(root, destination, source.file);
                     MxcModelExporter.CommitGate gate = replacement -> {
@@ -446,6 +448,8 @@ public final class ModelExportService {
                     };
                     if (opened.direct == null) MxcModelExporter.export(opened.raw, image, destination, extra, gate);
                     else MxcModelExporter.exportContainer(opened.direct, image, destination, extra, gate);
+                    // ClientPreviewGenerator.java:514-521. Only cache a generated image after successful export.
+                    if (generated) store.accept(source.key, image, () -> true);
                 } catch (Throwable problem) {
                     if (problem instanceof InterruptedException) Thread.currentThread()
                         .interrupt();

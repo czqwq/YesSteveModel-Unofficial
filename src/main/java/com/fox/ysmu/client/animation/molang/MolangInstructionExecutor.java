@@ -4,6 +4,7 @@ import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.core.molang.LazyVariable;
@@ -90,6 +91,7 @@ public final class MolangInstructionExecutor {
             noteInstructionExecuted();
             noteAssignmentOwners(program);
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             warnExecutionFailure(program, e, attribution);
         }
     }

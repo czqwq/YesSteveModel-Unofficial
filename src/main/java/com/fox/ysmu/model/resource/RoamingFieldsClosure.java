@@ -3,6 +3,7 @@ package com.fox.ysmu.model.resource;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
@@ -20,6 +21,7 @@ import com.fox.ysmu.model.resource.mxc.PlayerPhysics;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationController;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationFile;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawDataFile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawKeyframe;
 
 import dev.semaweave.program.ProgramNode;
@@ -71,10 +73,36 @@ public final class RoamingFieldsClosure {
             throw new IOException("Roaming declaration does not match MAIN programs for player");
     }
 
-    private static RoamingFieldsClosure playerPrograms(RawYsmModel raw) throws IOException {
+    // DefaultAnimationRuntime.java:108-132 borrows clips and the first callable per name.
+    // Event-only handlers, controllers, physics and settings remain private to the default target.
+    public static List<String> borrowedMain(RawYsmModel raw) throws IOException {
+        var inventory = mainClips(raw);
+        var names = new HashSet<String>();
+        for (var entry : raw.functionFiles.entrySet()) {
+            String name = entry.getKey();
+            int separator = name.indexOf('@');
+            if (separator == 0) continue;
+            if (names.add(separator < 0 ? name : name.substring(0, separator))) inventory.function(entry.getValue());
+        }
+        inventory.validateNames();
+        return List.copyOf(inventory.fields);
+    }
+
+    // ExpressionSet.java:17-24 selects all player animation files other than fp_arm for MAIN.
+    private static RoamingFieldsClosure mainClips(RawYsmModel raw) {
         var inventory = new RoamingFieldsClosure();
+        raw.mainEntity.animationFiles.forEach((key, file) -> { if (!"fp_arm".equals(key)) inventory.clips(file); });
+        return inventory;
+    }
+
+    private void function(RawDataFile file) {
+        if (file != null && file.data != null)
+            source(new String(file.data, StandardCharsets.UTF_8), SourceMode.USER_FUNCTION);
+    }
+
+    private static RoamingFieldsClosure playerPrograms(RawYsmModel raw) throws IOException {
+        var inventory = mainClips(raw);
         var player = raw.mainEntity;
-        player.animationFiles.forEach((key, file) -> { if (!"fp_arm".equals(key)) inventory.clips(file); });
         for (var file : player.animationControllerFiles) {
             if (file != null) inventory.controllers(file.controllers.values());
         }
@@ -82,9 +110,7 @@ public final class RoamingFieldsClosure {
             String name = entry.getKey();
             // ModelProgramInventory.java:450-492. An unknown suffix leaves a named callable intact.
             if (name.startsWith("@") && MolangEventCatalog.declaredSuffix(name.substring(1)) == null) continue;
-            var file = entry.getValue();
-            if (file != null && file.data != null)
-                inventory.source(new String(file.data, StandardCharsets.UTF_8), SourceMode.USER_FUNCTION);
+            inventory.function(entry.getValue());
         }
         inventory.physics(player.physics);
         if (raw.properties != null) inventory.settings(raw.properties.extraAnimationButtons);

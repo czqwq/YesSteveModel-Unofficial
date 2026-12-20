@@ -26,25 +26,29 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
 public final class ModelRenderTarget {
 
     private final ModelId modelHash;
+    private final ResourceLocation modelId;
     private final String modelPath;
     private final AnimationStore main;
     private final AnimationStore arm;
     private final ResourceLocation texture;
     private final GeoModel geometry;
+    private final long registrationEpoch;
 
     public ModelRenderTarget(ModelId id, String path, AnimationStore main, @Nullable AnimationStore arm,
         ResourceLocation texture) {
-        this(id, path, main, arm, texture, null);
+        this(id, null, path, main, arm, texture, null, -1L);
     }
 
-    private ModelRenderTarget(ModelId id, String path, AnimationStore main, @Nullable AnimationStore arm,
-        ResourceLocation texture, @Nullable GeoModel geometry) {
+    private ModelRenderTarget(ModelId id, @Nullable ResourceLocation modelId, String path, AnimationStore main,
+        @Nullable AnimationStore arm, ResourceLocation texture, @Nullable GeoModel geometry, long registrationEpoch) {
         this.modelHash = Objects.requireNonNull(id);
+        this.modelId = modelId;
         this.modelPath = Objects.requireNonNull(path);
         this.main = Objects.requireNonNull(main);
         this.arm = arm;
         this.texture = Objects.requireNonNull(texture);
         this.geometry = geometry;
+        this.registrationEpoch = registrationEpoch;
     }
 
     /** Resolve at the same installation boundary as CustomPlayerModel, never from a declaration query. */
@@ -56,6 +60,7 @@ public final class ModelRenderTarget {
         var supplied = DetachedPreviewTarget.current(mainId);
         if (supplied == null ? !ClientModelManager.isModelReady(mainId) : supplied.model() != geometry) return null;
         var modelId = ModelIdUtil.getParentModelId(mainId);
+        long registrationEpoch = supplied == null ? ClientModelManager.modelRegistrationEpoch(mainId) : -1L;
         String identity = supplied == null ? ModelIdentities.identity(modelId) : supplied.identity();
         if (identity == null) return null;
         var main = ClientModelManager.animationStoreFor(mainId);
@@ -66,19 +71,23 @@ public final class ModelRenderTarget {
             : null;
         var texture = player.resolvedTexture();
         if (previous != null && previous.geometry == geometry
+            && Objects.equals(previous.modelId, modelId)
             && previous.main == main
             && previous.arm == arm
+            && previous.registrationEpoch == registrationEpoch
             && previous.texture.equals(texture)
             && previous.modelHash.toString()
                 .equals(identity))
             return previous;
         return new ModelRenderTarget(
             ModelId.parse(identity),
+            modelId,
             ModelIdUtil.getModelDisplayName(modelId),
             main,
             arm,
             texture,
-            geometry);
+            geometry,
+            registrationEpoch);
     }
 
     public String modelPath() {
@@ -87,6 +96,16 @@ public final class ModelRenderTarget {
 
     public ModelId modelHash() {
         return modelHash;
+    }
+
+    /** The exact registered payload version that owns this target, or {@code -1} for detached targets. */
+    public long registrationEpoch() {
+        return registrationEpoch;
+    }
+
+    @Nullable
+    public ResourceLocation modelId() {
+        return modelId;
     }
 
     public String renderTargetId() {
@@ -125,6 +144,7 @@ public final class ModelRenderTarget {
 
     public boolean isStateCompatible(@Nullable ModelRenderTarget next) {
         return next != null && modelHash.equals(next.modelHash)
+            && registrationEpoch == next.registrationEpoch
             && main == next.main
             && !main.isClosed()
             && arm == next.arm

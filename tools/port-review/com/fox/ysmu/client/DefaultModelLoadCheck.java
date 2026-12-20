@@ -1,6 +1,5 @@
 package com.fox.ysmu.client;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -11,7 +10,7 @@ import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
 
 /**
- * 评审 14 的默认模型加载夹具：后台解析、资源重载复用、坏 default 回退、断线后重载。
+ * 评审 14 的默认模型加载夹具：后台解析、资源重载复用、同名磁盘副本隔离、断线后重载。
  *
  * <p>
  * 不发布模型、不触 GL：只验证客户端 tick 之前的准备状态和进程级解析缓存。真正的 tick 安装仍由客户端
@@ -34,18 +33,19 @@ public final class DefaultModelLoadCheck {
     }
 
     private static void run() throws Exception {
-        Path temp = Files.createTempDirectory("ysmu-default-model-");
         Path customDefault = ServerModelManager.CUSTOM.resolve("default");
         Path builtinDefault = ServerModelManager.BUILT.resolve("default");
-        Path backup = ServerModelManager.BUILT.resolve("default.check-backup");
-        deleteTree(customDefault);
-        deleteTree(backup);
+        Files.createDirectories(ServerModelManager.BUILT);
+        Path temp = Files.createTempDirectory(ServerModelManager.BUILT.getParent(), "ysmu-default-model-");
+        Path backup = temp.resolve("builtin");
+        Path customBackup = temp.resolve("custom");
+        if (Files.exists(customDefault)) Files.move(customDefault, customBackup);
         try {
             ServerModelManager.reloadPacks();
             check(Files.isDirectory(builtinDefault), "built-in default is extracted");
 
             checkResourceReloadReusesParse();
-            checkBadDefaultFallsBackWithoutPending(builtinDefault, backup, customDefault);
+            checkIntrinsicDefaultIgnoresDiskCopies(builtinDefault, backup, customDefault);
             checkDisconnectReload(customDefault);
             System.out.println("DEFAULT_MODEL_LOAD_RESULT pass=" + passed + " fail=0");
         } finally {
@@ -53,6 +53,7 @@ public final class DefaultModelLoadCheck {
             if (Files.exists(backup)) {
                 Files.move(backup, builtinDefault, StandardCopyOption.REPLACE_EXISTING);
             }
+            if (Files.exists(customBackup)) Files.move(customBackup, customDefault);
             ClientModelManager.resetDefaultModelStateForTest();
             deleteTree(temp);
         }
@@ -76,20 +77,23 @@ public final class DefaultModelLoadCheck {
         ClientModelManager.takePendingDefaultModelForTest();
     }
 
-    private static void checkBadDefaultFallsBackWithoutPending(Path builtinDefault, Path backup, Path customDefault)
+    private static void checkIntrinsicDefaultIgnoresDiskCopies(Path builtinDefault, Path backup, Path customDefault)
         throws Exception {
         ClientModelManager.resetDefaultModelStateForTest();
         Files.move(builtinDefault, backup, StandardCopyOption.REPLACE_EXISTING);
         Files.createDirectories(customDefault);
-        Files.writeString(customDefault.resolve("main.json"), "this is not geometry", StandardCharsets.UTF_8);
-        Files.writeString(customDefault.resolve("arm.json"), "{}", StandardCharsets.UTF_8);
-        Files.write(customDefault.resolve("skin.png"), new byte[] { 1, 2, 3 });
+        Files.copy(backup.resolve("models/main.json"), customDefault.resolve("main.json"));
+        Files.copy(backup.resolve("models/arm.json"), customDefault.resolve("arm.json"));
+        Files.copy(backup.resolve("textures/default.png"), customDefault.resolve("skin.png"));
 
         ClientModelManager.loadDefaultModel();
+        ModelData intrinsic = waitForPending();
         waitForIdle();
-        check(ClientModelManager.defaultParseCount() == 1, "bad default attempts exactly one parse");
-        check(!ClientModelManager.hasPendingDefaultModelForTest(), "bad default does not queue an install");
-        check(!ClientModelManager.isFallbackInitializing(), "failed preparation is terminal");
+        check(ClientModelManager.defaultParseCount() == 1, "missing extracted default needs no second parse");
+        check(intrinsic != null && intrinsic.getAnimation().containsKey("fp_arm"),
+            "a same-name legacy folder cannot replace the shipped first-person source");
+        check(!Files.exists(builtinDefault) && Files.mismatch(backup.resolve("textures/default.png"),
+            customDefault.resolve("skin.png")) == -1, "the reader leaves both disk locations untouched");
 
         deleteTree(customDefault);
         Files.move(backup, builtinDefault, StandardCopyOption.REPLACE_EXISTING);

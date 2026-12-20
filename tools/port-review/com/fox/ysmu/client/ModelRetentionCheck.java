@@ -27,6 +27,8 @@ import com.fox.ysmu.client.model.locator.VehicleLocator;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.storage.RemoteUsageCheck;
+import com.fox.ysmu.nativebridge.NativeCacheIndex;
 import com.fox.ysmu.util.ModelIdUtil;
 
 import software.bernie.geckolib3.geo.render.built.GeoModel;
@@ -210,6 +212,72 @@ public final class ModelRetentionCheck {
                 check(ClientModelManager.isModelAvailable(id) && ClientModelManager.hasModelContent(id)
                     && ClientModelManager.catalogContentForTest(id) == source, "eviction must keep the reload source");
             }
+        } finally {
+            Config.MODEL_RETENTION_COUNT = previous;
+            ClientModelManager.installTextureUploadProbeForTest(null);
+            ClientModelManager.installModelLoaderForTest(null);
+            worker.shutdownNow();
+        }
+    }
+
+    /** ClientModelBootstrapTest.java:473-485,628-643. Ready probes and unused requests are not deliveries. */
+    public static void checkRemoteDelivery(NativeCacheIndex probe) throws Exception {
+        PlayerLocator.init(ignored -> {});
+        FirstPersonLocator.init(ignored -> {});
+        ProjectileLocator.init(ignored -> {});
+        VehicleLocator.init(ignored -> {});
+        var id = new ResourceLocation("ysmu", "delivery_check");
+        var main = ModelIdUtil.getMainId(id);
+        var payload = model(id.getResourcePath(), png());
+        var legacy = "l:" + "E".repeat(32);
+        String remote = "o:dea:db33f";
+        var worker = Executors.newSingleThreadExecutor();
+        int previous = Config.MODEL_RETENTION_COUNT;
+        try (Binding consumer = new Binding()) {
+            Config.MODEL_RETENTION_COUNT = 0;
+            ClientModelManager.installModelLoaderForTest(worker);
+            ClientModelManager.installTextureUploadProbeForTest((modelId, texture) -> true);
+            ClientModelManager.registerAll(payload, legacy, false, false);
+            check(ClientModelManager.remoteContainer(id) == null, "local files do not own remote usage");
+            ClientModelManager.registerAll(payload, legacy, false, true);
+            check(legacy.equals(ClientModelManager.remoteContainer(id)), "verified legacy registration");
+            ClientModelManager.registerAll(payload, "op:dea:db33f", false, true);
+            check(ClientModelManager.remoteContainer(id) == null, "unverified catalog row has no usage key");
+            ClientModelManager.registerAll(payload, remote, false, true);
+            check(remote.equals(ClientModelManager.remoteContainer(id)), "verified OpenYSM registration");
+            try {
+                var restricted = List.of(id.getResourcePath());
+                ClientModelAccess.update(restricted, List.of(), true);
+                check(ClientModelManager.remoteContainer(id) == null, "strict revocation hides the usage key");
+                ClientModelAccess.update(restricted, restricted, true);
+                check(remote.equals(ClientModelManager.remoteContainer(id)), "grant restores the verified usage key");
+            } finally {
+                ClientModelAccess.clear();
+            }
+            consumer.bind(id);
+            consumer.recordDelivery(main);
+            check(!ClientModelManager.ensureGeometry(id), "load delivery target");
+            worker.submit(() -> {}).get(30, TimeUnit.SECONDS);
+            ClientModelManager.tick();
+            check(ClientModelManager.isModelReady(main), "delivery target ready");
+            consumer.recordDelivery(A);
+            RemoteUsageCheck.awaitBatch(probe);
+            check(probe.readUsage(legacy) < 0 && probe.readUsage(remote) < 0,
+                "registration, pending, probe and fallback keep the previous usage");
+            consumer.recordDelivery(main);
+            RemoteUsageCheck.awaitBatch(probe);
+            long first = probe.readUsage(remote);
+            check(first > 0, "successful installation records the verified identity");
+            // Advance past the integer UTC second before testing that a steady-state draw is a no-op.
+            long wait = (first + 1) * 1000L - System.currentTimeMillis();
+            if (wait > 0 && wait <= 1000) Thread.sleep(wait + 5);
+            consumer.bindMain(main);
+            consumer.recordDelivery(main);
+            consumer.close();
+            consumer.recordDelivery(main);
+            RemoteUsageCheck.awaitBatch(probe);
+            check(probe.readUsage(remote) == first, "one delivery per receiving lease");
+            ClientModelManager.tick();
         } finally {
             Config.MODEL_RETENTION_COUNT = previous;
             ClientModelManager.installTextureUploadProbeForTest(null);

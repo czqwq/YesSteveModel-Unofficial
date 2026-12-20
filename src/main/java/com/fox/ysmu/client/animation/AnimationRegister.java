@@ -46,6 +46,7 @@ import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
 import com.fox.ysmu.compat.EtFuturumCompat;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 import com.fox.ysmu.expression.host.builtin.ControllerPredicateBuiltins;
 import com.fox.ysmu.ysmu;
 
@@ -884,6 +885,7 @@ public class AnimationRegister {
                     hookModelId,
                     PackUserFunctions.frameTicked(hookPlayerKey, animationEvent.getAnimationTick()) ? 1.0D : 0.0D);
             } catch (Exception failure) {
+                MolangExecutionFailures.rethrowIfExtensionFailure(failure);
                 ysmu.LOG.warn("Failed to execute player MoLang hook in its sound scope", failure);
             }
         }

@@ -280,14 +280,10 @@ public class S2CRoamingState implements IMessage {
                 final boolean full = message.isFull();
                 final Map<String, Double> values = new HashMap<>(message.values);
                 // 客户端状态与引擎 Molang 作用域都只能在客户端线程读写。
-                // Match the selection and @sync ingress queue. A deferred tick queue could reorder these packets.
-                var connection = ctx.getClientHandler();
-                Minecraft mc = Minecraft.getMinecraft();
-                mc.func_152344_a(() -> {
-                    if (connection == mc.getNetHandler()
-                        && ServerSwitchState.acceptsCatalog(connection.getNetworkManager()))
-                        apply(playerId, intent, modelKey, full, values);
-                });
+                // ClientPlayerStateHandler.java:50-78. Keep selection, roaming and @sync in receive order.
+                var connection = ctx.getClientHandler()
+                    .getNetworkManager();
+                ServerSwitchState.submitPlayerState(connection, () -> apply(playerId, intent, modelKey, full, values));
             } catch (Exception e) {
                 ysmu.LOG.warn("Ignoring malformed YSM roaming-state packet", e);
             }

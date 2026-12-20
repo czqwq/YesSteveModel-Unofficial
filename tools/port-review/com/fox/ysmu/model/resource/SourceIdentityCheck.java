@@ -174,14 +174,15 @@ public final class SourceIdentityCheck {
         check(source.expected().equals(raw.properties.stableModelId), "flat manifest role set");
         var flat = FolderFormat.getModelData(root.getParent(), root.getFileName().toString());
         check(source.expected().equals(flat.getWheelDeclarations().values().stableModelId), "flat cache identity");
-        var reader = YsmFormat.class.getDeclaredMethod("getModelData", Map.class, String.class);
+        var reader = YsmFormat.class.getDeclaredMethod("getModelData", Path.class, Map.class, String.class);
         reader.setAccessible(true);
         var files = new LinkedHashMap<String, byte[]>();
         for (var record : source.records) files.put(record.path, record.data);
-        ModelData bundle = (ModelData) reader.invoke(null, files, "legacy_bundle");
+        ModelData bundle = (ModelData) reader.invoke(null, root.getParent(), files, "legacy_bundle");
         check(source.expected().equals(bundle.getWheelDeclarations().values().stableModelId), "legacy bundle identity");
-        check(flat.getAnimation().containsKey("fp_arm") && raw.mainEntity.animationFiles.containsKey("fp_arm"),
-            "flat extension domains");
+        check(!flat.getAnimation().containsKey("fp_arm") && !bundle.getAnimation().containsKey("fp_arm")
+            && raw.mainEntity.animationFiles.containsKey("fp_arm"),
+            "an empty optional set contributes to source identity but not the compiled payload");
     }
 
     private static RawYsmModel read(Path root) throws IOException {

@@ -68,10 +68,9 @@ public class SyncStarModels implements IMessage {
             if (ctx.side == Side.CLIENT && message.starModels != null) {
                 // N-10: never let a handler body escape into FML's catch(Throwable) -> rejectHandshake.
                 try {
-                    if (ServerSwitchState.acceptsCatalog(
-                        ctx.getClientHandler()
-                            .getNetworkManager()))
-                        ysmu.proxy.handleStarModels(message);
+                    var connection = ctx.getClientHandler()
+                        .getNetworkManager();
+                    ServerSwitchState.submitPlayerState(connection, () -> ysmu.proxy.handleStarModels(message));
                 } catch (Exception e) {
                     ysmu.LOG.warn("Failed to apply synced YSM star models", e);
                 }

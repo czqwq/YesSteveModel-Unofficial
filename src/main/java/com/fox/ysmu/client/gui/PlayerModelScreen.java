@@ -240,9 +240,8 @@ public class PlayerModelScreen extends GuiScreen {
         // animation clock and leave its FML ticker registered with nothing to unregister it.
         ModelPreviewAnimationState.resetAll();
         AnimatableCacheUtil.TEXTURE_GUI_CACHE.invalidateAll();
-        // 最后一道兜底：列表为空说明两条通道都没把模型送到（例如玩家在服务端 reload 之前就打开了界面）。
-        // 这里无条件再向服务端要一次 legacy 同步 —— 它按客户端自报的 md5 求差集，代价只是真正缺的那几个文件，
-        // 不是整批重传；用 17 协议开关把它关掉，只会让这个界面在模型丢失时永远空着。
+        // PlayerModelScreen.java:76-82 and ClientSessionScope.java:223-227. Attempt a reopen once per screen.
+        // During negotiation the first real offer will populate it. Its generation change must not retry again.
         if (!ClientSelectionOwner.isLocal() && ClientModelManager.MODELS.isEmpty()
             && OpenYsmModelSyncClient.activationFailures()
                 .isEmpty()

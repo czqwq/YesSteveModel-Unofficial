@@ -12,7 +12,9 @@ import net.minecraft.util.ResourceLocation;
 
 import org.lwjgl.opengl.GL11;
 
+import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
+import com.fox.ysmu.model.storage.GlobalCache;
 
 /**
  * One author tile on the model information screen: the author's avatar, name, role and comment; the port of the 1.20
@@ -41,6 +43,7 @@ public class AuthorButton extends GuiButton {
     private final ClientModelMetadataRegistry.Author author;
     private final ResourceLocation modelId;
     private final int authorIndex;
+    private boolean avatarDisplayed;
     /** Contacts as pre-formatted tooltip lines; the screen renders them while hovered. */
     public final List<String> tooltips = new ArrayList<>();
     /** Set by the screen after it copied a contact, so the tooltip can say so. */
@@ -114,6 +117,12 @@ public class AuthorButton extends GuiButton {
             mc.getTextureManager()
                 .bindTexture(avatar);
             drawScaledAvatar(this.xPosition + 3, this.yPosition + 3);
+            // PageImages.java:235-245. Only the first delivery of a live image consumes the page slot.
+            if (!avatarDisplayed) {
+                avatarDisplayed = true;
+                var container = ClientModelManager.remoteContainer(modelId);
+                if (container != null) GlobalCache.recordUsage(container);
+            }
             if (!blending) {
                 GL11.glDisable(GL11.GL_BLEND);
             }

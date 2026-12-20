@@ -1,5 +1,6 @@
 package com.fox.ysmu.util;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileAlreadyExistsException;
@@ -48,7 +49,7 @@ public sealed interface DirectoryAccess {
 
     /** Ownership transfers with the channel and the observations needed for a later cleanup operation. */
     record CreatedFile(FileChannel channel, ObservedDirectory parent, String name, Object identity)
-        implements AutoCloseable {
+        implements Closeable {
 
         public Path path() {
             return parent.label.resolve(name);
@@ -78,6 +79,16 @@ public sealed interface DirectoryAccess {
         @Override
         public ObservedDirectory observation() {
             return this;
+        }
+
+        // DirectoryAccess.java:88-90. Revalidate the fixed directory before native storage operations.
+        public void verify() throws IOException {
+            check(this, null, false);
+        }
+
+        public Object fileIdentity(String name) throws IOException {
+            requireSegment(name);
+            return fileIdentityAt(check(this, null, false).label.resolve(name));
         }
 
         public FileChannel openOwnedRead(String name, Object expected) throws IOException {

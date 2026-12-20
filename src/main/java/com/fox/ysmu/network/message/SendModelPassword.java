@@ -58,7 +58,9 @@ public class SendModelPassword implements IMessage {
 
         @Override
         public IMessage onMessage(SendModelPassword message, MessageContext ctx) {
-            if (ctx.side == Side.CLIENT && ServerSwitchState.acceptsCatalog(
+            if (ctx.side != Side.CLIENT) return null;
+            long generation = ClientModelManager.currentGeneration();
+            if (ServerSwitchState.acceptsCatalog(
                 ctx.getClientHandler()
                     .getNetworkManager())) {
                 try {
@@ -66,11 +68,7 @@ public class SendModelPassword implements IMessage {
                         ysmu.LOG.warn("Ignoring YSM model password packet without a usable payload");
                         return null;
                     }
-                    ClientModelManager.PASSWORD_UUID = message.playerId;
-                    ClientModelManager.PASSWORD = message.password;
-                    // N-12: the password is what queued cache loads were waiting for, so continue them right away
-                    // instead of letting them sit (or, before this change, letting a worker sleep on it).
-                    RequestLoadModel.onPasswordAvailable();
+                    RequestLoadModel.acceptPassword(message.playerId, message.password, generation);
                 } catch (Exception e) {
                     ysmu.LOG.warn("Failed to apply YSM model password", e);
                 }

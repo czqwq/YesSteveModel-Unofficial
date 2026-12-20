@@ -14,10 +14,10 @@ import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.network.NetworkManager;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.Config;
-import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
 import com.fox.ysmu.client.input.ServerSwitchState;
@@ -279,10 +279,6 @@ public class SyncModelInfo implements IMessage {
         @Override
         public IMessage onMessage(SyncModelInfo message, MessageContext ctx) {
             if (ctx.side == Side.CLIENT && message.parsed) {
-                if (!ServerSwitchState.acceptsCatalog(
-                    ctx.getClientHandler()
-                        .getNetworkManager()))
-                    return null;
                 // Opt-in diagnostics: the receive timestamp is taken here on the network thread, and the client task
                 // reports the queue and apply halves. 0 means tracing is off and no trace object is allocated.
                 long receivedAt = 0L;
@@ -291,7 +287,11 @@ public class SyncModelInfo implements IMessage {
                     noteSelectionReceived(message, receivedAt);
                 }
                 try {
-                    handleEEP(message, receivedAt);
+                    scheduleApply(
+                        ctx.getClientHandler()
+                            .getNetworkManager(),
+                        message,
+                        receivedAt);
                 } catch (Exception e) {
                     ysmu.LOG.warn("Failed to apply synced YSM model info for entity " + message.entityId, e);
                 }
@@ -331,58 +331,46 @@ public class SyncModelInfo implements IMessage {
          * half-applied state (new model id, old texture). The wait is driven by the client tick, which also keeps
          * the shared pool free.
          */
-        private void handleEEP(SyncModelInfo message, long receivedAt) {
-            scheduleApply(message, receivedAt);
-        }
-
-        private static void scheduleApply(SyncModelInfo message, long receivedAt) {
-            long generation = ClientModelManager.currentGeneration();
-            Minecraft.getMinecraft()
-                .func_152344_a(() -> {
-                    ApplyTrace trace = receivedAt == 0L ? null : new ApplyTrace(receivedAt, System.nanoTime());
-                    Minecraft mc = Minecraft.getMinecraft();
-                    if (generation != ClientModelManager.currentGeneration() || mc.theWorld == null) {
-                        if (trace != null) {
-                            trace.outcome = generation != ClientModelManager.currentGeneration() ? "stale-generation"
-                                : "world-missing";
-                            logApply(message, trace);
-                        }
-                        return;
+        private static void scheduleApply(NetworkManager connection, SyncModelInfo message, long receivedAt) {
+            // ClientSessionScope.java:169-174,200-210. A catalog refresh or rejection preserves the player
+            // owner. In 1.7 the login snapshot can already be in the queue when RequestSyncModel runs.
+            ServerSwitchState.submitPlayerState(connection, () -> {
+                ApplyTrace trace = receivedAt == 0L ? null : new ApplyTrace(receivedAt, System.nanoTime());
+                WorldClient world = Minecraft.getMinecraft().theWorld;
+                if (world == null) {
+                    if (trace != null) {
+                        trace.outcome = "world-missing";
+                        logApply(message, trace);
                     }
-                    Entity entity = mc.theWorld.getEntityByID(message.entityId);
-                    if (entity != null) {
-                        applyAndLog(message, entity, trace, trace == null ? 0L : trace.taskStartAt);
-                        return;
-                    }
-                    // Reference SyncModelInfo.java:65-79 waits through TickScheduler. In 1.7.10,
-                    // Minecraft.java:2993-2997 calls client-thread callbacks inline, so recursion burns all attempts
-                    // now.
-                    final WorldClient world = mc.theWorld;
-                    final long deadline = System.currentTimeMillis() + MAX_APPLY_ATTEMPTS * 50L;
-                    TickScheduler.Handle[] retry = new TickScheduler.Handle[1];
-                    retry[0] = TickScheduler.client()
-                        .scheduleEvery(50L, () -> {
-                            if (trace != null) {
-                                trace.retries++;
-                            }
-                            Minecraft client = Minecraft.getMinecraft();
-                            if (client.theWorld != world || generation != ClientModelManager.currentGeneration()) {
-                                retry[0].cancel();
-                                if (trace != null) {
-                                    trace.outcome = "retry-abandoned";
-                                    logApply(message, trace);
-                                }
-                                return;
-                            }
-                            Entity found = client.theWorld == null ? null
-                                : client.theWorld.getEntityByID(message.entityId);
-                            if (found == null && client.theWorld != null && System.currentTimeMillis() < deadline) {
-                                return;
-                            }
+                    return;
+                }
+                Entity entity = world.getEntityByID(message.entityId);
+                if (entity != null) {
+                    applyAndLog(message, entity, trace, trace == null ? 0L : trace.taskStartAt);
+                    return;
+                }
+                // Reference SyncModelInfo.java:65-79 waits through TickScheduler. A late spawn may only
+                // receive this snapshot in the original world and on the admitted connection.
+                final long deadline = System.currentTimeMillis() + MAX_APPLY_ATTEMPTS * 50L;
+                TickScheduler.Handle[] retry = new TickScheduler.Handle[1];
+                retry[0] = TickScheduler.client()
+                    .scheduleEvery(50L, () -> {
+                        if (trace != null) trace.retries++;
+                        if (Minecraft.getMinecraft().theWorld != world
+                            || !ServerSwitchState.acceptsPlayerState(connection)) {
                             retry[0].cancel();
-                            applyAndLog(message, found, trace, trace == null ? 0L : System.nanoTime());
-                        });
-                });
+                            if (trace != null) {
+                                trace.outcome = "retry-abandoned";
+                                logApply(message, trace);
+                            }
+                            return;
+                        }
+                        Entity found = world.getEntityByID(message.entityId);
+                        if (found == null && System.currentTimeMillis() < deadline) return;
+                        retry[0].cancel();
+                        applyAndLog(message, found, trace, trace == null ? 0L : System.nanoTime());
+                    });
+            });
         }
 
         /**

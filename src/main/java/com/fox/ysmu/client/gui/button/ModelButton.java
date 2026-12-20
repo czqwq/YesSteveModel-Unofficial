@@ -33,6 +33,7 @@ import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
 import com.fox.ysmu.model.catalog.CatalogRoot;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.BuiltinModelIndex;
+import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.util.FboCache;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.RenderUtil;
@@ -58,6 +59,8 @@ public class ModelButton extends GuiButton {
     /** Off-screen framebuffer cache for this preview tile — bakes at the policy's rate, blits in between. */
     private final FboCache fboCache = new FboCache();
     private final PreviewCard image = new PreviewCard();
+    private boolean backgroundDisplayed;
+    private boolean foregroundDisplayed;
     /** 需要一次重烘焙(构造后第一次、FBO 被作废、模型重新发布后)。 */
     private boolean modelCacheDirty = true;
     /** 非自动模式的帧计数(1-4 = 每 N 帧);自动模式不用它。 */
@@ -449,6 +452,14 @@ public class ModelButton extends GuiButton {
         tessellator.addVertexWithUV(this.xPosition, this.yPosition, 0.0, 0.0, 0.0);
         tessellator.draw();
         GL11.glDisable(GL11.GL_BLEND);
+        // ClientAssetRepository.java:312-340 and PageImages.java:235-245. These are separate image requests.
+        boolean background = ClientModelManager.GUI_IMAGE_BACKGROUND.equals(imageId);
+        if (background ? !backgroundDisplayed : !foregroundDisplayed) {
+            if (background) backgroundDisplayed = true;
+            else foregroundDisplayed = true;
+            var container = ClientModelManager.remoteContainer(modelId);
+            if (container != null) GlobalCache.recordUsage(container);
+        }
     }
 
     /**

@@ -97,7 +97,7 @@ public final class YsmFormat {
 
     private static BakedModel cacheModel(Map<String, byte[]> input, String modelId, Path root, Path file) {
         try {
-            ModelData data = getModelData(input, modelId);
+            ModelData data = getModelData(root, input, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
             // 声明快照与登记来自同一个 ModelData（.ysm 容器没有 ysm.json 声明段，通常是空声明）。
             return new BakedModel(
@@ -114,7 +114,7 @@ public final class YsmFormat {
     }
 
     @NotNull
-    private static ModelData getModelData(Map<String, byte[]> data, String modelId) throws IOException {
+    private static ModelData getModelData(Path root, Map<String, byte[]> data, String modelId) throws IOException {
         var sources = new ModelHashCanonicalizer();
         // RawModelAssembler.java:394-410,549-554,655-675. The old file-list envelope retains the original
         // source names and bytes, unlike a fully baked model which only has a declared identity.
@@ -126,7 +126,7 @@ public final class YsmFormat {
                 sources.add("molang-func", name, entry.getValue());
             if (name.startsWith("lang/") && lower.endsWith(".json")) sources.add("language", name, entry.getValue());
         }
-        return LegacyModelFiles.assemble(modelId, Type.YSM, sources, data.keySet(), name -> {
+        return LegacyModelFiles.assemble(root, modelId, Type.YSM, sources, data.keySet(), name -> {
             byte[] original = data.get(name);
             if (MAIN_MODEL_FILE_NAME.equals(name) || ARM_MODEL_FILE_NAME.equals(name))
                 Converter.fromJsonString(new String(original, StandardCharsets.UTF_8));

@@ -2,7 +2,9 @@ package com.fox.ysmu.client.preview;
 
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -21,6 +23,7 @@ import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.PreviewPacket.Frame;
 import com.fox.ysmu.network.message.PreviewPacket.Kind;
 import com.fox.ysmu.network.message.PreviewPacket.Serverbound;
+import com.fox.ysmu.network.message.PreviewPacket.Status;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
@@ -34,6 +37,7 @@ public final class ClientPreviews {
     public static final ClientPreviews INSTANCE = new ClientPreviews();
 
     private final Set<PreviewCard> cards = new LinkedHashSet<>();
+    private final Map<PreviewKey, PreviewRevision> previews = new HashMap<>();
     private PreviewCard loading;
     private NetworkManager connection;
     private PreviewRepairBatch batch;
@@ -82,13 +86,41 @@ public final class ClientPreviews {
         });
     }
 
-    private void retire() {
+    void retire() {
         if (batch != null) {
             batch.abort("Connection or catalog ended");
             batch = null;
         }
         loading = null;
+        previews.clear();
         for (var card : new ArrayList<>(cards)) card.close();
+    }
+
+    // ClientModelSession.java:347-389,407-411,426-444. Only remote cache misses need an observation
+    // here. All replies and notices run on the client thread, so removal supersedes the old revision.
+    static final class PreviewRevision {
+
+        // 1.7 carries the server's tooltip permission on ABSENT (ServerPreviews.Job.probe).
+        private Status absence;
+
+        Status absence() {
+            return absence;
+        }
+    }
+
+    PreviewRevision observePreview(PreviewKey key) {
+        return previews.computeIfAbsent(key, ignored -> new PreviewRevision());
+    }
+
+    boolean completePreviewAbsent(PreviewKey key, PreviewRevision revision, Status status) {
+        if (revision == null || previews.get(key) != revision) return false;
+        revision.absence = status;
+        return true;
+    }
+
+    void invalidatePreview(PreviewKey key) {
+        previews.remove(key);
+        for (var card : cards) card.repaired(key);
     }
 
     boolean repairing() {
@@ -127,9 +159,7 @@ public final class ClientPreviews {
             else batch = new PreviewRepairBatch(this::nextId, this::send);
             return;
         }
-        if (frame.kind() == Kind.AVAILABLE) {
-            for (var card : cards) card.repaired(frame.key());
-        }
+        if (frame.kind() == Kind.AVAILABLE) invalidatePreview(frame.key());
         if (batch != null) batch.receive(frame);
         if (loading != null && loading.id() == frame.id()) loading.receive(frame);
     }

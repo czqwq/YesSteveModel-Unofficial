@@ -10,10 +10,12 @@ import net.minecraft.util.ResourceLocation;
 import net.minecraft.world.WorldServer;
 
 import com.fox.ysmu.Tags;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.network.message.C2SCompleteFeedback17;
 import com.fox.ysmu.network.message.C2SConfigAction;
 import com.fox.ysmu.network.message.C2SModelSyncPayload17;
 import com.fox.ysmu.network.message.C2SMolangSync;
+import com.fox.ysmu.network.message.C2SOpenYsmCacheRequest;
 import com.fox.ysmu.network.message.C2SRoamingChanges;
 import com.fox.ysmu.network.message.C2SUploadModelFile;
 import com.fox.ysmu.network.message.C2SVersionCheck17;
@@ -35,6 +37,7 @@ import com.fox.ysmu.network.message.S2CExecuteMolang;
 import com.fox.ysmu.network.message.S2CModelGrants;
 import com.fox.ysmu.network.message.S2CModelSyncPayload17;
 import com.fox.ysmu.network.message.S2CMolangSync;
+import com.fox.ysmu.network.message.S2COpenYsmCacheFragment;
 import com.fox.ysmu.network.message.S2CPlaySound;
 import com.fox.ysmu.network.message.S2CReloadProgress;
 import com.fox.ysmu.network.message.S2CRequestModelUpload;
@@ -162,14 +165,20 @@ public final class NetworkHandler {
     // 16 scopes model selection and roaming reports to one producer intent; roaming supports 128 fields.
     // 17 adds preview query, admission, transfer, results and presentation messages (43/106), the LOCAL
     // negotiation bit (97), runtime permissions (44) and model-session retirement (45).
+    // 18 adds on-demand OpenYSM cache requests/fragments (107/46). The initial catalog no longer sends every cache.
+    // 19 publishes default animation hashes on the shared AUTO reply (39), before either transfer channel.
+    // RequestSyncModel (2) advertises permitted legacy cache identities and SyncModelFiles (0)
+    // returns only verified hits. Both encode a count followed by fixed 16-byte digests.
     // SyncPlayerUpdates carries model audio. SetModelAndTexture carries the roaming dictionary and
     // initial values, and S2CRoamingState echoes the model-selection intent.
     // S2CServerConfig carries model path exclusions. S2CModelGrants carries the strict runtime policy.
-    public static final int NETWORK_PROTOCOL = 17;
+    public static final int NETWORK_PROTOCOL = 19;
     private static final int CLIENTBOUND_PREVIEW = 43;
     private static final int CLIENTBOUND_RUNTIME_PERMISSION = 44;
     private static final int CLIENTBOUND_SESSION_CLOSED = 45;
+    private static final int CLIENTBOUND_OPENYSM_CACHE_FRAGMENT = 46;
     private static final int SERVERBOUND_PREVIEW = 106;
+    private static final int SERVERBOUND_OPENYSM_CACHE_REQUEST = 107;
 
     public static final String CHANNEL_NAME = "ysmu_network";
     private static final NetworkTrace.Channel NETWORK = new NetworkTrace.Channel(CHANNEL_NAME);
@@ -380,6 +389,9 @@ public final class NetworkHandler {
     private static final int CLIENTBOUND_EXECUTE_MOLANG = 40;
 
     public static void init() {
+        // ModelSystem.java:65-76 reads the builtin contract at startup. Materialize our packaged 1.7
+        // animation table before registration so the first handshake never parses clips on the Netty thread.
+        DefaultAnimationProfile.currentSummary();
         registerServerboundMessages();
         registerClientboundMessages();
         initBukkit();
@@ -461,6 +473,11 @@ public final class NetworkHandler {
             SERVERBOUND_REFRESH_MODEL_MANAGE,
             Side.SERVER);
         CHANNEL.registerMessage(HandleFile.Handler.class, HandleFile.class, SERVERBOUND_HANDLE_FILE, Side.SERVER);
+        CHANNEL.registerMessage(
+            C2SOpenYsmCacheRequest.Handler.class,
+            C2SOpenYsmCacheRequest.class,
+            SERVERBOUND_OPENYSM_CACHE_REQUEST,
+            Side.SERVER);
     }
 
     private static void registerClientboundMessages() {
@@ -473,6 +490,11 @@ public final class NetworkHandler {
             RuntimePermissionPublication.Closed.Handler.class,
             RuntimePermissionPublication.Closed.class,
             CLIENTBOUND_SESSION_CLOSED,
+            Side.CLIENT);
+        CHANNEL.registerMessage(
+            S2COpenYsmCacheFragment.Handler.class,
+            S2COpenYsmCacheFragment.class,
+            CLIENTBOUND_OPENYSM_CACHE_FRAGMENT,
             Side.CLIENT);
         CHANNEL.registerMessage(
             PreviewPacket.ClientboundHandler.class,

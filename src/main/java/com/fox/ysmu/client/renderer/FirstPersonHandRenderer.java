@@ -310,6 +310,7 @@ public final class FirstPersonHandRenderer {
                     .getGeoModels()
                     .get(ModelIdUtil.getArmId(ModelIdUtil.getModelIdFromMainId(customPlayer.getMainModel())));
                 renderer.renderMaterialRoot(customPlayer, armModel, rightArm, texture, renderType);
+                ModelTargetRetention.recordDelivery(player, customPlayer.getMainModel());
             } finally {
                 restoreCustomArmState();
             }

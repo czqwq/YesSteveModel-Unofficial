@@ -2,6 +2,7 @@ package com.fox.ysmu.client.sync;
 
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.io.RandomAccessFile;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -9,15 +10,21 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.imageio.ImageIO;
 
+import net.minecraft.network.NetworkManager;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.ClientModelAccess;
@@ -27,22 +34,33 @@ import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.CatalogLocation;
 import com.fox.ysmu.model.catalog.ModelIdentities;
-import com.fox.ysmu.network.message.CatalogAddressCodec;
-import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
+import com.fox.ysmu.model.format.OpenYsmSyncInfo;
+import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.preview.PreviewKey;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.storage.GlobalCache;
+import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
+import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.network.message.C2SCompleteFeedback17;
+import com.fox.ysmu.network.message.C2SOpenYsmCacheRequest;
+import com.fox.ysmu.network.message.CatalogAddressCodec;
+import com.fox.ysmu.network.message.S2COpenYsmCacheFragment;
+import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
+import com.fox.ysmu.util.DirectoryAccess;
 import com.fox.ysmu.ysmu;
 
+import cpw.mods.fml.common.network.ByteBufUtils;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import rip.ysm.security.YSMByteBuf;
 import rip.ysm.security.YSMClientCache;
 import rip.ysm.security.YsmCrypt;
 
 /**
- * Review B1 regression fixture: two logical IDs share one content hash, the first round downloads the payload
- * once, and the encrypted catalog sidecar v2 then serves a hot reconnect. The old sidecar path queued a single
+ * Two logical IDs share one content hash. A cold round supplies just the catalog. The first geometry request
+ * fetches the payload and the encrypted sidecar then serves a hot reconnect. The old sidecar path queued a single
  * client-thread callback for the canonical ID only, so the alias's pending slot never settled and the round never
  * completed. The fixture drives the real packet-03 grouping, cache-candidate scheduling, client registration queue
  * and per-ID settlement through a controllable client-task queue instead of calling helper predicates directly.
@@ -60,6 +78,7 @@ public final class SameHashHotReconnectCheck {
 
     private static final ConcurrentLinkedQueue<Runnable> CLIENT_TASKS = new ConcurrentLinkedQueue<>();
     private static final AtomicInteger PAYLOAD_REQUESTS = new AtomicInteger();
+    private static final ConcurrentLinkedQueue<C2SOpenYsmCacheRequest> DEMANDS = new ConcurrentLinkedQueue<>();
 
     private static byte[] clearPayload;
     private static byte[] serverKey;
@@ -67,13 +86,10 @@ public final class SameHashHotReconnectCheck {
 
     private static Method handlePacket03;
     private static Method handlePacket05;
-    private static Method processDownloadedModel;
+    private static Method acceptOnDemandFragment;
     private static Method parseModel;
-    private static Field key1Field;
     private static Class<?> contextType;
     private static Constructor<?> contextConstructor;
-    private static Class<?> cacheContextType;
-    private static Constructor<?> cacheContextConstructor;
 
     private static int passed;
 
@@ -100,14 +116,16 @@ public final class SameHashHotReconnectCheck {
 
         OpenYsmModelSyncClient.clearConnectionState();
         OpenYsmModelSyncClient.beginConnection(null);
-        OpenYsmModelSyncClient.installTestTransportForTest(CLIENT_TASKS::add,
-            payload -> PAYLOAD_REQUESTS.incrementAndGet());
+        installTransport();
 
         requestBatches();
         emptyAndStalePacks();
         invalidFragments();
         deliveredFragments();
+        intrinsicDefaultRound();
+        coldRegistrationWindow();
         mainColdThenHotRound();
+        staleDemandRound();
         grantSubsetRound();
         aliasSelectionPrioritization();
         boundedRegistrationRound();
@@ -117,35 +135,105 @@ public final class SameHashHotReconnectCheck {
         corruptContentRecoveryRounds();
         wrongSidecarVersionFallsBack();
         largePayloadHotRound();
+        sharedCacheRounds(cacheRoot);
+        check(DEMANDS.isEmpty(), "no unconsumed on-demand requests");
 
         OpenYsmModelSyncClient.clearTestTransportForTest();
     }
 
-    /** A/B one group: download once, then the sidecar hot reconnect must settle both logical IDs. */
+    private static void installTransport() {
+        OpenYsmModelSyncClient.installTestTransportForTest(CLIENT_TASKS::add,
+            payload -> PAYLOAD_REQUESTS.incrementAndGet(), DEMANDS::add);
+    }
+
+    private static void intrinsicDefaultRound() throws Exception {
+        var fallback = new ResourceLocation(ysmu.MODID, "default");
+        String before = ClientModelManager.previewContentKey(fallback);
+        var group = new Group(hash(62), hash(63), "default", "ordinary_sibling");
+        int completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(group);
+        drainOneRound(completions);
+        check(lastCompletion().total == 2 && lastCompletion().loaded == 2,
+            "an intrinsic row settles without changing the catalog total");
+        check(!OpenYsmModelSyncClient.isRemoteModel(fallback) && !ClientModelManager.hasReloadableClientCache(fallback)
+            && (before == null ? ClientModelManager.previewContentKey(fallback) == null
+                : before.equals(ClientModelManager.previewContentKey(fallback))),
+            "the remote catalog cannot replace or bind a cache to the intrinsic default");
+        check(OpenYsmModelSyncClient.isRemoteModel(new ResourceLocation(ysmu.MODID, "ordinary_sibling")),
+            "a same-hash non-default sibling stays independently selectable");
+    }
+
+    private static void coldRegistrationWindow() throws Exception {
+        var group = new Group(hash(64), hash(65), "cold_a", "cold_b", "cold_c", "cold_d", "cold_e", "cold_f");
+        int completions = ClientPerfTimeline.syncCompletionCount();
+        var packet = new FutureTask<Void>(() -> {
+            receiveIndex(group);
+            return null;
+        });
+        var thread = new Thread(packet, "packet03-cold-catalog");
+        thread.setDaemon(true);
+        thread.start();
+        packet.get(SETTLE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        check(CLIENT_TASKS.size() <= 5, "packet 03 returns without waiting for more than four catalog callbacks");
+        drainOneRound(completions);
+        check(lastCompletion().loaded == group.declaredIds.length && lastCompletion().cacheHits == 0,
+            "every cold alias settles after registration capacity returns");
+        assertCatalogOnly(group, "cold window");
+    }
+
+    private static void staleDemandRound() throws Exception {
+        var old = new Group(hash(66), hash(67), "late_demand");
+        var replacement = new Group(hash(68), hash(69), old.canonical());
+        int completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(old);
+        drainOneRound(completions);
+        Runnable stale = demandPublication(old, old.canonical());
+        OpenYsmModelSyncClient.clearConnectionState();
+        OpenYsmModelSyncClient.beginConnection(null);
+        completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(replacement);
+        drainOneRound(completions);
+        stale.run();
+        assertCatalogOnly(replacement, "delayed demand after reconnect");
+        fetchOnDemand(replacement, replacement.canonical());
+    }
+
+    /** A/B one group: one requested model, then the sidecar hot reconnect must settle both logical IDs. */
     private static void mainColdThenHotRound() throws Exception {
         Group group = new Group(hash(1), hash(2), "model_a", "model_b");
 
         int completionsBefore = ClientPerfTimeline.syncCompletionCount();
         int requestsBefore = PAYLOAD_REQUESTS.get();
         receiveIndex(group);
-        check(PAYLOAD_REQUESTS.get() - requestsBefore == 1,
-            "B1 cold round requests exactly one physical download for the group");
-        simulateDownload(group);
         drainOneRound(completionsBefore);
         OpenYsmModelSyncClient.CompletionFeedback cold = lastCompletion();
         check(cold.status == C2SCompleteFeedback17.STATUS_SUCCESS, "B1 cold round completes successfully");
-        check(cold.loaded == 2, "B1 cold round registers both logical IDs (loaded=" + cold.loaded + ")");
-        check(cold.downloaded == 2, "B1 cold round counts two logical completions over one download");
-        check(cold.cacheHits == 0, "B1 cold round is not a cache hit");
-        check(OpenYsmModelSyncClient.sidecarHitsForTest() == 0, "B1 cold round reads no sidecar");
-        check(CatalogSidecar.read(group.h1, group.h2) != null, "B1 cold round writes the v2 sidecar");
-        assertIdsRegistered(group, "B1 cold");
+        check(cold.loaded == 2, "B1 cold round registers both catalog rows (loaded=" + cold.loaded + ")");
+        check(cold.downloaded == 0 && cold.cacheHits == 0, "B1 cold catalog does not transfer model data");
+        check(PAYLOAD_REQUESTS.get() == requestsBefore && DEMANDS.isEmpty(),
+            "B1 cold catalog sends neither packet 04 nor a demand request");
+        check(OpenYsmModelSyncClient.sidecarHitsForTest() == 0 && CatalogSidecar.read(group.h1, group.h2) == null,
+            "B1 cold catalog needs no parsed sidecar");
+        assertCatalogOnly(group, "B1 cold");
+        var alias = new ResourceLocation(ysmu.MODID, "model_b");
+        var preview = new PreviewKey(alias.getResourcePath(), ClientModelManager.previewContentKey(alias));
+        var advertised = new OpenYsmSyncInfo("model_b", "", group.h1, group.h2, FORMAT, false);
+        check(preview.equals(PreviewKey.of("model_b", null, advertised))
+            && DEMANDS.isEmpty() && PAYLOAD_REQUESTS.get() == requestsBefore,
+            "B1 a cold alias can request its server preview without downloading model data");
+        // Request the alias, not the canonical id. Its own grant and address must be used for the transfer.
+        fetchOnDemand(group, "model_b");
+        check(preview.signature().equals(ClientModelManager.previewContentKey(alias)),
+            "B1 installing the model preserves the preview identity");
+        check(CatalogSidecar.read(group.h1, group.h2) != null, "B1 demand writes the sidecar");
         var first = new ResourceLocation(ysmu.MODID, group.canonical());
         var previous = ModelIdentities.location(first);
         check(previous.value().equals("local:Mixed Case/model_a.MXC"), "cold address uses the remote local namespace");
 
         int hotCompletionsBefore = ClientPerfTimeline.syncCompletionCount();
         int hotRequestsBefore = PAYLOAD_REQUESTS.get();
+        OpenYsmModelSyncClient.clearConnectionState();
+        OpenYsmModelSyncClient.beginConnection(null);
         moved = true;
         receiveIndex(group);
         drainOneRound(hotCompletionsBefore);
@@ -155,7 +243,8 @@ public final class SameHashHotReconnectCheck {
         check(hot.loaded == 2, "B1 hot reconnect registers both logical IDs (loaded=" + hot.loaded + ")");
         check(hot.downloaded == 0, "B1 hot reconnect requests no download");
         check(hot.cacheHits == 2, "B1 hot reconnect counts two logical cache hits");
-        check(PAYLOAD_REQUESTS.get() - hotRequestsBefore == 0, "B1 hot reconnect sends no packet 04");
+        check(PAYLOAD_REQUESTS.get() == hotRequestsBefore && DEMANDS.isEmpty(),
+            "B1 hot reconnect sends no transfer request");
         check(OpenYsmModelSyncClient.sidecarHitsForTest() == 1,
             "B1 hot reconnect reads the sidecar once per content group");
         assertIdsRegistered(group, "B1 hot");
@@ -173,9 +262,9 @@ public final class SameHashHotReconnectCheck {
         int completionsBefore = ClientPerfTimeline.syncCompletionCount();
         int requestsBefore = PAYLOAD_REQUESTS.get();
         receiveIndex(granted);
-        check(PAYLOAD_REQUESTS.get() - requestsBefore == 1, "B1 subset round requests the granted group once");
-        simulateDownload(group);
         drainOneRound(completionsBefore);
+        check(PAYLOAD_REQUESTS.get() == requestsBefore && DEMANDS.isEmpty(), "B1 granted subset starts cold");
+        fetchOnDemand(granted, granted.canonical());
         OpenYsmModelSyncClient.CompletionFeedback feedback = lastCompletion();
         check(feedback.loaded == 1, "B1 subset registers only the granted ID (loaded=" + feedback.loaded + ")");
         check(feedback.total == 1, "B1 subset keeps the logical total at one");
@@ -183,6 +272,8 @@ public final class SameHashHotReconnectCheck {
         ResourceLocation withheldId = new ResourceLocation(ysmu.MODID, "grant_b");
         check(ClientModelManager.hasModelContent(grantedId), "B1 subset keeps granted content");
         check(!ClientModelManager.hasModelContent(withheldId), "B1 subset never registers the withheld alias");
+        check(!OpenYsmModelSyncClient.requestModelCache(withheldId) && DEMANDS.isEmpty(),
+            "B1 the withheld alias cannot request even the same content hash");
         check(ModelIdentities.location(withheldId) == null, "B1 a withheld alias has no command address");
         check(!ClientModelManager.hasReloadableClientCache(withheldId),
             "B1 subset never records a cache relation for the withheld alias");
@@ -200,7 +291,6 @@ public final class SameHashHotReconnectCheck {
             "B1 clearing the local selection drops the group priority");
 
         int completionsBefore = ClientPerfTimeline.syncCompletionCount();
-        simulateDownload(group);
         drainOneRound(completionsBefore);
         OpenYsmModelSyncClient.CompletionFeedback feedback = lastCompletion();
         check(feedback.loaded == 2, "B1 prioritized group still registers both IDs");
@@ -248,7 +338,7 @@ public final class SameHashHotReconnectCheck {
                 throw new RuntimeException("fixture injected registration queue rejection");
             }
             CLIENT_TASKS.add(task);
-        }, payload -> PAYLOAD_REQUESTS.incrementAndGet());
+        }, payload -> PAYLOAD_REQUESTS.incrementAndGet(), DEMANDS::add);
         int completionsBefore = ClientPerfTimeline.syncCompletionCount();
         receiveIndex(group);
         drainOneRound(completionsBefore);
@@ -263,6 +353,7 @@ public final class SameHashHotReconnectCheck {
         check(OpenYsmModelSyncClient.activationFailures().size() == 2, "rejected alias and canonical both get cards");
         OpenYsmModelSyncClient.clearConnectionState();
         check(OpenYsmModelSyncClient.activationFailures().isEmpty(), "disconnect retires failed entries");
+        installTransport();
     }
 
     /** One ID throws inside its client-thread task: it settles alone, the sibling still publishes. */
@@ -342,7 +433,7 @@ public final class SameHashHotReconnectCheck {
 
     /**
      * B2: a valid sidecar no longer proves that the payload file is still usable. Truncated, same-length damaged and
-     * deleted files must become a cache miss for this round and be downloaded anew; the old sidecar-first return
+     * deleted files must become a cache miss and be replaced on first demand. The old sidecar-first return
      * registered them as loaded and left the content permanently unreadable.
      */
     private static void corruptContentRecoveryRounds() throws Exception {
@@ -359,31 +450,22 @@ public final class SameHashHotReconnectCheck {
         int requestsBefore = PAYLOAD_REQUESTS.get();
         int completionsBefore = ClientPerfTimeline.syncCompletionCount();
         receiveIndex(group);
-        if (corruption == Corruption.DELETED) {
-            // The candidate list already ran: a file removed before this round is a plain miss.
-            check(
-                PAYLOAD_REQUESTS.get() - requestsBefore == 1,
-                "B2 " + label + ": a missing payload is requested in this round");
-        } else {
-            waitForRequests(requestsBefore + 1, 5_000L,
-                "B2 " + label + ": the damaged payload is requested instead of trusting the sidecar");
-        }
-        simulateDownload(group);
-        OpenYsmModelSyncClient.releaseDownloadSlotForTest(group.h1, group.h2);
         drainOneRound(completionsBefore);
-
         OpenYsmModelSyncClient.CompletionFeedback feedback = lastCompletion();
         check(feedback != null && feedback.status == C2SCompleteFeedback17.STATUS_SUCCESS,
-            "B2 " + label + ": the recovered round completes");
+            "B2 " + label + ": the catalog completes");
         check(feedback.loaded == 2, "B2 " + label + ": both logical IDs register (loaded=" + feedback.loaded + ")");
-        check(feedback.downloaded == 2, "B2 " + label + ": the fresh copy is counted as a download");
-        check(feedback.cacheHits == 0, "B2 " + label + ": the damaged entry is not counted as a cache hit");
+        check(feedback.downloaded == 0 && feedback.cacheHits == 0,
+            "B2 " + label + ": no eager download or false cache hit");
+        check(PAYLOAD_REQUESTS.get() == requestsBefore && DEMANDS.isEmpty(), "B2 " + label + ": waits for demand");
+        assertCatalogOnly(group, "B2 " + label);
+        fetchOnDemand(group, group.canonical());
         String fileName = YSMClientCache.generateCacheFileName(group.h1, group.h2, clientKey);
         check(fileName != null && YSMClientCache.verifyFileContent(new File(cacheDir(), fileName), group.h1, group.h2),
             "B2 " + label + ": the replacement payload verifies");
         check(CatalogSidecar.read(group.h1, group.h2) != null,
             "B2 " + label + ": the recovered content rewrites the sidecar");
-        assertIdsRegistered(group, "B2 " + label);
+        check(OpenYsmModelSyncClient.sidecarHitsForTest() == 0, "B2 no sidecar trusted before replacement");
     }
 
     /** A sidecar written by an incompatible version falls back to the full verified read without a download. */
@@ -394,7 +476,6 @@ public final class SameHashHotReconnectCheck {
         writeSidecarVersion(group, 1);
 
         int requestsBefore = PAYLOAD_REQUESTS.get();
-        int sidecarHitsBefore = OpenYsmModelSyncClient.sidecarHitsForTest();
         int completionsBefore = ClientPerfTimeline.syncCompletionCount();
         receiveIndex(group);
         drainOneRound(completionsBefore);
@@ -406,7 +487,7 @@ public final class SameHashHotReconnectCheck {
         check(feedback.cacheHits == 2, "B2 sidecar-v1: the payload still counts as a cache hit");
         check(feedback.downloaded == 0, "B2 sidecar-v1: no download is needed");
         check(PAYLOAD_REQUESTS.get() == requestsBefore, "B2 sidecar-v1: no packet 04 is sent");
-        check(OpenYsmModelSyncClient.sidecarHitsForTest() == sidecarHitsBefore,
+        check(OpenYsmModelSyncClient.sidecarHitsForTest() == 0,
             "B2 sidecar-v1: the incompatible sidecar is not counted as a hit");
         assertIdsRegistered(group, "B2 sidecar-v1");
     }
@@ -416,11 +497,10 @@ public final class SameHashHotReconnectCheck {
         Group group = new Group(hash(60), hash(61), "large_hot_a", "large_hot_b");
         byte[] large = buildClearPayload(512);
         seedCacheAndSidecar(group, large);
-        check(!java.util.Arrays.equals(large, clearPayload), "B2 large: the fixture payload is a separate large model");
+        check(!Arrays.equals(large, clearPayload), "B2 large: the fixture payload is a separate large model");
         long cacheBytes = new File(cacheDir(), YSMClientCache.generateCacheFileName(group.h1, group.h2, clientKey)).length();
 
         int requestsBefore = PAYLOAD_REQUESTS.get();
-        int sidecarHitsBefore = OpenYsmModelSyncClient.sidecarHitsForTest();
         int completionsBefore = ClientPerfTimeline.syncCompletionCount();
         receiveIndex(group);
         drainOneRound(completionsBefore);
@@ -431,11 +511,89 @@ public final class SameHashHotReconnectCheck {
         check(feedback.loaded == 2 && feedback.cacheHits == 2 && feedback.downloaded == 0,
             "B2 large: both IDs register as sidecar hits");
         check(PAYLOAD_REQUESTS.get() == requestsBefore, "B2 large: a valid large payload sends no packet 04");
-        check(OpenYsmModelSyncClient.sidecarHitsForTest() == sidecarHitsBefore + 1,
+        check(OpenYsmModelSyncClient.sidecarHitsForTest() == 1,
             "B2 large: the sidecar is reused");
         check(cacheBytes > 512L * 1024L,
             "B2 large: the verified cache entry really is large (" + cacheBytes + " bytes)");
         assertIdsRegistered(group, "B2 large");
+    }
+
+    private static void sharedCacheRounds(Path cacheRoot) throws Exception {
+        if (!NativeLoader.moduleUsable("cache_index")) {
+            System.out.println("SKIP remote SQLite integration: " + NativeLoader.status());
+            return;
+        }
+        GlobalCache.initialize(DirectoryAccess.ensureDirectory(cacheRoot.resolve("shared")));
+        if (!GlobalCache.enabled() && !NativeLoader.moduleUsable("cache_index")) {
+            System.out.println("SKIP remote SQLite integration: unsupported cache index ABI");
+            return;
+        }
+        check(GlobalCache.enabled(), "fixture opened its own shared SQLite cache");
+        var group = new Group(hash(70), hash(71), "shared_one", "shared_two");
+        int completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(group);
+        drainOneRound(completions);
+        assertCatalogOnly(group, "empty SQLite");
+        fetchOnDemand(group, group.canonical());
+        String key = YSMClientCache.generateCacheFileName(group.h1, group.h2, clientKey);
+        check(GlobalCache.contains(Role.REMOTE, GlobalCache.REMOTE_MODEL, key, GlobalCache.FORMAT),
+            "on-demand delivery published the shared file");
+        var file = new File(cacheDir(), key);
+        var main = new ResourceLocation(ysmu.MODID, group.canonical() + "/main");
+        corruptPayload(group, Corruption.DELETED);
+        ClientModelAccess.update(Set.of(group.canonical()), Set.of(), true);
+        try {
+            check(ClientModelManager.loadRawModelFromCache(main) == null && !file.exists(),
+                "revocation prevents a bound OpenYSM reader from restoring the working copy");
+        } finally {
+            ClientModelAccess.clear();
+        }
+        Files.createDirectory(file.toPath());
+        try {
+            check(ClientModelManager.loadRawModelFromCache(main) == null && file.isDirectory(),
+                "shared restoration cannot replace a non-file at the registered path");
+        } finally {
+            Files.delete(file.toPath());
+        }
+        for (var corruption : Corruption.values()) {
+            if (file.exists()) corruptPayload(group, corruption);
+            var raw = ClientModelManager.loadRawModelFromCache(main);
+            check(raw != null && group.canonical().equals(raw.modelId)
+                && YSMClientCache.verifyFileContent(file, group.h1, group.h2) && DEMANDS.isEmpty(),
+                "lazy OpenYSM reader verifies and restores the working copy after " + corruption);
+        }
+        for (var corruption : Corruption.values()) {
+            corruptPayload(group, corruption);
+            OpenYsmModelSyncClient.clearProjectionsForTest();
+            completions = ClientPerfTimeline.syncCompletionCount();
+            receiveIndex(group);
+            drainOneRound(completions);
+            check(lastCompletion().cacheHits == 2 && lastCompletion().downloaded == 0 && DEMANDS.isEmpty(),
+                "shared file repairs " + corruption + " without a download");
+            check(YSMClientCache.verifyFileContent(file, group.h1, group.h2), "repaired file verifies for " + corruption);
+            assertIdsRegistered(group, "shared " + corruption);
+        }
+
+        // Valid shared-file digest and valid sidecar, but the bytes belong to a different descriptor.
+        var mismatch = new Group(hash(72), hash(74), "wrong_identity");
+        seedCacheAndSidecar(mismatch);
+        corruptPayload(mismatch, Corruption.DELETED);
+        String otherKey = YSMClientCache.generateCacheFileName(mismatch.h1, mismatch.h2, clientKey);
+        check(GlobalCache.publish(Role.REMOTE, GlobalCache.REMOTE_MODEL, otherKey, GlobalCache.FORMAT, file.toPath()),
+            "fixture seeded a shared entry under the wrong identity");
+        completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(mismatch);
+        drainOneRound(completions);
+        check(lastCompletion().cacheHits == 0 && !new File(cacheDir(), otherKey).exists(),
+            "a wrong-identity shared hit cannot become the working copy");
+        assertCatalogOnly(mismatch, "wrong SQLite identity");
+        fetchOnDemand(mismatch, mismatch.canonical());
+        corruptPayload(mismatch, Corruption.DELETED);
+        completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(mismatch);
+        drainOneRound(completions);
+        check(lastCompletion().cacheHits == 1 && YSMClientCache.verifyFileContent(
+            new File(cacheDir(), otherKey), mismatch.h1, mismatch.h2), "demand replaced the incorrect SQLite row");
     }
 
     private static void corruptPayload(Group group, Corruption corruption) throws Exception {
@@ -445,7 +603,7 @@ public final class SameHashHotReconnectCheck {
             Files.delete(file.toPath());
             return;
         }
-        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "rw")) {
+        try (RandomAccessFile raf = new RandomAccessFile(file, "rw")) {
             long length = raf.length();
             if (corruption == Corruption.TRUNCATED) {
                 raf.setLength(Math.max(8L, length / 2L));
@@ -470,17 +628,80 @@ public final class SameHashHotReconnectCheck {
         Files.write(sidecar, encrypted);
     }
 
-    private static void waitForRequests(int expected, long timeoutMs, String label) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-        while (System.nanoTime() < deadline) {
-            if (PAYLOAD_REQUESTS.get() >= expected) {
-                check(PAYLOAD_REQUESTS.get() == expected, label);
-                return;
-            }
+    private static void assertCatalogOnly(Group group, String label) {
+        for (String name : group.declaredIds) {
+            var id = new ResourceLocation(ysmu.MODID, name);
+            check(ClientModelManager.hasModelContent(id) && ClientModelManager.isModelAvailable(id),
+                label + " keeps " + id + " selectable");
+            check(address(name).equals(ModelIdentities.location(id)), label + " publishes the address for " + id);
+            check(!ClientModelManager.hasReloadableClientCache(id), label + " binds no unverified file for " + id);
+            check(ClientModelManager.MODELS.get(id).contains(new ResourceLocation(ysmu.MODID, name + "/skin")),
+                label + " preserves packet 03 skin names for " + id);
+        }
+    }
+
+    private static long beginDemand(Group group, String name) {
+        var id = new ResourceLocation(ysmu.MODID, name);
+        check(DEMANDS.isEmpty() && OpenYsmModelSyncClient.isRemoteModel(id), "remote descriptor for " + id);
+        check(!ClientModelManager.ensureGeometry(id) && !ClientModelManager.ensureGeometry(id),
+            "geometry waits for the transfer of " + id);
+        var request = DEMANDS.poll();
+        check(request != null && DEMANDS.isEmpty(), "repeated frames request " + id + " only once");
+        ByteBuf wire = Unpooled.buffer();
+        try {
+            request.toBytes(wire);
+            long transferId = wire.readLong();
+            check(transferId != 0 && wire.readLong() == group.h1 && wire.readLong() == group.h2
+                && ByteBufUtils.readUTF8String(wire).equals(name) && !wire.isReadable(),
+                "request carries the advertised identity for " + id);
+            return transferId;
+        } finally {
+            wire.release();
+        }
+    }
+
+    private static void deliver(Group group, String name, long transferId, byte[] payload, int start, int end)
+        throws Exception {
+        var fragment = new S2COpenYsmCacheFragment(transferId, name, group.h1, group.h2,
+            S2COpenYsmCacheFragment.STATUS_DATA, payload.length, start, Arrays.copyOfRange(payload, start, end));
+        ByteBuf wire = Unpooled.buffer();
+        try {
+            fragment.toBytes(wire);
+            var decoded = new S2COpenYsmCacheFragment();
+            decoded.fromBytes(wire);
+            check(decoded.valid(), "fragment round-trips for " + name);
+            invoke(acceptOnDemandFragment, null, null, decoded);
+        } finally {
+            wire.release();
+        }
+    }
+
+    private static Runnable demandPublication(Group group, String name) throws Exception {
+        long transferId = beginDemand(group, name);
+        byte[] bytes = YsmCrypt.encryptServerCache(clearPayload, serverKey, group.h1, group.h2);
+        int middle = bytes.length / 2;
+        deliver(group, name, transferId, bytes, middle, bytes.length);
+        deliver(group, name, transferId, bytes, middle, bytes.length);
+        check(CLIENT_TASKS.isEmpty(), "a duplicate tail cannot publish a partial model");
+        deliver(group, name, transferId, bytes, 0, middle);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SETTLE_TIMEOUT_MS);
+        Runnable task;
+        while ((task = CLIENT_TASKS.poll()) == null) {
+            if (System.nanoTime() >= deadline) throw new AssertionError("timed out waiting for " + name);
             Thread.sleep(5L);
         }
-        throw new AssertionError(
-            label + " (timed out: requests=" + PAYLOAD_REQUESTS.get() + ", expected=" + expected + ")");
+        check(!ClientModelManager.ensureGeometry(new ResourceLocation(ysmu.MODID, name)) && DEMANDS.isEmpty(),
+            "a queued client publication still owns its transfer");
+        return task;
+    }
+
+    private static void fetchOnDemand(Group group, String name) throws Exception {
+        int completions = ClientPerfTimeline.syncCompletionCount();
+        demandPublication(group, name).run();
+        var id = new ResourceLocation(ysmu.MODID, name);
+        check(ClientModelManager.hasReloadableClientCache(id) && address(name).equals(ModelIdentities.location(id)),
+            "demand binds the verified file to its current catalog address for " + name);
+        check(ClientPerfTimeline.syncCompletionCount() == completions, "demand does not complete the catalog twice");
     }
 
     private enum Corruption {
@@ -532,7 +753,7 @@ public final class SameHashHotReconnectCheck {
         invalidFragment(1160, 8, 7, new byte[] { 3, 4 }, "out of range");
         Group group = new Group(hash(1170), hash(1171), "record_bound");
         int before = ClientPerfTimeline.syncCompletionCount();
-        receiveIndex(group);
+        receiveLegacyTransfer(group);
         byte[] first = { 1 };
         for (int i = 0; i < 16_384; i++) fragment(group, 2, 0, first);
         check(OpenYsmModelSyncClient.pendingModelsForTest() == 1, "identical retransmits do not fill a gap");
@@ -544,7 +765,7 @@ public final class SameHashHotReconnectCheck {
     private static void invalidFragment(int salt, int total, int offset, byte[] bytes, String label) throws Exception {
         Group group = new Group(hash(salt), hash(salt + 1), "bad_a", "bad_b");
         int before = ClientPerfTimeline.syncCompletionCount();
-        receiveIndex(group);
+        receiveLegacyTransfer(group);
         fragment(group, 8, 2, new byte[] { 1, 2 });
         fragment(group, total, offset, bytes);
         check(OpenYsmModelSyncClient.pendingModelsForTest() == 0, label + " retires both aliases");
@@ -558,7 +779,7 @@ public final class SameHashHotReconnectCheck {
         byte[] bytes = YsmCrypt.encryptServerCache(clearPayload, serverKey, group.h1, group.h2);
         int split = bytes.length / 2;
         int before = ClientPerfTimeline.syncCompletionCount();
-        receiveIndex(group);
+        receiveLegacyTransfer(group);
         byte[] tail = new byte[bytes.length - split];
         System.arraycopy(bytes, split, tail, 0, tail.length);
         fragment(group, bytes.length, split, tail);
@@ -590,7 +811,6 @@ public final class SameHashHotReconnectCheck {
     }
 
     private static void receiveIndex(Group... groups) throws Exception {
-        key1Field.set(null, key(41));
         OpenYsmModelSyncClient.preparePacket03ForTest();
         byte[] packet = buildPacket03(groups);
         try (YSMByteBuf buffer = new YSMByteBuf(Unpooled.wrappedBuffer(packet))) {
@@ -598,25 +818,48 @@ public final class SameHashHotReconnectCheck {
         }
     }
 
-    private static void simulateDownload(Group group) throws Exception {
-        simulateDownload(group, clearPayload);
+    private static Field field(Class<?> owner, String name) throws Exception {
+        Field result = owner.getDeclaredField(name);
+        result.setAccessible(true);
+        return result;
     }
 
-    private static void simulateDownload(Group group, byte[] payload) throws Exception {
-        byte[] serverCache = YsmCrypt.encryptServerCache(payload, serverKey, group.h1, group.h2);
-        Object progress = OpenYsmModelSyncClient.currentProgressForTest();
-        Object context = OpenYsmModelSyncClient.serverModelForTest(group.h1, group.h2);
-        Object cacheContext = cacheContextConstructor.newInstance(FOLDER_HEX, clientKey);
-        invoke(processDownloadedModel,
-            null,
-            progress,
-            ClientModelManager.currentGeneration(),
-            group.h1,
-            group.h2,
-            serverCache,
-            serverKey,
-            context,
-            cacheContext);
+    /**
+     * Packet 03 no longer issues packet 04. Exercise the compatibility parser in a separate round with a real
+     * request permit, so the new cold catalog cannot race packet 05 or make its fragment tests pass spuriously.
+     */
+    @SuppressWarnings("unchecked")
+    private static void receiveLegacyTransfer(Group group) throws Exception {
+        OpenYsmModelSyncClient.resetConnectionState();
+        OpenYsmModelSyncClient.preparePacket03ForTest();
+        Class<?> client = OpenYsmModelSyncClient.class;
+        Class<?> progressType = Class.forName(client.getName() + "$SyncProgress");
+        var constructor = progressType.getDeclaredConstructor(int.class, long.class, int.class);
+        constructor.setAccessible(true);
+        Object progress = constructor.newInstance(0, field(client, "syncToken").getLong(null), group.declaredIds.length);
+        field(client, "currentProgress").set(null, progress);
+        field(client, "currentCacheFolderName").set(null, FOLDER_HEX);
+        field(client, "serverKey").set(null, serverKey);
+        field(client, "clientKey").set(null, clientKey);
+        var remote = contextType.getDeclaredConstructor(long.class, long.class, String.class, int.class, int.class,
+            CatalogLocation.class);
+        remote.setAccessible(true);
+        Object canonical = remote.newInstance(group.h1, group.h2, group.canonical(), 0, FORMAT, address(group.canonical()));
+        var aliases = (List<Object>) field(contextType, "aliases").get(canonical);
+        for (int i = 1; i < group.declaredIds.length; i++) {
+            String name = group.declaredIds[i];
+            aliases.add(remote.newInstance(group.h1, group.h2, name, 0, FORMAT, address(name)));
+        }
+        var models = (Map<UUID, Object>) field(client, "SERVER_MODELS").get(null);
+        models.put(new UUID(group.h1, group.h2), canonical);
+        Method request = client.getDeclaredMethod("enqueueDownloadRequests", progressType, List.class, byte[].class);
+        request.setAccessible(true);
+        int before = PAYLOAD_REQUESTS.get();
+        invoke(request, null, progress, List.of(canonical), key(41));
+        check(PAYLOAD_REQUESTS.get() == before + 1, "packet 04 reserves one transfer before packet 05");
+        Method complete = client.getDeclaredMethod("markCacheProcessingComplete", progressType);
+        complete.setAccessible(true);
+        invoke(complete, null, progress);
     }
 
     private static void seedCacheAndSidecar(Group group) throws Exception {
@@ -670,9 +913,13 @@ public final class SameHashHotReconnectCheck {
                     out.writeVarInt(0);
                     out.writeVarInt(FORMAT);
                     CatalogAddressCodec.write(out.getRawBuf(), address(modelId));
+                    out.writeVarInt(Type.FOLDER.ordinal());
+                    out.writeVarInt(1);
+                    out.writeString("skin");
                 }
             }
-            out.writeVarInt(0);
+            out.writeVarInt(0); // Empty pack list.
+            out.writeVarInt(0); // Reserved trailer, as in OpenYsmModelSyncServer.sendPacket03.
             return out.toArray();
         }
     }
@@ -737,7 +984,7 @@ public final class SameHashHotReconnectCheck {
             BufferedImage image = new BufferedImage(Math.max(1, imageSize), Math.max(1, imageSize),
                 BufferedImage.TYPE_INT_ARGB);
             if (imageSize > 1) {
-                java.util.Random random = new java.util.Random(42L + imageSize);
+                Random random = new Random(42L + imageSize);
                 for (int y = 0; y < image.getHeight(); y++) {
                     for (int x = 0; x < image.getWidth(); x++) {
                         image.setRGB(x, y, random.nextInt());
@@ -769,17 +1016,11 @@ public final class SameHashHotReconnectCheck {
         contextConstructor = contextType
             .getDeclaredConstructor(long.class, long.class, String.class, int.class, int.class);
         contextConstructor.setAccessible(true);
-        cacheContextType = Class.forName(client.getName() + "$CacheContext");
-        cacheContextConstructor = cacheContextType.getDeclaredConstructor(String.class, byte[].class);
-        cacheContextConstructor.setAccessible(true);
-        Class<?> progressType = Class.forName(client.getName() + "$SyncProgress");
-        processDownloadedModel = client.getDeclaredMethod("processDownloadedModel", progressType, long.class,
-            long.class, long.class, byte[].class, byte[].class, contextType, cacheContextType);
-        processDownloadedModel.setAccessible(true);
+        acceptOnDemandFragment = client.getDeclaredMethod("acceptOnDemandFragment", NetworkManager.class,
+            S2COpenYsmCacheFragment.class);
+        acceptOnDemandFragment.setAccessible(true);
         parseModel = client.getDeclaredMethod("parseModel", byte[].class, contextType);
         parseModel.setAccessible(true);
-        key1Field = client.getDeclaredField("key1");
-        key1Field.setAccessible(true);
     }
 
     private static Object invoke(Method method, Object target, Object... args) throws Exception {

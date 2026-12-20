@@ -13,6 +13,7 @@ import net.minecraft.entity.Entity;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.world.World;
 
+import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.util.ModelIdUtil;
 
 /**
@@ -48,6 +49,7 @@ public final class ModelTargetRetention {
 
         private final ModelTargetRetention owner;
         private Entry current;
+        private boolean delivered;
 
         public Binding() {
             this(INSTANCE);
@@ -75,9 +77,27 @@ public final class ModelTargetRetention {
                 }
                 if (modelId != null) {
                     current = owner.targets.computeIfAbsent(modelId, Entry::new);
+                    delivered = false;
                     current.consumers++;
                     owner.unused.remove(modelId);
                 }
+            }
+        }
+
+        /**
+         * ModelRenderTargetCache.java:735-768 and EntityModelDemand.java:360-376. A ready lease records
+         * its first successful installation. Probes, pending requests and fallback draws cannot consume it.
+         */
+        public void recordDelivery(ResourceLocation drawn) {
+            synchronized (owner) {
+                if (delivered || current == null
+                    || !current.published
+                    || !(current.id.equals(drawn) || current.mainId.equals(drawn))
+                    || owner.targets.get(current.id) != current
+                    || !ClientModelManager.isModelReady(current.id)) return;
+                delivered = true;
+                var container = ClientModelManager.remoteContainer(current.id);
+                if (container != null) GlobalCache.recordUsage(container);
             }
         }
 
@@ -105,6 +125,14 @@ public final class ModelTargetRetention {
             if (mainId == null) request(entity, null);
             else INSTANCE.requests.computeIfAbsent(entity, ignored -> new Binding())
                 .bindMain(mainId);
+        }
+    }
+
+    /** First-person and sub-entity draws use their requested binding directly. */
+    public static void recordDelivery(Entity entity, ResourceLocation drawn) {
+        synchronized (INSTANCE) {
+            var binding = INSTANCE.requests.get(entity);
+            if (binding != null) binding.recordDelivery(drawn);
         }
     }
 

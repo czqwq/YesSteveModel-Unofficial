@@ -34,6 +34,7 @@ import com.fox.ysmu.client.audio.MolangSoundPlayback;
 import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
 import com.fox.ysmu.client.renderer.ReplacementPose;
 import com.fox.ysmu.expression.host.ModelSoundId;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 import com.fox.ysmu.util.ModelIdUtil;
 
 import software.bernie.geckolib3.core.PlayState;
@@ -451,6 +452,7 @@ public final class ProjectileControllerRuntime {
                         .get())
                     > 0.000001d;
             } catch (RuntimeException failure) {
+                MolangExecutionFailures.rethrowIfExtensionFailure(failure);
                 OpenYsmAnimationControllerRegistry.warnOnce(
                     "sub-condition:" + text,
                     "Failed to evaluate replacement condition " + text + ": " + failure);

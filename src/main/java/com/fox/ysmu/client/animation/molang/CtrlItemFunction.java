@@ -8,6 +8,7 @@ import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 import com.fox.ysmu.compat.BackhandCompat;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 
 import software.bernie.geckolib3.core.molang.MolangStringPool;
 
@@ -65,6 +66,7 @@ public class CtrlItemFunction extends Function {
             ItemStack stack = handStack(player, mainHand);
             return CtrlItemMatcher.matches(stack, matcher) ? 1.0d : 0.0d;
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             return 0.0d;
         }
     }

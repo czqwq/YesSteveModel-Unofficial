@@ -4,6 +4,8 @@ import java.util.function.Supplier;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
+
 /**
  * 动画控制脚本的执行入口（wiki: molang/script「动画控制」）。
  *
@@ -62,6 +64,7 @@ public final class AnimationControlScripts {
             result = scope.result();
             result.setAction(AnimationControlScope.actionOf(predicate));
         } catch (RuntimeException e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             // 脚本报错不能改变动画：按"无操作"处理，让静态映射/内置谓词继续工作。
             return new AnimationControlResult();
         }

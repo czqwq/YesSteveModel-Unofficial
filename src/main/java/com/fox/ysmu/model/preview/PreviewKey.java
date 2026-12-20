@@ -21,11 +21,15 @@ public record PreviewKey(String model, String signature) {
     public PreviewKey {
         if (model == null || model.isBlank()
             || model.getBytes(StandardCharsets.UTF_8).length > MAX_NAME_BYTES
-            || signature == null
-            || !SIGNATURE.matcher(signature)
-                .matches()) {
+            || !validSignature(signature)) {
             throw new IllegalArgumentException("Invalid preview identity");
         }
+    }
+
+    /** Both the presentation cache and remote usage consume the verified registration identity. */
+    public static boolean validSignature(String signature) {
+        return signature != null && SIGNATURE.matcher(signature)
+            .matches();
     }
 
     public static PreviewKey of(String id, ServerModelInfo legacy, OpenYsmSyncInfo open) {

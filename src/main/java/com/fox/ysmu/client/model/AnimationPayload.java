@@ -28,17 +28,20 @@ public final class AnimationPayload {
     private static final AnimationPayload EMPTY = new AnimationPayload(
         null,
         Collections.emptyMap(),
+        Collections.emptyMap(),
         Collections.emptyMap());
 
     private final String identity;
     private final Map<String, byte[]> files;
     private final Map<String, RawYsmModel.RawAnimationFile> structured;
+    private final Map<String, String> replacementDomains;
 
     private AnimationPayload(String identity, Map<String, byte[]> files,
-        Map<String, RawYsmModel.RawAnimationFile> structured) {
+        Map<String, RawYsmModel.RawAnimationFile> structured, Map<String, String> replacementDomains) {
         this.identity = identity;
         this.files = files;
         this.structured = structured;
+        this.replacementDomains = replacementDomains;
     }
 
     /**
@@ -59,17 +62,25 @@ public final class AnimationPayload {
         Map<String, RawYsmModel.RawAnimationFile> structured = data.getPreParsedAnimations();
         boolean noFiles = files == null || files.isEmpty();
         boolean noStructured = structured == null || structured.isEmpty();
-        if (noFiles && noStructured) {
+        // RawModelAssembler.java:357-362 omits the entire set when every clip is inherited.
+        var domains = data.getReplacementDomains();
+        if (noFiles && noStructured && domains.isEmpty()) {
             return EMPTY;
         }
         return new AnimationPayload(
             data.getBakeIdentity(),
             noFiles ? Collections.emptyMap() : files,
-            noStructured ? Collections.emptyMap() : structured);
+            noStructured ? Collections.emptyMap() : structured,
+            domains);
     }
 
     public boolean isEmpty() {
-        return this.files.isEmpty() && this.structured.isEmpty();
+        return this.files.isEmpty() && this.structured.isEmpty() && replacementDomains.isEmpty();
+    }
+
+    /** Includes targets without a local animation file, independently of {@link #keys()}. */
+    public Map<String, String> replacementDomains() {
+        return replacementDomains;
     }
 
     /** Every key of the payload, JSON files first and then structures, each in its own insertion order. */
@@ -110,6 +121,6 @@ public final class AnimationPayload {
         remainingFiles.remove(key);
         Map<String, RawYsmModel.RawAnimationFile> remainingStructured = new LinkedHashMap<>(this.structured);
         remainingStructured.remove(key);
-        return new AnimationPayload(this.identity, remainingFiles, remainingStructured);
+        return new AnimationPayload(this.identity, remainingFiles, remainingStructured, replacementDomains);
     }
 }

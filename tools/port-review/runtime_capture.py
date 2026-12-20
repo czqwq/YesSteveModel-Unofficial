@@ -1,6 +1,7 @@
 """Prepare or verify one isolated YSMU integrated-server capture. Never starts the game."""
 
 import argparse
+import csv
 import json
 from pathlib import Path
 import re
@@ -334,8 +335,27 @@ def verify(base, preview=False, offscreen=False, picker=False, commands=False, r
         require(result and int(result[2]) > 0 and result[3] == result[5] == "0",
                 "Preview repair skipped completion or reported errors")
 
+    with (base / "shots/head_results.tsv").open(encoding="utf-8-sig", newline="") as stream:
+        heads = [row for row in csv.DictReader(stream, delimiter="\t")
+                 if row["model"] == "misc/4_default_controllers"]
+    poses = ("neutral", "look_up", "look_down", "turn_left", "turn_right")
+    require([row["item"] for row in heads] == [*poses, "PITCH_RANGE", "YAW_RANGE"]
+            and heads[0]["verdict"] == "BASELINE"
+            and all(row["verdict"] == "PASS" for row in heads[1:]), f"Head rotations: {heads}")
+    for row, expected in zip(heads[-2:], (80.0, -140.0)):
+        require(float(row["expectedDeg"]) == expected
+                and abs(float(row["correctedOrRawDeg"]) - expected) <= abs(expected) * 0.15,
+                f"Unexpected head sweep: {row}")
+    print(f"HEAD_CAPTURE_RESULT pass pitch={heads[-2]['correctedOrRawDeg']} yaw={heads[-1]['correctedOrRawDeg']}")
     names = [p for p in screenshots.glob("model1_shot*.png")]
     require(len(names) == 7, f"Expected 7 camera shots, found {len(names)}")
+    names.extend(screenshots / f"model1_head{i}_{pose}.png" for i, pose in enumerate(poses))
+    for shot, clip in ((4, "walk"), (5, "run")):
+        require(re.search(rf"\[YSMU-DEBUG\]\[LOCO\] shot={shot} .*mainState={clip} clip={clip}\b", log),
+                f"Expected {clip} in camera shot {shot}")
+    require("PASS authored default sword combo enters attack1/attack2/attack3" in log,
+            "The shipped default controllers did not complete the sword combo")
+    names.extend(screenshots / f"model1_attack_{pose}.png" for pose in ("empty", "sword", "combo"))
     for path in [screenshots / "runtime_physics.png", *names]:
         with path.open("rb") as png:
             require(png.read(8) == b"\x89PNG\r\n\x1a\n", f"Invalid screenshot: {path}")

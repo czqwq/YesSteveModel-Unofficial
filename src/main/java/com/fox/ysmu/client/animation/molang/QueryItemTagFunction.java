@@ -13,6 +13,7 @@ import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.core.molang.MolangStringPool;
@@ -83,6 +84,7 @@ public class QueryItemTagFunction extends Function {
             // all_tags：所有标签都命中才算真；一个标签都没写时不算命中（与 OpenYSM 的空参数一致）。
             return requireAll ? (checked > 0 && matchedAny ? 1.0d : 0.0d) : 0.0d;
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             return 0.0d;
         }
     }

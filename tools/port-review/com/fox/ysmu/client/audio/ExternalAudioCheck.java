@@ -33,6 +33,8 @@ import com.fox.ysmu.model.resource.mxc.MxcModelReader;
 import com.fox.ysmu.model.resource.mxc.PortReviewCheck;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawDataFile;
+import com.fox.ysmu.model.storage.RemoteUsageCheck;
+import com.fox.ysmu.nativebridge.NativeCacheIndex;
 
 public final class ExternalAudioCheck {
 
@@ -161,6 +163,24 @@ public final class ExternalAudioCheck {
         } finally {
             ClientModelAccess.clear();
             YSMSoundManager.retireModelSounds(id);
+        }
+    }
+
+    /** ClientAudioRuntimeIntegrationTest.java:734-788. Record use only when the receiver gets a chunk. */
+    public static void checkRemoteDelivery(NativeCacheIndex probe) throws Exception {
+        String identity = "o:deca:f";
+        var cursor = new AudioChunkCursor(List.of(ByteBuffer.allocate(1)), null, null, identity);
+        try {
+            expect(IllegalArgumentException.class, () -> cursor.request(1), "invalid index refused");
+            RemoteUsageCheck.awaitBatch(probe);
+            check(probe.readUsage(identity) < 0, "opening a cursor and failing a request preserve usage");
+            try (var chunk = cursor.request(0).join()) {
+                check(chunk.data().remaining() == 1, "accepted chunk transferred");
+            }
+            RemoteUsageCheck.awaitBatch(probe);
+            check(probe.readUsage(identity) > 0, "first accepted chunk records usage");
+        } finally {
+            cursor.close();
         }
     }
 

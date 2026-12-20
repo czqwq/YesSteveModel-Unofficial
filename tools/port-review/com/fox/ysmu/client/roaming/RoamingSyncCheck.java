@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -12,13 +13,20 @@ import java.util.UUID;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.animation.molang.PackUserFunctions;
+import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.data.WheelDeclarations;
 import com.fox.ysmu.diagnostics.ResourceTraceCheck;
+import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.catalog.ModelIdentities;
+import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawDataFile;
 import com.fox.ysmu.model.storage.PlayerPreferences;
 import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.network.message.C2SRoamingChanges;
 import com.fox.ysmu.network.message.RoamingPacketCheck;
 import com.fox.ysmu.network.message.S2CRoamingState;
+import com.fox.ysmu.util.DeferredWork;
+import com.fox.ysmu.util.ModelIdUtil;
 
 import io.netty.buffer.Unpooled;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
@@ -82,12 +90,75 @@ public final class RoamingSyncCheck {
                 && ClientRoamingStore.matches(id, 66, 4L) && ClientRoamingStore.valuesFor(id, 66).get("v.roaming.a") == 2.0,
                 "old intent cannot patch a reselected model");
             checkScopedInstallation();
+            checkLateDefault();
             checkPackets(id, wire);
             if (NativeLoader.moduleUsable("storage")) checkStorage(id, fields, all);
             else System.out.println("ROAMING_STORAGE_SKIPPED native storage is unavailable");
             System.out.println("ROAMING_SYNC_RESULT checks=" + checks + " fail=0");
         } finally {
             ClientRoamingStore.clear(id);
+        }
+    }
+
+    private static void checkLateDefault() {
+        var player = UUID.randomUUID();
+        var model = new ResourceLocation("ysmu", "early_remote");
+        var main = ModelIdUtil.getMainId(model);
+        var source = ExtendedModelInfo.intrinsicDefaultModelId();
+        var target = new ModelData(model.getResourcePath(), Type.FOLDER, Map.of(), Map.of(), Map.of());
+        var builtin = new ModelData(source.getResourcePath(), Type.FOLDER, Map.of(), Map.of(), Map.of());
+        var own = new WheelDeclarations.Values();
+        own.stableModelId = "author/early";
+        own.hasRoamingDeclaration = true;
+        own.roamingFields = List.of("own", "shared");
+        var defaults = new WheelDeclarations.Values();
+        defaults.stableModelId = "builtin/default";
+        defaults.hasRoamingDeclaration = true;
+        defaults.roamingFields = List.of("extra_self", "inherited", "shared");
+        builtin.setBorrowedMainRoamingFields(List.of("inherited", "shared"));
+        try {
+            check(ModelIdentities.publish(model, own, target, null).isEmpty(), "ordinary target adds no default slots");
+            ClientRoamingKeys.accept(model, "1".repeat(64));
+            int key = ClientRoamingKeys.keyFor(model);
+            var before = Map.of("v.roaming.own", 1.0, "v.roaming.shared", 2.0, "v.roaming.inherited", 3.0,
+                "v.roaming.extra_self", 4.0);
+            ClientRoamingStore.acceptState(player, key, 9L, before, true);
+            ClientRoamingSync.applyRemote(null, model, before, true);
+            check(MolangPhysicsRuntime.snapshotVariables(null, main).equals(Map.of(
+                "v.roaming.own", 1.0, "v.roaming.shared", 2.0)), "only already declared fields install before default");
+            var patch = Map.of("v.roaming.inherited", 5.0);
+            ClientRoamingStore.acceptState(player, key, 9L, patch, false);
+            ClientRoamingSync.applyRemote(null, model, patch, false);
+            MolangPhysicsRuntime.applyRoaming(null, main, Map.of("v.roaming.shared", 6.0, "v.roaming.own", 7.0), false);
+            var added = ModelIdentities.publish(source, defaults, builtin, null);
+            ClientRoamingKeys.accept(source, "2".repeat(64), added);
+            check(added.equals(Set.of("shared", "inherited"))
+                && !ClientRoamingStore.containsModel(ClientRoamingKeys.keyFor(source)),
+                "the default expands other installations without a default player snapshot");
+            var restored = ClientRoamingSync.borrowedValues(player, model, 9L, added);
+            check(restored.equals(patch), "late binding uses the latest retained value only for new MAIN fields");
+            MolangPhysicsRuntime.applyRoaming(null, main, restored, false);
+            check(MolangPhysicsRuntime.snapshotVariables(null, main).equals(Map.of(
+                "v.roaming.own", 7.0, "v.roaming.shared", 6.0, "v.roaming.inherited", 5.0)),
+                "a late default never replaces script edits or injects default-only settings");
+            var repeated = ModelIdentities.publish(source, defaults, builtin, null);
+            check(repeated.isEmpty() && ClientRoamingSync.borrowedValues(player, model, 9L, repeated).isEmpty(),
+                "reloading identical default declarations cannot replay a snapshot");
+            check(ClientRoamingSync.borrowedValues(player, model, 10L, added).isEmpty(),
+                "a later selection cannot inherit an old intent");
+            ClientRoamingKeys.accept(model, "3".repeat(64));
+            check(ClientRoamingSync.borrowedValues(player, model, 9L, added).isEmpty(),
+                "replacement content cannot inherit the old content snapshot");
+            ClientRoamingKeys.accept(model, "1".repeat(64));
+            ModelIdentities.clear();
+            check(ClientRoamingSync.borrowedValues(player, model, 9L, added).isEmpty(),
+                "retired catalog members cannot be restored by a delayed publication");
+        } finally {
+            ClientRoamingStore.clear(player);
+            ClientRoamingKeys.clear();
+            ModelIdentities.clear();
+            MolangPhysicsRuntime.retireScope(null, main);
+            DeferredWork.drainClient();
         }
     }
 

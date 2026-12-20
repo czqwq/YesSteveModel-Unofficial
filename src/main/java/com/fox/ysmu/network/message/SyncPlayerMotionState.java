@@ -135,10 +135,9 @@ public class SyncPlayerMotionState implements IMessage {
             // N-10: never let a handler body escape into FML's catch(Throwable) -> rejectHandshake.
             try {
                 if (ctx.side == Side.CLIENT && message != null && message.isValid() && message.getPlayerId() != null) {
-                    if (ServerSwitchState.acceptsCatalog(
-                        ctx.getClientHandler()
-                            .getNetworkManager()))
-                        ysmu.proxy.handlePlayerMotionState(message);
+                    var connection = ctx.getClientHandler()
+                        .getNetworkManager();
+                    ServerSwitchState.submitPlayerState(connection, () -> ysmu.proxy.handlePlayerMotionState(message));
                 }
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to apply synced YSM player motion state", e);

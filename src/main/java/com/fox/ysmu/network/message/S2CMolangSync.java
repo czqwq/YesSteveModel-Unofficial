@@ -97,13 +97,14 @@ public class S2CMolangSync implements IMessage {
                 if (!message.parsed) {
                     return null;
                 }
-                var mc = Minecraft.getMinecraft();
-                var connection = ctx.getClientHandler();
-                mc.func_152344_a(() -> {
-                    if (connection != mc.getNetHandler()
-                        || !ServerSwitchState.acceptsCatalog(connection.getNetworkManager())
-                        || mc.theWorld == null
-                        || mc.thePlayer != null && message.entityId == mc.thePlayer.getEntityId()) return;
+                var connection = ctx.getClientHandler()
+                    .getNetworkManager();
+                // ClientPlayerStateHandler.java:61-68. PendingRemoteReplay still requires the selected
+                // intent and matching installed model before the script can run.
+                ServerSwitchState.submitPlayerState(connection, () -> {
+                    var mc = Minecraft.getMinecraft();
+                    if (mc.theWorld == null || mc.thePlayer != null && message.entityId == mc.thePlayer.getEntityId())
+                        return;
                     PendingRemoteReplay.enqueue(
                         message.entityId,
                         message.intentId,

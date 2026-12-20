@@ -49,6 +49,7 @@ public final class CatalogScanCheck {
             AssetDirectoryCheck.run(game, sandbox);
             Path home = sandbox.resolve("shared");
             ServerModelManager.initializeModelRoots(game, Map.of("YSM_HOME", home.toString()));
+            AssetDirectoryCheck.verifyGlobalPreferences(home);
             Path global = home.resolve("model");
             check(Files.isSameFile(ServerModelManager.defaultModelsRoot(), global), "global default source folder");
             check(ServerModelManager.rootKindOf(global) == CatalogRootKind.GLOBAL, "global origin");

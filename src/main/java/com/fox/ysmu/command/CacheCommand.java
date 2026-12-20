@@ -14,6 +14,7 @@ import net.minecraft.util.ChatComponentTranslation;
 import com.fox.ysmu.diagnostics.ResourceTrace;
 import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.model.storage.CacheMaintenance;
+import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.ysmu;
 
 /**
@@ -25,7 +26,8 @@ public final class CacheCommand implements AutoCloseable {
     public static final CacheCommand CLIENT = new CacheCommand("ysmclient");
     public static final CacheCommand SERVER = new CacheCommand("ysm");
 
-    private record Pending(ICommandSender sender, BooleanSupplier current, CompletableFuture<Void> result) {}
+    private record Pending(ICommandSender sender, BooleanSupplier current, String region,
+        CompletableFuture<Void> result) {}
 
     private final String root;
     private final ArrayDeque<Pending> pending = new ArrayDeque<>();
@@ -50,9 +52,20 @@ public final class CacheCommand implements AutoCloseable {
             || args.length == 3 && !"all".equalsIgnoreCase(args[2]))
             throw new WrongUsageException("commands.ysm.cache.help", root);
         try (var binding = StorageTrace.use(this == CLIENT ? ResourceTrace.client() : ResourceTrace.server())) {
-            pending.addLast(new Pending(sender, current, CacheMaintenance.pruneNext(args.length == 3)));
+            schedule(sender, current, false, false);
+            if (GlobalCache.enabled()) schedule(sender, current, true, args.length == 3);
+            else if (current.getAsBoolean())
+                sender.addChatMessage(new ChatComponentTranslation("commands.ysm.cache.global_disabled"));
+        }
+    }
+
+    private void schedule(ICommandSender sender, BooleanSupplier current, boolean global, boolean all) {
+        String region = global ? "commands.ysm.cache.global" : "commands.ysm.cache.local";
+        try {
+            var result = global ? GlobalCache.pruneNext(all) : CacheMaintenance.pruneNext(false);
+            pending.addLast(new Pending(sender, current, region, result));
         } catch (RuntimeException failure) {
-            if (current.getAsBoolean()) reportFailure(sender, failure);
+            if (current.getAsBoolean()) reportFailure(sender, region, failure);
         }
     }
 
@@ -73,17 +86,14 @@ public final class CacheCommand implements AutoCloseable {
                     .addChatMessage(
                         new ChatComponentTranslation(
                             "commands.ysm.cache.scheduled",
-                            new ChatComponentTranslation("commands.ysm.cache.local")));
+                            new ChatComponentTranslation(command.region())));
             } catch (CompletionException | CancellationException failure) {
-                reportFailure(command.sender(), failure);
+                reportFailure(command.sender(), command.region(), failure);
             }
-            // AssetPaths.java:75-108. YSMU has one physical instance root and no shared global data root.
-            command.sender()
-                .addChatMessage(new ChatComponentTranslation("commands.ysm.cache.global_disabled"));
         }
     }
 
-    private static void reportFailure(ICommandSender sender, Throwable failure) {
+    private static void reportFailure(ICommandSender sender, String region, Throwable failure) {
         ysmu.LOG.warn("Cache prune-next reset failed", failure);
         String key = "commands.ysm.cache.invalid";
         // PublicFailure.java:10-23 never exposes a host path or exception message in chat.
@@ -97,7 +107,7 @@ public final class CacheCommand implements AutoCloseable {
         sender.addChatMessage(
             new ChatComponentTranslation(
                 "commands.ysm.cache.failure",
-                new ChatComponentTranslation("commands.ysm.cache.local"),
+                new ChatComponentTranslation(region),
                 new ChatComponentTranslation(key)));
     }
 

@@ -2,6 +2,8 @@ import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.compile.JavaCompile
 
+import java.nio.file.Files
+
 tasks.register('historicalBinaryCheck', JavaExec) {
     group = 'verification'
     dependsOn 'compilePortReview', 'processResources'
@@ -18,6 +20,7 @@ def compileReview = tasks.register('compilePortReview', JavaCompile) {
     source = fileTree('tools/port-review') {
         include '**/*.java'
         exclude 'packaged/**'
+        exclude 'contract/**'
     }
     classpath = files(mainSources.output, mainSources.runtimeClasspath)
     destinationDirectory.set(checkClasses)
@@ -401,6 +404,54 @@ tasks.register('packagedMolangCheck', JavaExec) {
 // Compile against the *shaded* distribution. The development engine or a loose compiler would mask missing classes.
 def expressionSmokeClasses = layout.buildDirectory.dir('packaged-expression-check')
 def packagedMod = fileTree(layout.buildDirectory.dir('libs')) { include "*-${project.version}.jar" }
+// Exercise the actual distribution, including relocation and the JVM Downgrader base classes.
+// The host supplies Minecraft and Forge. No loose mod classes or development resource roots are added.
+def contractClasses = layout.buildDirectory.dir('packaged-contract-check')
+def contractStubs = configurations.detachedConfiguration(
+    dependencies.create('xyz.wagyourtail.jvmdowngrader:jvmdowngrader-java-api:2.0.1:downgraded-8')
+)
+// dependencies.gradle:23-47. Keep the host APIs, but never let unrelocated development libraries
+// or a loose output directory supply code that should have been included in the release JAR.
+def contractBundled = ['jackson-', 'commons-compress-', 'xz-', 'commons-codec-', 'concentus-',
+                       'semaweave-engine-', 'janino-', 'commons-compiler-']
+def contractHost = mainSources.compileClasspath.filter { File entry ->
+    entry.name.endsWith('.jar') && !contractBundled.any { entry.name.startsWith(it) }
+}
+def compileContract = tasks.register('compilePackagedContractCheck', JavaCompile) {
+    dependsOn 'assemble'
+    source = fileTree('tools/port-review/contract') { include '**/*.java' }
+    classpath = files(packagedMod, contractStubs, contractHost)
+    destinationDirectory = contractClasses
+    options.release.set(8)
+    options.compilerArgs += ['-proc:none']
+    options.encoding = 'UTF-8'
+}
+tasks.register('packagedContractCheck', JavaExec) {
+    group = 'verification'
+    dependsOn compileContract
+    classpath = files(contractClasses, packagedMod)
+    def useJava8 = providers.gradleProperty('contractJava8').isPresent()
+    def mode = useJava8 ? 'java8' : (providers.gradleProperty('checkBaseClasses').isPresent() ? 'base' : 'mr')
+    def buildNative = providers.gradleProperty('ysmuNative').getOrElse('prebuilt') == 'build'
+    if (useJava8) {
+        javaLauncher = javaToolchains.launcherFor {
+            languageVersion = JavaLanguageVersion.of(8)
+        }
+    }
+    if (mode != 'mr') {
+        systemProperty 'jdk.util.jar.enableMultiRelease', 'false'
+        classpath += contractStubs
+    }
+    classpath += contractHost
+    mainClass.set('com.fox.ysmu.nativebridge.PackagedContractCheck')
+    doFirst {
+        def root = Files.createTempDirectory(temporaryDir.toPath(), 'contract-')
+        workingDir = Files.createDirectory(root.resolve('game')).toFile()
+        environment 'YSM_HOME', root.resolve('home').toAbsolutePath().toString()
+        args packagedMod.singleFile.absolutePath, mode, (buildNative ? 'build' : 'prebuilt')
+    }
+}
+
 def hostExpressionLibraries = configurations.compileClasspath.filter {
     it.name.startsWith('fastutil-') || it.name.startsWith('asm-')
 }
@@ -431,6 +482,29 @@ tasks.register('scanReportCheck', JavaExec) {
     mainClass.set('com.fox.ysmu.model.ScanReportCheck')
     workingDir = file('tmp/scan-report-check')
     doFirst { workingDir.mkdirs() }
+}
+
+// Database and directory checks create a real 1.7 instance. Never reuse a previous run's catalogs,
+// preferences, extracted JNI libraries or configured model roots.
+[
+    globalCacheCheck: 'com.fox.ysmu.model.storage.GlobalCacheCheck',
+    globalCatalogCheck: 'com.fox.ysmu.model.format.GlobalCatalogCheck',
+    globalBakeCheck: 'com.fox.ysmu.client.model.GlobalBakeCheck',
+    legacyGlobalCacheCheck: 'com.fox.ysmu.network.message.LegacyGlobalCacheCheck',
+    legacyAnimationFallbackCheck: 'com.fox.ysmu.model.format.LegacyAnimationFallbackCheck',
+    intrinsicDefaultCheck: 'com.fox.ysmu.client.IntrinsicDefaultCheck'
+].each { name, entry ->
+    tasks.register(name, JavaExec) {
+        group = 'verification'
+        dependsOn compileReview, 'processResources'
+        classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+        mainClass.set(entry)
+        maxHeapSize = '1g'
+        doFirst {
+            workingDir = Files.createTempDirectory(temporaryDir.toPath(), 'instance-').toFile()
+            environment 'YSM_HOME', new File(workingDir, 'home').absolutePath
+        }
+    }
 }
 
 [

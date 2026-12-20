@@ -100,6 +100,12 @@ public final class DeclarationComponentScope implements ComponentScope {
         return subject;
     }
 
+    /** The installed model snapshot that owns a live extension call. */
+    @Nullable
+    public ModelRenderTarget renderTarget() {
+        return invalidated ? null : target;
+    }
+
     @Nullable
     public static DeclarationComponentScope current() {
         var scope = ACTIVE.get();
@@ -277,7 +283,16 @@ public final class DeclarationComponentScope implements ComponentScope {
     }
 
     private static Throwable failure(Class<?> declaration, ComponentLifecycleException.Phase phase, Throwable cause) {
-        return fatal(cause) ? cause : new ComponentLifecycleException(declaration, phase, cause);
+        if (fatal(cause)) return cause;
+        try {
+            // A component callback can evaluate a Molang expression too. Preserve its model-attributed terminal
+            // failure across this lifecycle boundary so AnimatableEntity can quarantine that model instead of
+            // treating it as an ordinary provider error and rethrowing into the render loop.
+            MolangExecutionFailures.rethrowIfExtensionFailure(cause);
+        } catch (MolangExtensionExecutionFailure failure) {
+            return failure;
+        }
+        return new ComponentLifecycleException(declaration, phase, cause);
     }
 
     private static boolean fatal(Throwable failure) {

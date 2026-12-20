@@ -12,6 +12,7 @@ import com.fox.ysmu.client.audio.MolangSoundPlayback;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 import com.fox.ysmu.expression.host.ExtensionPrograms;
 import com.fox.ysmu.expression.host.ModelSoundId;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 import com.fox.ysmu.ysmu;
 
 import dev.semaweave.BuiltinType;
@@ -192,6 +193,7 @@ public abstract class YsmSoundFunction extends Function {
                 args.length >= 4 ? getArg(3) : 1,
                 args.length >= 5 ? getArg(4) : 1) ? 1 : 0;
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             if (Config.DEBUG_SOUND) {
                 ysmu.LOG.warn("[YSMU-SOUND] molang sound function error: {}", e.toString());
             }

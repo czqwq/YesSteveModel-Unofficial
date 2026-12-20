@@ -219,7 +219,10 @@ final class MxcRawModelWriter {
             for (var match : sub.matchIds) target.text(3, match);
             geometry = sub.model;
             definition.entry(1, "main", MxcGeometryEncoder.encode(geometry));
-            programs.subAnimations(animations, sub.animationFiles, sub.animationControllerFiles);
+            // RawModelAssembler.java:350-365 filters using all matches, including their namespaces and tags.
+            String domain = DefaultAnimationProfile
+                .replacementDomain(kind == 3 ? "projectile" : "vehicle", List.of(sub.matchIds));
+            programs.subAnimations(animations, sub.animationFiles, sub.animationControllerFiles, domain);
         }
         // RawModelAssembler.java:157-162. Inspect the emitted programs, not a raw-source approximation.
         // This excludes fp_arm from MAIN and keeps recovered syntax and shared function bindings exact.

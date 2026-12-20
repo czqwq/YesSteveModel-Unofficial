@@ -296,6 +296,7 @@ public final class VehicleRenderer {
             reportReplacementRevoked(modelId);
             return false;
         }
+        ModelTargetRetention.recordDelivery(entity, modelId);
         var selected = VehicleModelStates.get(entity);
         if (selected != null) selected.use()
             .installed();
@@ -355,7 +356,10 @@ public final class VehicleRenderer {
         // correct fallback rather than an invisible vehicle.
         ModelTargetRetention.request(entity, modelId);
         ClientModelManager.ensureGeometry(modelId);
-        ClientModelManager.ensureAnimations(ModelIdUtil.getMainId(modelId));
+        var mainId = ModelIdUtil.getMainId(modelId);
+        ClientModelManager.ensureAnimations(mainId);
+        // ModelRenderTargetLoader.java:500-502. Installing the animation domain can withdraw this match.
+        if (ClientModelManager.animationsPending(mainId) || !declared.contains(match)) return null;
         GeoModel model = GeckoLibCache.getInstance()
             .getGeoModels()
             .get(geoId);

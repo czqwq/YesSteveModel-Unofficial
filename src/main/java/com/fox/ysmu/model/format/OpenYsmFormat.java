@@ -21,9 +21,11 @@ import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.CatalogRoot;
 import com.fox.ysmu.model.preview.PreviewKey;
 import com.fox.ysmu.model.preview.PreviewStore;
+import com.fox.ysmu.model.resource.ModelImageConverter;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.resource.mxc.MxcContainer;
 import com.fox.ysmu.model.resource.mxc.MxcModelReader;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
@@ -42,6 +44,24 @@ public final class OpenYsmFormat {
     private static final int HEADER_PROBE_BYTES = 16;
 
     private OpenYsmFormat() {}
+
+    // BuiltinModelIndexTool.java:193-204 and ModelParser.java:114-126. Only the intrinsic default
+    // uses keepAll. Other builtins and user models (even a copy named "default") use the contract.
+    static boolean intrinsicDefault(Path rootPath, String modelId) {
+        return BuiltinModelIndex.REQUIRED_MODEL_PATH.equals(modelId)
+            && ServerModelManager.isBuiltinOrigin(rootPath, modelId);
+    }
+
+    // ReloadableModelCatalog.java:104 and RawModelImporter.java:62-101 compile raw directories and
+    // archives with the same filter. Run it after the source reads that establish the stable identity
+    // (RawModelAssembler.java:147-161), before either 1.7 channel builds its payload and MAIN inventory.
+    static RawYsmModel importFolder(YSMFolderDeserializer deserializer, Path rootPath, String modelId)
+        throws IOException {
+        var raw = deserializer.deserialize();
+        raw.modelId = modelId;
+        if (!intrinsicDefault(rootPath, modelId)) DefaultAnimationProfile.filterImported(raw);
+        return raw;
+    }
 
     public static void cacheAllModels(Path rootPath) {
         if (rootPath == null || !Files.isDirectory(rootPath)) {
@@ -127,8 +147,7 @@ public final class OpenYsmFormat {
         Path registrationSource) {
         Path display = registrationSource == null ? dir : registrationSource;
         try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(dir)) {
-            RawYsmModel raw = deserializer.deserialize();
-            raw.modelId = modelId;
+            RawYsmModel raw = importFolder(deserializer, rootPath, modelId);
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
                 int texCount = raw.mainEntity != null ? raw.mainEntity.textures.size() : 0;
                 ysmu.LOG
@@ -144,8 +163,9 @@ public final class OpenYsmFormat {
             OpenYsmSyncInfo syncInfo = null;
             if (openYsmOnly) {
                 try {
-                    syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
+                    syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId, rootPath);
                     ServerModelInfo info = RawYsmModelAdapter.toServerModelInfo(raw, modelId);
+                    bindThumbnail(raw, rootPath, info, syncInfo);
                     ConfigDeclarations declarations = ConfigDeclarations.from(
                         WheelDeclarations.from(raw.properties)
                             .values());
@@ -161,8 +181,7 @@ public final class OpenYsmFormat {
             }
             ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
-            if (raw.previewImage != null) PreviewStore.server()
-                .embedded(PreviewKey.of(data.getModelId(), info, null), raw.previewImage);
+            bindThumbnail(raw, rootPath, info, null);
             // phase78：服务端设置声明快照（只留 button id/form 类型/label 名）与登记一起交出，服务端 config 动作
             // 授权与 roaming modelKey 校验都用它；来源就是模型自己的 ysm.json 声明，客户端读的是同一份。
             ConfigDeclarations declarations = ConfigDeclarations.from(
@@ -193,7 +212,7 @@ public final class OpenYsmFormat {
                 }
                 return;
             }
-            syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
+            syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId, rootPath);
             ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
             ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, deserializer.diagnostics());
         } catch (Exception | LinkageError e) {
@@ -201,6 +220,32 @@ public final class OpenYsmFormat {
             ServerModelManager.scanFailure(rootPath, display, e);
             ysmu.LOG.warn("Failed to load OpenYSM folder model {}", display, e);
         }
+    }
+
+    // RawModelAssembler.java:420-430 and native legacy/v3/conversion/projector.cc:932-947,1024-1033.
+    // Historical .ysm stores the thumbnail among named GUI images. Neither a background nor the icon
+    // is a substitute. Retain the original GUI map for the 1.7 sync payload.
+    private static void bindThumbnail(RawYsmModel raw, Path root, ServerModelInfo info, OpenYsmSyncInfo sync)
+        throws IOException {
+        byte[] image = raw.previewImage;
+        boolean fit = image != null && YSMFolderDeserializer.detectFormat(image) == ModelImageConverter.FORMAT_PNG;
+        if (image == null && raw.formatVersion != 65535) {
+            for (var named : raw.properties.backgroundImages) {
+                if (!"thumb-button".equals(named.name)) continue;
+                boolean rgba = named.format == -1 || named.format == 1;
+                fit = rgba || named.format == ModelImageConverter.FORMAT_PNG;
+                image = named.convertedPngData;
+                if (image == null) {
+                    // native legacy/v3/container/image.cc:59-98. Format 1 and pre-23 images are raw RGBA.
+                    image = rgba ? ModelImageConverter.rgbaToPng(named.data, named.width, named.height) : named.data;
+                }
+                if (image == null) throw new IOException("Missing historical thumb-button");
+                break;
+            }
+        }
+        if (image != null) info.setThumbnail(
+            PreviewStore.server(root)
+                .convertThumbnail(PreviewKey.of(raw.modelId, info, sync), image, fit));
     }
 
     private static void cacheBinaryModel(Path rootPath, Path file) {
@@ -280,8 +325,9 @@ public final class OpenYsmFormat {
                 OpenYsmSyncInfo syncInfo = null;
                 if (openYsmOnly) {
                     try {
-                        syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
+                        syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId, rootPath);
                         ServerModelInfo info = RawYsmModelAdapter.toServerModelInfo(raw, modelId);
+                        bindThumbnail(raw, rootPath, info, syncInfo);
                         ConfigDeclarations declarations = ConfigDeclarations.from(
                             WheelDeclarations.from(raw.properties)
                                 .values());
@@ -297,8 +343,7 @@ public final class OpenYsmFormat {
                 }
                 ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, modelId);
                 ServerModelInfo info = ModelCacheWriter.write(data);
-                if (raw.previewImage != null) PreviewStore.server()
-                    .embedded(PreviewKey.of(data.getModelId(), info, null), raw.previewImage);
+                bindThumbnail(raw, rootPath, info, null);
                 // phase78：同 folder 路径，服务端声明快照与登记一起交出（.ysm 二进制的 properties 随 footer 到达）。
                 ConfigDeclarations declarations = ConfigDeclarations.from(
                     WheelDeclarations.from(raw.properties)
@@ -325,7 +370,7 @@ public final class OpenYsmFormat {
                     }
                     return;
                 }
-                syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
+                syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId, rootPath);
                 ServerModelManager.registerModel(modelId, info, syncInfo, file, rootPath, declarations);
                 ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
             }
@@ -347,7 +392,9 @@ public final class OpenYsmFormat {
         if (ModelIndexCache.restoreIfHit(source, id)) return;
         try {
             if (Files.size(file) > 128L * 1024 * 1024) throw new IOException("MXC source exceeds 128 MiB");
-            RawYsmModel raw = MxcModelReader.read(readSource(file));
+            var container = new MxcContainer(readSource(file));
+            RawYsmModel raw = MxcModelReader.read(container);
+            var thumbnail = container.thumbnail(file);
             raw.modelId = id;
             boolean binaryPayloadBridgeable = RawYsmModelAdapter.isBridgeable(raw)
                 && RawYsmModelAdapter.isBinaryPayloadBridgeable(raw);
@@ -355,8 +402,9 @@ public final class OpenYsmFormat {
             OpenYsmSyncInfo sync = null;
             if (openYsmOnly) {
                 try {
-                    sync = ModelCacheWriter.writeOpenYsm(raw, id);
+                    sync = ModelCacheWriter.writeOpenYsm(raw, id, root);
                     ServerModelInfo info = RawYsmModelAdapter.toServerModelInfo(raw, id);
+                    info.setThumbnail(thumbnail);
                     ConfigDeclarations declarations = ConfigDeclarations.from(
                         WheelDeclarations.from(raw.properties)
                             .values());
@@ -372,13 +420,21 @@ public final class OpenYsmFormat {
             }
             ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, id);
             ServerModelInfo info = ModelCacheWriter.write(data);
-            if (raw.previewImage != null) PreviewStore.server()
+            info.setThumbnail(thumbnail);
+            if (raw.previewImage != null) PreviewStore.server(root)
                 .embedded(PreviewKey.of(data.getModelId(), info, null), raw.previewImage);
             ConfigDeclarations declarations = ConfigDeclarations.from(
                 WheelDeclarations.from(raw.properties)
                     .values());
-            if (!Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL || binaryPayloadBridgeable) {
-                if (sync == null && !openYsmOnly) sync = ModelCacheWriter.writeOpenYsm(raw, id);
+            // RawModelImporter.java:62-98 publishes one conversion. The extra 1.7 cache is optional
+            // when only legacy is served. Keep the successful publication if the auxiliary write fails.
+            if (!Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
+                try {
+                    sync = ModelCacheWriter.writeOpenYsm(raw, id, root);
+                } catch (Exception | LinkageError failure) {
+                    ysmu.LOG
+                        .warn("Cannot prepare auxiliary OpenYSM cache for {}; retaining legacy model", file, failure);
+                }
             }
             ServerModelManager.registerModel(id, info, sync, file, root, declarations);
             ModelIndexCache.remember(source, id, info, sync, declarations);

@@ -15,13 +15,19 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.model.ServerModelManager.ReplayPhase;
 import com.fox.ysmu.model.ServerModelManager.ReplayStep;
 import com.fox.ysmu.model.ServerModelManager.StartupPendingWork;
 import com.fox.ysmu.model.ServerModelManager.StartupWork;
 import com.fox.ysmu.model.format.ModelCacheWriter;
 import com.fox.ysmu.nativebridge.NativeLoader;
+import com.fox.ysmu.network.NetworkHandler;
+import com.fox.ysmu.network.message.RequestSyncModel;
+import com.fox.ysmu.network.message.S2CVersionCheck17;
 import com.fox.ysmu.util.DeferredWork;
+
+import cpw.mods.fml.common.network.simpleimpl.IMessage;
 
 /**
  * 评审 13：专服启动异步化夹具。目录/密钥同步准备好后，普通目录扫描必须立刻返回并在后台完成；
@@ -91,6 +97,7 @@ public final class StartupAsyncCheck {
         checkSelectionPropagationGate();
         checkStartupConnectionIdentity();
         checkStartupReplay();
+        checkCatalogOffers();
         checkGlobalStartupReplay();
         checkGlobalReplayFailureIsolation();
         System.out.println(
@@ -124,6 +131,30 @@ public final class StartupAsyncCheck {
             "[YSMU-PERF] startup async hotWrites=" + hotWrites
                 + " changedWrites=" + changedWrites
                 + " models=" + ServerModelManager.CACHE_NAME_INFO.size());
+    }
+
+    /** Login, reload and /ysm sync must all reach the same 1.7 publication boundary. */
+    private static void checkCatalogOffers() {
+        boolean enabled = Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL;
+        var recipient = UUID.randomUUID();
+        var sent = new ArrayList<IMessage>();
+        try {
+            Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL = false;
+            var legacy = RequestSyncModel.forPlayer(null);
+            ServerModelManager.sendCatalogOffers(recipient, legacy, sent::add);
+            check(sent.equals(List.of(legacy)), "legacy-only server publishes the authorized offer");
+            Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL = true;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                sent.clear();
+                var empty = new RequestSyncModel();
+                ServerModelManager.sendCatalogOffers(recipient, empty, sent::add);
+                check(sent.size() == 2 && sent.get(0) instanceof S2CVersionCheck17 version
+                    && NetworkHandler.PROTOCOL_VERSION.equals(version.getVersion()) && sent.get(1) == empty,
+                    "each retry resets OpenYSM before the mandatory empty legacy publication");
+            }
+        } finally {
+            Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL = enabled;
+        }
     }
 
     private static void awaitStartup() throws Exception {

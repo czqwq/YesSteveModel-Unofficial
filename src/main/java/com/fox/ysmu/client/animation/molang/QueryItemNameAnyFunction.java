@@ -9,6 +9,7 @@ import net.minecraft.item.ItemStack;
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 
 import software.bernie.geckolib3.core.molang.MolangStringPool;
 
@@ -70,6 +71,7 @@ public class QueryItemNameAnyFunction extends Function {
             }
             return 0.0d;
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             return 0.0d;
         }
     }

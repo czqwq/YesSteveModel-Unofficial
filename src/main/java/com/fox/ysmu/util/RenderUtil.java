@@ -721,6 +721,8 @@ public final class RenderUtil {
                         entity.hasTranslucentVertices()),
                     predicate,
                     entity.shouldRenderLayersFirst());
+                if (rendered[0] && entity instanceof CustomGuiPlayerEntity preview)
+                    preview.recordDelivery(modelLocation);
             } finally {
                 pose.restore();
             }

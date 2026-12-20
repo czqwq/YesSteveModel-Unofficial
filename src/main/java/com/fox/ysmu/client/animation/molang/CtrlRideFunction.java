@@ -9,6 +9,7 @@ import net.minecraft.entity.EntityLivingBase;
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.client.animation.condition.ConditionalEntityIdMatch;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 
 /**
  * {@code ctrl.ride(type, matcher)} 的 mclib 实现（YSM-wiki: 动画控制器「函数」）。
@@ -55,6 +56,7 @@ public class CtrlRideFunction extends Function {
             String matcher = CtrlScriptBinding.stringArgument(this.args, 1, "");
             return ridingMatches(MolangFrameContext.getEntity(), type, matcher) ? 1.0d : 0.0d;
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             return 0.0d;
         }
     }

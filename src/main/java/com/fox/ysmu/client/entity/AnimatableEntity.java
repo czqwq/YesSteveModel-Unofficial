@@ -9,9 +9,11 @@ import net.minecraft.util.ResourceLocation;
 
 import org.jetbrains.annotations.Nullable;
 
+import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.expression.host.ComponentLifecycleException;
 import com.fox.ysmu.expression.host.DeclarationComponentScope;
 import com.fox.ysmu.expression.host.ExpressionHost;
+import com.fox.ysmu.expression.host.MolangExtensionExecutionFailure;
 import com.fox.ysmu.expression.host.SubjectSample;
 import com.fox.ysmu.expression.host.SubjectSampleAccess;
 import com.fox.ysmu.expression.host.builtin.PositionComponent;
@@ -174,6 +176,39 @@ public final class AnimatableEntity<E extends Entity> {
                 next.modelPath(),
                 failure);
             throw failure;
+        } catch (MolangExtensionExecutionFailure failure) {
+            // Upstream AnimatableEntity.java:508-520 forwards a current runtime failure to its owning binding, and
+            // EntityModelBinding.java:426-448 rejects only that active installation.
+            var activeTarget = target;
+            if (activeTarget == null || failure.modelHash() == null
+                || !activeTarget.modelHash()
+                    .equals(failure.modelHash())
+                || activeTarget.registrationEpoch() != failure.registrationEpoch()) return;
+            // End this owner's failing scope even when its model has already gone stale (or is a detached preview).
+            // Otherwise the same bad extension runs again on every frame while the shared model state is untouched.
+            var failed = components;
+            components = null;
+            if (failed != null) {
+                if (!preview && !firstPerson && entity instanceof SubjectSampleAccess publisher)
+                    publisher.ysm$subjectSample(SubjectSample.MISSING);
+                failed.invalidate();
+            }
+            var result = failure.modelId() == null ? ClientModelManager.RuntimeModelFailureResult.STALE
+                : ClientModelManager.failRuntimeModel(
+                    failure.modelId(),
+                    failure.modelHash()
+                        .toString(),
+                    failure.registrationEpoch());
+            if (result == ClientModelManager.RuntimeModelFailureResult.STALE) return;
+            ysmu.LOG.error(
+                "Molang extension {} failed for model {} ({}){}",
+                failure.extension(),
+                failure.modelPath(),
+                failure.modelHash(),
+                result == ClientModelManager.RuntimeModelFailureResult.FALLBACK_UNAVAILABLE
+                    ? ". The built-in fallback is unavailable, so vanilla rendering will resume"
+                    : "",
+                failure);
         }
     }
 

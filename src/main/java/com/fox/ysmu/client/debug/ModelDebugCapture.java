@@ -31,8 +31,10 @@ import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.ScreenShotHelper;
 import net.minecraft.world.WorldSettings;
 import net.minecraft.world.WorldType;
+import net.minecraftforge.common.MinecraftForge;
 
 import com.fox.ysmu.api.EntityAnimationApi;
+import com.fox.ysmu.api.rendering.event.RenderModelEvent;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.client.ClientProxy;
@@ -72,6 +74,7 @@ import software.bernie.geckolib3.core.controller.AnimationController;
 import software.bernie.geckolib3.core.manager.AnimationData;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
+import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoCube;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
@@ -308,6 +311,8 @@ public final class ModelDebugCapture {
      */
     private double[] headBaselineX;
     private double[] headBaselineY;
+    private double[] frameHeadX;
+    private double[] frameHeadY;
     /**
      * Expected/observed rotation delta per {@link #HEAD_SHOTS} entry (radians); the verdict is computed at sweep end.
      */
@@ -402,18 +407,19 @@ public final class ModelDebugCapture {
             serverAddress == null ? "<integrated>" : serverAddress,
             reconnectRequested);
         Minecraft.getMinecraft().gameSettings.pauseOnLostFocus = false;
+        var capture = new ModelDebugCapture(
+            outputDir,
+            models,
+            texture,
+            bones,
+            features,
+            settingsProbe,
+            serverAddress,
+            reconnectRequested);
         FMLCommonHandler.instance()
             .bus()
-            .register(
-                new ModelDebugCapture(
-                    outputDir,
-                    models,
-                    texture,
-                    bones,
-                    features,
-                    settingsProbe,
-                    serverAddress,
-                    reconnectRequested));
+            .register(capture);
+        MinecraftForge.EVENT_BUS.register(capture);
     }
 
     private static String[] splitEnv(String name) {
@@ -461,6 +467,8 @@ public final class ModelDebugCapture {
         if (performanceProbe != null) performanceProbe.frame(event.phase == TickEvent.Phase.START);
         if (state == 6 && headPhase == 1 && mc.thePlayer != null) {
             if (event.phase == TickEvent.Phase.START) {
+                frameHeadX = null;
+                frameHeadY = null;
                 // Tick-end inputs can be changed by another catch-up tick before this frame. Apply
                 // the fixture at the actual render boundary and sample that same frame after drawing.
                 keepFixedHeadCamera();
@@ -2353,6 +2361,34 @@ public final class ModelDebugCapture {
         player.prevRotationYawHead = headYaw;
     }
 
+    /**
+     * GeoReplacedEntityRenderer.java:157-165 and CustomHumanoidEntity.java:68-82,93-104. The world draw
+     * owns these offsets. In 1.7 the shared skeleton is already restored by render tick END. Retain only
+     * the measured values for this frame, never a live event bone or the paper doll's pose.
+     */
+    @SubscribeEvent
+    public void onHeadDraw(RenderModelEvent event) {
+        if (state != 6 || headPhase != 1
+            || ticks < HEAD_SETTLE_TICKS
+            || event.target() != mc.thePlayer
+            || event.modelKey() != geometry()
+            || !RenderContext.NONE.equals(event.renderData().ctx)) return;
+        var bones = event.bones();
+        double[] x = new double[headBones.size()];
+        double[] y = new double[headBones.size()];
+        for (int i = 0; i < headBones.size(); i++) {
+            var bone = bones.get(
+                headBones.get(i)
+                    .getName());
+            if (bone == null) return;
+            float[] pose = bone.snapshot();
+            x[i] = pose[0];
+            y[i] = pose[1];
+        }
+        frameHeadX = x;
+        frameHeadY = y;
+    }
+
     /** Screenshots one head pose and verifies the rotation the head bones actually received. */
     private void captureHeadShot(int index) {
         GeoModel model = geometry();
@@ -2367,11 +2403,12 @@ public final class ModelDebugCapture {
                 HEAD_SHOT_NAMES[index]);
             return;
         }
-        double[] rotationX = headRotations(model, true);
-        double[] rotationY = headRotations(model, false);
+        if (frameHeadX == null || frameHeadY == null) {
+            ysmu.LOG.error("[YSMU-DEBUG][HEAD] no world draw for {} at {}", modelId, HEAD_SHOT_NAMES[index]);
+        }
         if (index == 0) {
-            headBaselineX = rotationX;
-            headBaselineY = rotationY;
+            headBaselineX = frameHeadX;
+            headBaselineY = frameHeadY;
             headRows.add(modelLabel + "\tneutral\t0.00\t0.00\tBASELINE\traw=0.00");
             ysmu.LOG.info(
                 "[YSMU-DEBUG][HEAD] model={} display='{}' item=neutral headBones={} verdict=BASELINE",
@@ -2388,7 +2425,7 @@ public final class ModelDebugCapture {
         if (pitchShot) {
             // CustomPlayerModel#codeAnimation adds Math.toRadians(data.headPitch), and data.headPitch = -rotationPitch.
             expected = Math.toRadians(-pitchDeg);
-            observed = pickLargestDelta(rotationX, headBaselineX);
+            observed = pickLargestDelta(frameHeadX, headBaselineX);
         } else {
             // data.netHeadYaw = -wrap(rotationYawHead - renderYawOffset), clamped by RemotePlayerAnimationQueries.
             EntityPlayer player = mc.thePlayer;
@@ -2396,7 +2433,7 @@ public final class ModelDebugCapture {
                 : MathHelper.wrapAngleTo180_float(player.rotationYawHead - player.renderYawOffset);
             netDeg = MathHelper.clamp_float(netDeg, -85f, 85f);
             expected = Math.toRadians(-netDeg);
-            observed = pickLargestDelta(rotationY, headBaselineY);
+            observed = pickLargestDelta(frameHeadY, headBaselineY);
         }
         double tolerance = Math.max(HEAD_TOLERANCE, Math.abs(expected) * 0.30d);
         // The absolute delta can carry a constant idle-animation head term; it cancels in the pairwise range, so the
@@ -2542,27 +2579,15 @@ public final class ModelDebugCapture {
         return fallback;
     }
 
-    /** One rotation channel of every head bone, in the order {@link #headBones} was resolved in. */
-    private double[] headRotations(GeoModel model, boolean xAxis) {
-        if (model == null) {
-            return new double[0];
-        }
-        double[] values = new double[headBones.size()];
-        for (int i = 0; i < values.length; i++) {
-            GeoBone bone = headBones.get(i);
-            values[i] = xAxis ? bone.getRotationX() : bone.getRotationY();
-        }
-        return values;
-    }
-
     /** The signed delta with the largest magnitude; a multi-head model reports its most-moved head. */
     private static double pickLargestDelta(double[] observed, double[] baseline) {
         if (observed == null || baseline == null || observed.length != baseline.length) {
-            return 0d;
+            return Double.NaN;
         }
         double best = 0d;
         for (int i = 0; i < observed.length; i++) {
             double delta = observed[i] - baseline[i];
+            if (!Double.isFinite(delta)) return Double.NaN;
             if (Math.abs(delta) > Math.abs(best)) {
                 best = delta;
             }
@@ -2659,6 +2684,7 @@ public final class ModelDebugCapture {
      * a 15 s watchdog falls back to the old forced exit.
      */
     private void exitGame() {
+        MinecraftForge.EVENT_BUS.unregister(this);
         if (runtimeProbe != null) runtimeProbe.close();
         if (commandProbe != null) commandProbe.close();
         if (performanceProbe != null) performanceProbe.close();

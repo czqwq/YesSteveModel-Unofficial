@@ -76,9 +76,9 @@ public final class PortReviewCheck {
         ModelData folderData = FolderFormat.getModelData(OUT, "review_flat_arrow");
         checkArrow(folderData, "legacy folder");
         check(folderData.getAnimation().containsKey(LegacyArrow.TARGET), "legacy folder optional arrow animation");
-        var legacyReader = YsmFormat.class.getDeclaredMethod("getModelData", Map.class, String.class);
+        var legacyReader = YsmFormat.class.getDeclaredMethod("getModelData", Path.class, Map.class, String.class);
         legacyReader.setAccessible(true);
-        ModelData legacyData = (ModelData) legacyReader.invoke(null, files, "review_legacy_arrow");
+        ModelData legacyData = (ModelData) legacyReader.invoke(null, OUT, files, "review_legacy_arrow");
         checkArrow(legacyData, "encrypted legacy entry reader");
         check(legacyData.getAnimation().containsKey(LegacyArrow.TARGET), "legacy entry optional arrow animation");
         check(!folderData.getPlayerTextureNames().contains("projectile_arrow_arrow.png"), "arrow is not a player skin");
@@ -200,6 +200,10 @@ public final class PortReviewCheck {
     private static void checkArrow(ModelData data, String route) {
         check(data.getModel().containsKey(LegacyArrow.TARGET), route + " arrow geometry key");
         check(data.getTexture().containsKey("projectile_arrow_arrow.png"), route + " arrow texture key");
+        var domain = data.getReplacementDomains().get(LegacyArrow.TARGET);
+        check(DefaultAnimationProfile.replacementDomain("projectile", List.of("arrow")).equals(domain)
+            && !DefaultAnimationProfile.replacementDomain("projectile", List.of("minecraft:arrow")).equals(domain),
+            route + " literal match remains separate from the namespaced builtin target");
     }
     private static boolean sameGeometry(RawGeometry a, RawGeometry b) throws IOException { return Arrays.equals(geometry(a), geometry(b)); }
     static byte[] geometry(RawGeometry source) throws IOException {

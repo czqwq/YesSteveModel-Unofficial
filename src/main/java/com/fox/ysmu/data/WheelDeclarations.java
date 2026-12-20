@@ -1,9 +1,11 @@
 package com.fox.ysmu.data;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.google.gson.Gson;
@@ -19,7 +21,10 @@ import software.bernie.geckolib3.geo.raw.pojo.ExtraInfo;
 public final class WheelDeclarations {
 
     private static final Gson GSON = new Gson();
+    private static final Pattern REPLACEMENT_DOMAIN = Pattern
+        .compile("render_target_kind_(projectile|vehicle)/[0-9a-f]{16}/main");
     private final String json;
+    private final Map<String, String> replacementDomains;
 
     public static final class Values {
 
@@ -29,14 +34,41 @@ public final class WheelDeclarations {
         public String stableModelId = "";
         public boolean hasRoamingDeclaration;
         public List<String> roamingFields = new ArrayList<>();
+        // The 1.7 legacy envelope flattens render targets to one key per match. Carry their original
+        // DefaultAnimationKey.java:31-39 domain in its existing optional JSON declarations section.
+        public Map<String, String> replacementDomains;
         public Map<String, String> animations = new LinkedHashMap<>();
         public List<RawYsmModel.ExtraAnimationButton> buttons = new ArrayList<>();
         public List<RawYsmModel.ExtraAnimationClassify> classifies = new ArrayList<>();
     }
 
     private WheelDeclarations(Values values) {
+        replacementDomains = checkedDomains(values.replacementDomains);
         // Serializing once detaches all nested mutable forms/maps from the parser's raw model.
         json = GSON.toJson(values);
+    }
+
+    private static Map<String, String> checkedDomains(Map<String, String> domains) {
+        if (domains == null || domains.isEmpty()) return Map.of();
+        // DefaultAnimationKey.java:31-39. Only replacement targets use a kind/match digest. The
+        // flattened 1.7 JSON must not redirect a player key or mix a projectile and a vehicle.
+        var copy = new LinkedHashMap<String, String>();
+        domains.forEach((key, domain) -> {
+            var match = REPLACEMENT_DOMAIN.matcher(domain == null ? "" : domain);
+            if (key == null || !match.matches()) throw new IllegalArgumentException("Invalid replacement domain");
+            String prefix = match.group(1)
+                .equals("projectile") ? ModelData.PROJECTILE_KEY_PREFIX : ModelData.VEHICLE_KEY_PREFIX;
+            if (!key.startsWith(prefix) || key.substring(prefix.length())
+                .isBlank()) {
+                throw new IllegalArgumentException("Invalid replacement key");
+            }
+            copy.put(key, domain);
+        });
+        return Collections.unmodifiableMap(copy);
+    }
+
+    Map<String, String> replacementDomains() {
+        return replacementDomains;
     }
 
     public static WheelDeclarations snapshot(Values values) {
@@ -57,8 +89,14 @@ public final class WheelDeclarations {
 
     public static WheelDeclarations from(RawYsmModel.RawProperties properties, List<String> fields,
         ExtraInfo catalogInfo) {
+        return from(properties, fields, catalogInfo, Map.of());
+    }
+
+    public static WheelDeclarations from(RawYsmModel.RawProperties properties, List<String> fields,
+        ExtraInfo catalogInfo, Map<String, String> replacementDomains) {
         Values values = new Values();
         values.catalogInfo = catalogInfo;
+        if (!replacementDomains.isEmpty()) values.replacementDomains = replacementDomains;
         values.roamingFields = fields == null ? new ArrayList<>() : fields;
         if (properties != null) {
             values.hasRoamingDeclaration = properties.hasRoamingDeclaration;

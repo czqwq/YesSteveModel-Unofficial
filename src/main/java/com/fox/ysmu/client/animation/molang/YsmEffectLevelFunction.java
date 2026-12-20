@@ -12,6 +12,7 @@ import net.minecraft.potion.PotionEffect;
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 
 import software.bernie.geckolib3.core.molang.MolangStringPool;
 
@@ -100,6 +101,7 @@ public class YsmEffectLevelFunction extends Function {
             }
             return total;
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             return 0.0d;
         }
     }

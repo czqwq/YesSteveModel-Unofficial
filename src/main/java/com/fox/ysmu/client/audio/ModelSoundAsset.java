@@ -27,18 +27,19 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawDataFile;
  */
 final class ModelSoundAsset {
 
-    record Prepared(AudioBackend.Media media, List<ByteBuffer> buffers) {
+    record Prepared(AudioBackend.Media media, List<ByteBuffer> buffers, String remoteContainer) {
 
         AudioChunkCursor open() {
             return open(ResourceTrace.client());
         }
 
         AudioChunkCursor open(TraceContext trace) {
-            return new AudioChunkCursor(buffers, trace, media.identity());
+            return new AudioChunkCursor(buffers, trace, media.identity(), remoteContainer);
         }
     }
 
     private final String representation;
+    private final String remoteContainer;
     private final RawDataFile source;
     private final int serial;
     private volatile SupportedAudioProbe.Inspection inspection;
@@ -51,9 +52,18 @@ final class ModelSoundAsset {
     }
 
     ModelSoundAsset(String representation, RawDataFile source, int serial) {
+        this(representation, source, serial, null);
+    }
+
+    ModelSoundAsset(String representation, RawDataFile source, int serial, String remoteContainer) {
         this.representation = representation;
+        this.remoteContainer = remoteContainer;
         this.source = source;
         this.serial = serial;
+    }
+
+    String remoteContainer() {
+        return remoteContainer;
     }
 
     String traceIdentity() {
@@ -171,8 +181,8 @@ final class ModelSoundAsset {
             null);
     }
 
-    private static Prepared describe(int channels, long frames, int preSkip, int gain, ByteBuffer header,
-        ByteBuffer[] parts, List<RawSoundFile.Chunk> manifest) {
+    private Prepared describe(int channels, long frames, int preSkip, int gain, ByteBuffer header, ByteBuffer[] parts,
+        List<RawSoundFile.Chunk> manifest) {
         var buffers = new ArrayList<ByteBuffer>(parts.length);
         var sizes = new ArrayList<Integer>(parts.length);
         var identity = ByteBuffer.allocate(Math.addExact(28 + header.remaining(), Math.multiplyExact(parts.length, 40)))
@@ -209,6 +219,6 @@ final class ModelSoundAsset {
             .update(identity.array())
             .doFinalize(32);
         var media = new AudioBackend.Media(hash, channels, frames, preSkip, gain, header, sizes);
-        return new Prepared(media, List.copyOf(buffers));
+        return new Prepared(media, List.copyOf(buffers), remoteContainer);
     }
 }

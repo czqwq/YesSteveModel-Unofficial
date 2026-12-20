@@ -13,6 +13,7 @@ import net.minecraft.client.settings.GameSettings;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.event.ClickEvent;
+import net.minecraft.network.NetworkManager;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.MovementInput;
 import net.minecraft.util.ResourceLocation;
@@ -59,6 +60,7 @@ import com.fox.ysmu.client.roaming.ClientRoamingStore;
 import com.fox.ysmu.client.roaming.ClientRoamingSync;
 import com.fox.ysmu.client.roaming.ModelFormExecution;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
+import com.fox.ysmu.client.upload.UploadManager;
 import com.fox.ysmu.command.CacheCommand;
 import com.fox.ysmu.data.EntityClips;
 import com.fox.ysmu.data.NPCData;
@@ -66,10 +68,10 @@ import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.event.api.SpecialPlayerRenderEvent;
 import com.fox.ysmu.event.api.UpdateRemoteStructEvent;
 import com.fox.ysmu.model.resource.mxc.PhysicsDebug;
+import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.network.ClientKeepAlive;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.HandshakeMessage;
-import com.fox.ysmu.network.message.RequestLoadModel;
 import com.fox.ysmu.network.message.SyncModelInfo;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.RenderUtil;
@@ -90,8 +92,10 @@ import software.bernie.geckolib3.geo.RenderContext;
 public class ClientEventHandler {
 
     @SubscribeEvent
-    public static void onClientConnected(FMLNetworkEvent.ClientConnectedToServerEvent event) {
-        ServerSwitchState.beginConnection(event.manager);
+    public static synchronized void onClientConnected(FMLNetworkEvent.ClientConnectedToServerEvent event) {
+        // ClientModelService.java:365-381. A replacement can arrive before the previous logout.
+        var previous = ServerSwitchState.beginConnection(event.manager);
+        if (previous != null) clearClosedConnection(previous);
         ClientReloadProgress.reset();
         ClientKeepAlive.install(event.manager);
         OpenYsmModelSyncClient.beginConnection(event.manager);
@@ -202,6 +206,8 @@ public class ClientEventHandler {
         }
         DebugAnimationScreen.tick();
         CacheCommand.CLIENT.tick();
+        // ModelSystem.java:140, ModelStorageInfra.java:124-127. The usage batch runs on the database worker.
+        GlobalCache.tick(System.nanoTime());
         PhysicsDebug.tick();
         // The extra-animation movement lock's stop path. Upstream stops the wheel/extra animation as soon as the
         // player is moving and reads that from the movement input every tick, not from key events: its own comment on
@@ -222,6 +228,7 @@ public class ClientEventHandler {
         // Record this as the client thread, so the model manager can refuse to install animations from anywhere else
         // (a host mod may query clips from the server thread).
         ClientModelManager.markClientThread();
+        OpenYsmModelSyncClient.tickOnDemandDownloads();
         // 评审 09：把本地玩家的当前选择缓存成包线程可读的路径；同步 packet 03 的优先级排序不直接触碰
         // Minecraft/EEP，避免工作线程读客户端实体状态。
         boolean selectionTracing = ClientPerfTimeline.perfTraceEnabled();
@@ -289,6 +296,7 @@ public class ClientEventHandler {
         // accepted handshake starts RequestSyncModel on the server. DECLINE only receives runtime permissions.
         var connection = player.sendQueue.getNetworkManager();
         if (ServerSwitchState.isRemoteChannelPresent(connection)) {
+            ServerSwitchState.beginCatalogNegotiation(connection);
             NetworkHandler.CHANNEL.sendToServer(
                 new HandshakeMessage(NetworkHandler.NETWORK_PROTOCOL, ServerSwitchState.explicitLocal(connection)));
         }
@@ -682,7 +690,7 @@ public class ClientEventHandler {
         //
         // 事件里的 player 是服务端的 EntityPlayerMP，与客户端渲染用的 mc.thePlayer **不是同一个对象**，所以
         // 只能按 UUID 比。SessionScope.isLocalPlayer 只可能在 thePlayer 未知时返回 false —— 也就是只可能
-        // **少清**，而少清的那一侧由 onClientDisconnect 的无条件全量清兜住：本地玩家登出必然伴随连接关闭
+        // **少清**，而少清的那一侧由 onClientDisconnect 的连接级清理兜住：本地玩家登出必然伴随连接关闭
         // （退出集成服世界、专用服断开、被踢都会派发 ClientDisconnectionFromServerEvent）。
         if (event.player != null) {
             clearDepartedPlayerState(event.player);
@@ -742,34 +750,35 @@ public class ClientEventHandler {
      * （由 {@code NetworkDispatcher} 在 FML bus 上 post）。该事件只在连接关闭时触发，
      * 不会在连接建立期间被调用。
      * <p>
-     * <b>这里保持无条件全量清，与 {@link #onPlayerLeave} 的按 UUID 判定不同</b>：连接已经断了，这一整套
-     * 运行期状态（连接密钥、模型表、漫游值、姿态签名……）都属于刚刚消失的那个服务器，没有任何一条需要
-     * 留给下一个连接；而 {@code PlayerLoggedOutEvent} 描述的是"某一名玩家离开"，集成服上客人离开时连接
-     * 仍然有效。两条路径的差别就是 R3 那个缺陷的修复本身，不要为了统一而把它们合并回一个无条件入口。
+     * ClientModelService.java:614-618 只关闭匹配的连接。旧服务器的断线回调可能在新连接建立后才抵达。
+     * 1.7.10 的 NetworkDispatcher.java:386-405 还会分别从 disconnect 和 close 派发这一事件。
+     * 同一连接关闭时仍清理全部运行期状态，集成服客人离开时继续走 {@link #onPlayerLeave} 的 UUID 判定。
      */
     @SubscribeEvent
-    public static void onClientDisconnect(FMLNetworkEvent.ClientDisconnectionFromServerEvent event) {
+    public static synchronized void onClientDisconnect(FMLNetworkEvent.ClientDisconnectionFromServerEvent event) {
+        if (!ServerSwitchState.disconnect(event.manager)) return;
+        clearClosedConnection(event.manager);
+    }
+
+    private static void clearClosedConnection(NetworkManager connection) {
         Minecraft.getMinecraft()
-            .func_152344_a(() -> PhysicsDebug.disconnected(event.manager));
+            .func_152344_a(() -> PhysicsDebug.disconnected(connection));
         ClientReloadProgress.reset();
-        ServerSwitchState.reset();
         KeyInputMatcher.resetModifierState();
         // phase55: a /ysm upload in flight belongs to the connection that just ended; the background task notices
         // the missing net handler on its next chunk, and this clears the "uploading" lock right away (the R-02
         // requirement recorded on client/upload/UploadManager).
-        com.fox.ysmu.client.upload.UploadManager.reset();
+        UploadManager.reset();
         clearClientRuntimeState();
     }
 
     /**
-     * 客户端断开/退出的统一清理入口，由两条路径调用，且**只有第二条是无条件的**：
+     * 客户端断开/退出的统一清理入口，由两条路径调用。
      * <ul>
      * <li>{@link #onPlayerLeave} —— 仅当登出的是**本地玩家**（{@link #isLocalPlayerLogout}）；客人登出走
      * {@link #clearDepartedPlayerState}，不走这里。</li>
-     * <li>{@link #onClientDisconnect}（{@link FMLNetworkEvent.ClientDisconnectionFromServerEvent}）——
-     * <b>无条件全量清</b>：连接已经断了，这一整套运行期状态都属于刚刚消失的那个服务器。</li>
+     * <li>{@link #clearClosedConnection} 在连接关闭或被替换时清理旧连接。</li>
      * </ul>
-     * join 路径不调用。
      * <p>
      * 清 8 项：模型连接态、远端动画查询、远端动作状态、引擎侧远端 MoLang 变量、NPC 覆盖表、
      * 宿主推送的动画剪辑表、服务端下发的授权事实（{@link ClientModelAccess#clear()}），
@@ -792,7 +801,6 @@ public class ClientEventHandler {
         // connection and be reported as same-jvm. ClientModelManager's clear already reaches the sync client; this is
         // the disconnect site's direct pairing with the timeline reset, so the two boundaries stay together.
         SyncModelInfo.resetSendTracesForConnection();
-        RequestLoadModel.clearPendingLoads();
         com.fox.ysmu.util.TickScheduler.client()
             .clear();
         RemotePlayerAnimationQueries.clear();

@@ -109,6 +109,7 @@ public final class AppliedModelRegistry {
         Applied previous = installed == null ? null : installed.applied();
         var binding = installed == null ? new ModelTargetRetention.Binding() : installed.binding();
         binding.bindMain(mainModelId);
+        binding.recordDelivery(mainModelId);
         // Compare fields before constructing the record: the steady state is "the same model and texture as last
         // frame", and it must not allocate at all.
         if (previous == null || !previous.mainModelId()

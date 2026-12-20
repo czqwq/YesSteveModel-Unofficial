@@ -6,11 +6,15 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
 
@@ -23,6 +27,7 @@ import org.apache.commons.io.FileUtils;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.api.ModelAuthorization;
 import com.fox.ysmu.data.EncryptTools;
+import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.ServerPreviews;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.network.ModelSession;
@@ -43,46 +48,56 @@ import io.netty.buffer.ByteBuf;
 public class SyncModelFiles implements IMessage {
 
     private static final int LEGACY_DIRECT_SEND_LIMIT = 1900 * 1024;
-    private String[] md5Info;
+    private List<String> md5Info = List.of();
 
     public SyncModelFiles() {}
 
     public SyncModelFiles(String[] md5Info) {
-        this.md5Info = md5Info;
+        this.md5Info = md5Info == null ? List.of() : List.of(md5Info);
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
-        // N-06: the count comes from the client. Compare it with the readable bytes before allocating, and
-        // soft-fail (drop the packet) instead of throwing: an exception here would be turned into a kick by
-        // FMLProxyPacket.processPacket -> rejectHandshake.
-        int count = buf.readInt();
-        if (count < 0 || count > buf.readableBytes()) {
-            ysmu.LOG
-                .warn("Ignoring malformed YSM model file list: count={}, readableBytes={}", count, buf.readableBytes());
-            this.md5Info = null;
-            return;
-        }
-        String[] parsed = new String[count];
-        for (int i = 0; i < count; i++) {
-            try {
-                parsed[i] = ByteBufUtils.readUTF8String(buf);
-            } catch (RuntimeException e) {
-                ysmu.LOG.warn("Ignoring truncated YSM model file list at index {}: {}", i, e.toString());
-                this.md5Info = null;
-                return;
-            }
-        }
-        this.md5Info = parsed;
+        md5Info = LegacyCatalogEntry.readNames(buf);
+        if (md5Info == null) ysmu.LOG.warn("Ignoring malformed YSM legacy cache reply");
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
-        String[] safeMd5Info = this.md5Info == null ? new String[0] : this.md5Info;
-        buf.writeInt(safeMd5Info.length);
-        for (String md5 : safeMd5Info) {
-            ByteBufUtils.writeUTF8String(buf, md5);
+        LegacyCatalogEntry.writeNames(buf, md5Info);
+    }
+
+    /**
+     * ServerAssetTransfers.java:234-243 and ServerModelSession.java:205-221. Build the offer and re-evaluate
+     * it when admitting a reply. A previous grant or a cached file never authorizes a model on its own.
+     * The channel selection matters even for hits. The legacy and OpenYSM serializers emit different JSON
+     * for the same folder and publishing both would repeatedly displace the already installed geometry.
+     */
+    static Map<String, LegacyCatalogEntry> authorizedCatalog(EntityPlayer sender) {
+        return authorizedCatalog(
+            CACHE_NAME_INFO,
+            Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL ? OPEN_YSM_SYNC_INFO.keySet() : Set.of(),
+            name -> mayTransferAssets(sender, name));
+    }
+
+    static Map<String, LegacyCatalogEntry> authorizedCatalog(Map<String, ServerModelInfo> registered,
+        Set<String> openYsm, Predicate<String> permitted) {
+        var catalog = new LinkedHashMap<String, LegacyCatalogEntry>();
+        // BuiltinModelCatalog.java:57-70. The resident default belongs to the local animation contract.
+        String intrinsic = ExtendedModelInfo.intrinsicDefaultModelId()
+            .getResourcePath();
+        for (var entry : registered.entrySet()) {
+            var name = entry.getKey();
+            if (name.equals(intrinsic) || openYsm.contains(name) || !permitted.test(name)) continue;
+            // AssetContainerConstant.java:12 and ClientAssetTransfer.java:779-803. A 1.7 legacy cache
+            // is one resource. Only use the scan's known length here. The worker also checks the actual file.
+            var info = entry.getValue();
+            if (info.getCacheFileSize() > ServerModelInfo.MAX_CACHE_FILE_BYTES) continue;
+            String md5 = info.getMd5();
+            if (ServerModelInfo.hasWellFormedCacheFileName(md5))
+                catalog.put(md5.toUpperCase(Locale.ROOT), new LegacyCatalogEntry(md5, registeredLocation(name)));
         }
+        return catalog;
     }
 
     /** Both transports apply the same authorization when a transfer is admitted. */
@@ -120,7 +135,7 @@ public class SyncModelFiles implements IMessage {
             if (connection.playerEntity == null || message.md5Info == null) {
                 return null;
             }
-            String[] claimed = Arrays.copyOf(message.md5Info, message.md5Info.length);
+            List<String> claimed = message.md5Info;
             // Player authorization grants and the model indexes are server-thread-owned. Snapshot the transfer job
             // there, then do password IO/encryption and all file/packet work on workers. The one server-tick hop is
             // only for reading owner-thread state; packet batches are sent continuously by the dispatcher.
@@ -156,43 +171,12 @@ public class SyncModelFiles implements IMessage {
         }
 
         /** Builds an immutable per-round transfer snapshot while called from the server thread. */
-        private LegacyTransfer createModelTransfer(String[] md5Info, EntityPlayerMP sender) {
-            // One channel per model, which is the shape upstream has. A model the OpenYSM channel carries must not
-            // also be delivered here: for a folder pack the two channels adapt the same source differently - the
-            // baked side re-emits the JSON pretty printed with the pack's floats widened to doubles, 3,021,214 bytes
-            // of geometry against 9,010,817 for wine_fox/05_magical - so the content-signature dedupe in
-            // ClientModelManager cannot see that they are the same model. It registered twice per session, and each
-            // re-registration parked the geometry it had just published, leaving the built-in default up for about a
-            // second: the flicker.
-            //
-            // Only models the OpenYSM index really carries are skipped, and only while that channel is enabled.
-            // Built-in models and every model OpenYsmFormat cannot produce a payload for stay legacy-only, which is
-            // what ServerModelManager's sync notes require; with the protocol off nothing changes at all.
-            boolean openYsmOwnsModels = Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL;
-            // Authorization (RestrictedAuth): a restricted model this player may not receive is dropped here, before
-            // the md5 list exists, so it is excluded from BOTH halves below - the RequestLoadModel reply ("you already
-            // have it, load it": the client decrypts its own cached file and registers that model,
-            // RequestLoadModel.java:202-221) and the file/chunk send. Upstream refuses the same moment
-            // (ServerAssetTransfers.java:234-243 -> ServerModelSession.canRequest:205-221); with the switch off, the
-            // default, the predicate is true for every model and this round is byte-identical to before.
-            // D-01 (network侧): filter through the shared "well-formed cache file name" predicate and drop null
-            // md5 entries. A null md5 would otherwise reach CACHE_SERVER.resolve(null) and NPE inside the send task.
-            var stillMissing = new LinkedHashMap<String, LegacyCatalogEntry>();
-            for (var entry : CACHE_NAME_INFO.entrySet()) {
-                var name = entry.getKey();
-                if (!mayTransferAssets(sender, name) || openYsmOwnsModels && OPEN_YSM_SYNC_INFO.containsKey(name)) {
-                    continue;
-                }
-                String md5 = entry.getValue()
-                    .getMd5();
-                if (ServerModelInfo.hasWellFormedCacheFileName(md5)) {
-                    stillMissing.put(md5, new LegacyCatalogEntry(md5, registeredLocation(name)));
-                }
-            }
+        private LegacyTransfer createModelTransfer(List<String> md5Info, EntityPlayerMP sender) {
+            var stillMissing = authorizedCatalog(sender);
             List<LegacyCatalogEntry> loadFromClientCache = Lists.newArrayList();
             for (String md5 : md5Info) {
                 var hit = stillMissing.remove(md5);
-                if (hit != null) loadFromClientCache.add(hit);
+                if (hit != null) loadFromClientCache.add(new LegacyCatalogEntry(md5, hit.location()));
             }
             return new LegacyTransfer(sender, loadFromClientCache, Lists.newArrayList(stillMissing.values()));
         }
@@ -200,25 +184,20 @@ public class SyncModelFiles implements IMessage {
         private static final class LegacyTransfer implements ServerModelTransferExecutor.TransferJob {
 
             private final EntityPlayerMP sender;
-            private final List<LegacyCatalogEntry> loadFromClientCache;
-            private final List<LegacyCatalogEntry> missingCacheFiles;
+            private final LegacyFrames frames;
             private final Object catalog = catalogIdentity();
             private final ModelSession.ContentPolicy policy;
             private final Runnable published;
-            private int loadIndex;
-            private int fileIndex;
-            private String currentMd5;
-            private File currentFile;
-            private RandomAccessFile input;
-            private long fileLength;
-            private int offset;
 
             private LegacyTransfer(EntityPlayerMP sender, List<LegacyCatalogEntry> loadFromClientCache,
                 List<LegacyCatalogEntry> missingCacheFiles) {
                 this.sender = sender;
                 this.policy = ModelSession.contentPolicy(sender);
-                this.loadFromClientCache = Lists.newArrayList(loadFromClientCache);
-                this.missingCacheFiles = Lists.newArrayList(missingCacheFiles);
+                this.frames = new LegacyFrames(
+                    CACHE_SERVER,
+                    message -> NetworkHandler.sendToClientPlayer(message, sender),
+                    loadFromClientCache,
+                    missingCacheFiles);
                 this.published = ServerPreviews.publication(sender, false);
             }
 
@@ -229,15 +208,65 @@ public class SyncModelFiles implements IMessage {
             }
 
             @Override
-            public Fragment buildFragment(int maxFrameBytes) throws IOException {
+            public Fragment buildFragment(int maxFrameBytes) {
+                var frame = frames.buildFragment(maxFrameBytes);
+                if (frame == null && !isCancelled()) published.run();
+                return frame;
+            }
+
+            @Override
+            public void failed(Throwable failure) {
+                ysmu.LOG.warn("Failed to send YSM legacy model cache to " + sender.getCommandSenderName(), failure);
+            }
+
+            @Override
+            public void close() throws IOException {
+                frames.close();
+            }
+        }
+
+        /**
+         * ResourceDispatchWorker.java:269-351. The 1.7 dispatcher batches independent files into one job.
+         * A frame that cannot fit retires only its own file. Backpressure can rebuild the pending frame,
+         * so only a submitted frame consumes bytes or a fragment record.
+         */
+        static final class LegacyFrames implements AutoCloseable {
+
+            private final Path cache;
+            private final Consumer<IMessage> send;
+            private final List<LegacyCatalogEntry> loadFromClientCache;
+            private final List<LegacyCatalogEntry> missingCacheFiles;
+            private int loadIndex;
+            private int fileIndex;
+            private String currentMd5;
+            private File currentFile;
+            private RandomAccessFile input;
+            private long fileLength;
+            private int offset;
+            private int submittedChunks;
+
+            LegacyFrames(Path cache, Consumer<IMessage> send, List<LegacyCatalogEntry> loadFromClientCache,
+                List<LegacyCatalogEntry> missingCacheFiles) {
+                this.cache = cache;
+                this.send = send;
+                this.loadFromClientCache = List.copyOf(loadFromClientCache);
+                this.missingCacheFiles = List.copyOf(missingCacheFiles);
+            }
+
+            Fragment buildFragment(int maxFrameBytes) {
                 // Frame lengths include the FML discriminator. Validated MD5 names always fit a one-byte length.
-                if (loadIndex < loadFromClientCache.size()) {
+                while (loadIndex < loadFromClientCache.size()) {
                     var entry = loadFromClientCache.get(loadIndex);
+                    int address = addressBytes(entry);
                     int size = 2 + entry.fileName()
-                        .length() + addressBytes(entry);
+                        .length() + address;
+                    if (address < 0 || size > maxFrameBytes) {
+                        ysmu.LOG.warn("Skipping YSM legacy cache hit {} beyond the channel limit", entry.fileName());
+                        loadIndex++;
+                        continue;
+                    }
                     return new Fragment(size, false, () -> {
-                        NetworkHandler
-                            .sendToClientPlayer(new RequestLoadModel(entry.fileName(), entry.location()), sender);
+                        send.accept(new RequestLoadModel(entry.fileName(), entry.location()));
                         loadIndex++;
                         return true;
                     });
@@ -247,19 +276,36 @@ public class SyncModelFiles implements IMessage {
                     var entry = missingCacheFiles.get(fileIndex);
                     String md5 = entry.fileName();
                     try {
-                        if (input == null && !openFile(md5)) {
-                            fileIndex++;
+                        int address = addressBytes(entry);
+                        if (address < 0) {
+                            ysmu.LOG.warn("Skipping YSM legacy file {} with an unencodable address", md5);
+                            advanceFile();
                             continue;
                         }
-                        int address = addressBytes(entry);
+                        if (input == null && !openFile(md5)) {
+                            advanceFile();
+                            continue;
+                        }
                         boolean direct = offset == 0 && fileLength <= LEGACY_DIRECT_SEND_LIMIT
                             && fileLength <= maxFrameBytes - 5 - address;
                         int header = (direct ? 5 : 14 + md5.length()) + address;
-                        int length = direct ? (int) fileLength
-                            : (int) Math.min(
-                                Math.min(SendModelFileChunk.MAX_CHUNK_BYTES, maxFrameBytes - header),
-                                fileLength - offset);
-                        if (length <= 0) throw new IllegalStateException("Channel cannot fit a legacy cache fragment");
+                        // RangePacket.java:83-113 and ClientAssetTransfer.java:78,365-390. The 1.7 frame
+                        // size varies with the channel watermark and address. Recheck the remaining
+                        // record budget before reading or sending a prefix the client cannot finish.
+                        int capacity = Math.min(SendModelFileChunk.MAX_CHUNK_BYTES, maxFrameBytes - header);
+                        int records = SendModelFileChunk.MAX_FRAGMENT_RECORDS - submittedChunks;
+                        long remaining = fileLength - offset;
+                        if (!direct && (capacity <= 0 || remaining > (long) capacity * records)) {
+                            ysmu.LOG.warn(
+                                "Skipping YSM legacy file {} with {} bytes left for {} records at {} bytes per frame",
+                                md5,
+                                remaining,
+                                records,
+                                maxFrameBytes);
+                            advanceFile();
+                            continue;
+                        }
+                        int length = direct ? (int) fileLength : (int) Math.min(capacity, remaining);
                         byte[] data = new byte[length];
                         input.seek(offset);
                         input.readFully(data);
@@ -268,17 +314,17 @@ public class SyncModelFiles implements IMessage {
                         IMessage message = direct ? new SendModelFile(data, entry.location())
                             : new SendModelFileChunk(currentMd5, (int) fileLength, offset, data, entry.location());
                         return new Fragment(length + header, false, () -> {
-                            NetworkHandler.sendToClientPlayer(message, sender);
+                            send.accept(message);
+                            if (!direct) submittedChunks++;
                             offset += length;
                             if (offset == fileLength) advanceFile();
                             return true;
                         });
                     } catch (IOException fileFailure) {
                         ysmu.LOG.warn("Failed to read YSM server model cache file " + md5, fileFailure);
-                        abandonCurrentFile();
+                        advanceFile();
                     }
                 }
-                if (!isCancelled()) published.run();
                 return null;
             }
 
@@ -287,15 +333,17 @@ public class SyncModelFiles implements IMessage {
                     : entry.location()
                         .value()
                         .getBytes(StandardCharsets.UTF_8).length;
-                return ByteBufUtils.varIntByteCount(length) + length;
+                // Forge 1.7.10 ByteBufUtils.java:116-135 uses a two-byte VarInt for the UTF-8 length.
+                int prefix = ByteBufUtils.varIntByteCount(length);
+                return prefix <= 2 ? prefix + length : -1;
             }
 
             private boolean openFile(String md5) throws IOException {
                 currentMd5 = md5;
-                currentFile = CACHE_SERVER.resolve(md5)
+                currentFile = cache.resolve(md5)
                     .toFile();
                 fileLength = currentFile.length();
-                if (!currentFile.isFile() || fileLength <= 0 || fileLength > Integer.MAX_VALUE) {
+                if (!currentFile.isFile() || fileLength <= 0 || fileLength > ServerModelInfo.MAX_CACHE_FILE_BYTES) {
                     ysmu.LOG.warn(
                         "Skipping unavailable or oversized YSM legacy model cache file {} ({} bytes)",
                         md5,
@@ -314,19 +362,7 @@ public class SyncModelFiles implements IMessage {
                 return true;
             }
 
-            private void advanceFile() throws IOException {
-                if (input != null) {
-                    input.close();
-                    input = null;
-                }
-                currentMd5 = null;
-                currentFile = null;
-                fileLength = 0;
-                offset = 0;
-                fileIndex++;
-            }
-
-            private void abandonCurrentFile() {
+            private void advanceFile() {
                 if (input != null) {
                     try {
                         input.close();
@@ -339,12 +375,8 @@ public class SyncModelFiles implements IMessage {
                 currentFile = null;
                 fileLength = 0;
                 offset = 0;
+                submittedChunks = 0;
                 fileIndex++;
-            }
-
-            @Override
-            public void failed(Throwable failure) {
-                ysmu.LOG.warn("Failed to send YSM legacy model cache to " + sender.getCommandSenderName(), failure);
             }
 
             @Override

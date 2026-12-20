@@ -254,14 +254,44 @@ public final class TexturePreviewCheck {
             var received = new S2CServerConfig();
             new S2CServerConfig(false, false, new String[] { "misc/a", "目录/角色", "misc/a" }).toBytes(buf);
             received.fromBytes(buf);
+            check(received.hasMatchingAnimations() && !buf.isReadable(), "server default animation table round trip");
             check(!received.isCanSwitchModel() && !received.isRoamingSyncEnabled()
                 && received.hiddenPaths().equals(Set.of("misc/a", "目录/角色")), "server hidden path round trip");
+            var direct = Unpooled.directBuffer();
+            try {
+                direct.writeByte(39).writeBytes(buf, 0, buf.writerIndex()).skipBytes(1);
+                received.fromBytes(direct);
+                check(received.hasMatchingAnimations() && !direct.isReadable() && received.hiddenPaths().size() == 2,
+                    "direct network buffer with a consumed discriminator");
+                int last = direct.writerIndex() - 1;
+                direct.setByte(last, direct.getByte(last) ^ 1);
+                received.fromBytes(direct.readerIndex(1));
+                check(!received.hasMatchingAnimations() && received.hiddenPaths().isEmpty()
+                    && !received.isCanSwitchModel() && !received.isRoamingSyncEnabled(),
+                    "invalid table discards the hidden list and keeps both player policy flags");
+            } finally {
+                direct.release();
+            }
             buf.clear();
             new S2CServerConfig(true, false).toBytes(buf);
-            check(buf.readableBytes() == 2, "empty list keeps the original switches");
+            check(buf.getInt(2) == 0 && buf.getInt(6) > 0, "empty hidden list still advertises defaults");
             received.fromBytes(buf);
             check(received.isCanSwitchModel() && !received.isRoamingSyncEnabled() && received.hiddenPaths().isEmpty(),
-                "old peer clears previous hidden paths");
+                "reply clears previous hidden paths");
+            check(received.hasMatchingAnimations(), "default table without exclusions");
+            int end = buf.writerIndex();
+            for (int index : new int[] { 6, 10, 14, end - 1 }) {
+                buf.setByte(index, buf.getByte(index) ^ 1);
+                received.fromBytes(buf.readerIndex(0));
+                check(!received.hasMatchingAnimations(), "reject changed count, length, name or payload hash");
+                buf.setByte(index, buf.getByte(index) ^ 1);
+            }
+            for (int size : new int[] { 0, 2, 6, 10, end - 1 }) {
+                received.fromBytes(buf.slice(0, size));
+                check(!received.hasMatchingAnimations(), "reject missing or truncated default table");
+            }
+            received.fromBytes(buf.readerIndex(0).writeByte(1));
+            check(!received.hasMatchingAnimations(), "reject trailing bytes");
             buf.clear();
             buf.writeBoolean(false).writeBoolean(false).writeInt(2).writeInt(1).writeByte(65)
                 .writeInt(Integer.MAX_VALUE).writeByte(65);

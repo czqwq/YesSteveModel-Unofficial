@@ -4,6 +4,7 @@ import java.util.ArrayDeque;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 
 import software.bernie.geckolib3.core.molang.MolangActionPermission;
 
@@ -46,6 +47,7 @@ public class QueryDebugOutputFunction extends Function {
             }
             MolangDebugOutput.emit(message.toString());
         } catch (Exception ignored) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(ignored);
             // 调试函数本身绝不能把表达式求值带崩。
         }
         return 0.0d;

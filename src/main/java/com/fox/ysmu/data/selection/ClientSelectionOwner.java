@@ -9,6 +9,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
+import javax.annotation.Nullable;
+
 import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ChatComponentTranslation;
@@ -25,6 +27,7 @@ import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.client.roaming.ClientRoamingKeys;
 import com.fox.ysmu.client.roaming.ClientRoamingStore;
 import com.fox.ysmu.client.roaming.ClientRoamingSync;
+import com.fox.ysmu.data.selection.PlayerPreferenceSession.Scope;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.CatalogLocation;
@@ -88,11 +91,11 @@ public final class ClientSelectionOwner {
         final SwitchCooldown.Base cooldown;
         final boolean restore;
         final boolean writeTexture;
+        Set<String> layout;
         CompletableFuture<Map<String, Double>> values;
         CompletableFuture<String> rememberedTexture;
         String identity;
         boolean rememberedTextureRequested;
-        boolean persistable = true;
         boolean clear;
         boolean replacement;
         boolean timeoutReported;
@@ -125,8 +128,8 @@ public final class ClientSelectionOwner {
 
     // ClientSelectionOwner.java:285-304,602-628. Check both the installed animation generation
     // and the preference producer. The wheel can stay open across asynchronous catalog changes.
-    public record ResetSource(EntityPlayer player, PlayerPreferenceSession.Scope operation, PlayerSession session,
-        ResourceLocation model, ResourceLocation texture) {}
+    public record ResetSource(EntityPlayer player, Scope operation, PlayerSession session, ResourceLocation model,
+        ResourceLocation texture) {}
 
     public ResetSource resetSource() {
         Minecraft mc = Minecraft.getMinecraft();
@@ -179,8 +182,7 @@ public final class ClientSelectionOwner {
         pending = new Intent(id, currentModel, currentTexture, cooldownFor(currentModel), false, true);
         pending.reset = source;
         pending.identity = currentIdentity;
-        // The latest live values are sampled at commit. Never reload an older database snapshot here.
-        pending.values = CompletableFuture.completedFuture(Collections.emptyMap());
+        prepare(pending);
         return true;
     }
 
@@ -217,7 +219,8 @@ public final class ClientSelectionOwner {
     private static boolean permitsSelection(ResourceLocation model) {
         return ExtendedModelInfo.intrinsicDefaultModelId()
             .equals(model)
-            || (isLocal() || ServerSwitchState.canSwitchModel()) && !ClientSelectionAccess.needsAuth(model);
+            || !ServerSwitchState.isIntrinsicDefaultOnly() && (isLocal() || ServerSwitchState.canSwitchModel())
+                && !ClientSelectionAccess.needsAuth(model);
     }
 
     static boolean hasTexture(ResourceLocation model, ResourceLocation texture) {
@@ -266,9 +269,10 @@ public final class ClientSelectionOwner {
             return true;
         }
         long committedIntent = intentId();
-        boolean delta = model.equals(currentModel) && !texture.equals(currentTexture)
-            && Objects.equals(currentIdentity, ModelIdentities.identity(model))
-            && committedIntent > 0L;
+        var scope = roaming.scope();
+        boolean delta = sameMember(scope, currentModel, model, ModelIdentities.identity(model))
+            && !texture.equals(currentTexture)
+            && scope.intentId() == committedIntent;
         long selectionIntent = card ? 0L : delta ? committedIntent : allocateIntent();
         if (!card && selectionIntent == 0L) {
             ysmu.LOG.warn("YSM selection intent identifiers exhausted; refusing another local selection");
@@ -438,24 +442,15 @@ public final class ClientSelectionOwner {
             beginInstallation();
             initialRead = null;
             initialPersistable = true;
-            // Upstream ClientSelectionOwner.advance waits for model fields before opening a preference scope
-            // (ClientSelectionOwner.java:489-490); our content identity is likewise unavailable until its payload
-            // is registered, so do not issue a read under a null identity.
-            if (selected != null && identity != null && ClientRoamingKeys.isKnown(selected)) {
-                initialRead = PlayerPreferences.get()
-                    .restoreRoaming(account, identity, ModelIdentities.allowedFields(selected));
-            }
         }
         // Texture-only selections retain their producer id, but the current target still advances independently.
         // Upstream ClientSelectionOwner.java:313-317, 535-560 keeps that same current target while a texture delta is
         // prepared; the client must not let an older NBT snapshot roll its texture back.
         currentTexture = info.getSelectTexture();
-        if (initialRead == null && roaming.scope() == null
-            && selected != null
-            && identity != null
-            && ClientRoamingKeys.isKnown(selected)) {
-            initialRead = PlayerPreferences.get()
-                .restoreRoaming(account, identity, ModelIdentities.allowedFields(selected));
+        if (initialRead == null && roaming.scope() == null && selected != null && identity != null) {
+            var fields = selectionFields(selected);
+            if (fields != null) initialRead = PlayerPreferences.get()
+                .restoreRoaming(account, identity, fields);
         }
         adoptInitial();
         if (pending != null) {
@@ -602,10 +597,19 @@ public final class ClientSelectionOwner {
         return path.startsWith(prefix) ? path.substring(prefix.length()) : path;
     }
 
+    // ClientModelService.java:264-283 completes default initialization before publishing the service.
+    // The 1.7 client loads it asynchronously. Wait for its MAIN declaration before opening a preference
+    // scope, but allow own fields if the load failed. Geometry publication is independent of this layout.
+    @Nullable
+    static Set<String> selectionFields(ResourceLocation model) {
+        if (!ClientRoamingKeys.isKnown(model)) return null;
+        if (ClientModelManager.isFallbackInitializing()
+            && ModelIdentities.identity(ExtendedModelInfo.intrinsicDefaultModelId()) == null) return null;
+        return ModelIdentities.allowedFields(model);
+    }
+
     private void prepare(Intent intent) {
-        if (!ClientModelManager.hasModelContent(intent.model) || !ClientRoamingKeys.isKnown(intent.model)) {
-            return;
-        }
+        if (!ClientModelManager.hasModelContent(intent.model)) return;
         String identity = ModelIdentities.identity(intent.model);
         // Upstream ClientSelectionOwner.advance waits for model fields before opening a preference scope
         // (ClientSelectionOwner.java:489-490). Do not query storage or later select a roaming scope until the
@@ -616,23 +620,69 @@ public final class ClientSelectionOwner {
         if (intent.directive != null && !intent.directive.isEmpty()
             && !"default".equals(intent.directive)
             && !intent.directive.equals(identity)) return;
-        if (intent.clear) {
-            // CLEAR bypasses preference restoration, including the previous live producer's memory.
-            if (!identity.equals(intent.identity)) {
-                pending = null;
-                return;
-            }
-            intent.values = CompletableFuture
-                .completedFuture(clearedBaseline(ModelIdentities.allowedFields(intent.model)));
+        // ClientSelectionOwner.java:534-546 retries a missing layout without committing an empty dictionary.
+        var fields = selectionFields(intent.model);
+        if (fields == null) return;
+        if ((intent.clear || intent.reset != null) && !identity.equals(intent.identity)) {
+            pending = null;
             return;
         }
         intent.identity = identity;
-        intent.values = PlayerPreferences.get()
-            .restoreRoaming(account, intent.identity, ModelIdentities.allowedFields(intent.model));
+        intent.layout = fields;
+        prepareRoamingRead(intent);
         if (intent.rememberedTextureRequested) {
             intent.rememberedTexture = PlayerPreferences.get()
                 .readTexture(account, intent.identity);
         }
+    }
+
+    // ClientSelectionOwner.java:358-366. On 1.7 two catalog paths can resolve to the same stable identity.
+    // Only the current member can reuse the committed texture operation.
+    static boolean sameMember(@Nullable Scope scope, ResourceLocation current, ResourceLocation target,
+        String identity) {
+        return target.equals(current) && scope != null
+            && scope.identity()
+                .equals(identity);
+    }
+
+    // ClientSelectionOwner.java:563-577. A live scope owns the identity across catalog aliases.
+    static boolean needsRoamingRead(@Nullable Scope scope, String identity, boolean clear) {
+        return !clear && (scope == null || !scope.identity()
+            .equals(identity));
+    }
+
+    private boolean prepareRoamingRead(Intent intent) {
+        if (!needsRoamingRead(roaming.scope(), intent.identity, intent.clear)) return true;
+        if (intent.values == null) intent.values = PlayerPreferences.get()
+            .restoreRoaming(account, intent.identity, intent.layout);
+        return intent.values.isDone();
+    }
+
+    record RoamingBaseline(Map<String, Double> values, boolean persistable) {}
+
+    // ClientSelectionOwner.java:617-627 and NamedRoamingSnapshot.java:32-49. Read memory at commit,
+    // after observing the outgoing model, even if an earlier database lookup has already completed.
+    static RoamingBaseline baseline(PlayerPreferenceSession session, String identity, Set<String> layout, boolean clear,
+        @Nullable CompletableFuture<Map<String, Double>> query) {
+        if (clear) return new RoamingBaseline(clearedBaseline(layout), true);
+        var scope = session.scope();
+        if (needsRoamingRead(scope, identity, false)) {
+            Objects.requireNonNull(query, "Missing roaming read");
+            try {
+                return new RoamingBaseline(query.join(), true);
+            } catch (RuntimeException failure) {
+                ysmu.LOG.warn("Failed to restore YSM roaming for {}; using temporary zero values", identity, failure);
+                return new RoamingBaseline(Collections.emptyMap(), false);
+            }
+        }
+        var memory = session.snapshot(scope);
+        if (!layout.containsAll(memory.keySet())) {
+            var retained = new LinkedHashMap<>(memory);
+            retained.keySet()
+                .retainAll(layout);
+            memory = Map.copyOf(retained);
+        }
+        return new RoamingBaseline(memory, session.persistable(scope));
     }
 
     /** ClientSelectionOwner.java:617-634. The local selection receives the complete layout, not the wire prefix. */
@@ -647,10 +697,13 @@ public final class ClientSelectionOwner {
         boolean response = intent.directive != null;
         // ClientSelectionOwner.java:726-743 and MinecraftSelectionHost.java:120-133. A denial
         // invalidates preparation, but a later grant can resume the same directed selection.
-        if (response && ClientSelectionAccess.needsAuth(intent.model)) {
+        if (response && !ExtendedModelInfo.intrinsicDefaultModelId()
+            .equals(intent.model)
+            && (ServerSwitchState.isIntrinsicDefaultOnly() || ClientSelectionAccess.needsAuth(intent.model))) {
             if (!intent.denied) {
                 intent.denied = true;
                 intent.identity = null;
+                intent.layout = null;
                 intent.values = null;
                 var info = ExtendedModelInfo.get(player);
                 if (info != null) {
@@ -679,11 +732,8 @@ public final class ClientSelectionOwner {
             if (intent.restore && isLocal()) catalogReplaced();
             return;
         }
-        if (intent.values == null) {
+        if (intent.layout == null) {
             prepare(intent);
-            return;
-        }
-        if (!intent.values.isDone() || intent.rememberedTexture != null && !intent.rememberedTexture.isDone()) {
             return;
         }
         if (!Objects.equals(intent.identity, ModelIdentities.identity(intent.model))) {
@@ -694,20 +744,16 @@ public final class ClientSelectionOwner {
                 if (intent.restore && isLocal()) catalogReplaced();
                 return;
             }
+            intent.layout = null;
             intent.values = null;
+            return;
+        }
+        if (!prepareRoamingRead(intent) || intent.rememberedTexture != null && !intent.rememberedTexture.isDone()) {
             return;
         }
         if (intent.cooldown != null && !ClientModelManager.isModelReady(ModelIdUtil.getMainId(intent.model))
             && intent.cooldown.waiting(now, isLocal() || ClientModelManager.isClientOnlyModel(intent.model))) {
             return;
-        }
-        Map<String, Double> initial;
-        try {
-            initial = intent.values.join();
-        } catch (RuntimeException failure) {
-            ysmu.LOG.warn("Failed to restore YSM roaming for {}; using temporary zero values", intent.model, failure);
-            initial = Collections.emptyMap();
-            intent.persistable = false;
         }
         if (intent.rememberedTexture != null) {
             try {
@@ -742,44 +788,40 @@ public final class ClientSelectionOwner {
             return;
         }
         ResourceLocation previous = info.getModelId();
-        boolean sameProducer = intent.model.equals(previous) && intent.identity.equals(currentIdentity)
-            && roaming.scope() != null;
+        var scope = roaming.scope();
+        boolean sameCatalogMember = intent.model.equals(previous)
+            && sameMember(scope, currentModel, intent.model, intent.identity);
         if (intent.rememberedTextureRequested) {
             long committed = info.getSelectionIntent();
-            intent.id = sameProducer && !intent.texture.equals(currentTexture)
+            intent.id = sameCatalogMember && !intent.texture.equals(currentTexture)
                 && committed > 0L
-                && roaming.scope()
-                    .intentId() == committed ? committed : allocateIntent();
+                && scope.intentId() == committed ? committed : allocateIntent();
             if (intent.id == 0L) {
                 ysmu.LOG.warn("YSM selection intent identifiers exhausted; refusing model card");
                 pending = null;
                 return;
             }
         }
-        boolean textureOnly = sameProducer && intent.reset == null
+        boolean textureOnly = sameCatalogMember && intent.reset == null
             && !intent.clear
             && !intent.texture.equals(currentTexture)
-            && roaming.scope()
-                .intentId() == intent.id;
-        if (!sameProducer && previous != null && ownsRoaming(player, previous)) {
+            && scope.intentId() == intent.id;
+        if (!textureOnly && !intent.clear && previous != null && ownsRoaming(player, previous)) {
             observed(previous, ClientRoamingSync.currentSettings(player, previous));
         }
-        if (intent.clear) {
-            clearStored(intent.identity);
-        } else if (sameProducer && !textureOnly) {
-            initial = ClientRoamingSync.currentSettings(player, intent.model);
-            roaming.observed(roaming.scope(), initial);
-            intent.persistable = roaming.persistable(roaming.scope());
-        }
+        if (intent.clear) clearStored(intent.identity);
+        var initial = textureOnly ? null
+            : baseline(roaming, intent.identity, intent.layout, intent.clear, intent.values);
         // EntityModelBinding.java:491-495. A new selection operation cannot reuse the old expression session.
         if (intent.reset != null || intent.clear) restartAnimation(intent.model);
-        else if (!sameProducer) MolangPhysicsRuntime.retireScope(player, ModelIdUtil.getMainId(intent.model));
+        else if (!sameCatalogMember) MolangPhysicsRuntime.retireScope(player, ModelIdUtil.getMainId(intent.model));
         info.setModelAndTexture(intent.model, intent.texture);
         info.setSelectionIntent(intent.id);
         if (intent.reset != null || !intent.model.equals(previous)) {
             info.stopAnimation();
         }
-        if (!textureOnly) installInitial(intent.model, intent.identity, intent.id, initial, intent.persistable);
+        if (!textureOnly)
+            installInitial(intent.model, intent.identity, intent.id, initial.values(), initial.persistable());
         currentModel = intent.model;
         currentTexture = intent.texture;
         currentIdentity = intent.identity;
@@ -788,8 +830,8 @@ public final class ClientSelectionOwner {
         if (intent.cooldown != null) cooldown.admit(now);
         if (!isLocal()) {
             // The startup queue may collapse a pending selection and a same-token texture change into one.
-            var settings = textureOnly ? ClientRoamingSync.currentSettings(player, intent.model) : initial;
-            var projection = ClientRoamingSync.initial(ModelIdentities.allowedFields(intent.model), settings);
+            var settings = textureOnly ? ClientRoamingSync.currentSettings(player, intent.model) : initial.values();
+            var projection = ClientRoamingSync.initial(intent.layout, settings);
             String reference = response ? intent.directive
                 : intent.model.equals(ExtendedModelInfo.intrinsicDefaultModelId()) ? "default" : intent.identity;
             NetworkHandler.CHANNEL.sendToServer(

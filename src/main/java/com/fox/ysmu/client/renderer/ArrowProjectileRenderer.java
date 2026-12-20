@@ -222,7 +222,10 @@ public final class ArrowProjectileRenderer {
         // correct fallback rather than an invisible arrow.
         ModelTargetRetention.request(entity, modelId);
         ClientModelManager.ensureGeometry(modelId);
-        ClientModelManager.ensureAnimations(ModelIdUtil.getMainId(modelId));
+        var mainId = ModelIdUtil.getMainId(modelId);
+        ClientModelManager.ensureAnimations(mainId);
+        // ModelRenderTargetLoader.java:500-502. Installing the animation domain can withdraw this match.
+        if (ClientModelManager.animationsPending(mainId) || !projectileTypes.contains(match)) return false;
         GeoModel projectileModel = GeckoLibCache.getInstance()
             .getGeoModels()
             .get(projectileGeoId);
@@ -285,6 +288,7 @@ public final class ArrowProjectileRenderer {
             reportReplacementRevoked(modelId);
             return false;
         }
+        ModelTargetRetention.recordDelivery(entity, modelId);
         var assigned = VehicleModelStates.get(entity);
         if (assigned != null) assigned.use()
             .installed();

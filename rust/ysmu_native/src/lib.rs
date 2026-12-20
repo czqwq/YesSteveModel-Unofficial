@@ -24,12 +24,16 @@
 
 mod cancellation;
 mod archives;
+mod cache_index;
 mod codec;
+mod coordinator;
 mod faces;
 mod geometry;
 mod image;
 mod jni_util;
 mod legacy;
+#[cfg(target_os = "macos")]
+mod mac_user_directories;
 mod player_data;
 mod render;
 

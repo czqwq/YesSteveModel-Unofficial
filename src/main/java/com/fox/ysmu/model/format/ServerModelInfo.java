@@ -3,6 +3,7 @@ package com.fox.ysmu.model.format;
 import java.util.Optional;
 import java.util.Set;
 
+import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.util.Md5Utils;
 import com.google.gson.annotations.Expose;
 
@@ -12,6 +13,10 @@ public class ServerModelInfo {
      * M-10:传统缓存的磁盘文件名就是"载荷 MD5"的十六进制大写串,固定 32 个字符。
      */
     public static final int CACHE_FILE_NAME_LENGTH = 32;
+
+    // AssetContainerConstant.java:12, ClientAssetTransfer.java:793 and RemoteModelStore.java:707-718.
+    // A legacy 1.7 cache is transferred and verified as one complete resource.
+    public static final int MAX_CACHE_FILE_BYTES = 128 * 1024 * 1024;
 
     /**
      * M-10:缓存容器头部里记录的载荷 MD5 长度(见 {@code EncryptTools#assembleEncryptModels})。
@@ -27,6 +32,13 @@ public class ServerModelInfo {
     private final Type type;
     @Expose(serialize = false, deserialize = false)
     private String md5;
+    // ClientAssetTransfer.java:779-803. The server knows the stored length at bake/index replay.
+    // Preserve the 1.7 metadata shape and keep file I/O off the thread constructing an offer.
+    @Expose(serialize = false, deserialize = false)
+    private transient long cacheFileSize = -1;
+    /** ServerAssetTransfers.java:549-561. Belongs to the winning server record, never to the wire DTO. */
+    @Expose(serialize = false, deserialize = false)
+    private transient PreviewStore.Embedded thumbnail;
 
     public ServerModelInfo(Set<String> textures, Type type) {
         this(textures, type, "");
@@ -82,6 +94,14 @@ public class ServerModelInfo {
         return declaredDefaultTexture;
     }
 
+    public PreviewStore.Embedded getThumbnail() {
+        return thumbnail;
+    }
+
+    void setThumbnail(PreviewStore.Embedded thumbnail) {
+        this.thumbnail = thumbnail;
+    }
+
     public Optional<String> getTexture() {
         return textures.stream()
             .findFirst();
@@ -92,6 +112,15 @@ public class ServerModelInfo {
     }
 
     public void setMd5(String md5) {
+        setMd5(md5, -1);
+    }
+
+    public void setMd5(String md5, long size) {
         this.md5 = md5;
+        this.cacheFileSize = size;
+    }
+
+    public long getCacheFileSize() {
+        return cacheFileSize;
     }
 }

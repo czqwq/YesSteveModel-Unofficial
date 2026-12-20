@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -14,6 +15,9 @@ import java.util.UUID;
 
 import javax.annotation.Nullable;
 
+import com.fox.ysmu.nativebridge.NativeCacheIndex.Location;
+import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
+import com.fox.ysmu.nativebridge.NativeCacheIndex.UnavailableException;
 import com.fox.ysmu.util.DirectoryAccess;
 import com.fox.ysmu.util.DirectoryAccess.ObservedDirectory;
 import com.fox.ysmu.ysmu;
@@ -21,13 +25,42 @@ import com.fox.ysmu.ysmu;
 /** All mutable startup state stays in this factory; consumers see only a completed layout. */
 public final class AssetDirectoryProbe {
 
-    // ModelRuntime.java:65-85. The 1.7 native library has no macUserDirectories entry point.
-    // Preserve the unavailable-query branch unless YSM_HOME provides the layout.
+    // ProcessAssetPaths.java:6-19 and ModelRuntime.java:23-45. A rebuilt owner must reuse the whole
+    // completed selection, including a local-only result. The injected discover() factory stays independent.
+    private static GlobalRoots processRoots;
+
     @Nullable
     public static Path modelsRoot(Path game, Map<String, String> environment) {
+        return selectRoots(game, environment).modelsRoot();
+    }
+
+    /**
+     * Returns the completed global layout after the existing startup probes have passed.
+     *
+     * <p>
+     * Upstream AssetPaths.java:95-107 selects the global model root and the separate global player-preference
+     * directory from one accepted root. An older YSMU ABI 3 library may only support single-producer preference
+     * updates. Keep the model and cache roots in that case, but leave the preference owner on its instance root.
+     */
+    public static synchronized GlobalRoots globalRoots(Path game, Map<String, String> environment) {
+        if (processRoots == null) processRoots = selectRoots(game, environment);
+        return processRoots;
+    }
+
+    private static GlobalRoots selectRoots(Path game, Map<String, String> environment) {
+        // ModelRuntime.java:65-85. An explicit YSM_HOME bypasses the platform query altogether.
+        environment = Map.copyOf(environment);
         var platform = environment.containsKey("YSM_HOME") ? AssetDirectoryPlatform.Kind.UNSUPPORTED
             : AssetDirectoryPlatform.current();
-        var result = discover(game, environment, platform, null);
+        AssetDirectoryPlatform.MacDirectories mac = null;
+        if (platform == AssetDirectoryPlatform.Kind.MACOS) {
+            try {
+                mac = AssetDirectoryPlatform.queryMacDirectories();
+            } catch (RuntimeException | LinkageError unavailable) {
+                ysmu.LOG.error("Global model directory query failed", unavailable);
+            }
+        }
+        var result = discover(game, environment, platform, mac);
         for (var diagnostic : result.diagnostics()) {
             ysmu.LOG.error(
                 "Global model directory {} failed at {}: {}",
@@ -35,10 +68,31 @@ public final class AssetDirectoryProbe {
                 diagnostic.path(),
                 diagnostic.message());
         }
-        return result.modelsRoot();
+        return result.roots();
     }
 
-    record Result(@Nullable Path modelsRoot, List<Diagnostic> diagnostics) {}
+    // AssetPaths.java:130-143. Keep the same observations that passed admission for later database access.
+    public record GlobalRoots(@Nullable Path dataRoot, @Nullable Path modelsRoot,
+        @Nullable ObservedDirectory preferencesGuard, @Nullable ObservedDirectory cacheGuard) {
+
+        @Nullable
+        public Path preferencesRoot() {
+            return preferencesGuard == null ? null : preferencesGuard.label();
+        }
+
+        @Nullable
+        public Path cacheRoot() {
+            return cacheGuard == null ? null : cacheGuard.label();
+        }
+    }
+
+    record Result(GlobalRoots roots, List<Diagnostic> diagnostics) {
+
+        @Nullable
+        Path modelsRoot() {
+            return roots.modelsRoot();
+        }
+    }
 
     record Diagnostic(String operation, Path path, String message) {}
 
@@ -130,7 +184,7 @@ public final class AssetDirectoryProbe {
                             .toString()));
             }
         }
-        return new Result(null, List.copyOf(diagnostics));
+        return new Result(new GlobalRoots(null, null, null, null), List.copyOf(diagnostics));
     }
 
     private static Path absolute(String value, String name) {
@@ -143,7 +197,7 @@ public final class AssetDirectoryProbe {
         return value.normalize();
     }
 
-    private static Path probe(Candidate candidate, Path game, List<Diagnostic> diagnostics) throws ProbeFailure {
+    private static GlobalRoots probe(Candidate candidate, Path game, List<Diagnostic> diagnostics) throws ProbeFailure {
         var models = candidate.data.resolve("model");
         var preferences = candidate.data.resolve("data");
         var roots = List.of(candidate.data, models, preferences, candidate.cache);
@@ -164,6 +218,13 @@ public final class AssetDirectoryProbe {
                 DirectoryAccess.prospectiveRealPath(preferences),
                 DirectoryAccess.prospectiveRealPath(candidate.data),
                 DirectoryAccess.prospectiveRealPath(models)));
+        // AssetDirectoryProbe.java:196-201 and StorageProbe.java:16-30 require two SQLite connections.
+        // The 1.7 bridge is optional. When it is already known to be unavailable, reject the same LOCK
+        // probe before creating user directories. Optional cache indexes and PATCH have separate probes.
+        if (!NativeLoader.moduleUsable("storage")) throw new ProbeFailure(
+            Operation.LOCK,
+            candidate.cache,
+            new IOException("Native SQLite storage unavailable"));
         for (var root : roots) {
             final ObservedDirectory observed;
             try {
@@ -187,15 +248,26 @@ public final class AssetDirectoryProbe {
             probeDirectory(root, observed, diagnostics);
         }
         var cache = observedRoots.get(candidate.cache);
+        var preferenceDirectory = observedRoots.get(preferences);
         probeSharedStorage(cache, diagnostics);
+        // On XDG and macOS the preference and cache directories may be on different filesystems. The 1.7
+        // storage bridge requires SQLite WAL for preferences even when the cache index is on a separate volume.
+        boolean sharePreferences = probeSqlite(preferenceDirectory, false);
         for (var observed : observedRoots.entrySet()) {
             run(
                 Operation.IDENTITY,
                 observed.getKey(),
                 () -> DirectoryAccess.verifyLocation(observed.getKey(), observed.getValue()));
         }
-        return observedRoots.get(models)
-            .label();
+        // AssetDirectoryProbe.java:145-150 and CacheDirectoryGuardTest.java:107-135 retain the configured
+        // data label and the observed storage targets. The 1.7 ScanTree reads its root with NOFOLLOW_LINKS,
+        // so pass the admitted directory itself when the model folder is a link.
+        return new GlobalRoots(
+            candidate.data,
+            observedRoots.get(models)
+                .label(),
+            sharePreferences ? preferenceDirectory : null,
+            cache);
     }
 
     private static void checkPreferencesLocation(Path preferences, Path global, Path models) throws IOException {
@@ -246,14 +318,7 @@ public final class AssetDirectoryProbe {
                     check(channel, newBytes);
                 }
             });
-            // AssetDirectoryProbe.java:196-201. The port uses Java file storage and has no
-            // native SQLite stores. Probe a file lock only on our own temporary object.
-            run(Operation.LOCK, directory.label(), () -> {
-                try (var channel = directory.openOwnedRead(target.name(), target.identity);
-                    var lock = channel.tryLock(0, Long.MAX_VALUE, true)) {
-                    if (lock == null) throw new IOException("Unable to lock the probe file");
-                }
-            });
+            probeSqlite(directory, true);
         } catch (ProbeFailure error) {
             failure = error;
         } finally {
@@ -261,6 +326,106 @@ public final class AssetDirectoryProbe {
             failure = delete(directory, staging, failure, diagnostics);
         }
         if (failure != null) throw failure;
+    }
+
+    // AssetDirectoryProbe.java:196-201, StorageProbe.java:15-30,67-79. Exercise SQLite with two real
+    // connections in a private disposable directory. Never open a business database during path selection.
+    private static boolean probeSqlite(ObservedDirectory directory, boolean cache) throws ProbeFailure {
+        try {
+            directory.verify();
+            var probe = Files.createTempDirectory(directory.label(), ".sqlite-probe-");
+            var temporary = DirectoryAccess.ensureDirectory(probe);
+            if (!probe.equals(temporary.label())) throw new IOException("SQLite probe directory moved");
+            try (var cleanup = new SqliteProbeDirectory(temporary);
+                var writer = new NativePlayerData(probe, true);
+                var reader = new NativePlayerData(probe, true)) {
+                var player = new UUID(0, 0).toString();
+                // PlayerPreferences.encodeRoaming: an empty v1 snapshot, FILL preserves a pre-existing value.
+                byte[] empty = new byte[] { 1, 0 };
+                writer.put(player, 0, "default", empty, 0, true);
+                if (!Arrays.equals(empty, reader.read(player, 0, "default")))
+                    throw new IOException("SQLite probe did not read the committed preference");
+                if (!cache) return probeSharedPreferences(writer, reader, player);
+                probeIndexes(temporary);
+                return true;
+            } catch (LinkageError unavailable) {
+                throw new IOException("SQLite storage bridge unavailable", unavailable);
+            }
+        } catch (IOException | RuntimeException error) {
+            throw new ProbeFailure(Operation.LOCK, directory.label(), error);
+        }
+    }
+
+    // PlayerPreferences.java:138-170 and modules/storage/src/player_data.cc:490-523. Shared scopes require
+    // transactional PATCH and a recoverable donor. The older ABI 3 read/put fallback only serializes one JVM.
+    // Exercise these optional capabilities solely in the disposable preference database, never in the cache.
+    private static boolean probeSharedPreferences(NativePlayerData writer, NativePlayerData reader, String player) {
+        String donor = "probe/model@1.0.0";
+        // PlayerPreferences.encodeRoaming stores a v1 count followed by length-prefixed names and float bits.
+        byte[] first = { 1, 1, 1, 'a', 0, 0, 0, 0 };
+        byte[] second = { 1, 1, 1, 'b', 0, 0, 0, 0 };
+        byte[] merged = { 1, 2, 1, 'a', 0, 0, 0, 0, 1, 'b', 0, 0, 0, 0 };
+        try {
+            writer.put(player, 0, donor, first, 0, true);
+            if (!writer.tryPatch(player, donor, second, 1)) {
+                ysmu.LOG.info("Native library lacks atomic roaming updates, retaining instance preferences");
+                return false;
+            }
+            if (reader.pageRoaming(player, "probe/model@", "probe/modelA")
+                .equals(List.of(donor)) && Arrays.equals(merged, reader.read(player, 0, donor))
+                && Arrays.equals(merged, writer.put(player, 0, donor, first, 2, true))) return true;
+            ysmu.LOG.warn("Shared preference probe returned inconsistent data, retaining instance preferences");
+        } catch (RuntimeException | LinkageError failure) {
+            ysmu.LOG.warn("Shared preference probe failed, retaining instance preferences", failure);
+        }
+        return false;
+    }
+
+    // StorageProbe.java:20-63. The 1.7 cache index and coordination exports are optional ABI 3 additions.
+    // Their absence does not determine preference capabilities. An actual SQLite failure rejects this candidate.
+    private static void probeIndexes(ObservedDirectory temporary) throws IOException {
+        try (var consumer = new NativeCacheCoordinator(temporary);
+            var catalog = new NativeCacheIndex(temporary, Role.CATALOG);
+            var remote = new NativeCacheIndex(temporary, Role.REMOTE);
+            var bake = new NativeCacheIndex(temporary, Role.BAKE)) {
+            if (catalog.maintenance(-2, -1, false) == null)
+                throw new IOException("SQLite probe did not read catalog maintenance");
+            var location = new Location("0".repeat(32), 1, "0".repeat(64));
+            for (var index : List.of(remote, bake)) {
+                index.publish("probe", "probe", "probe", location);
+                if (!location.equals(index.lookup("probe", "probe", "probe")))
+                    throw new IOException("SQLite probe did not read the published cache location");
+            }
+            // CachePruner.java:97-101. A build with only part of the additive ABI must fall back
+            // here, before choosing shared file caches. Opening a business index is too late.
+            try (var existing = NativeCacheIndex.deferredRemote(temporary)) {
+                existing.requireExisting();
+                if (!location.equals(existing.lookup("probe", "probe", "probe")))
+                    throw new IOException("SQLite probe did not reopen the remote cache index");
+            }
+            if (!consumer.beginCleanup()) throw new IOException("SQLite probe could not acquire exclusive cleanup");
+            try {
+                catalog.finishScan("probe", "");
+            } finally {
+                consumer.endCleanup();
+            }
+        } catch (UnavailableException oldLibrary) {
+            // NativeCacheIndex disables the missing optional module for this process.
+        }
+    }
+
+    private record SqliteProbeDirectory(ObservedDirectory directory) implements AutoCloseable {
+
+        @Override
+        public void close() throws IOException {
+            for (var name : directory.names()) {
+                // Use the same observed-file checks as the atomic replacement probe. A directory or
+                // link unexpectedly substituted for a database is never followed during cleanup.
+                directory.delete(name, directory.fileIdentity(name));
+            }
+            directory.verify();
+            Files.delete(directory.label());
+        }
     }
 
     private static void create(ObservedDirectory parent, OwnedProbe file, byte[] bytes) throws ProbeFailure {

@@ -38,6 +38,7 @@ import com.fox.ysmu.compat.LocalAssetProvider;
 import com.fox.ysmu.compat.SoundNamespaceCompat;
 import com.fox.ysmu.model.resource.SoundMediaGeneration;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
 
@@ -862,6 +863,9 @@ public final class YSMSoundManager {
         if (raw == null || raw.soundFiles == null || raw.soundFiles.isEmpty()) return;
         String identity = raw.properties.stableModelId;
         if (identity == null || identity.isEmpty()) identity = raw.modelId;
+        // VerifiedChunkAccess.java:74-80. Bind the container while this verified registration still owns the
+        // sound. The later audio thread must never re-resolve it through a replacement using the same model id.
+        var remote = ClientModelManager.remoteContainer(ModelIdUtil.getParentModelId(mainId));
         // Native projector.cc:1125-1154 uses the ordinal of each sorted sound to seed Vorbis conversion.
         int ordinal = 0;
         for (String name : new TreeSet<>(raw.soundFiles.keySet())) {
@@ -869,7 +873,7 @@ public final class YSMSoundManager {
             if (sf == null || sf.data == null || sf.data.length == 0) continue;
             String key = mainId + "::" + name;
             int serial = SoundMediaGeneration.serial(identity, ++ordinal);
-            SOUND_FILES.put(key, new ModelSoundAsset(identity, sf, serial));
+            SOUND_FILES.put(key, new ModelSoundAsset(identity, sf, serial, remote));
             SOUND_SOURCES.put(key, mainId);
         }
     }

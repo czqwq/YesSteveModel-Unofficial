@@ -21,6 +21,7 @@ import com.fox.ysmu.client.animation.molang.MolangReset;
 import com.fox.ysmu.client.debug.MolangDebugSnapshot;
 import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
 import com.fox.ysmu.client.gui.overlay.TraceOverlay;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.sync.LocalModelLoader;
 import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.diagnostics.RuntimeTrace;
@@ -320,6 +321,14 @@ public class CommandYsmClient extends CommandBase {
 
     /** /ysmclient load — 注册本地模型（原 /ysmlocal）。 */
     private void processLoad(ICommandSender sender) {
+        // ClientModelSession.java:529-539. A pending hello and a rejected publication both expose only default.
+        if (ServerSwitchState.isIntrinsicDefaultOnly()) {
+            sender.addChatMessage(
+                new ChatComponentTranslation(
+                    ServerSwitchState.isNegotiating() ? "gui.yes_steve_model.sync_waiting"
+                        : "message.yes_steve_model.client.catalog_delta_invalid"));
+            return;
+        }
         sender.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.loadlocal.started"));
         // 解析/注册较重，放到后台线程；完成后回主线程报告。
         long generation = ClientModelManager.currentGeneration();

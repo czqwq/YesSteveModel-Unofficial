@@ -23,6 +23,9 @@ import it.unimi.dsi.fastutil.bytes.ByteArrays;
 
 public final class EncryptTools {
 
+    // ClientAssetTransfer.java:80-81,779-803. Legacy carries no decoded size, so enforce it as data inflates.
+    private static final long MAX_TRANSFER_DECODE_BYTES = 512L * 1024 * 1024;
+
     /**
      * 二进制文件的头部幻数
      * YSGP 的 ASCII 码
@@ -339,7 +342,7 @@ public final class EncryptTools {
     @Nullable
     public static ModelData decryptModel(byte[] uuid, byte[] password, byte[] modelRawData) {
         try {
-            return readModelPayload(decryptPassword(uuid, password), modelRawData);
+            return readModelPayload(decryptPassword(uuid, password), modelRawData, MAX_TRANSFER_DECODE_BYTES);
         } catch (Exception e) {
             ysmu.LOG.warn("Failed to open the server model password", e);
             return null;
@@ -349,11 +352,11 @@ public final class EncryptTools {
     /** Reads the process's own ModelCacheWriter output without borrowing a remote connection's password. */
     @Nullable
     public static ModelData readLocalModel(byte[] modelRawData) throws IOException {
-        return readModelPayload(writePassword(), modelRawData);
+        return readModelPayload(writePassword(), modelRawData, Long.MAX_VALUE);
     }
 
     @Nullable
-    private static ModelData readModelPayload(byte[] rawPassword, byte[] modelRawData) {
+    private static ModelData readModelPayload(byte[] rawPassword, byte[] modelRawData, long maxDecodedBytes) {
         try {
             if (rawPassword.length == 0) {
                 return null;
@@ -387,7 +390,7 @@ public final class EncryptTools {
             SecretKeySpec key = new SecretKeySpec(passwordBytes, ENCRYPTION_METHOD);
             IvParameterSpec iv = new IvParameterSpec(ivBytes);
             ByteArrayOutputStream decryptModelData = AESUtil.decrypt(key, iv, encryptModelData);
-            byte[] modelData = DeflateUtil.decompressBytes(decryptModelData.toByteArray());
+            byte[] modelData = DeflateUtil.decompressBytes(decryptModelData.toByteArray(), maxDecodedBytes);
 
             if (modelData.length == 0) {
                 return null;

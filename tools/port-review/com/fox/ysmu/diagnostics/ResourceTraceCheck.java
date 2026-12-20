@@ -24,6 +24,10 @@ import com.fox.ysmu.model.preview.PreviewKey;
 import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.storage.PlayerPreferences;
 import com.fox.ysmu.model.storage.StorageFile;
+import com.fox.ysmu.nativebridge.NativeCacheIndex;
+import com.fox.ysmu.nativebridge.NativeCacheIndex.Location;
+import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
+import com.fox.ysmu.util.DirectoryAccess;
 
 /** Standalone checks for the RESOURCE owner, direct outcomes and bounded one-second summary. */
 public final class ResourceTraceCheck {
@@ -107,7 +111,89 @@ public final class ResourceTraceCheck {
         now.addAndGet(TraceRuntime.WINDOW_NANOS);
         runtime.flushDue();
         check(lines.isEmpty(), "disabled scope dropped pending counts");
+        cacheIndexes();
         System.out.println("RESOURCE_TRACE_RESULT pass=" + passed + " fail=0");
+    }
+
+    // NativeBusinessObject.java:131-187 and CacheMaintenance.java:81-90. Exercise real SQLite outcomes
+    // with an isolated trace window so other resource checks cannot satisfy the database assertions.
+    private static void cacheIndexes() throws IOException {
+        var now = new AtomicLong();
+        var runtime = new TraceRuntime(LogManager.getLogger("CacheTraceCheck"), now::get, Map.of());
+        var client = runtime.client(Map.of());
+        var lines = new ArrayList<String>();
+        client.setDisplay((time, level, category, line) -> lines.add(line));
+        client.set(TraceCategory.STORAGE, true);
+        String key = "private-cache-key";
+        String container = "private-cache-container";
+        var object = new Location("a".repeat(32), 42, "b".repeat(64));
+        var folder = Files.createTempDirectory("private-cache-trace-");
+        try (var binding = StorageTrace.use(client.context())) {
+            var root = DirectoryAccess.ensureDirectory(folder);
+            NativeCacheIndex catalog;
+            try {
+                catalog = new NativeCacheIndex(root, Role.CATALOG);
+            } catch (NativeCacheIndex.UnavailableException legacy) {
+                System.out.println("SKIP cache trace checks without the optional ABI 3 cache module");
+                return;
+            }
+            try (catalog; var remote = new NativeCacheIndex(root, Role.REMOTE);
+                var bake = new NativeCacheIndex(root, Role.BAKE)) {
+                check(catalog.lookup("models", key, "1") == null, "catalog miss");
+                catalog.publish("models", key, "1", object, container);
+                check(object.equals(catalog.lookup("models", key, "1")), "catalog hit");
+                check(catalog.maintenance(-2, -1, false).equals("0:-1:0"), "new maintenance state");
+                catalog.maintenance(-1, -1, true);
+                check(catalog.maintenance(0, 100, false).equals("0"), "stale completion declined");
+                check(catalog.maintenance(1, 100, false).equals("1"), "current completion accepted");
+                check(bake.pageBakes("").isEmpty(), "empty page from a present bake index");
+                try {
+                    catalog.readUsage(container);
+                    throw new AssertionError("Usage lookup accepted a catalog index");
+                } catch (IOException expected) {
+                    has(lines, "db_failed database=catalog operation=readUsage");
+                }
+                check(remote.readUsage(container) == -1, "remote usage miss");
+                try {
+                    remote.maxUsage(Map.of(container, -1L));
+                    throw new AssertionError("Negative usage committed");
+                } catch (IOException expected) {
+                    has(lines, "db_failed database=remote operation=maxUsage");
+                    has(lines, "db_unknown database=remote operation=maxUsage");
+                }
+                try (var batch = StorageTrace.batch(client.context())) {
+                    remote.maxUsage(Map.of(container, 5L));
+                    check(remote.readUsage(container) == 5, "usage trace observes the committed value");
+                }
+            }
+            now.set(TraceRuntime.WINDOW_NANOS);
+            runtime.flushDue();
+            has(lines, "db_open database=catalog path=global");
+            has(lines, "db_handle_close database=bake path=global");
+            has(lines, "db_missing database=catalog operation=lookup");
+            has(lines, "db_found database=catalog operation=lookup");
+            has(lines, "db_commit database=catalog operation=publish");
+            has(lines, "db_found database=catalog operation=readMaintenance");
+            has(lines, "db_commit database=catalog operation=resetMaintenance");
+            has(lines, "db_rejected database=catalog operation=completeMaintenance");
+            check(lines.stream().filter(line -> line.contains("db_commit database=catalog operation=completeMaintenance"))
+                .count() == 1, "only the accepted maintenance completion counts");
+            has(lines, "db_found database=bake operation=pageObjects");
+            has(lines, "db_missing database=remote operation=readUsage");
+            has(lines, "db-commit=1");
+            has(lines, "db-found=1");
+            check(lines.stream().noneMatch(line -> line.contains("db_create") || line.contains("db_rollback")
+                || line.contains("db_commit database=remote operation=maxUsage")),
+                "unknown transaction phases never claim a commit or rollback");
+            check(lines.stream().noneMatch(line -> line.contains("private-cache-") || line.contains(object.instance())
+                || line.contains(object.digest()) || line.contains("Not a remote index")
+                || line.contains("Negative remote usage time")), "no cache paths, keys, digests or SQLite errors");
+        } finally {
+            try (var children = Files.list(folder)) {
+                for (var file : children.toList()) Files.deleteIfExists(file);
+            }
+            Files.delete(folder);
+        }
     }
 
     private static void storage(TraceContext trace, List<String> lines) throws IOException {
@@ -202,6 +288,63 @@ public final class ResourceTraceCheck {
             has(lines, "geometry_cache_load resource=gone result=cancelled");
             check(lines.stream().noneMatch(line -> line.contains("resource=gone result=failed")), "cancelled once");
         }
+    }
+
+    /** Interleave a peer command at a real database open, without a test hook in the cache owner. */
+    public static StorageTrace.Binding whenBakeOpens(Runnable action) {
+        var runtime = new TraceRuntime(LogManager.getLogger("StartupStorageCheck"), System::nanoTime, Map.of());
+        var client = runtime.client(Map.of());
+        client.setDisplay((time, level, category, line) -> {
+            if (line.contains("db_open database=bake path=global")) action.run();
+        });
+        client.set(TraceCategory.STORAGE, true);
+        return StorageTrace.use(client.context());
+    }
+
+    /** Run only in GlobalPreviewCheck's worker with isolated, live SQLite indexes. */
+    public static void sharedPreview() throws IOException {
+        int before = passed;
+        var runtime = new TraceRuntime(LogManager.getLogger("SharedPreviewTraceCheck"), System::nanoTime, Map.of());
+        var client = runtime.client(Map.of());
+        var lines = new ArrayList<String>();
+        client.setDisplay((time, level, category, line) -> lines.add(level + " " + category + " " + line));
+        client.set(TraceCategory.STORAGE, true);
+        var key = new PreviewKey("private-preview-model", "o:face:93");
+        var image = new BufferedImage(2, 3, BufferedImage.TYPE_INT_ARGB);
+        var store = PreviewStore.client();
+        PreviewStore.Staged proposal;
+        try (var binding = StorageTrace.use(client.context())) {
+            store.accept(key, PreviewStore.encode(image), () -> true);
+            has(lines, "db_commit database=remote operation=publish");
+            has(lines, "INFO STORAGE origin=client file_open operation=staging target=CACHE");
+            has(lines, "file_close operation=cache target=CACHE");
+            check(lines.stream().noneMatch(line -> line.contains(key.model()) || line.contains(key.signature())
+                || line.contains(".preview")), "display storage trace excludes model and file identities");
+            image.setRGB(1, 2, 0xffc05442);
+            lines.clear();
+            store.acceptImage(key, image, () -> {
+                has(lines, "file_close operation=staging target=CACHE");
+                return false;
+            });
+            check(lines.stream().noneMatch(line -> line.contains("db_commit")),
+                "an owner retired during staging cannot replace the shared image");
+            lines.clear();
+            proposal = store.stage(key, PreviewStore.encode(image));
+        }
+        try (proposal) {
+            check(lines.stream().noneMatch(line -> line.contains("db_commit")), "staging does not commit");
+            check(proposal.commit(() -> true), "shared preview commit on a separate request");
+            has(lines, "db_commit database=remote operation=publish");
+        }
+        check(StorageTrace.capture() == null, "preview commit releases its borrowed request");
+        try (var binding = StorageTrace.use(client.context())) {
+            check(store.readEncodedForTransfer(key) != null, "read shared image for transfer");
+            has(lines, "db_found database=remote operation=lookup");
+            has(lines, "file_open operation=cache target=CACHE");
+        }
+        check(lines.stream().noneMatch(line -> line.contains(key.model()) || line.contains(key.signature())
+            || line.contains(".preview")), "storage trace excludes model and file identities");
+        System.out.println("SHARED_PREVIEW_TRACE_RESULT pass=" + (passed - before) + " fail=0");
     }
 
     private static void preview(TraceContext trace, List<String> lines) throws Exception {

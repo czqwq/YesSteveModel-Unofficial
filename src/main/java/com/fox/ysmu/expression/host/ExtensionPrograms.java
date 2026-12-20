@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 
 import net.minecraft.entity.Entity;
 
@@ -22,7 +23,6 @@ import com.fox.ysmu.expression.frontend.MolangFrontend;
 import com.fox.ysmu.expression.frontend.MolangFrontend.SourceLocation;
 import com.fox.ysmu.expression.frontend.MolangFrontend.SourceMode;
 import com.fox.ysmu.expression.frontend.MolangFrontendException;
-import com.fox.ysmu.ysmu;
 
 import dev.semaweave.BuiltinType;
 import dev.semaweave.EntryPermissions;
@@ -261,9 +261,17 @@ public final class ExtensionPrograms implements AutoCloseable {
         } catch (Error fatal) {
             // EntityExpressionRuntime.java:1486-1489 propagates execution errors before ordinary failure handling.
             throw fatal;
+        } catch (ComponentLifecycleException | CancellationException | MolangExtensionExecutionFailure failure) {
+            throw failure;
         } catch (Throwable failure) {
-            ysmu.LOG.warn("Molang extension invocation failed for {}", name, failure);
-            return null;
+            var target = scope.renderTarget();
+            throw new MolangExtensionExecutionFailure(
+                name,
+                target == null ? null : target.modelId(),
+                target == null ? null : target.modelHash(),
+                target == null ? -1L : target.registrationEpoch(),
+                target == null ? null : target.modelPath(),
+                failure);
         }
     }
 

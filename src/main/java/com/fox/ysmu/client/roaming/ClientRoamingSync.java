@@ -4,6 +4,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import javax.annotation.Nullable;
 
@@ -131,17 +132,36 @@ public final class ClientRoamingSync {
     }
 
     /** Rejoin a retained snapshot when catalog delivery finishes after the entity selection. */
-    static void modelAvailable(ResourceLocation modelId, int key) {
+    static void modelAvailable(ResourceLocation modelId, int key, Set<String> newBorrowedMain) {
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.theWorld == null
             || !ClientRoamingKeys.isKnown(modelId)
             || ClientRoamingKeys.keyFor(modelId) != key) return;
         for (Object candidate : mc.theWorld.playerEntities) {
-            if (!(candidate instanceof EntityPlayer player)
-                || !ClientRoamingStore.isAuthoritative(player.getUniqueID(), key)) continue;
+            if (!(candidate instanceof EntityPlayer player)) continue;
             var info = ExtendedModelInfo.get(player);
-            if (info != null && modelId.equals(info.getModelId())) reseedFromStore(player);
+            if (info == null) continue;
+            var selected = info.getModelId();
+            if (modelId.equals(selected)) {
+                if (ClientRoamingStore.isAuthoritative(player.getUniqueID(), key)) reseedFromStore(player);
+            } else if (player != mc.thePlayer && selected != null && !newBorrowedMain.isEmpty()) {
+                var patch = borrowedValues(player.getUniqueID(), selected, info.getSelectionIntent(), newBorrowedMain);
+                if (!patch.isEmpty())
+                    MolangPhysicsRuntime.applyRoaming(player, ModelIdUtil.getMainId(selected), patch, false);
+            }
         }
+    }
+
+    // ClientRoamingSession.java:88-137,324-338 maps the retained remote snapshot at installation.
+    // In 1.7 the model's own fields may already be live. Only restore the newly bound default slots.
+    static Map<String, Double> borrowedValues(UUID player, ResourceLocation modelId, long intent,
+        Set<String> newBorrowedMain) {
+        if (!ClientRoamingKeys.isKnown(modelId)) return Map.of();
+        int key = ClientRoamingKeys.keyFor(modelId);
+        if (!ClientRoamingStore.matches(player, key, intent)) return Map.of();
+        var fields = ModelIdentities.addedBorrowedMainFields(modelId, newBorrowedMain);
+        if (fields.isEmpty()) return Map.of();
+        return mapRemote(fields, ClientRoamingStore.valuesFor(player, key));
     }
 
     /** SyncModelInfo and the retained snapshot travel independently on 1.7.10. */

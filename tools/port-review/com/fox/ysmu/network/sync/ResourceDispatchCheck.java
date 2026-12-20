@@ -4,11 +4,14 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Fragment;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Settings;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.TransferJob;
@@ -21,6 +24,7 @@ public final class ResourceDispatchCheck {
 
     public static void main(String[] args) throws Exception {
         settings();
+        resync();
         atomicAndFair();
         pressure();
         lifecycle();
@@ -40,6 +44,33 @@ public final class ResourceDispatchCheck {
             }
         }
         check(new Settings(255, 256, 32768).hardLimit() == 256, "Maximum supported settings");
+    }
+
+    private static void resync() {
+        int previous = Config.RESYNC_COOLDOWN_SECONDS;
+        UUID player = UUID.randomUUID();
+        var offers = new ArrayList<UUID>();
+        BooleanSupplier publish = () -> offers.add(player);
+        try {
+            Config.RESYNC_COOLDOWN_SECONDS = -1;
+            check(OpenYsmModelSyncServer.requestResync(player, publish) == OpenYsmModelSyncServer.RESYNC_DISABLED
+                && offers.isEmpty(), "disabled sync never submits a publication");
+            Config.RESYNC_COOLDOWN_SECONDS = 600;
+            check(OpenYsmModelSyncServer.requestResync(player, () -> false) == OpenYsmModelSyncServer.RESYNC_FAILED
+                && OpenYsmModelSyncServer.resyncRemainingSeconds(player) == 0,
+                "rejected connection cannot start a publication or consume the next session's cooldown");
+            check(OpenYsmModelSyncServer.requestResync(player, publish) == OpenYsmModelSyncServer.RESYNC_OK
+                && offers.size() == 1, "one accepted request publishes once");
+            OpenYsmModelSyncServer.retireCatalogRound(player);
+            check(OpenYsmModelSyncServer.requestResync(player, publish) == OpenYsmModelSyncServer.RESYNC_COOLDOWN
+                && offers.size() == 1, "replacing a catalog cannot bypass the command cooldown");
+            Config.RESYNC_COOLDOWN_SECONDS = 0;
+            check(OpenYsmModelSyncServer.requestResync(player, publish) == OpenYsmModelSyncServer.RESYNC_OK
+                && offers.size() == 2, "zero cooldown accepts another request immediately");
+        } finally {
+            OpenYsmModelSyncServer.clearResyncCooldown(player);
+            Config.RESYNC_COOLDOWN_SECONDS = previous;
+        }
     }
 
     private static void atomicAndFair() {

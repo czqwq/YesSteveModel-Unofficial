@@ -1,9 +1,11 @@
 package rip.ysm.security;
 
 import java.io.File;
-import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -62,23 +64,21 @@ public class YSMClientCache {
      * so the verified bytes are handed directly to the decryptor.
      */
     public static byte[] readVerifiedFileContent(File cacheFile, long hash1, long hash2) {
-        if (cacheFile == null || !cacheFile.exists()) {
+        if (cacheFile == null || !Files.isRegularFile(cacheFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             return null;
         }
 
-        long fileLength = cacheFile.length();
-        if (fileLength <= 8 || fileLength > MAX_CACHE_FILE_BYTES) {
-            return null;
-        }
-
-        try (RandomAccessFile input = new RandomAccessFile(cacheFile, "r")) {
-            // Read exactly the bounded length observed above. Files.readAllBytes would size its allocation from a
-            // later, potentially grown file and could therefore defeat the pre-read bound during a concurrent write.
+        // RemoteModelStore.java:695-718. Take the size and the verified bytes from the same open file.
+        try (var input = Files.newByteChannel(cacheFile.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            long fileLength = input.size();
+            if (fileLength <= 8 || fileLength > MAX_CACHE_FILE_BYTES) return null;
             byte[] fileData = new byte[(int) fileLength];
-            input.readFully(fileData);
-            if (input.length() != fileLength) {
-                return null;
+            var bytes = ByteBuffer.wrap(fileData);
+            while (bytes.hasRemaining()) {
+                if (Thread.currentThread()
+                    .isInterrupted() || input.read(bytes) <= 0) return null;
             }
+            if (input.size() != fileLength) return null;
             int payloadLen = fileData.length - 8;
 
             long realHash = ByteBuffer.wrap(fileData, payloadLen, 8)

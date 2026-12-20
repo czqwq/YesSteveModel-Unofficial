@@ -45,7 +45,6 @@ import com.fox.ysmu.ysmu;
 public final class ServerPreviews {
 
     private static final Map<NetHandlerPlayServer, Session> SESSIONS = new IdentityHashMap<>();
-    private static final PreviewStore STORE = PreviewStore.server();
     private static ServerPreviewWork work;
 
     private ServerPreviews() {}
@@ -157,6 +156,19 @@ public final class ServerPreviews {
             return PreviewKey.of(id, info, Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL ? catalog.syncModels.get(id) : null);
         }
 
+        // ServerResourceRuntime.java:154-157. Consult this session's admitted catalog, never the
+        // current scan, a client-supplied path, or a connection's advertised location.
+        PreviewStore store(PreviewKey key) {
+            return PreviewStore.server()
+                .forCatalog(ServerModelManager.registeredLocation(catalog, key.model()));
+        }
+
+        byte[] read(PreviewKey key, boolean display) throws IOException {
+            var info = catalog.models.get(key.model());
+            if (info == null) throw new IOException("Missing preview catalog member");
+            return store(key).readPublished(key, info.getThumbnail(), display);
+        }
+
         void send(Frame message) {
             var player = player();
             if (SESSIONS.get(connection) == this && player != null && ModelSession.active(player))
@@ -230,6 +242,7 @@ public final class ServerPreviews {
         final Session owner;
         final long id;
         final PreviewKey key;
+        final PreviewStore store;
         final ServerPreviewWork.Lease lease;
         final Kind operation;
         final int requestedSize;
@@ -243,6 +256,7 @@ public final class ServerPreviews {
             this.owner = owner;
             this.id = request.id();
             this.key = request.key();
+            this.store = key == null ? null : owner.store(key);
             this.lease = lease;
             this.operation = request.kind();
             this.requestedSize = request.total();
@@ -284,7 +298,8 @@ public final class ServerPreviews {
                     if (closed) return;
                     touched = System.nanoTime();
                     try {
-                        if (STORE.read(member) == null) missing.add(new Frame(Kind.MISSING, id, member, Status.OK));
+                        if (owner.read(member, false) == null)
+                            missing.add(new Frame(Kind.MISSING, id, member, Status.OK));
                     } catch (IOException | RuntimeException failure) {
                         missing.add(new Frame(Kind.MISSING, id, member, Status.UNAVAILABLE));
                     }
@@ -310,7 +325,7 @@ public final class ServerPreviews {
             Runnable read = () -> {
                 if (closed) return;
                 try {
-                    byte[] cached = STORE.read(key);
+                    byte[] cached = owner.read(key, display);
                     DeferredWork.server(() -> {
                         if (!current()) {
                             finish(Status.STALE);
@@ -393,11 +408,14 @@ public final class ServerPreviews {
             try {
                 lease.execute(() -> {
                     try {
-                        staged.set(STORE.stage(key, data));
+                        staged.set(store.stage(key, data));
                         if (closed) discard();
                         else DeferredWork.server(this::commit);
-                    } catch (IOException | RuntimeException invalid) {
-                        DeferredWork.server(() -> finish(Status.INVALID_REQUEST));
+                    } catch (IOException | RuntimeException failure) {
+                        // ServerAssetTransfers.java:655-665,684-691. Storage failure is an unavailable
+                        // upload, distinct from rejecting malformed fragments during assembly.
+                        ysmu.LOG.warn("Preview upload failed for {}", key.model(), failure);
+                        DeferredWork.server(() -> finish(Status.UNAVAILABLE));
                     }
                 });
             } catch (RuntimeException rejected) {

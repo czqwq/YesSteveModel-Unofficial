@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import com.fox.ysmu.diagnostics.ResourceTrace;
 import com.fox.ysmu.diagnostics.TraceContext;
 import com.fox.ysmu.model.resource.SupportedAudioProbe;
+import com.fox.ysmu.model.storage.GlobalCache;
 
 import paulscode.sound.SoundSystemConfig;
 import paulscode.sound.SoundSystemException;
@@ -98,6 +99,8 @@ public final class ModelAudio {
 
         @Override
         public InputStream getInputStream() {
+            // VerifiedChunkAccess.java:235-248. The legacy Vorbis codec borrows its complete input in one call.
+            if (asset != null && asset.remoteContainer() != null) GlobalCache.recordUsage(asset.remoteContainer());
             return new ByteArrayInputStream(data);
         }
     }

@@ -38,6 +38,13 @@ public final class ColdBakeCheck {
         }
         Path model = Path.of("config", "ysmu", "custom", "cold_model");
         copyTree(source, model);
+        // CatalogReconciler.java:213-217,265-266 rejects a verbatim copy of a reserved builtin.
+        // Give the custom source a distinct identity before exercising the cold and hot paths.
+        Path manifest = model.resolve("ysm.json");
+        String original = Files.readString(manifest);
+        String custom = original.replace("\"Default\"", "\"Cold bake fixture\"");
+        check(!custom.equals(original), "13 fixture has a distinct source identity");
+        Files.writeString(manifest, custom);
 
         long coldStarted = System.nanoTime();
         ServerModelManager.reloadPacks();
@@ -66,8 +73,7 @@ public final class ColdBakeCheck {
                 + " writes=" + hotWrites
                 + " cacheFiles=" + hotFiles);
 
-        Path manifest = model.resolve("ysm.json");
-        Files.writeString(manifest, Files.readString(manifest) + "\n");
+        Files.writeString(manifest, custom.replace("Cold bake fixture", "Cold bake fixture 2"));
         long changedStarted = System.nanoTime();
         ServerModelManager.reloadPacks();
         long changedMs = (System.nanoTime() - changedStarted) / 1_000_000L;
@@ -80,10 +86,8 @@ public final class ColdBakeCheck {
                 + " cacheFiles=" + cacheFileCount());
     }
 
-    private static boolean hasModel(String fragment) {
-        return ServerModelManager.CACHE_NAME_INFO.keySet()
-            .stream()
-            .anyMatch(key -> key.contains(fragment));
+    private static boolean hasModel(String name) {
+        return ServerModelManager.CACHE_NAME_INFO.containsKey(name);
     }
 
     private static int cacheFileCount() throws IOException {

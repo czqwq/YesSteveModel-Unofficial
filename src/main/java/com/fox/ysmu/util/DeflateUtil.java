@@ -66,11 +66,12 @@ public final class DeflateUtil {
             while (!inflater.finished()) {
                 final int resultLength = inflater.inflate(buf);
                 if (resultLength > 0) {
-                    stream.write(buf, 0, resultLength);
-                    if (stream.size() > maxOutputBytes) {
+                    // Fail before ByteArrayOutputStream doubles its buffer on the first byte over budget.
+                    if ((long) stream.size() + resultLength > maxOutputBytes) {
                         throw new DataFormatException(
                             "Deflate stream exceeds the " + maxOutputBytes + " byte decompression limit");
                     }
+                    stream.write(buf, 0, resultLength);
                     continue;
                 }
                 if (inflater.finished()) {

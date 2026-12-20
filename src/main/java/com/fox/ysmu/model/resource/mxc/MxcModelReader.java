@@ -28,6 +28,7 @@ import com.fox.ysmu.model.resource.RawSoundFile;
 import com.fox.ysmu.model.resource.RoamingFieldsClosure;
 import com.fox.ysmu.model.resource.SupportedAudioProbe;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
+import com.fox.ysmu.model.resource.ZtxImage;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.ConfigForm;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.ExtraAnimationButton;
@@ -51,6 +52,7 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawSoundEffect;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawSubEntity;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawTexture;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawTimelineEvent;
+import com.fox.ysmu.model.upload.ModelFileValidator;
 
 /** Reads upstream src/main/proto/{manifest,asset,common} into the port's existing model representation. */
 public final class MxcModelReader {
@@ -67,7 +69,7 @@ public final class MxcModelReader {
         return read(new MxcContainer(bytes));
     }
 
-    static RawYsmModel read(MxcContainer container) throws IOException {
+    public static RawYsmModel read(MxcContainer container) throws IOException {
         return new MxcModelReader(container).read();
     }
 
@@ -555,12 +557,20 @@ public final class MxcModelReader {
         return container.blob(id);
     }
 
-    private byte[] namedImage(String name) throws IOException {
+    static void requireThumbnail(MxcContainer.Chunk chunk) throws IOException {
         // ChunkImageSource.namedMetadata:132-148 + PreviewStore:48-50 require usable decoded media.
-        MxcContainer.Chunk chunk = container.chunkInfo(name);
         int width = (chunk.decoded() >>> 16) & 65535, height = chunk.decoded() & 65535;
-        if (chunk.size() > 16 * 1024 * 1024 || width <= 0 || height <= 0 || width > 4096 || height > 4096)
-            throw new IOException("MXC preview dimensions/size limit");
+        if (chunk.size() <= 0 || chunk.size() > 16 * 1024 * 1024
+            || width <= 0
+            || height <= 0
+            || width > 4096
+            || height > 4096) throw new IOException("MXC preview dimensions/size limit");
+    }
+
+    private byte[] namedImage(String name) throws IOException {
+        MxcContainer.Chunk chunk = container.chunkInfo(name);
+        requireThumbnail(chunk);
+        int width = (chunk.decoded() >>> 16) & 65535, height = chunk.decoded() & 65535;
         // Native image.cc:89-108 writes AVIF/WebP on desktop and ZTX on Android. These codecs
         // are not guaranteed to have ImageIO readers on a 1.7.10 host.
         if ("ZTX".equalsIgnoreCase(chunk.encoding())) {
@@ -568,6 +578,18 @@ public final class MxcModelReader {
                 .toPng();
         }
         byte[] data = container.payload(name);
+        if ("PNG".equalsIgnoreCase(chunk.encoding()) || "JPEG".equalsIgnoreCase(chunk.encoding()))
+            validateStaticImage(data, chunk.encoding(), width, height);
+        return thumbnailImage(chunk, data);
+    }
+
+    // ServerAssetTransfers.java:896-905. PNG/JPEG payloads already passed admission and their chunk
+    // digest is checked on each bounded read. Convert formats unsupported by the 1.7 preview transport.
+    static byte[] thumbnailImage(MxcContainer.Chunk chunk, byte[] data) throws IOException {
+        int width = (chunk.decoded() >>> 16) & 65535, height = chunk.decoded() & 65535;
+        if ("ZTX".equalsIgnoreCase(chunk.encoding()))
+            return ZtxImage.decode(data, width, height, ModelFileValidator.maxDecompressedBytes())
+                .toPng();
         if ("WEBP".equalsIgnoreCase(chunk.encoding()) || "AVIF".equalsIgnoreCase(chunk.encoding())) {
             int format = "WEBP".equalsIgnoreCase(chunk.encoding()) ? 4 : 5;
             try {
@@ -584,7 +606,6 @@ public final class MxcModelReader {
         }
         if (!"PNG".equalsIgnoreCase(chunk.encoding()) && !"JPEG".equalsIgnoreCase(chunk.encoding()))
             throw new IOException("Unknown MXC preview format " + chunk.encoding());
-        validateStaticImage(data, chunk.encoding(), width, height);
         return data;
     }
 

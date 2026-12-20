@@ -12,6 +12,7 @@ import org.apache.commons.io.FileUtils;
 
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientPerfTimeline;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
@@ -67,6 +68,10 @@ public final class LocalModelLoader {
 
     /** A single local catalog publication owns every cache read and fallback in this batch. */
     public static int[] registerLocalModels(long generation) {
+        // ClientModelSession.java:529-539. A new local pass must not repopulate a rejected AUTO catalog.
+        // A pass that was already running when rejection arrived is retired by the generation checks below.
+        if (ServerSwitchState.isIntrinsicDefaultOnly() || generation != ClientModelManager.currentGeneration())
+            return new int[3];
         int registered = 0, skipped = 0, failed = 0;
         int cacheHits = 0, serverReads = 0;
         long started = System.nanoTime();
@@ -84,7 +89,8 @@ public final class LocalModelLoader {
             // 已经有可构建内容的模型（服务器同名模型 / default / 之前已加载的本地模型）跳过：重新登记只会让
             // 停放负载与贴图再走一遍，还可能让同名的本地版本顶掉对端已经发布的那一份。
             ResourceLocation mainId = ModelIdUtil.getMainId(new ResourceLocation(ysmu.MODID, info.getModelId()));
-            if (ClientModelManager.isModelAvailable(mainId)) {
+            // BuiltinModelCatalog.java:57-70. Only the intrinsic loader may install the default, even at startup.
+            if (ClientModelManager.isDefaultModelId(mainId) || ClientModelManager.isModelAvailable(mainId)) {
                 skipped++;
                 if (trace != null) {
                     trace.path = "skip";

@@ -4,6 +4,7 @@ import javax.annotation.Nullable;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 
 import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.ModContainer;
@@ -106,6 +107,7 @@ public class YsmModVersionFunction extends Function {
                 .get(modId.trim());
             return container == null ? null : container.getVersion();
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             return null;
         }
     }

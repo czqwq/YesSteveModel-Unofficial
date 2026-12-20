@@ -5,7 +5,6 @@ import javax.annotation.Nullable;
 import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.roaming.ConfigActionRuntime;
 import com.fox.ysmu.data.ConfigAction;
-import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
@@ -135,11 +134,11 @@ public class S2CConfigAction implements IMessage {
                 // thread, so the payload is handed over there (same shape as S2CExecuteMolang).
                 var connection = ctx.getClientHandler()
                     .getNetworkManager();
-                DeferredWork.client(
-                    () -> {
-                        if (ServerSwitchState.acceptsCatalog(connection))
-                            ConfigActionRuntime.receive(subjectEntityId, identity, action);
-                    });
+                // ClientControlHandler.java:18-22 and ClientPlayerStateOwner.java:244-260. The installed
+                // expression target must still match the message identity in ConfigActionRuntime.receive.
+                ServerSwitchState.submitPlayerState(
+                    connection,
+                    () -> ConfigActionRuntime.receive(subjectEntityId, identity, action));
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to handle a YSM config-action event", e);
             }

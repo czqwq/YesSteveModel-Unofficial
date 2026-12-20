@@ -6,6 +6,7 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -19,6 +20,7 @@ import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.data.WheelDeclarations;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
 import com.google.gson.Gson;
@@ -213,6 +215,7 @@ public final class RawYsmModelAdapter {
 
         Map<String, byte[]> model = new LinkedHashMap<>();
         Map<String, RawGeoModel> preParsed = new LinkedHashMap<>();
+        Map<String, String> replacementDomains = new LinkedHashMap<>();
         putGeometry(model, preParsed, raw, raw.mainEntity.mainModel, "main", true, structured, "");
         putGeometry(model, preParsed, raw, raw.mainEntity.armModel, "arm", false, structured, "");
 
@@ -224,17 +227,15 @@ public final class RawYsmModelAdapter {
             if (sub == null || sub.model == null) {
                 continue;
             }
+            // DefaultAnimationKey.java:31-39 and ModelRenderTargetLoader.java:481-500. Derive the
+            // domain before splitting this target into the individual ids the 1.7 renderer uses.
+            var domain = replacementDomain("projectile", sub);
             for (String matchId : matchIdsOf(sub)) {
                 try {
-                    putGeometry(
-                        model,
-                        preParsed,
-                        raw,
-                        sub.model,
-                        "projectile_" + matchId,
-                        false,
-                        structured,
-                        subTexture(raw, sub));
+                    String key = ModelData.PROJECTILE_KEY_PREFIX + matchId;
+                    putGeometry(model, preParsed, raw, sub.model, key, false, structured, subTexture(raw, sub));
+                    if (domain == null) replacementDomains.remove(key);
+                    else replacementDomains.put(key, domain);
                 } catch (Exception e) {
                     ysmu.LOG.warn("Failed to convert projectile geometry {} for model {}", matchId, modelId, e);
                 }
@@ -254,17 +255,13 @@ public final class RawYsmModelAdapter {
             if (sub == null || sub.model == null) {
                 continue;
             }
+            var domain = replacementDomain("vehicle", sub);
             for (String matchId : matchIdsOf(sub)) {
                 try {
-                    putGeometry(
-                        model,
-                        preParsed,
-                        raw,
-                        sub.model,
-                        "vehicle_" + matchId,
-                        false,
-                        structured,
-                        subTexture(raw, sub));
+                    String key = ModelData.VEHICLE_KEY_PREFIX + matchId;
+                    putGeometry(model, preParsed, raw, sub.model, key, false, structured, subTexture(raw, sub));
+                    if (domain == null) replacementDomains.remove(key);
+                    else replacementDomains.put(key, domain);
                 } catch (Exception e) {
                     ysmu.LOG.warn("Failed to convert vehicle geometry {} for model {}", matchId, modelId, e);
                 }
@@ -489,7 +486,8 @@ public final class RawYsmModelAdapter {
             WheelDeclarations.from(
                 raw.properties,
                 RoamingFieldsClosure.main(raw),
-                raw.metadata == null ? null : createExtraInfoPojo(raw, true)),
+                raw.metadata == null ? null : createExtraInfoPojo(raw, true),
+                replacementDomains),
             components,
             raw.metadata == null ? null : raw.metadata.links,
             raw.properties == null ? null : raw.properties.previewAnimation,
@@ -537,6 +535,14 @@ public final class RawYsmModelAdapter {
         return playerTextureKey(selected, true);
     }
 
+    // RawModelAssembler.java:334-336,350-358 uses the complete declared match list. In particular
+    // matchIdsOf's legacy identifier fallback can select geometry but cannot identify a default domain.
+    private static String replacementDomain(String kind, RawYsmModel.RawSubEntity sub) {
+        if (sub.matchIds == null || sub.matchIds.length == 0) return null;
+        var matches = Arrays.asList(sub.matchIds);
+        return matches.contains(null) ? null : DefaultAnimationProfile.replacementDomain(kind, matches);
+    }
+
     /**
      * The entity ids a sub-entity (projectile or vehicle) answers to: its declared {@code match} list, or its
      * identifier when it declares none.
@@ -548,8 +554,8 @@ public final class RawYsmModelAdapter {
      * no data-driven entity tags, so the consumer strips it and compares the rest - the id written here stays exactly
      * as the pack wrote it.
      */
-    private static java.util.List<String> matchIdsOf(RawYsmModel.RawSubEntity sub) {
-        java.util.List<String> ids = new java.util.ArrayList<>();
+    private static List<String> matchIdsOf(RawYsmModel.RawSubEntity sub) {
+        List<String> ids = new ArrayList<>();
         if (sub.matchIds != null && sub.matchIds.length > 0) {
             for (String matchId : sub.matchIds) {
                 if (StringUtils.isNotBlank(matchId)) {

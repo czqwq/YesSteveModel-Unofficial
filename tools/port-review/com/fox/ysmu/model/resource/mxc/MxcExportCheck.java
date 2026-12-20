@@ -118,6 +118,7 @@ public final class MxcExportCheck {
         // Independently materialize default payloads from the actual folder. Every removed clip must
         // have a byte-identical fallback in the same domain and every overridden clip must survive.
         var fallback = read(INPUT.resolve("default"));
+        checkInheritedReplacements(fallback, generated);
         var defaultWriter = new MxcProgramWriter(fallback.properties);
         var candidateWriter = new MxcProgramWriter(raw.properties);
         var defaults = new HashMap<String, byte[]>();
@@ -244,6 +245,27 @@ public final class MxcExportCheck {
             && decoded.mainEntity.physics.sourceCount() == 1, "model physics binding and program");
     }
 
+    // RawModelAssembler.java:350-365 and ModelRenderTargetLoader.java:481-500. An empty local animation
+    // set must keep the original replacement descriptor, including the complete domain for later borrowing.
+    private static void checkInheritedReplacements(RawYsmModel raw, byte[] generated) throws IOException {
+        var result = MxcModelExporter.export(raw, generated, OUT.resolve("inherited.mxc"), null, Commit::run);
+        var decoded = MxcModelReader.read(Files.readAllBytes(result));
+        check(decoded.projectiles.size() == raw.projectiles.size() && decoded.vehicles.size() == raw.vehicles.size(),
+            "inherited replacements retain their targets");
+        var host = RawYsmModelAdapter.toLegacyModelData(decoded, "review_inherited", true);
+        for (String kind : List.of("projectile", "vehicle")) {
+            var targets = kind.equals("vehicle") ? decoded.vehicles : decoded.projectiles;
+            for (var target : targets.values()) {
+                check(target.animationFiles.isEmpty(), "default replacement clips omitted " + target.identifier);
+                var domain = DefaultAnimationProfile.replacementDomain(kind, List.of(target.matchIds));
+                for (String match : target.matchIds) {
+                    check(domain.equals(host.getReplacementDomains().get(kind + "_" + match)),
+                        "inherited replacement binding " + match);
+                }
+            }
+        }
+    }
+
     private static void checkTargets(RawYsmModel raw, RawYsmModel decoded, MxcContainer source) throws IOException {
         var targets = MixelMessage.read(source.payload("manifest")).messages(1);
         check(targets.size() == 3 && targets.get(0).text(1).equals("player"), "player first");
@@ -272,6 +294,10 @@ public final class MxcExportCheck {
         var host = RawYsmModelAdapter.toLegacyModelData(decoded, "review_export");
         check(host.getModel().containsKey("projectile_arrow") && host.getModel().containsKey("vehicle_boat"),
             "replacement bindings on the 1.7 host");
+        var arrowDomain = DefaultAnimationProfile.replacementDomain("projectile", List.of("arrow", "minecraft:arrow"));
+        check(arrowDomain.equals(host.getReplacementDomains().get("projectile_arrow"))
+            && arrowDomain.equals(host.getReplacementDomains().get("projectile_minecraft:arrow")),
+            "MXC aliases share their original replacement domain");
     }
 
     private static void checkSounds(RawYsmModel raw, RawYsmModel decoded, MxcContainer source) throws IOException {

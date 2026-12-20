@@ -190,7 +190,7 @@ public final class FolderFormat {
 
     private static BakedModel cacheModel(Path root, Path modelPath, String modelId, Path displayPath) {
         try {
-            ModelData data = getModelDataFromPath(modelPath, modelId);
+            ModelData data = getModelDataFromPath(root, modelPath, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
             // 声明快照与登记来自同一个 ModelData；legacy 平铺模型没有 ysm.json，所以这里通常是空声明
             // （无 button，sha256 为空），roaming key 于是回落到 id 派生的那一个，与客户端一致。
@@ -215,16 +215,16 @@ public final class FolderFormat {
      * never uses this.
      */
     static void validateModelData(Path modelPath, String modelId) throws IOException {
-        getModelDataFromPath(modelPath, modelId);
+        getModelDataFromPath(null, modelPath, modelId);
     }
 
     @NotNull
     public static ModelData getModelData(Path rootPath, String modelName) throws IOException {
-        return getModelDataFromPath(rootPath.resolve(modelName), ModelIdUtil.getInternalModelId(modelName));
+        return getModelDataFromPath(rootPath, rootPath.resolve(modelName), ModelIdUtil.getInternalModelId(modelName));
     }
 
     @NotNull
-    private static ModelData getModelDataFromPath(Path modelPath, String modelId) throws IOException {
+    private static ModelData getModelDataFromPath(Path root, Path modelPath, String modelId) throws IOException {
         var sources = new ModelHashCanonicalizer();
         YSMFolderDeserializer.addLegacyCommonSources(modelPath, sources);
         List<String> names;
@@ -235,7 +235,7 @@ public final class FolderFormat {
                         .toString())
                 .toList();
         }
-        return LegacyModelFiles.assemble(modelId, Type.FOLDER, sources, names, name -> {
+        return LegacyModelFiles.assemble(root, modelId, Type.FOLDER, sources, names, name -> {
             if (MAIN_MODEL_FILE_NAME.equals(name) || ARM_MODEL_FILE_NAME.equals(name)) {
                 byte[] geometry = Files.readAllBytes(modelPath.resolve(name));
                 if (!isGeometryObject(new String(geometry, StandardCharsets.UTF_8)))

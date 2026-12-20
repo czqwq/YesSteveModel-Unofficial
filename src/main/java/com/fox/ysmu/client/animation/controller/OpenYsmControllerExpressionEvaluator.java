@@ -30,6 +30,7 @@ import com.fox.ysmu.compat.BlockingCompat;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.expression.host.ExtensionPrograms;
 import com.fox.ysmu.expression.host.ModelSoundId;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 import com.fox.ysmu.expression.host.builtin.ControllerPredicateBuiltins;
 import com.fox.ysmu.ysmu;
 
@@ -611,6 +612,7 @@ public final class OpenYsmControllerExpressionEvaluator {
         try {
             return compile(expression).eval(context);
         } catch (RuntimeException e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             OpenYsmAnimationControllerRegistry.warnOnce(
                 "expr:" + expression,
                 "Failed to evaluate OpenYSM controller expression: " + expression + " (" + e.getMessage() + ")");
@@ -654,6 +656,7 @@ public final class OpenYsmControllerExpressionEvaluator {
         try {
             return evaluateCondition(expression, new Context(event, player, null));
         } catch (RuntimeException e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             OpenYsmAnimationControllerRegistry.warnOnce(
                 "molang-cond:" + expression,
                 "Failed to evaluate .molang condition: " + expression + " (" + e.getMessage() + ")");

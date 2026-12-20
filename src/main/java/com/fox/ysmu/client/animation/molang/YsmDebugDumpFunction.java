@@ -14,6 +14,7 @@ import net.minecraft.world.biome.BiomeGenBase;
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 
 import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.ModContainer;
@@ -111,6 +112,7 @@ public class YsmDebugDumpFunction extends Function {
                 dumpBiome(entity);
             }
         } catch (Exception ignored) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(ignored);
             // 调试函数不能把表达式求值带崩。
         }
         return 0.0d;

@@ -19,8 +19,11 @@ import org.lwjgl.opengl.GL11;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ModelTargetRetention;
+import com.fox.ysmu.client.preview.ClientPreviews.PreviewRevision;
+import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.preview.PreviewKey;
 import com.fox.ysmu.model.preview.PreviewStore;
+import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.network.message.PreviewPacket.Assembly;
 import com.fox.ysmu.network.message.PreviewPacket.Frame;
 import com.fox.ysmu.network.message.PreviewPacket.Kind;
@@ -47,8 +50,9 @@ public final class PreviewCard implements AutoCloseable {
     private final ModelTargetRetention.Binding binding = new ModelTargetRetention.Binding();
     private State state = State.NEW;
     private volatile PreviewKey key;
-    private boolean remote;
-    private boolean administrator;
+    private PreviewStore store;
+    private boolean displayed;
+    private PreviewRevision revision;
     private long id;
     private long hover = -1;
     private long touched;
@@ -63,9 +67,15 @@ public final class PreviewCard implements AutoCloseable {
             return false;
         }
         String identity = ClientModelManager.previewContentKey(model);
-        boolean fromConnection = ClientModelManager.isModelRegisteredByConnection(model);
-        if (key == null || !key.signature()
-            .equals(identity) || remote != fromConnection) {
+        // ClientPreviewGenerator.java:286-296,347-350,393-396. Bind both reads and writes to the
+        // registered source. An unchanged container may move between catalogs during reload.
+        var storage = PreviewStore
+            .client(ClientModelManager.isModelRegisteredByConnection(model), ModelIdentities.location(model));
+        if (key == null || store != storage
+            || !key.model()
+                .equals(model.getResourcePath())
+            || !key.signature()
+                .equals(identity)) {
             close();
             if (identity == null) {
                 binding.bind(model);
@@ -77,7 +87,7 @@ public final class PreviewCard implements AutoCloseable {
                 binding.bind(model);
                 return false;
             }
-            remote = fromConnection;
+            store = storage;
             ClientPreviews.INSTANCE.register(this);
         }
         long now = Minecraft.getSystemTime();
@@ -108,12 +118,28 @@ public final class PreviewCard implements AutoCloseable {
         if (available.equals(key) && (state == State.ABSENT || state == State.FAILED)) state = State.NEW;
     }
 
+    // ClientAssetRepository.java:471-485,580-606. Probe storage before consulting the session's absence.
+    void request() {
+        var client = ClientPreviews.INSTANCE;
+        revision = client.observePreview(key);
+        if (revision.absence() != null) {
+            state = State.ABSENT;
+            return;
+        }
+        state = State.FETCH;
+        id = client.nextId();
+        client.send(new Frame(Kind.REQUEST, id, key, Status.OK));
+    }
+
     void receive(Frame frame) {
         if (state != State.FETCH) return;
         touched = System.nanoTime();
         if (frame.kind() == Kind.ABSENT) {
-            state = State.ABSENT;
-            administrator = frame.status() == Status.OK;
+            // ClientAssetRepository.java:608-639. AVAILABLE can precede the old ABSENT. Retry only
+            // that superseded miss; an in-flight image still belongs to this same catalog member.
+            assembly = null;
+            state = ClientPreviews.INSTANCE.completePreviewAbsent(key, revision, frame.status()) ? State.ABSENT
+                : State.NEW;
         } else if (frame.kind() == Kind.IMAGE) {
             if (assembly == null) assembly = new Assembly(frame.total());
             if (!assembly.accept(frame)) {
@@ -136,6 +162,7 @@ public final class PreviewCard implements AutoCloseable {
     // ClientPreviewGenerator.java:259-306,321-353,393-402. Keep the decoded image when only caching fails.
     private void decode(PreviewKey target, byte[] data, BufferedImage generated) {
         state = State.DECODE;
+        var storage = store;
         result = CompletableFuture.supplyAsync(() -> {
             BufferedImage pixels;
             try {
@@ -143,12 +170,7 @@ public final class PreviewCard implements AutoCloseable {
             } catch (IOException failure) {
                 throw new CompletionException(failure);
             }
-            try (var staged = PreviewStore.client()
-                .stage(target, data == null ? PreviewStore.encode(pixels) : data)) {
-                staged.commit(() -> target.equals(key));
-            } catch (IOException | RuntimeException failure) {
-                ysmu.LOG.warn("Cannot cache preview for {}", target.model(), failure);
-            }
+            storage.acceptImage(target, pixels, () -> target == key);
             return pixels;
         }, ThreadTools.THREAD_POOL);
     }
@@ -158,14 +180,10 @@ public final class PreviewCard implements AutoCloseable {
             if (state == State.NEW) {
                 touched = System.nanoTime();
                 var target = key;
-                boolean local = !remote;
+                var storage = store;
                 result = CompletableFuture.supplyAsync(() -> {
                     try {
-                        byte[] bytes = local ? PreviewStore.server()
-                            .read(target) : null;
-                        if (bytes == null) bytes = PreviewStore.client()
-                            .read(target);
-                        return bytes == null ? null : PreviewStore.decode(bytes);
+                        return storage.readImage(target);
                     } catch (IOException | RuntimeException invalidCache) {
                         return null;
                     }
@@ -190,10 +208,8 @@ public final class PreviewCard implements AutoCloseable {
                 texture = new DynamicTexture(image);
                 image.flush();
                 state = State.IMAGE;
-            } else if (remote) {
-                state = State.FETCH;
-                id = ClientPreviews.INSTANCE.nextId();
-                ClientPreviews.INSTANCE.send(new Frame(Kind.REQUEST, id, key, Status.OK));
+            } else if (store.remote()) {
+                request();
             } else {
                 state = State.RENDER;
             }
@@ -230,6 +246,12 @@ public final class PreviewCard implements AutoCloseable {
             tess.addVertexWithUV(x + width, y, 0, 1, 0);
             tess.addVertexWithUV(x, y, 0, 0, 0);
             tess.draw();
+            // ClientAssetRepository.java:319-321 and PageImages.java:234-243. Readiness alone does
+            // not count as a delivery. Count the first successful display of this remote card.
+            if (!displayed && key != null && store.remote()) {
+                displayed = true;
+                GlobalCache.recordUsage(key.signature());
+            }
         } finally {
             GL11.glPopAttrib();
         }
@@ -239,7 +261,7 @@ public final class PreviewCard implements AutoCloseable {
         if (state != State.ABSENT) return;
         // CatalogModelTooltipFormatter.java:111-118
         hint(lines, "preview_absent", EnumChatFormatting.GRAY);
-        if (administrator) {
+        if (revision.absence() == Status.OK) {
             hint(lines, "preview_repair_command", EnumChatFormatting.YELLOW);
             hint(lines, "preview_repair_export", EnumChatFormatting.YELLOW);
         } else {
@@ -263,6 +285,9 @@ public final class PreviewCard implements AutoCloseable {
         texture = null;
         result = null;
         key = null;
+        store = null;
+        revision = null;
+        displayed = false;
         assembly = null;
         hover = -1;
         state = State.NEW;

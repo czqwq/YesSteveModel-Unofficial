@@ -60,6 +60,17 @@ public final class RoamingInventoryCheck {
         if (!actual.equals(expected)) throw new AssertionError("MAIN programs " + actual);
         model.properties.roamingFields = expected;
         RoamingFieldsClosure.requireSelf(model);
+        model.functionFiles.put("tick", new RawYsmModel.RawDataFile("",
+            "r.shadowed=1;".getBytes(StandardCharsets.UTF_8)));
+        model.functionFiles.put("standalone", new RawYsmModel.RawDataFile("",
+            "r.direct=1;".getBytes(StandardCharsets.UTF_8)));
+        var replacement = new RawYsmModel.RawSubEntity();
+        replacement.animationFiles.put("main", arm);
+        model.projectiles.put("arrow", replacement);
+        model.vehicles.put("boat", replacement);
+        var borrowed = RoamingFieldsClosure.borrowedMain(model);
+        if (!borrowed.equals(List.of("callable", "direct", "script", "weight", "x", "y", "z")))
+            throw new AssertionError("borrowed MAIN includes other domains, handlers or shadowed functions " + borrowed);
         ignored.blendWeight = "r." + "a".repeat(33);
         try {
             RoamingFieldsClosure.requireSelf(model);

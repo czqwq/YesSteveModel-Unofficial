@@ -8,6 +8,7 @@ import com.fox.ysmu.api.client.audio.AudioBackend.Chunk;
 import com.fox.ysmu.api.client.audio.AudioBackend.ChunkAccess;
 import com.fox.ysmu.diagnostics.TraceCategory;
 import com.fox.ysmu.diagnostics.TraceContext;
+import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.util.Md5Utils;
 
 /**
@@ -19,6 +20,7 @@ final class AudioChunkCursor implements ChunkAccess {
 
     private final TraceContext trace;
     private final byte[] mediaIdentity;
+    private final String remoteContainer;
     private List<ByteBuffer> buffers;
     private int next;
     private int held;
@@ -28,9 +30,14 @@ final class AudioChunkCursor implements ChunkAccess {
     }
 
     AudioChunkCursor(List<ByteBuffer> buffers, TraceContext trace, byte[] mediaIdentity) {
+        this(buffers, trace, mediaIdentity, null);
+    }
+
+    AudioChunkCursor(List<ByteBuffer> buffers, TraceContext trace, byte[] mediaIdentity, String remoteContainer) {
         this.buffers = buffers;
         this.trace = trace;
         this.mediaIdentity = mediaIdentity;
+        this.remoteContainer = remoteContainer;
     }
 
     @Override
@@ -53,6 +60,8 @@ final class AudioChunkCursor implements ChunkAccess {
         next++;
         if (trace != null && trace.enabled(TraceCategory.RESOURCE))
             AudioResourceTrace.LOCAL_CHUNK.count(trace, () -> Md5Utils.toHexString(mediaIdentity));
+        // VerifiedChunkAccess.java:235-248. Preparation, cancellation and rejected borrows never count.
+        if (remoteContainer != null) GlobalCache.recordUsage(remoteContainer);
         return CompletableFuture.completedFuture(chunk);
     }
 

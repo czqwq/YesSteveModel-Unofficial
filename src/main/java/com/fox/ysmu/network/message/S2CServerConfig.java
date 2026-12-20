@@ -9,6 +9,7 @@ import net.minecraft.network.NetworkManager;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.input.ServerSwitchState;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
@@ -37,8 +38,9 @@ import io.netty.buffer.ByteBuf;
  * </ul>
  *
  * <h3>Wire layout</h3>
- * Id 39 retains its two leading booleans. A nonempty hidden list adds a count and length-prefixed UTF-8 paths.
- * A peer without that optional section advertises no hidden paths.
+ * Protocol 19 sends two flags, a count and length-prefixed UTF-8 paths, then the current default animation
+ * table. This is the shared AUTO publication before 1.7 starts either legacy or OpenYSM transfers. A LOCAL
+ * connection only receives runtime permissions. Upstream SessionCollectionPublication.java:64-100,204-206.
  *
  * <h3>What upstream this stands in for</h3>
  * Upstream has no such packet, and that is the point: it registers {@code ServerConfig} as
@@ -61,6 +63,7 @@ import io.netty.buffer.ByteBuf;
  */
 public class S2CServerConfig implements IMessage {
 
+    private boolean matchingAnimations;
     private boolean canSwitchModel = true;
     /** {@code true} = the server allows roaming reports ({@code !ServerConfig.LOW_BANDWIDTH_USAGE}). */
     private boolean roamingSyncEnabled = true;
@@ -99,6 +102,7 @@ public class S2CServerConfig implements IMessage {
         // not "trust the peer") keeps the default "roaming enabled" rather than losing the switch to false.
         canSwitchModel = !buf.isReadable() || buf.readBoolean();
         roamingSyncEnabled = !buf.isReadable() || buf.readBoolean();
+        matchingAnimations = false;
         hiddenPaths = Collections.emptySet();
         if (buf.readableBytes() < Integer.BYTES) return;
         int count = buf.readInt();
@@ -111,21 +115,31 @@ public class S2CServerConfig implements IMessage {
             paths.add(buf.toString(buf.readerIndex(), length, StandardCharsets.UTF_8));
             buf.skipBytes(length);
         }
-        if (!buf.isReadable()) hiddenPaths = Collections.unmodifiableSet(paths);
+        // ClientModelSession.java:256-271. Compare the whole canonical table, including order, names and hashes.
+        // Never allocate or iterate using animation lengths or counts supplied by a peer.
+        var expected = DefaultAnimationProfile.currentSummary();
+        if (!expected.hasRemaining() || buf.readableBytes() != expected.remaining()
+            || !expected.equals(buf.nioBuffer())) return;
+        buf.skipBytes(expected.remaining());
+        matchingAnimations = true;
+        hiddenPaths = Collections.unmodifiableSet(paths);
+    }
+
+    public boolean hasMatchingAnimations() {
+        return matchingAnimations;
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
         buf.writeBoolean(this.canSwitchModel);
         buf.writeBoolean(this.roamingSyncEnabled);
-        if (!hiddenPaths.isEmpty()) {
-            buf.writeInt(hiddenPaths.size());
-            for (String path : hiddenPaths) {
-                byte[] encoded = path.getBytes(StandardCharsets.UTF_8);
-                buf.writeInt(encoded.length);
-                buf.writeBytes(encoded);
-            }
+        buf.writeInt(hiddenPaths.size());
+        for (String path : hiddenPaths) {
+            byte[] encoded = path.getBytes(StandardCharsets.UTF_8);
+            buf.writeInt(encoded.length);
+            buf.writeBytes(encoded);
         }
+        buf.writeBytes(DefaultAnimationProfile.currentSummary());
     }
 
     /**
@@ -154,15 +168,13 @@ public class S2CServerConfig implements IMessage {
                 boolean canSwitchModel = message.canSwitchModel;
                 boolean roamingSyncEnabled = message.roamingSyncEnabled;
                 Set<String> paths = message.hiddenPaths;
+                boolean matchingAnimations = message.hasMatchingAnimations();
                 NetworkManager connection = ctx.getClientHandler()
                     .getNetworkManager();
-                // The client half lives in client/input/ServerSwitchState (it reads Minecraft.theWorld), so the
-                // handler only does the client-thread hop and one static call with the immutable settings. That lambda
-                // body
-                // is the only reference to the client class, so instantiating this handler on a dedicated server
-                // never loads it.
-                DeferredWork
-                    .client(() -> ServerSwitchState.accept(connection, canSwitchModel, roamingSyncEnabled, paths));
+                // S2CVersionCheck17, S2CModelGrants and RequestSyncModel share this FIFO.
+                DeferredWork.client(
+                    () -> ServerSwitchState
+                        .accept(connection, canSwitchModel, roamingSyncEnabled, paths, matchingAnimations));
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to handle YSM server-config packet", e);
             }

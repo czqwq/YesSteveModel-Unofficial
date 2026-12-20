@@ -1,6 +1,7 @@
 package com.fox.ysmu.model.resource.mxc;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -15,10 +16,15 @@ import java.util.Set;
 
 import com.fox.ysmu.client.animation.RawAnimationBuilder;
 import com.fox.ysmu.client.animation.store.JsonAnimationBinder;
+import com.fox.ysmu.client.model.AnimationPayload;
+import com.fox.ysmu.data.EncryptTools;
+import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.data.WheelDeclarations;
 import com.fox.ysmu.expression.frontend.MolangFrontend;
 import com.fox.ysmu.expression.frontend.MolangFrontend.SourceFailure;
 import com.fox.ysmu.expression.frontend.MolangFrontend.SourceLocation;
 import com.fox.ysmu.expression.frontend.MolangFrontend.SourceMode;
+import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
@@ -28,6 +34,7 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationControllerFile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationFile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawProperties;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 
 import software.bernie.geckolib3.core.builder.Animation;
 import software.bernie.geckolib3.core.easing.EasingType;
@@ -67,11 +74,15 @@ public final class MxcProgramExportCheck {
         System.out.println("MXC_PROGRAM_EXPORT_RESULT pass=" + passed + " fail=0");
     }
 
-    private static void checkDefaultAnimations(MxcProgramWriter writer) throws IOException {
+    private static void checkDefaultAnimations(MxcProgramWriter writer) throws Exception {
         var defaults = DefaultAnimationProfile.builtin();
-        check(defaults.profileHash() != null && defaults.profileHash().length() == 64, "materialized builtin profile");
-        var file = YSMFolderDeserializer.parseAnimations(Files.readAllBytes(
-            Path.of("src/main/resources/assets/ysmu/builtin/default/animations/fp.arm.animation.json")), true);
+        // Independently generated from 9f11443 AnimationBuilder.java:43-138, the upstream Quickbuf plugin,
+        // BuiltinModelMaterializer.java:125-145 and BuiltinModelIndex.java:415-427 (empty history).
+        check("b70d335d9ffd7b3f62cffdeca62779639488274dd32fb4c170b51426284c8b55".equals(defaults.profileHash())
+            && DefaultAnimationProfile.currentSummary().getInt() == 407, "upstream default animation profile");
+        var builtin = YSMFolderDeserializer.readForExport(Path.of("src/main/resources/assets/ysmu/builtin/default"));
+        DefaultAnimationProfile.requireCurrent(builtin);
+        var file = builtin.mainEntity.animationFiles.get("fp_arm");
         var parallel = file.animations.get("parallel0");
         var key = new DefaultAnimationProfile.Key("player/first-person", parallel.name);
         byte[] current = writer.animation(parallel, "fp_arm#animation/parallel0").encode();
@@ -81,6 +92,7 @@ public final class MxcProgramExportCheck {
         writer.animations(omitted, Map.of("fp_arm", file), List.of());
         check(omitted.size() == 0, "empty inherited file omitted");
         parallel.length = 1.25f;
+        rejectChangedDefault(builtin, "player/first-person");
         var changed = new MxcProto();
         writer.animations(changed, Map.of("fp_arm", file), List.of());
         var retained = MixelMessage.read(changed.encode()).message(2).message(2).messages(1);
@@ -95,9 +107,19 @@ public final class MxcProgramExportCheck {
         var ground = boat.animations.get("ground");
         check(defaults.accepts(domain, ground.name, writer.animation(ground, "boat#animation/ground").encode()),
             "replacement domain payload");
+        var inherited = new MxcProto();
+        writer.subAnimations(inherited, Map.of("main", boat), List.of(), domain);
+        check(inherited.size() == 0, "fully inherited replacement omits its animation set");
         var preserved = new MxcProto();
-        writer.subAnimations(preserved, Map.of("main", boat), List.of());
-        check(preserved.size() > 0, "1.7 replacement without fallback retains clips");
+        writer.subAnimations(preserved, Map.of("main", boat), List.of(),
+            DefaultAnimationProfile.replacementDomain("vehicle", List.of("minecraft:boat", "other:boat")));
+        check(MixelMessage.read(preserved.encode()).message(2).message(2).messages(1).size() == boat.animations.size(),
+            "an extra match prevents a single-match fallback");
+        ground.loopMode = ground.loopMode == 1 ? 2 : 1;
+        var edited = new MxcProto();
+        writer.subAnimations(edited, Map.of("main", boat), List.of(), domain);
+        var saved = MixelMessage.read(edited.encode()).message(2).message(2).messages(1);
+        check(saved.size() == 1 && saved.get(0).text(1).equals("ground"), "edited replacement retains only its override");
 
         var hex = HexFormat.of();
         String oldHash = hex.formatHex(MxcContainerWriter.hash(current));
@@ -113,11 +135,158 @@ public final class MxcProgramExportCheck {
             {"animations":[{"domain":"player/first-person","name":"parallel0","payloadHashes":["%s"]}]}
             """.formatted(newHash)).getAsJsonObject());
         check(profile.profileHash().equals(previous.profileHash()), "profile hashes sorted accepted set");
+        check(!profile.summary().equals(previous.summary()), "remote contract uses current hashes only");
+        var emptyHistory = new JsonParser().parse("{\"animations\":[]}").getAsJsonObject();
+        var empty = new DefaultAnimationProfile(Map.of(), emptyHistory).summary();
+        check(empty.getInt() == 0 && !empty.hasRemaining(), "valid empty contract is a count, not missing");
+        var currentOnly = new DefaultAnimationProfile(Map.of(key, newHash), emptyHistory);
+        check(profile.summary().equals(currentOnly.summary())
+            && !profile.profileHash().equals(currentOnly.profileHash()),
+            "accepted history changes raw bake eligibility but not current negotiation");
+        var wire = currentOnly.summary();
+        check(wire.isReadOnly() && wire.getInt() == 1, "immutable current table");
+        var name = new byte[wire.getInt()];
+        wire.get(name);
+        check(new String(name, StandardCharsets.UTF_8).equals("player/first-person\0parallel0"),
+            "default contract uses the domain plus NUL plus animation name");
+        var hash = new byte[32];
+        wire.get(hash);
+        check(!wire.hasRemaining() && Arrays.equals(hash, MxcContainerWriter.hash(newer)),
+            "exact current animation BLAKE3 payload hash");
+        var astral = new DefaultAnimationProfile.Key("player/main", "\ud800\udc00");
+        var bmp = new DefaultAnimationProfile.Key("player/main", "\ue000");
+        var sorted = new DefaultAnimationProfile(Map.of(astral, oldHash, bmp, newHash), emptyHistory).summary();
+        check(sorted.getInt() == 2, "both non-ASCII animation keys present");
+        var first = new byte[sorted.getInt()];
+        sorted.get(first);
+        check(new String(first, StandardCharsets.UTF_8).endsWith(bmp.name()), "keys in unsigned UTF-8 order");
         try {
             new DefaultAnimationProfile(Map.of(), history);
             throw new AssertionError("unknown history key accepted");
         } catch (IOException expected) {
             check(true, "unknown history rejected");
+        }
+        try {
+            new DefaultAnimationProfile(Map.of(key, "00"), emptyHistory);
+            throw new AssertionError("short current hash accepted");
+        } catch (IOException expected) {
+            check(true, "non-256-bit current hash rejected");
+        }
+        history.getAsJsonArray("animations").get(0).getAsJsonObject().getAsJsonArray("payloadHashes")
+            .add(new JsonPrimitive("A".repeat(64)));
+        try {
+            new DefaultAnimationProfile(Map.of(key, newHash), history);
+            throw new AssertionError("uppercase history hash accepted");
+        } catch (IOException expected) {
+            check(true, "noncanonical historical hash rejected");
+        }
+        var replacements = new RawYsmModel();
+        replacements.vehicles = builtin.vehicles;
+        replacements.properties = builtin.properties;
+        var target = replacements.vehicles.values().stream().filter(sub -> !sub.animationFiles.isEmpty())
+            .findFirst().orElseThrow();
+        var changedGround = target.animationFiles.values().iterator().next().animations.get("ground");
+        changedGround.loopMode = changedGround.loopMode == 1 ? 2 : 1;
+        rejectChangedDefault(replacements, "render_target_kind_vehicle/");
+        checkRawReplacementImport();
+        checkReplacementDomains(builtin, domain);
+    }
+
+    private static void checkRawReplacementImport() throws Exception {
+        var raw = YSMFolderDeserializer.readForExport(Path.of("src/main/resources/assets/ysmu/builtin/default"));
+        var boats = raw.vehicles.values().stream().filter(sub -> !sub.animationFiles.isEmpty()).toList();
+        var first = boats.get(0);
+        var second = boats.get(1);
+        var mixed = first.animationFiles.values().iterator().next();
+        var edited = mixed.animations.get("ground");
+        edited.loopMode = edited.loopMode == 1 ? 2 : 1;
+        var matchCount = second.animationFiles.values().iterator().next().animations.size();
+        second.matchIds = new String[] { second.matchIds[0], "other:boat" };
+        var arrow = raw.projectiles.values().stream().filter(sub -> !sub.animationFiles.isEmpty())
+            .findFirst().orElseThrow();
+        arrow.animationControllerFiles.add(new RawAnimationControllerFile());
+        DefaultAnimationProfile.filterImported(raw);
+        check(raw.mainEntity.animationFiles.isEmpty(), "a copy of builtin player clips is fully inherited");
+        check(mixed.animations.keySet().equals(Set.of("ground")), "edited replacement retains only its override");
+        check(second.animationFiles.values().iterator().next().animations.size() == matchCount,
+            "additional target match prevents inheritance on import");
+        check(arrow.animationFiles.isEmpty() && arrow.animationControllerFiles.size() == 1
+            && raw.projectiles.containsValue(arrow), "fully inherited target and controllers survive import");
+    }
+
+    private static void checkReplacementDomains(RawYsmModel raw, String boatDomain) throws Exception {
+        var projectile = raw.projectiles.values().stream().filter(sub -> !sub.animationFiles.isEmpty())
+            .findFirst().orElseThrow();
+        projectile.matchIds = new String[] { "other:arrow", "minecraft:arrow" };
+        String domain = DefaultAnimationProfile.replacementDomain("projectile", List.of("minecraft:arrow", "other:arrow"));
+        raw.mainEntity.animationFiles.clear();
+        raw.projectiles.values().forEach(sub -> sub.animationFiles.clear());
+        raw.vehicles.values().forEach(sub -> sub.animationFiles.clear());
+        var data = RawYsmModelAdapter.toLegacyModelData(raw, "review_default");
+        var domains = data.getReplacementDomains();
+        check(boatDomain.equals(domains.get("vehicle_minecraft:boat"))
+            && domain.equals(domains.get("projectile_minecraft:arrow"))
+            && domain.equals(domains.get("projectile_other:arrow")), "original domain survives flattened aliases");
+        EncryptTools.createRandomPassword();
+        var cached = EncryptTools.readLocalModel(EncryptTools.assembleEncryptModels(data));
+        check(cached != null && domains.equals(cached.getReplacementDomains()), "legacy cache retains match domains");
+        var old = new ModelData("old", Type.UNKNOWN, Map.of(), Map.of(), Map.of(), null, WheelDeclarations.decode("{}"));
+        check(old.getReplacementDomains().isEmpty() && AnimationPayload.of(old).isEmpty(), "old legacy payload");
+        var empty = AnimationPayload.of(new ModelData("empty", Type.UNKNOWN, Map.of(), Map.of(), Map.of(), null,
+            cached.getWheelDeclarations()));
+        check(!empty.isEmpty() && empty.keys().isEmpty() && domains.equals(empty.replacementDomains()),
+            "domain-only model does not require placeholder player files");
+        rejectDomain("main", domain);
+        rejectDomain("arm", boatDomain);
+        rejectDomain("projectile_", domain);
+        rejectDomain("vehicle_ ", boatDomain);
+        rejectDomain("vehicle_minecraft:boat", domain);
+        rejectDomain("projectile_minecraft:arrow", boatDomain);
+        rejectDomain("projectile_minecraft:arrow", "player/main");
+        rejectDomain("projectile_minecraft:arrow", "render_target_kind_projectile/abcd/main");
+        rejectDomain("projectile_minecraft:arrow", null);
+        try (var bytes = YSMBinarySerializer.serialize(raw, 32, true);
+            var reader = new YSMBinaryDeserializer(bytes.toArray(), 32)) {
+            var synced = reader.deserializeKeepOpen();
+            reader.parseYSMFooter(synced);
+            var payload = AnimationPayload.of(RawYsmModelAdapter.toLegacyModelData(synced, "review_default", true));
+            check(domains.equals(payload.replacementDomains()), "OpenYSM retains full match domains");
+            // The legacy adapter synthesizes empty player sets. Remove them to exercise a domain-only payload.
+            for (String key : payload.keys()) {
+                check(!key.startsWith("vehicle_") && !key.startsWith("projectile_"), "no local replacement clip");
+                payload = payload.without(key);
+            }
+            check(!payload.isEmpty() && payload.keys().isEmpty() && domains.equals(payload.replacementDomains()),
+                "inherited targets survive empty local sets");
+        }
+        projectile.matchIds = new String[] { "minecraft:arrow", "" };
+        var unfiltered = DefaultAnimationProfile.replacementDomain("projectile", List.of("minecraft:arrow", ""));
+        check(unfiltered.equals(RawYsmModelAdapter.toLegacyModelData(raw, "blank_match")
+            .getReplacementDomains().get("projectile_minecraft:arrow")), "hash uses every declared match");
+        projectile.identifier = "minecraft:arrow";
+        projectile.matchIds = null;
+        var legacy = RawYsmModelAdapter.toLegacyModelData(raw, "legacy_identifier");
+        check(legacy.getModel().containsKey("projectile_minecraft:arrow")
+            && !legacy.getReplacementDomains().containsKey("projectile_minecraft:arrow"),
+            "geometry fallback cannot invent a default domain");
+    }
+
+    private static void rejectDomain(String key, String domain) {
+        var entry = domain == null ? "null" : "\"" + domain + "\"";
+        try {
+            WheelDeclarations.decode("{\"replacementDomains\":{\"" + key + "\":" + entry + "}}");
+            throw new AssertionError("invalid legacy replacement mapping accepted: " + key + " -> " + domain);
+        } catch (IllegalArgumentException expected) {
+            check(true, "invalid replacement domain rejected");
+        }
+    }
+
+    private static void rejectChangedDefault(RawYsmModel model, String domain) {
+        try {
+            DefaultAnimationProfile.requireCurrent(model);
+            throw new AssertionError("edited intrinsic default accepted in " + domain);
+        } catch (IOException expected) {
+            check(expected.getMessage().contains(domain), "modified default rejected in " + domain);
         }
     }
 
@@ -183,11 +352,14 @@ public final class MxcProgramExportCheck {
         var walk = clips.get(2);
         check(walk.scalar(2) == 30 && walk.integer(3) == 3, "inferred tick duration and hold");
         var position = walk.message(5).messages(3);
+        check(!position.get(0).has(1) && position.get(1).messages(3).get(0).has(1),
+            "implicit start tick omitted while the explicit zero oneof survives");
         check(position.get(0).messages(3).get(0).scalar(1) == 7 && !position.get(0).has(4), "post-only vector");
         check(position.get(1).scalar(1) == 10 && position.get(1).messages(3).size() == 1
             && position.get(1).messages(4).size() == 3, "scalar pre and vector post");
         check(position.get(2).integer(2) == 2 && position.get(2).scalar(1) == 30, "catmullrom vector");
         check(walk.message(6).messages(1).size() == 1 && walk.message(6).scalar(2) == 10, "timeline return boundary");
+        check(walk.bytes(6)[0] == 10, "Quickbuf writes the timeline programs before the tick");
         check(walk.messages(7).size() == 3 && walk.messages(7).get(0).scalar(2) == 10, "sound order and ticks");
         var clip = files.get("main").animations.get("walk");
         check(clip.length == 1.5f && clip.loopMode == 3 && "v.roaming.weight".equals(clip.blendWeight), "clip units");
@@ -253,7 +425,8 @@ public final class MxcProgramExportCheck {
     private static void checkReplacement(MxcProgramWriter writer, RawAnimationFile animation,
         List<RawAnimationControllerFile> controllers) throws IOException {
         var definition = new MxcProto();
-        writer.subAnimations(definition, Map.of("boat.animation", animation), controllers);
+        writer.subAnimations(definition, Map.of("boat.animation", animation), controllers,
+            DefaultAnimationProfile.replacementDomain("vehicle", List.of("minecraft:boat")));
         var replacement = MixelMessage.read(definition.encode());
         check(replacement.message(2).text(1).equals("main") && replacement.message(3).text(1).equals("main"),
             "replacement domain and controller stem");

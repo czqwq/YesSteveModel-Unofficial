@@ -8,6 +8,7 @@ import java.util.List;
 import com.fox.ysmu.diagnostics.TraceContext;
 import com.fox.ysmu.format.AssetLoadException;
 import com.fox.ysmu.model.resource.RawSoundFile;
+import com.fox.ysmu.model.storage.GlobalCache;
 
 /**
  * PlaybackAudioStream.java:123-162,358-435,469-480,511-618,696-737. The 1.7 SoundSystem owns the streaming thread,
@@ -19,6 +20,7 @@ final class OpusPlayback implements AutoCloseable {
     private final AudioRuntimeCapacity capacity;
     private final AudioRetentionCache retention;
     private final TraceContext trace;
+    private final String remoteContainer;
     private Object traceIdentity;
     private boolean active;
     private List<RawSoundFile.Chunk> chunks;
@@ -40,6 +42,7 @@ final class OpusPlayback implements AutoCloseable {
         this.retention = retention;
         trace = input.trace();
         var asset = input.asset();
+        remoteContainer = asset == null ? null : asset.remoteContainer();
         if (asset == null) {
             // Path/local sound and the public byte[] helper have no qualified model identity.
             decoder = new OpusPcmStream(input.bytes());
@@ -97,6 +100,8 @@ final class OpusPlayback implements AutoCloseable {
             if (!capacity.reserveEncoded(size)) throw new IOException("Active encoded audio capacity is exhausted");
             encodedReservation = size;
             encodedThrough += size;
+            // VerifiedChunkAccess.java:235-248. Only newly accepted encoded chunks count as deliveries.
+            if (remoteContainer != null) GlobalCache.recordUsage(remoteContainer);
             AudioResourceTrace.LOCAL_CHUNK.count(trace, traceIdentity);
         }
     }
@@ -121,8 +126,11 @@ final class OpusPlayback implements AutoCloseable {
         int count = decoder.read(output, 0, output.length);
         if (count > 0) {
             // Paulscode accepts the first non-empty buffer synchronously, with no separate prepared callback.
-            if (active && remainingFrames == decoder.frames())
+            if (active && remainingFrames == decoder.frames()) {
+                // A legacy unchunked stream is delivered as one input to the decoder.
+                if (chunks.isEmpty() && remoteContainer != null) GlobalCache.recordUsage(remoteContainer);
                 AudioResourceTrace.PCM_PREPARED.report(trace, traceIdentity);
+            }
             remainingFrames -= count / Short.BYTES;
             if (candidate != null) {
                 if (capacity.reserveDecoded(count)) {

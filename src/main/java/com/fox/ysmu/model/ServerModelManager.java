@@ -79,6 +79,7 @@ import com.fox.ysmu.model.format.ServerPackData;
 import com.fox.ysmu.model.format.YsmFormat;
 import com.fox.ysmu.model.format.ZipModelFormat;
 import com.fox.ysmu.model.storage.CacheMaintenance;
+import com.fox.ysmu.model.storage.PlayerPreferences;
 import com.fox.ysmu.nativebridge.AssetDirectoryProbe;
 import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
@@ -87,6 +88,7 @@ import com.fox.ysmu.network.message.S2CReloadProgress;
 import com.fox.ysmu.network.message.S2CVersionCheck17;
 import com.fox.ysmu.network.message.SetModelAndTexture;
 import com.fox.ysmu.network.message.SyncModelInfo;
+import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.util.GetJarResources;
 import com.fox.ysmu.util.ModelIdUtil;
@@ -94,6 +96,8 @@ import com.fox.ysmu.ysmu;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+
+import cpw.mods.fml.common.network.simpleimpl.IMessage;
 
 public final class ServerModelManager {
 
@@ -111,8 +115,13 @@ public final class ServerModelManager {
     private static volatile Path globalModels;
 
     /** ModelRuntime.java:65-85. Set before the first scan in CommonProxy.preInit, fixed for the process. */
-    public static void initializeModelRoots(Path game, Map<String, String> environment) {
-        globalModels = AssetDirectoryProbe.modelsRoot(game, environment);
+    public static AssetDirectoryProbe.GlobalRoots initializeModelRoots(Path game, Map<String, String> environment) {
+        var roots = AssetDirectoryProbe.globalRoots(game, environment);
+        globalModels = roots.modelsRoot();
+        // AssetPaths.preferencesRoot():103-107. Both model discovery and the SQLite preference database use the
+        // same accepted global layout; unavailable global storage keeps the established per-instance fallback.
+        PlayerPreferences.configureGlobalRoot(roots.preferencesGuard());
+        return roots;
     }
 
     /** AssetPaths.java:95-97. Keep the 1.7 instance directory as the local fallback. */
@@ -264,6 +273,8 @@ public final class ServerModelManager {
         @Nullable
         Config.ModelAccess access;
         boolean indexPublished;
+        @Nullable
+        ModelIndexCache.GlobalPublication globalPublication;
         boolean confirmsAbsence;
         @Nullable
         volatile ServerModelSelectors publishedSelectors;
@@ -929,21 +940,11 @@ public final class ServerModelManager {
     private static final String BUILTIN_PACK_RESOURCE_ROOT = "builtin";
 
     /**
-     * 缺省动画文件（{@code main/arm/extra.animation.json}）的实际位置，供所有"模型自己没带这份动画"的回退使用。
-     * <p>
-     * M1/D7：内置 default 从 {@code config/ysmu/custom/default} 搬到 {@code config/ysmu/builtin/default}，而且它是
-     * 现代 {@code ysm.json} 包——动画在包的 {@code animations/} 子目录里（{@code ysm.json} 的
-     * {@code files.player.animation.*} 就是这么指的）。所以老位置在新装机器上不存在，而
-     * {@code builtin/default} 的**根目录**下也没有任何 {@code *.animation.json}。
-     * <p>
-     * 这与 SOURCE 的差别值得写下来：SOURCE 只在 {@code RawYsmModelAdapter.readDefaultAnimation}
-     * （{@code :1238-1249}）加了一条 {@code BUILT.resolve("default").resolve(fileName)} 的回退，那条路径在本仓
-     * 永远不命中——{@code builtin/default} 下没有根级动画文件；它的 {@code FolderFormat.getBytes} 更是完全没有
-     * 内置回退。本方法把这条规则收在一处，两个 format 类与 adapter 共用，避免三份各写各的路径。
-     * <p>
-     * 顺序仍是"用户目录优先"：旧安装（或在 {@code custom/default} 放了自己那份的玩家）继续用自己的，只有它不
-     * 存在时才落到内置包。返回的 Path 不保证存在，调用方各自决定"读不到就抛"还是"读不到就用空动画"。
+     * @deprecated Retained for callers locating files in old installations. The path may not exist. Never bake
+     *             this mutable file into a model. ModelRenderTargetLoader.java:498-541 borrows the current
+     *             built-in animation source at runtime.
      */
+    @Deprecated
     public static Path defaultAnimationFile(String fileName) {
         Path legacy = CUSTOM.resolve("default")
             .resolve(fileName);
@@ -980,7 +981,7 @@ public final class ServerModelManager {
      * <li>抑制条件是"该模型确实在 17 索引里且 17 协议已启用"，不是"17 索引非空就抑制"，所以不会有模型两条通道
      * 都收不到；</li>
      * <li>legacy 这一轮的固定代价只有一次握手，加上客户端缺失清单里真正缺的文件
-     * （{@code SyncModelFiles} 按客户端自报的 md5 求差集），不是整批重传；</li>
+     * （服务端提供授权候选，{@code SyncModelFiles} 回传校验命中的摘要，按差集补发）；</li>
      * <li>两条通道都登记同一模型时，{@code ClientModelManager.registerAll} 的内容签名去重仍然兜底——但它对
      * OpenYSM folder 模型失效（两条通道把同一模型序列化成不同字节），这正是改成按模型抑制投递的原因。</li>
      * </ul>
@@ -999,17 +1000,22 @@ public final class ServerModelManager {
         }
         // ModelSessionDelivery.java:94-103. A local client receives runtime permissions only.
         if (!ModelSession.active(player)) return;
-        if (Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
-            NetworkHandler.sendToClientPlayer(new S2CVersionCheck17(NetworkHandler.PROTOCOL_VERSION), player);
-        }
-        sendLegacySyncModel(player);
+        sendCatalogOffers(
+            player.getUniqueID(),
+            RequestSyncModel.forPlayer(player),
+            message -> NetworkHandler.sendToClientPlayer(message, player));
         if (SyncModelInfo.perfTraceEnabled()) {
             PERF_SYNC_REQUESTED_AT.put(player.getEntityId(), System.nanoTime());
         }
     }
 
-    private static void sendLegacySyncModel(EntityPlayer player) {
-        NetworkHandler.sendToClientPlayer(new RequestSyncModel(), player);
+    // ModelSessionDelivery.java:94-108, SessionCollectionPublication.java:58-87. Both 1.7 transports
+    // belong to one publication. The version offer resets the client's OpenYSM round before its reply.
+    // RequestSyncModel is also the generation boundary when there are zero legacy entries.
+    static void sendCatalogOffers(UUID playerId, RequestSyncModel legacy, Consumer<IMessage> send) {
+        OpenYsmModelSyncServer.retireCatalogRound(playerId);
+        if (Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) send.accept(new S2CVersionCheck17(NetworkHandler.PROTOCOL_VERSION));
+        send.accept(legacy);
     }
 
     /** Diagnostics only: the nanoTime of the last enqueued sync request for this entity, or {@code -1}. */
@@ -2186,6 +2192,7 @@ public final class ServerModelManager {
         try {
             int removed = CacheMaintenance.finishStartupScan(
                 candidate.access != null && candidate.indexPublished,
+                candidate.access != null ? candidate.globalPublication : null,
                 candidate.report,
                 candidate.models,
                 candidate.syncModels);
@@ -2441,7 +2448,7 @@ public final class ServerModelManager {
      * 扫描根并 warn 一次；否则必须被契约声明过——这正是"用户手放在 {@code config/ysmu/builtin} 里的多余文件不算
      * 内置"的判定。
      */
-    static boolean isBuiltinOrigin(Path scanRoot, String modelId) {
+    public static boolean isBuiltinOrigin(Path scanRoot, String modelId) {
         if (!isBuiltinRoot(scanRoot)) {
             return false;
         }
@@ -2736,10 +2743,12 @@ public final class ServerModelManager {
             SCAN_PHASES.loadingPerf(LoadingPerf.snapshot());
             // 与 beginReload 成对：合并本轮记录并原子落盘，失败只 warn。
             long commitStart = phaseStart();
-            var result = global == null ? ModelIndexCache.finalizeCatalog(BUILT, CUSTOM, AUTH)
-                : ModelIndexCache.finalizeCatalog(BUILT, global, CUSTOM, AUTH);
             var candidate = catalog();
+            var report = candidate.scan == null ? ModelScanReport.empty() : candidate.scan.finish();
+            var result = global == null ? ModelIndexCache.finalizeObservedCatalog(report, BUILT, CUSTOM, AUTH)
+                : ModelIndexCache.finalizeObservedCatalog(report, BUILT, global, CUSTOM, AUTH);
             candidate.indexPublished = result.indexPublished();
+            candidate.globalPublication = result.global();
             candidate.confirmsAbsence = result.confirmsAbsence();
             phaseEnd("indexCommit", commitStart);
         }

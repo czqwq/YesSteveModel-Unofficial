@@ -6,13 +6,15 @@ import static com.fox.ysmu.model.ServerModelManager.EXTRA_ANIMATION_FILE_NAME;
 import static com.fox.ysmu.model.ServerModelManager.MAIN_ANIMATION_FILE_NAME;
 import static com.fox.ysmu.model.ServerModelManager.MAIN_MODEL_FILE_NAME;
 import static com.fox.ysmu.model.ServerModelManager.PACK_ICON_FILE_NAME;
-import static com.fox.ysmu.model.ServerModelManager.defaultAnimationFile;
 
 import java.io.IOException;
-import java.nio.file.Files;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TreeSet;
 
 import com.fox.ysmu.data.ModelData;
@@ -21,6 +23,7 @@ import com.fox.ysmu.model.resource.LegacyArrow;
 import com.fox.ysmu.model.resource.LegacyInfo;
 import com.fox.ysmu.model.resource.ModelHashCanonicalizer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 
 /**
  * LegacyManifestBuilder.java:25-78. A directory, staged archive and old file-list container have the same
@@ -36,8 +39,8 @@ final class LegacyModelFiles {
         byte[] read(String member) throws IOException;
     }
 
-    static ModelData assemble(String modelId, Type type, ModelHashCanonicalizer sources, Collection<String> names,
-        Source source) throws IOException {
+    static ModelData assemble(Path root, String modelId, Type type, ModelHashCanonicalizer sources,
+        Collection<String> names, Source source) throws IOException {
         var model = new LinkedHashMap<String, byte[]>();
         var texture = new LinkedHashMap<String, byte[]>();
         var animation = new LinkedHashMap<String, byte[]>();
@@ -59,29 +62,43 @@ final class LegacyModelFiles {
             if (!PACK_ICON_FILE_NAME.equals(name)) texture.put(name, image);
         }
 
-        for (String domain : YSMFolderDeserializer.PLAYER_MAIN_ANIMATION_TYPES) {
-            String name = domain + ".animation.json";
+        boolean intrinsic = OpenYsmFormat.intrinsicDefault(root, modelId);
+        for (String set : YSMFolderDeserializer.PLAYER_MAIN_ANIMATION_TYPES) {
+            String name = set + ".animation.json";
             byte[] data = source.read(name);
             if (data != null) {
                 sources.add("animation", name, data);
-                animation.put(domain, data);
+                if (!intrinsic) data = DefaultAnimationProfile.filterLegacyAnimation(set, null, data);
+            }
+            if (data != null) {
+                animation.put(set, data);
             } else if (MAIN_ANIMATION_FILE_NAME.equals(name) || ARM_ANIMATION_FILE_NAME.equals(name)
                 || EXTRA_ANIMATION_FILE_NAME.equals(name)) {
-                    // These legacy payloads still expect the three files. Borrowed defaults never enter the identity.
-                    animation.put(domain, Files.readAllBytes(defaultAnimationFile(name)));
+                    // LegacyManifestBuilder.java:41-46 only declares original files. Keep the three legacy slots
+                    // as empty tables like RawYsmModelAdapter so ModelRenderTargetLoader.java:498-541 can supply
+                    // the negotiated fallback and preserve AnimationStore.java:903-909's fallback flag.
+                    animation.put(set, "{\"animations\":{}}".getBytes(StandardCharsets.UTF_8));
                 }
         }
 
         byte[] arrow = source.read(LegacyArrow.MODEL_FILE);
         byte[] arrowTexture = source.read(LegacyArrow.TEXTURE_FILE);
         byte[] arrowAnimation = arrow == null ? null : source.read(LegacyArrow.ANIMATION_FILE);
-        LegacyArrow.append(model, texture, animation, arrow, arrowTexture, arrowAnimation);
+        var declarations = new WheelDeclarations.Values();
         if (arrow != null) {
             sources.add("model", LegacyArrow.MODEL_FILE, arrow);
-            sources.add("texture", LegacyArrow.TEXTURE_FILE, arrowTexture);
-            if (arrowAnimation != null) sources.add("animation", LegacyArrow.ANIMATION_FILE, arrowAnimation);
+            if (arrowTexture != null) sources.add("texture", LegacyArrow.TEXTURE_FILE, arrowTexture);
+            // LegacyManifestBuilder.java:22,48-61 and RawModelAssembler.java:319-322,350-358 write
+            // the literal match. DefaultAnimationKey.java:27-39 does not add a namespace.
+            String domain = DefaultAnimationProfile.replacementDomain("projectile", List.of("arrow"));
+            declarations.replacementDomains = Map.of(LegacyArrow.TARGET, domain);
+            if (arrowAnimation != null) {
+                sources.add("animation", LegacyArrow.ANIMATION_FILE, arrowAnimation);
+                if (!intrinsic)
+                    arrowAnimation = DefaultAnimationProfile.filterLegacyAnimation("main", domain, arrowAnimation);
+            }
         }
-        var declarations = new WheelDeclarations.Values();
+        LegacyArrow.append(model, texture, animation, arrow, arrowTexture, arrowAnimation);
         declarations.stableModelId = sources.modelId();
         return new ModelData(modelId, type, model, texture, animation, null, WheelDeclarations.snapshot(declarations));
     }

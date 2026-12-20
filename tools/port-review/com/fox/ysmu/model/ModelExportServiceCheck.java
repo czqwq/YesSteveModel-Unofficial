@@ -235,6 +235,12 @@ public final class ModelExportServiceCheck {
             var rendered = MxcModelReader.read(Files.readAllBytes(capture.success()));
             check(PreviewStore.decode(rendered.previewImage).getRGB(1, 2) == 0xff00ff80 && renders.get() == 1,
                 "generated preview committed once");
+            var repeat = new Feedback();
+            service.submit(SECOND, null, repeat);
+            drive(service, repeat::done);
+            check(repeat.success().equals(capture.success()) && renders.get() == 1
+                && PreviewStore.decode(cache.read(Source.resolve(catalog, SECOND).key())).getRGB(1, 2) == 0xff00ff80,
+                "successful export persists its generated preview for the next export");
         }
     }
 
@@ -271,7 +277,8 @@ public final class ModelExportServiceCheck {
         var ready = new CountDownLatch(1);
         var current = new AtomicBoolean(true);
         var dir = base.resolve("retired");
-        try (var service = new Environment(dir, current::get, () -> catalog, cache, (key, source, valid) -> {
+        var empty = new PreviewStore(base.resolve("superseded-previews"));
+        try (var service = new Environment(dir, current::get, () -> catalog, empty, (key, source, valid) -> {
             ready.countDown();
             return gate;
         })) {
@@ -292,7 +299,8 @@ public final class ModelExportServiceCheck {
         var dir = base.resolve("cancel");
         var results = new ArrayList<Throwable>();
         var notices = new ArrayList<String>();
-        var service = new Environment(dir, () -> true, () -> catalog, cache, (key, source, valid) -> {
+        var empty = new PreviewStore(base.resolve("closing-previews"));
+        var service = new Environment(dir, () -> true, () -> catalog, empty, (key, source, valid) -> {
             ready.countDown();
             return gate;
         });

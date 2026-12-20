@@ -5,6 +5,7 @@ import net.minecraft.entity.Entity;
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 
 import software.bernie.geckolib3.core.molang.MolangActionPermission;
 import software.bernie.geckolib3.core.molang.MolangStringPool;
@@ -82,6 +83,7 @@ public class ParticleFunction extends Function {
                 .handleParticle(entity, id, ox, oy, oz, dx, dy, dz, speed, count, lifetime, absolute);
             return ok ? 1.0d : 0.0d;
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             if (com.fox.ysmu.Config.DEBUG_CONTROLLER) {
                 com.fox.ysmu.ysmu.LOG.warn("[YSMU-PFUNC] exception in particle(): {}", e.toString());
             }

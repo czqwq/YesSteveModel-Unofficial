@@ -16,7 +16,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -28,18 +27,22 @@ import java.util.concurrent.locks.ReentrantLock;
 
 import javax.annotation.Nullable;
 
+import com.fox.ysmu.Config;
+import com.fox.ysmu.Tags;
 import com.fox.ysmu.diagnostics.ResourceTrace;
 import com.fox.ysmu.diagnostics.TraceCategory;
 import com.fox.ysmu.format.AssetLoadException;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 
 import software.bernie.geckolib3.geo.raw.pojo.Bone;
-import software.bernie.geckolib3.geo.raw.pojo.ExtraInfo;
+import software.bernie.geckolib3.geo.raw.pojo.Cube;
 import software.bernie.geckolib3.geo.raw.pojo.MinecraftGeometry;
-import software.bernie.geckolib3.geo.raw.pojo.ModelProperties;
 import software.bernie.geckolib3.geo.raw.pojo.PolyMesh;
 import software.bernie.geckolib3.geo.raw.pojo.RawGeoModel;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
@@ -51,7 +54,8 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
  * Building one sub-model means parsing its geometry and running the engine's {@code GeoBuilder} over it, which is the
  * expensive half of the client's model pipeline for large packs. The result is a plain object graph
  * ({@code GeoModel} -> bones -> cubes -> quads -> vertices, plus the model's {@code ModelProperties}), and the engine's
- * classes are {@link java.io.Serializable}, so it can be written to disk and read back instead of rebuilt.
+ * classes are {@link java.io.Serializable}, so the instance cache can be read back instead of rebuilt.
+ * The global region uses {@link BakedGeometryCodec} exclusively.
  *
  * <p>
  * <b>Key.</b> An entry is addressed by four things: the cache ABI tag (directory), the payload identity, the sub-model
@@ -107,6 +111,9 @@ public final class BakedGeometryCache {
 
     private static final ReentrantLock LOCK = new ReentrantLock();
     private static final AtomicBoolean PREPARE_QUEUED = new AtomicBoolean();
+    private static final Gson INPUTS = new GsonBuilder().serializeSpecialFloatingPointValues()
+        .serializeNulls()
+        .create();
 
     private BakedGeometryCache() {}
 
@@ -118,12 +125,12 @@ public final class BakedGeometryCache {
      * a no-op while it is off, so no file is ever written or looked up.
      */
     public static boolean isEnabled() {
-        return com.fox.ysmu.Config.ENABLE_BAKED_GEOMETRY_CACHE;
+        return Config.ENABLE_BAKED_GEOMETRY_CACHE;
     }
 
     /** The ABI tag naming this build's cache directory. */
     public static String abiTag() {
-        return "v" + BAKE_FORMAT + "-" + com.fox.ysmu.Tags.VERSION;
+        return "v" + BAKE_FORMAT + "-" + Tags.VERSION;
     }
 
     /** {@code config/ysmu/cache/client/baked/<ABI>} for this build. */
@@ -152,9 +159,15 @@ public final class BakedGeometryCache {
      */
     @Nullable
     public static GeoModel load(String identity, String subModelKey, String inputDigest) {
+        return load(identity, subModelKey, inputDigest, false);
+    }
+
+    @Nullable
+    public static GeoModel load(String identity, String subModelKey, String inputDigest, boolean shared) {
         if (!isEnabled() || identity == null || identity.isEmpty() || subModelKey == null || inputDigest == null) {
             return null;
         }
+        if (shared) return sharedEntry(identity, subModelKey, inputDigest).load(BakedGeometryCodec::read);
         prepareAsync();
         Path file = fileFor(identity, subModelKey, inputDigest);
         var trace = ResourceTrace.client();
@@ -178,11 +191,19 @@ public final class BakedGeometryCache {
      * cache that cannot be written is only a slower next session.
      */
     public static void store(String identity, String subModelKey, String inputDigest, GeoModel model) {
+        store(identity, subModelKey, inputDigest, model, false);
+    }
+
+    public static void store(String identity, String subModelKey, String inputDigest, GeoModel model, boolean shared) {
         if (!isEnabled() || identity == null
             || identity.isEmpty()
             || subModelKey == null
             || inputDigest == null
             || model == null) {
+            return;
+        }
+        if (shared) {
+            sharedEntry(identity, subModelKey, inputDigest).store(out -> BakedGeometryCodec.write(out, model));
             return;
         }
         prepareAsync();
@@ -224,6 +245,11 @@ public final class BakedGeometryCache {
         }
     }
 
+    private static SharedBakeCache sharedEntry(String identity, String subModelKey, String inputDigest) {
+        return SharedBakeCache
+            .of(GlobalCache.GEOMETRY, GlobalCache.GEOMETRY_VERSION, identity, subModelKey, inputDigest);
+    }
+
     /**
      * A digest of the exact geometry input a bake consumed, so that two different geometries can never share an entry
      * even when the payload identity says they are the same model.
@@ -233,62 +259,31 @@ public final class BakedGeometryCache {
      * {@code GeoModel} is made of, and including parse-only trivia would invalidate entries for no visible change.
      */
     public static String geometryDigest(RawGeoModel model) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("MD5");
-            MinecraftGeometry[] geometries = model.getMinecraftGeometry();
-            updateInt(
-                digest,
-                model.getFormatVersion() == null ? -1
-                    : model.getFormatVersion()
-                        .ordinal());
-            updateInt(digest, geometries == null ? -1 : geometries.length);
-            if (geometries != null && geometries.length > 0 && geometries[0] != null) {
-                updateProperties(digest, geometries[0].getProperties());
-                Bone[] bones = geometries[0].getBones();
-                updateInt(digest, bones == null ? -1 : bones.length);
-                if (bones != null) {
-                    for (Bone bone : bones) {
-                        updateBone(digest, bone);
-                    }
-                }
+        MessageDigest digest = SharedBakeCache.sha256();
+        MinecraftGeometry[] geometries = model.getMinecraftGeometry();
+        updateInt(
+            digest,
+            model.getFormatVersion() == null ? -1
+                : model.getFormatVersion()
+                    .ordinal());
+        updateInt(digest, geometries == null ? -1 : geometries.length);
+        if (geometries != null && geometries.length > 0 && geometries[0] != null) {
+            // GeoBuilder.java:42-44 copies the entire property object, including nullable compatibility overrides.
+            updateString(digest, INPUTS.toJson(geometries[0].getProperties()));
+            Bone[] bones = geometries[0].getBones();
+            updateInt(digest, bones == null ? -1 : bones.length);
+            if (bones != null) {
+                for (Bone bone : bones) updateBone(digest, bone);
             }
-            return Md5Utils.toHexString(digest.digest());
-        } catch (NoSuchAlgorithmException e) {
-            // MD5 is required by every JRE; treat as "no digest" rather than failing a model load.
-            throw new IllegalStateException("MD5 is unavailable", e);
         }
+        return Md5Utils.toHexString(digest.digest());
     }
 
     /** A digest of the exact geometry bytes a bake consumed (folder and legacy channels). */
     public static String bytesDigest(byte[] geometryBytes) {
-        return Md5Utils.md5Hex(geometryBytes);
-    }
-
-    private static void updateProperties(MessageDigest digest, @Nullable ModelProperties properties) {
-        updateInt(digest, properties == null ? 0 : 1);
-        if (properties == null) {
-            return;
-        }
-        updateString(digest, properties.getIdentifier());
-        updateDouble(digest, properties.getTextureWidth());
-        updateDouble(digest, properties.getTextureHeight());
-        updateDouble(digest, properties.getVisibleBoundsWidth());
-        updateDouble(digest, properties.getVisibleBoundsHeight());
-        updateDoubleArray(digest, properties.getVisibleBoundsOffset());
-        updateDouble(digest, properties.getHeightScale());
-        updateDouble(digest, properties.getWidthScale());
-        updateBoolean(digest, properties.getRenderLayersFirst());
-        updateString(digest, properties.getDefaultTexture());
-        updateBoolean(digest, properties.getForceCulling());
-        ExtraInfo extraInfo = properties.getExtraInfo();
-        updateInt(digest, extraInfo == null ? 0 : 1);
-        if (extraInfo != null) {
-            updateString(digest, extraInfo.getName());
-            updateString(digest, extraInfo.getTips());
-            updateString(digest, extraInfo.getLicense());
-            updateStringArray(digest, extraInfo.getExtraAnimationNames());
-            updateStringArray(digest, extraInfo.getAuthors());
-        }
+        return Md5Utils.toHexString(
+            SharedBakeCache.sha256()
+                .digest(geometryBytes));
     }
 
     private static void updateBone(MessageDigest digest, @Nullable Bone bone) {
@@ -304,7 +299,17 @@ public final class BakedGeometryCache {
         updateBoolean(digest, bone.getNeverRender());
         updateBoolean(digest, bone.getReset());
         updateDouble(digest, bone.getInflate());
-        PolyMesh mesh = bone.getPolyMesh();
+        // GeoBuilder.java:96-114 consumes both meshes and the per-cube UV/mirror/shape overrides.
+        Cube[] cubes = bone.getCubes();
+        updateInt(digest, cubes == null ? -1 : cubes.length);
+        if (cubes != null) {
+            for (Cube cube : cubes) updateString(digest, INPUTS.toJson(cube));
+        }
+        updateMesh(digest, bone.getPolyMesh());
+        updateMesh(digest, bone.getYsmNegMesh());
+    }
+
+    private static void updateMesh(MessageDigest digest, @Nullable PolyMesh mesh) {
         updateInt(digest, mesh == null ? 0 : 1);
         if (mesh == null) {
             return;
@@ -349,15 +354,6 @@ public final class BakedGeometryCache {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
         updateInt(digest, bytes.length);
         digest.update(bytes);
-    }
-
-    private static void updateStringArray(MessageDigest digest, @Nullable String[] values) {
-        updateInt(digest, values == null ? -1 : values.length);
-        if (values != null) {
-            for (String value : values) {
-                updateString(digest, value);
-            }
-        }
     }
 
     private static void updateDoubleArray(MessageDigest digest, @Nullable double[] values) {

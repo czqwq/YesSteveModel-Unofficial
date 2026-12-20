@@ -110,6 +110,11 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity {
         setMainModel(ModelIdUtil.getMainId(baseModelId));
     }
 
+    /** FrameInstallation.java:40-46. A detached target has no registration in the live catalog. */
+    public void recordDelivery(ResourceLocation drawn) {
+        binding.recordDelivery(drawn);
+    }
+
     /**
      * Releases this preview: the event-bus ticker that would otherwise own its animation data indefinitely, its sound
      * ownership, its references to the players it was drawing for, the controller runtime state keyed by the

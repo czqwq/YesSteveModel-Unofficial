@@ -4,6 +4,7 @@ import com.fox.ysmu.command.YsmCommand;
 import com.fox.ysmu.compat.ServerUtilitiesCompat;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.storage.CacheMaintenance;
+import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.SyncPlayerMotionState;
@@ -27,7 +28,7 @@ public class CommonProxy {
         // 评审 13：目录由 NativeLoader.load 自己创建，所以它可以在扫描前加载。先加载再派发扫描，
         // 避免工作线程在扫描途中触发惰性加载和 attempted/available 的可见性竞态。
         NativeLoader.ensureLoaded();
-        ServerModelManager.initializeModelRoots(
+        var roots = ServerModelManager.initializeModelRoots(
             event.getModConfigurationDirectory()
                 .toPath()
                 .toAbsolutePath()
@@ -35,6 +36,7 @@ public class CommonProxy {
                 .getParent(),
             System.getenv());
         CacheMaintenance.initialize();
+        GlobalCache.initialize(roots.cacheGuard());
         if (FMLCommonHandler.instance()
             .getSide()
             .isServer()) {

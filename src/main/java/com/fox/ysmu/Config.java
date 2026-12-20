@@ -221,8 +221,9 @@ public class Config {
 
     // OpenYSM model sync config (port-specific: the port's own sync channel switch)
     /**
-     * Whether a model the OpenYSM index carries is offered on the OpenYSM sync channel; off means every model is
-     * synced by the legacy MD5/AES channel.
+     * The dedicated or integrated server chooses which channel offers each model. When disabled, every model
+     * uses the legacy MD5/AES channel. A client connecting to another server chooses AUTO or LOCAL through
+     * {@link #SESSION_MODE} (upstream ClientConfig.java:89-92).
      *
      * <p>
      * The reference branch spells the same decision {@code ENABLE_SYNC_PROTOCOL} ("EnableSyncProtocol" in the
@@ -853,7 +854,8 @@ public class Config {
             "EnableOpenYsmSyncProtocol",
             "openysm_sync",
             ENABLE_OPEN_YSM_SYNC_PROTOCOL,
-            "Whether to use the appended OpenYSM hash/cache/chunk sync path before legacy fallback",
+            "Server setting (including single-player). Use OpenYSM for supported models. Off sends all models "
+                + "through legacy sync. When joining another server, use SessionMode to choose AUTO or LOCAL.",
             load);
         MAX_MODEL_UPLOAD_MB = syncInt(
             "MaxModelUploadMb",

@@ -3,7 +3,11 @@ package com.fox.ysmu.model.resource.mxc;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -13,7 +17,9 @@ import org.apache.commons.codec.digest.Blake3;
 
 import com.fox.ysmu.compatibility.AbiVersion;
 import com.fox.ysmu.model.catalog.ModelId;
+import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.resource.ZtxImage;
+import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.model.upload.ModelFileValidator;
 import com.fox.ysmu.util.Md5Utils;
 
@@ -185,6 +191,32 @@ public final class MxcContainer {
 
     public String containerId() {
         return containerId;
+    }
+
+    // ServerAssetTransfers.java:549-561,896-905 and AssetContainerReader.java:149-206. Retain the
+    // admitted chunk descriptor, never the entire container, a staging path or a path from the wire.
+    public PreviewStore.Embedded thumbnail(Path source) throws IOException {
+        Chunk chunk = chunkInfo("thumb-button");
+        MxcModelReader.requireThumbnail(chunk);
+        int length = bytes.length;
+        Path file = source.toAbsolutePath()
+            .normalize();
+        return () -> readThumbnail(file, length, chunk);
+    }
+
+    private static byte[] readThumbnail(Path file, int length, Chunk chunk) throws IOException {
+        byte[] image;
+        try (var input = StorageFile
+            .open("file", StorageFile.Target.MODEL, () -> Files.newByteChannel(file, LinkOption.NOFOLLOW_LINKS))) {
+            var channel = input.stream();
+            if (channel.size() != length) throw new IOException("MXC source size changed");
+            channel.position(chunk.offset());
+            image = Channels.newInputStream(channel)
+                .readNBytes(chunk.size());
+        }
+        if (image.length != chunk.size()) throw new IOException("Incomplete MXC thumbnail");
+        verify(image, chunk.hash());
+        return MxcModelReader.thumbnailImage(chunk, image);
     }
 
     public String modelHash() {

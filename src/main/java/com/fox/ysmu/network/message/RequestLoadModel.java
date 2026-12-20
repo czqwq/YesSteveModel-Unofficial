@@ -1,6 +1,11 @@
 package com.fox.ysmu.network.message;
 
-import java.io.File;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -10,17 +15,19 @@ import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.ResourceLocation;
 
-import org.apache.commons.io.FileUtils;
-
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.diagnostics.ResourceTrace;
+import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.CatalogLocation;
 import com.fox.ysmu.model.format.ServerModelInfo;
+import com.fox.ysmu.model.storage.GlobalCache;
+import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.util.TickScheduler;
 import com.fox.ysmu.util.UuidUtils;
@@ -85,11 +92,13 @@ public class RequestLoadModel implements IMessage {
 
         @Override
         public IMessage onMessage(RequestLoadModel message, MessageContext ctx) {
-            if (ctx.side == Side.CLIENT && ServerSwitchState.acceptsCatalog(
+            if (ctx.side != Side.CLIENT) return null;
+            long generation = ClientModelManager.currentGeneration();
+            if (ServerSwitchState.acceptsCatalog(
                 ctx.getClientHandler()
                     .getNetworkManager())) {
                 try {
-                    loadModel(message.fileName, message.location, ClientModelManager.currentGeneration());
+                    loadModel(message.fileName, message.location, generation);
                 } catch (Exception e) {
                     ysmu.LOG.warn("Failed to handle YSM cache load request", e);
                 }
@@ -117,7 +126,19 @@ public class RequestLoadModel implements IMessage {
         }
     }
 
-    /** N-12: called by SendModelPassword when the blob arrives, so queued loads continue instead of idling. */
+    /**
+     * ResourceDispatchWorker.java:93-102,137-159. The 1.7 password belongs to the same session as the
+     * dependent files. SyncModelFiles queues it first, so an empty load queue still needs the password.
+     */
+    @SideOnly(Side.CLIENT)
+    static synchronized void acceptPassword(UUID playerId, byte[] password, long generation) {
+        if (generation != ClientModelManager.currentGeneration()) return;
+        ClientModelManager.PASSWORD_UUID = playerId;
+        ClientModelManager.PASSWORD = password;
+        onPasswordAvailable();
+    }
+
+    /** N-12: wake queued loads as soon as the password arrives. */
     @SideOnly(Side.CLIENT)
     public static synchronized void onPasswordAvailable() {
         cancelPasswordWait();
@@ -128,6 +149,7 @@ public class RequestLoadModel implements IMessage {
     @SideOnly(Side.CLIENT)
     public static synchronized void clearPendingLoads() {
         cancelPasswordWait();
+        SendModelFileChunk.clearPendingChunks();
         synchronized (PENDING_LOADS) {
             PENDING_LOADS.clear();
         }
@@ -221,10 +243,12 @@ public class RequestLoadModel implements IMessage {
             if (Minecraft.getMinecraft().thePlayer == null) {
                 return;
             }
-            File modelFile = ServerModelManager.CACHE_CLIENT.resolve(fileName)
-                .toFile();
-            byte[] fileBytes = FileUtils.readFileToByteArray(modelFile);
-            ModelData data = EncryptTools.decryptModel(UuidUtils.asBytes(passwordUuid), password, fileBytes);
+            ModelData data = readAndPublish(
+                ServerModelManager.CACHE_CLIENT,
+                fileName,
+                generation,
+                password,
+                passwordUuid);
             if (data != null) {
                 if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SYNC) {
                     ysmu.LOG
@@ -249,11 +273,60 @@ public class RequestLoadModel implements IMessage {
                         ClientModelManager.rememberLegacyModelCache(modelId, fileName);
                         ClientModelManager.markCatalogContentReloadable(data);
                     });
-            } else {
-                ysmu.LOG.warn("Failed to decrypt YSM model cache file {}", fileName);
             }
         } catch (Exception e) {
             ysmu.LOG.warn("Failed to load YSM model cache file " + fileName, e);
         }
+    }
+
+    /**
+     * RemoteModelStore.java:148-173. The direct, fragmented and cache-hit routes converge here. Only publish
+     * validated bytes from the current session. A failed optional cache write leaves the instance usable.
+     */
+    @SideOnly(Side.CLIENT)
+    static ModelData readAndPublish(Path cache, String fileName, long generation, byte[] password, UUID passwordUuid)
+        throws IOException {
+        byte[] fileBytes = readVerified(cache, fileName, generation);
+        if (fileBytes == null) return null;
+        var data = EncryptTools.decryptModel(UuidUtils.asBytes(passwordUuid), password, fileBytes);
+        if (data == null) throw new IOException("Invalid legacy cache container");
+        var model = new ResourceLocation(ysmu.MODID, data.getModelId());
+        if (generation != ClientModelManager.currentGeneration() || ClientModelManager.isDefaultModelId(model)
+            || !ClientModelAccess.permitsRuntimeContent(model)) return null;
+        try (var binding = StorageTrace.use(ResourceTrace.client())) {
+            GlobalCache.publishBytes(
+                Role.REMOTE,
+                GlobalCache.LEGACY_MODEL,
+                fileName,
+                GlobalCache.FORMAT,
+                fileBytes,
+                "l:" + fileName);
+        }
+        return data;
+    }
+
+    /** RemoteModelStore.java:563-566,695-718. Recheck the exact file on every read, including lazy reloads. */
+    @SideOnly(Side.CLIENT)
+    public static byte[] readVerified(Path cache, String fileName, long generation) throws IOException {
+        if (generation != ClientModelManager.currentGeneration() || Thread.currentThread()
+            .isInterrupted() || !ServerModelInfo.hasWellFormedCacheFileName(fileName)) return null;
+        var path = cache.resolve(fileName);
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Missing legacy cache");
+        final byte[] fileBytes;
+        try (var input = Files.newByteChannel(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            long size = input.size();
+            if (size <= 0 || size > ServerModelInfo.MAX_CACHE_FILE_BYTES) throw new IOException("Invalid cache size");
+            fileBytes = new byte[(int) size];
+            var target = ByteBuffer.wrap(fileBytes);
+            while (target.hasRemaining()) {
+                if (generation != ClientModelManager.currentGeneration() || Thread.currentThread()
+                    .isInterrupted()) return null;
+                if (input.read(target) <= 0) throw new IOException("Truncated legacy cache file");
+            }
+            if (input.size() != size) throw new IOException("Legacy cache size changed during read");
+        }
+        if (!ServerModelInfo.matchesCacheContent(fileName, fileBytes))
+            throw new IOException("Legacy cache content changed");
+        return fileBytes;
     }
 }

@@ -3,6 +3,7 @@ package com.fox.ysmu.data;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -390,6 +391,23 @@ public final class ModelData {
 
     public WheelDeclarations getWheelDeclarations() {
         return wheelDeclarations;
+    }
+
+    // DefaultAnimationRuntime.java:108-132. The 1.7 bridge drops original function names, so keep the
+    // validated intrinsic source's borrowable subset here, separate from the serialized self declaration.
+    private transient List<String> borrowedMainRoamingFields = List.of();
+
+    public List<String> getBorrowedMainRoamingFields() {
+        return borrowedMainRoamingFields;
+    }
+
+    public void setBorrowedMainRoamingFields(List<String> fields) {
+        borrowedMainRoamingFields = List.copyOf(fields);
+    }
+
+    /** Sub-model key to the original target's animation domain. Legacy payloads may lack this declaration. */
+    public Map<String, String> getReplacementDomains() {
+        return wheelDeclarations.replacementDomains();
     }
 
     /**

@@ -21,6 +21,7 @@ import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.preview.PreviewKey;
 import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.util.Md5Utils;
@@ -133,7 +134,9 @@ public final class ModelCacheWriter {
     // 20 -> 21: Vector3v.java:24-41 and Animation.java:153-178,194-202. Rebuild stale scalar channels,
     // inferred durations and same-time sound lists, even if a development build used the same source hash.
     // 22 carries the resolved default texture and source version for projectile and vehicle geometry.
-    static final int OPEN_YSM_BAKE_VERSION = 22;
+    // 23 filters raw animation clips before either channel bakes a payload. An older sidecar can
+    // contain local copies that change the fallback flag even when the source bytes are identical.
+    static final int OPEN_YSM_BAKE_VERSION = 23;
 
     /**
      * M-19:传统缓存容器的最小长度 = 幻数/版本(8) + 载荷 MD5(16) + 至少一个 AES 分组(16)。
@@ -157,9 +160,11 @@ public final class ModelCacheWriter {
         // reload writes the new file, clients miss the new name, and a qualified startup can reclaim the retired file.
         // PASSWORD stays v2 (same AES key/IV); no key rotation or OpenYSM bake-salt bump is needed for this container.
         byte[] dataBytes = EncryptTools.assembleEncryptModels(data);
-        data.setMd5(
-            Md5Utils.md5Hex(dataBytes)
-                .toUpperCase(Locale.US));
+        data.getInfo()
+            .setMd5(
+                Md5Utils.md5Hex(dataBytes)
+                    .toUpperCase(Locale.US),
+                dataBytes.length);
 
         // M-19:写完之前的自检 —— 容器结构合法、头部 MD5 与载荷一致。
         if (dataBytes.length < MIN_CACHE_FILE_LENGTH) {
@@ -181,17 +186,19 @@ public final class ModelCacheWriter {
         return data.getInfo();
     }
 
-    static OpenYsmSyncInfo writeOpenYsm(RawYsmModel raw, String modelId) throws Exception {
+    static OpenYsmSyncInfo writeOpenYsm(RawYsmModel raw, String modelId, Path scanRoot) throws Exception {
         if (OPEN_YSM_SERVER_KEY == null || OPEN_YSM_SERVER_KEY.length != 56) {
             throw new IllegalStateException("OpenYSM server key is not initialized");
         }
 
-        String hashSource = hashSourceFor(raw, modelId);
+        String hashSource = hashSourceFor(raw, modelId, scanRoot);
         long[] hashes = YsmCrypt.calculateModelHashes(hashSource, OPEN_YSM_SERVER_KEY);
         String cacheFileName = String.format(Locale.US, "%016x%016x", hashes[0], hashes[1]);
-        if (raw.previewImage != null) {
+        // RawModelAssembler.java:420-430. Folder/ZIP conversion binds its own verified thumbnail
+        // alongside ServerModelInfo. Direct MXC already owns the chunk, so only prime its local card.
+        if (raw.previewImage != null && raw.formatVersion != 65535) {
             var key = new PreviewKey(modelId, "o:" + Long.toHexString(hashes[0]) + ":" + Long.toHexString(hashes[1]));
-            PreviewStore.server()
+            PreviewStore.server(scanRoot)
                 .embedded(key, raw.previewImage);
         }
         File target = CACHE_SERVER.resolve(cacheFileName)
@@ -308,6 +315,10 @@ public final class ModelCacheWriter {
      * model instead of reusing the older payload.
      */
     static String hashSourceFor(RawYsmModel raw, String modelId) {
+        return hashSourceFor(raw, modelId, null);
+    }
+
+    static String hashSourceFor(RawYsmModel raw, String modelId, Path scanRoot) {
         String content;
         if (raw != null && raw.properties != null
             && raw.properties.sha256 != null
@@ -320,7 +331,23 @@ public final class ModelCacheWriter {
         }
         // 评审 03：声音开关会改变最终载荷（serializeForOpenYsmSync 按它剥离 soundFiles），但它此前不在
         // 缓存身份里。把策略值加进 hash source，开关切换后文件名随之变化，第二层缓存不会再返回旧包。
-        return OPEN_YSM_BAKE_VERSION + "|" + OPEN_YSM_SYNC_FORMAT + "|sound=" + Config.ACCEPT_SOUND_FX + '|' + content;
+        // BuiltinModelIndexTool.java:202-203 and BuiltinModelIndex.java:415-427. Identical folder
+        // bytes can produce a complete intrinsic default or a deduplicated copy. The 1.7 cache is
+        // keyed before serialization, so fence those policies here without changing stableModelId.
+        // The null-raw call is the source index and must also observe changes to accepted history.
+        String policy = "compiled";
+        if (raw == null || raw.formatVersion == 65535) {
+            policy = OpenYsmFormat.intrinsicDefault(scanRoot, modelId) ? "intrinsic"
+                : DefaultAnimationProfile.importProfileHash();
+        }
+        return OPEN_YSM_BAKE_VERSION + "|"
+            + OPEN_YSM_SYNC_FORMAT
+            + "|sound="
+            + Config.ACCEPT_SOUND_FX
+            + "|animations="
+            + policy
+            + '|'
+            + content;
     }
 
     /** M-09:供 {@code ServerModelManager.reloadPacks()} 判断某个缓存文件本次是否仍被登记。 */

@@ -7,6 +7,7 @@ import net.minecraft.item.ItemStack;
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 
 import software.bernie.geckolib3.core.molang.MolangStringPool;
 
@@ -47,6 +48,7 @@ public class CtrlArmorFunction extends Function {
             ItemStack stack = player.inventory.armorInventory[index];
             return CtrlItemMatcher.armorMatches(stack, stringArg(1)) ? 1.0d : 0.0d;
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             return 0.0d;
         }
     }

@@ -123,12 +123,11 @@ final class MxcProgramWriter {
     }
 
     void subAnimations(MxcProto definition, Map<String, RawAnimationFile> animations,
-        List<RawAnimationControllerFile> controllers) throws IOException {
+        List<RawAnimationControllerFile> controllers, String domain) throws IOException {
         if (animations.size() > 1 || controllers.size() > 1)
             throw new IOException("A replacement target can only declare one animation and one controller file");
-        // ClientModelManager.installSubModelAnimationStores has no domain fallback on 1.7.10.
-        // Keep these clips until the client can borrow the matching replacement target.
-        for (var file : animations.values()) animationFile(definition, "main", file, null);
+        // RawModelAssembler.java:357-365. Only matching clips are inherited. Keep the target and controllers.
+        for (var file : animations.values()) animationFile(definition, "main", file, domain);
         for (var file : controllers) controllerFile(definition, "main", file);
     }
 
@@ -140,12 +139,26 @@ final class MxcProgramWriter {
         for (var animation : new TreeMap<>(file.animations).values()) {
             byte[] payload = animation(animation, name + "#animation/" + animation.name).encode();
             // RawModelAssembler.java:264-271. Only the exact accepted payload in this domain may be inherited.
-            if (domain == null || !DefaultAnimationProfile.builtin()
+            if (!DefaultAnimationProfile.builtin()
                 .accepts(domain, animation.name, payload)) {
                 animations.bytes(1, payload);
             }
         }
         if (animations.size() != 0) definition.entry(2, name, animations.encode());
+    }
+
+    // BuiltinModelMaterializer.java:143-145 hashes the exact Quickbuf serialization. In
+    // asset/model/data/animation.proto:12-51 the name and tick fields have implicit proto3 presence.
+    // Keep -0.0 and leave ExpressionValue.num alone, since a oneof preserves even an explicit +0.0.
+    private static MxcProto named(String name) {
+        var target = new MxcProto();
+        if (name != null && !name.isEmpty()) target.text(1, name);
+        return target;
+    }
+
+    private static void ticks(MxcProto target, int field, float seconds) {
+        float ticks = seconds * 20f;
+        if (Float.floatToRawIntBits(ticks) != 0) target.scalar(field, ticks);
     }
 
     MxcProto animation(RawAnimation source, String path) throws IOException {
@@ -154,14 +167,14 @@ final class MxcProgramWriter {
             case 3 -> 3;
             default -> 2;
         };
-        var animation = new MxcProto().text(1, source.name)
-            .scalar(2, source.length * 20f)
-            .number(3, loop);
+        var animation = named(source.name);
+        ticks(animation, 2, source.length);
+        animation.number(3, loop);
         if (source.blendWeight != null) animation.message(4, expression(source.blendWeight, path + "/blend-weight"));
         var bones = new ArrayList<>(source.boneAnimations);
         bones.sort(Comparator.comparing(bone -> bone.boneName));
         for (var bone : bones) {
-            var channel = new MxcProto().text(1, bone.boneName);
+            var channel = named(bone.boneName);
             var bonePath = path + "/bone/" + bone.boneName;
             keyframes(channel, 2, bone.rotation, bonePath + "/rotation");
             keyframes(channel, 3, bone.position, bonePath + "/position");
@@ -171,15 +184,15 @@ final class MxcProgramWriter {
         for (int index = 0; index < source.timelineEvents.size(); index++) {
             var event = source.timelineEvents.get(index);
             if (event.events.isEmpty()) continue;
-            var key = new MxcProto().scalar(2, event.timestamp * 20f);
+            var key = new MxcProto();
             instructions(key, 1, event.events, path + "/timeline/" + index);
+            ticks(key, 2, event.timestamp);
             animation.message(6, key);
         }
         for (var sound : source.soundEffects) {
-            animation.message(
-                7,
-                new MxcProto().text(1, sound.effectName)
-                    .scalar(2, sound.timestamp * 20f));
+            var key = named(sound.effectName);
+            ticks(key, 2, sound.timestamp);
+            animation.message(7, key);
         }
         return animation;
     }
@@ -187,8 +200,9 @@ final class MxcProgramWriter {
     private void keyframes(MxcProto channel, int field, List<RawKeyframe> frames, String path) throws IOException {
         for (int index = 0; index < frames.size(); index++) {
             var frame = frames.get(index);
-            var key = new MxcProto().scalar(1, frame.timestamp * 20f)
-                .number(2, frame.interpolationMode == 2 ? 2 : 1);
+            var key = new MxcProto();
+            ticks(key, 1, frame.timestamp);
+            key.number(2, frame.interpolationMode == 2 ? 2 : 1);
             // BoneKeyFrameList.java:69-90. The port keeps single-sided values in postData. MXC uses pre.
             vector(key, 3, frame.hasPreData ? frame.preData : frame.postData, path + "/" + index + "/pre/");
             if (frame.hasPreData) vector(key, 4, frame.postData, path + "/" + index + "/post/");

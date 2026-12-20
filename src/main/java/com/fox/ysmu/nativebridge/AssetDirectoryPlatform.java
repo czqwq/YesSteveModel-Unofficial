@@ -28,4 +28,26 @@ final class AssetDirectoryPlatform {
         }
         return Kind.UNSUPPORTED;
     }
+
+    // AssetDirectoryPlatform.java:30-33, NativeRuntime.java:47-73. The cache location is optional.
+    static MacDirectories queryMacDirectories() {
+        if (!NativeLoader.moduleUsable("mac_directories"))
+            throw new IllegalStateException("macOS directory query unavailable");
+        return decodeMacDirectories(macUserDirectoriesNative());
+    }
+
+    static MacDirectories decodeMacDirectories(String[] directories) {
+        if (directories == null || directories.length != 2)
+            throw new IllegalStateException("Invalid macOS directory report");
+        return new MacDirectories(macDirectory(directories[0]), macDirectory(directories[1]));
+    }
+
+    private static Path macDirectory(String directory) {
+        if (directory == null) return null;
+        var path = Path.of(directory);
+        if (!path.isAbsolute()) throw new IllegalStateException("Relative macOS directory");
+        return path.normalize();
+    }
+
+    private static native String[] macUserDirectoriesNative();
 }
