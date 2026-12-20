@@ -4,17 +4,25 @@ import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 import javax.annotation.Nullable;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.ITextureObject;
+import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.util.ResourceLocation;
+
+import com.fox.ysmu.diagnostics.TextureTrace;
+import com.fox.ysmu.util.ResourceDiagnostics;
+import com.fox.ysmu.ysmu;
 
 /**
  * The mod's own texture release mechanism, ported from upstream's
@@ -242,6 +250,7 @@ public final class CustomTextureManager {
             } else {
                 TextureHolderImpl current = registration.holder();
                 if (current != null && registration.state.isActive(current.nonce())) {
+                    if (texture instanceof ResourceTexture resource) resource.report(TextureTrace.RESIDENT_REUSED);
                     return current;
                 }
             }
@@ -254,10 +263,12 @@ public final class CustomTextureManager {
             TextureRegistrationState.Activation activation = registration.state.activate(removingDelayTicks);
             if (!activation.registered()) {
                 try {
+                    if (texture instanceof ResourceTexture resource) resource.identity = registration.state.id();
                     host.register(registration.state.id(), texture);
                 } catch (RuntimeException | Error failure) {
                     // Upstream :71-78: a failed platform registration must not leave the slot active, and a slot
                     // nothing was registered for is discarded rather than waiting out a delay.
+                    if (texture instanceof ResourceTexture resource) resource.registerFailed(failure);
                     discardIfUnregistered(texture, registration, registration.state.release(activation.token()));
                     throw failure;
                 }
@@ -381,6 +392,8 @@ public final class CustomTextureManager {
 
         private void discardIfUnregistered(AbstractTexture texture, TextureRegistration registration,
             TextureRegistrationState.ReleaseResult result) {
+            if (result == TextureRegistrationState.ReleaseResult.DELAYED && texture instanceof ResourceTexture resource)
+                resource.report(TextureTrace.RETIRED);
             if (result == TextureRegistrationState.ReleaseResult.DISCARD
                 && registrations.get(texture) == registration) {
                 registrations.remove(texture);
@@ -457,15 +470,15 @@ public final class CustomTextureManager {
     static final class MinecraftHost implements Host {
 
         /** Whether the id currently in the platform map holds a GL texture this mod uploaded. */
-        private final java.util.Set<ResourceLocation> ownsGlTexture = new java.util.HashSet<>();
+        private final Set<ResourceLocation> ownsGlTexture = new HashSet<>();
 
         @Override
         public void register(ResourceLocation id, AbstractTexture texture) {
-            net.minecraft.client.Minecraft minecraft = net.minecraft.client.Minecraft.getMinecraft();
+            Minecraft minecraft = Minecraft.getMinecraft();
             if (minecraft == null) {
                 return;
             }
-            net.minecraft.client.renderer.texture.TextureManager manager = minecraft.getTextureManager();
+            TextureManager manager = minecraft.getTextureManager();
             if (ownsGlTexture.contains(id)) {
                 // Re-registering an id replaces the map entry, so the previous GL texture would leak. With a
                 // caller-supplied id (a model texture) this is the ordinary re-registration path; upstream's ids are
@@ -481,12 +494,22 @@ public final class CustomTextureManager {
                 ITextureObject previous = manager.getTexture(id);
                 if (previous instanceof AbstractTexture previousTexture) {
                     previousTexture.deleteGlTexture();
+                    ResourceDiagnostics.untrack(ResourceDiagnostics.Kind.TEXTURE, previousTexture);
+                    if (previousTexture instanceof ResourceTexture resource) resource.report(TextureTrace.HOST_CLOSED);
                 } else {
                     manager.deleteTexture(id);
                 }
             }
             if (manager.loadTexture(id, texture)) {
                 ownsGlTexture.add(id);
+                // TextureManagerMixin.java:29-35. Only an actual YSMU installation counts, never missingTexture.
+                if (ysmu.MODID.equals(id.getResourceDomain()) && manager.getTexture(id) == texture) {
+                    ResourceDiagnostics.track(ResourceDiagnostics.Kind.TEXTURE, texture, id.toString());
+                    if (texture instanceof ResourceTexture resource) {
+                        resource.report(TextureTrace.REGISTERED);
+                        resource.report(TextureTrace.PUBLISHED);
+                    }
+                }
             } else {
                 ownsGlTexture.remove(id);
             }
@@ -494,12 +517,12 @@ public final class CustomTextureManager {
 
         @Override
         public void release(ResourceLocation id, AbstractTexture texture) {
-            net.minecraft.client.Minecraft minecraft = net.minecraft.client.Minecraft.getMinecraft();
+            Minecraft minecraft = Minecraft.getMinecraft();
             if (minecraft == null) {
                 return;
             }
-            net.minecraft.client.renderer.texture.TextureManager manager = minecraft.getTextureManager();
-            net.minecraft.client.renderer.texture.ITextureObject current = manager.getTexture(id);
+            TextureManager manager = minecraft.getTextureManager();
+            ITextureObject current = manager.getTexture(id);
             if (current != texture) {
                 // The id has been taken over (or already released) since this removal was queued: the entry belongs
                 // to another registration, and so does the ownership flag it set. Leave both alone.
@@ -510,6 +533,8 @@ public final class CustomTextureManager {
                 texture.deleteGlTexture();
             }
             TextureMapAccess.remove(manager, id);
+            ResourceDiagnostics.untrack(ResourceDiagnostics.Kind.TEXTURE, texture);
+            if (texture instanceof ResourceTexture resource) resource.report(TextureTrace.HOST_CLOSED);
         }
     }
 

@@ -5,13 +5,12 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import javax.annotation.Nullable;
 
@@ -19,7 +18,7 @@ import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.data.WheelDeclarations;
-import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.resource.RoamingFieldsClosure;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 
@@ -27,10 +26,10 @@ import com.google.gson.GsonBuilder;
  * Connection catalog mapping between the user's resource path and upstream's model-owned identity.
  *
  * <p>
- * Upstream ModelManifest.declaredModelId and RawModelAssembler.java:154-171 preserve an authored
- * {@code owner/name@version}, otherwise derive {@code hash:<BLAKE3-256(source aggregate)>}. This 1.7.10
- * adapter receives already-decoded payloads rather than the source VFS, so legacy payloads without that
- * field use a SHA-256 of their available semantic files; authored identities remain byte-for-byte upstream.
+ * ModelManifest.declaredModelId and RawModelAssembler.java:147-154 preserve an authored
+ * {@code owner/name@version}, otherwise derive {@code hash:<BLAKE3-256(source aggregate)>}. Folder readers
+ * now provide that value in the declaration, and the historical reader preserves the padded legacy digest.
+ * Older 1.7.10 payloads lacking an identity and the original source records still use their semantic SHA-256.
  * The mapping is rebuilt with each server model catalog and never substitutes a path-derived identity.
  */
 public final class ModelIdentities {
@@ -39,45 +38,97 @@ public final class ModelIdentities {
     // materialize non-finite sentinel values, which Gson's default wire serializer correctly rejects.
     private static final Gson GSON = new GsonBuilder().serializeSpecialFloatingPointValues()
         .create();
-    private static final Pattern ROAMING = Pattern
-        .compile("(?i)\\bv\\s*\\.\\s*roaming\\s*\\.\\s*([a-z_][a-z0-9_]{0,31})\\b");
-    private static final Map<ResourceLocation, String> BY_MODEL = new ConcurrentHashMap<>();
+
+    // RemoteCatalogActivation.java:246-255 binds the address from the publication to the content,
+    // even on hits in the metadata store. A payload hash or a decoded 1.7 name is not that address.
+    private record Member(String identity, @Nullable CatalogLocation location, Set<String> fields) {}
+
+    private static final Map<ResourceLocation, Member> BY_MODEL = new ConcurrentHashMap<>();
     private static final Map<String, ResourceLocation> BY_IDENTITY = new ConcurrentHashMap<>();
-    private static final Map<ResourceLocation, Set<String>> ROAMING_FIELDS = new ConcurrentHashMap<>();
 
     private ModelIdentities() {}
 
     public static void accept(ResourceLocation model, WheelDeclarations.Values declarations, ModelData data) {
+        accept(model, declarations, data, null);
+    }
+
+    public static void accept(ResourceLocation model, WheelDeclarations.Values declarations, ModelData data,
+        @Nullable CatalogLocation location) {
         if (model == null || data == null) return;
-        String identity = declaredIdentity(declarations == null ? null : declarations.stableModelId);
-        if (identity == null) identity = payloadIdentity(data);
-        String previous = BY_MODEL.put(model, identity);
-        if (previous != null && !previous.equals(identity)) BY_IDENTITY.remove(previous, model);
-        BY_IDENTITY.putIfAbsent(identity, model);
-        Set<String> fields = new LinkedHashSet<>();
-        if (declarations != null && declarations.roamingFields != null) fields.addAll(declarations.roamingFields);
-        for (Map.Entry<String, byte[]> entry : data.getAnimation()
-            .entrySet()) scan(fields, entry.getValue());
-        for (Map.Entry<String, RawYsmModel.RawAnimationFile> entry : data.getPreParsedAnimations()
-            .entrySet()) {
-            scan(
-                fields,
-                GSON.toJson(entry.getValue())
-                    .getBytes(StandardCharsets.UTF_8));
-        }
-        if (declarations != null) {
-            for (RawYsmModel.ExtraAnimationButton button : declarations.buttons) {
-                if (button == null || button.forms == null) continue;
-                for (RawYsmModel.ConfigForm form : button.forms) if (form != null) scan(fields, form.defaultValue);
+        String identity = resolveIdentity(declarations, data);
+        var member = new Member(identity, location, Collections.unmodifiableSet(resolveFields(declarations, data)));
+        var previous = BY_MODEL.put(model, member);
+        if (previous != null && !previous.identity()
+            .equals(identity)) {
+            if (BY_IDENTITY.remove(previous.identity(), model)) {
+                BY_MODEL.forEach(
+                    (id, other) -> {
+                        if (other.identity()
+                            .equals(previous.identity())) BY_IDENTITY.putIfAbsent(other.identity(), id);
+                    });
             }
         }
-        ROAMING_FIELDS.put(model, Collections.unmodifiableSet(fields));
+        BY_IDENTITY.putIfAbsent(identity, model);
+    }
+
+    /** A reload can move an unchanged file, without publishing any new geometry or texture. */
+    public static void relocate(ResourceLocation model, @Nullable CatalogLocation location) {
+        BY_MODEL.computeIfPresent(model, (id, member) -> new Member(member.identity(), location, member.fields()));
+    }
+
+    @Nullable
+    public static CatalogLocation location(ResourceLocation model) {
+        var member = model == null ? null : BY_MODEL.get(model);
+        return member == null ? null : member.location();
+    }
+
+    /** CatalogSnapshot.java:143-151. Entries without an address cannot be selected by a path. */
+    public static Map<CatalogLocation, ModelId> positions() {
+        var positions = new LinkedHashMap<CatalogLocation, ModelId>();
+        BY_MODEL.forEach(
+            (id, member) -> {
+                if (member.location() != null) positions.put(member.location(), ModelId.parse(member.identity()));
+            });
+        return Collections.unmodifiableMap(positions);
+    }
+
+    /** Retain the local catalog across a disconnect, not the previous server's addresses. */
+    public static void withdraw(Set<ResourceLocation> connectionModels) {
+        for (var model : connectionModels) {
+            var old = BY_MODEL.remove(model);
+            if (old != null) BY_IDENTITY.remove(old.identity(), model);
+        }
+        // Two 1.7 names may share immutable content. Keep a remaining local alias resolvable.
+        BY_MODEL.forEach((id, member) -> BY_IDENTITY.putIfAbsent(member.identity(), id));
+    }
+
+    /** Keep the full target's identity and MAIN declaration when the lightweight catalog drops its resources. */
+    public static WheelDeclarations catalogDeclarations(ModelData data) {
+        var values = data.getWheelDeclarations()
+            .values();
+        values.stableModelId = resolveIdentity(values, data);
+        values.roamingFields = new ArrayList<>(resolveFields(values, data));
+        values.hasRoamingDeclaration = true;
+        return WheelDeclarations.snapshot(values);
+    }
+
+    private static String resolveIdentity(WheelDeclarations.Values declarations, ModelData data) {
+        String identity = declaredIdentity(declarations == null ? null : declarations.stableModelId);
+        return identity == null ? payloadIdentity(data) : identity;
+    }
+
+    private static Set<String> resolveFields(WheelDeclarations.Values declarations, ModelData data) {
+        return declarations == null || declarations.roamingFields == null
+            || !declarations.hasRoamingDeclaration && declarations.roamingFields.isEmpty()
+                ? RoamingFieldsClosure.legacy(data, declarations)
+                : new TreeSet<>(declarations.roamingFields);
     }
 
     /** The canonical identity known for this resource path, or null before its payload arrives. */
     @Nullable
     public static String identity(ResourceLocation model) {
-        return model == null ? null : BY_MODEL.get(model);
+        var member = model == null ? null : BY_MODEL.get(model);
+        return member == null ? null : member.identity();
     }
 
     /** Resolves only identities from the current catalog; an identity is not guessed from a display path. */
@@ -86,14 +137,34 @@ public final class ModelIdentities {
         return identity == null ? null : BY_IDENTITY.get(identity);
     }
 
+    /** CatalogSnapshot.java:89-102. Replacement is allowed only at the exact saved position. */
+    @Nullable
+    public static ResourceLocation atLocation(@Nullable String value) {
+        if (value == null || value.isEmpty()) return null;
+        CatalogLocation location;
+        try {
+            location = CatalogLocation.parse(value);
+        } catch (IllegalArgumentException invalid) {
+            // Pre-address 1.7 preferences stored an internal ysmu: name; it is not a public position.
+            return null;
+        }
+        for (var entry : BY_MODEL.entrySet()) {
+            if (location.equals(
+                entry.getValue()
+                    .location()))
+                return entry.getKey();
+        }
+        return null;
+    }
+
     public static Set<String> allowedFields(ResourceLocation model) {
-        return model == null ? Set.of() : ROAMING_FIELDS.getOrDefault(model, Set.of());
+        var member = model == null ? null : BY_MODEL.get(model);
+        return member == null ? Set.of() : member.fields();
     }
 
     public static void clear() {
         BY_MODEL.clear();
         BY_IDENTITY.clear();
-        ROAMING_FIELDS.clear();
     }
 
     @Nullable
@@ -111,20 +182,19 @@ public final class ModelIdentities {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             digestMaps(digest, "geometry", data.getModel());
-            if (data.getModel()
-                .isEmpty()
-                && !data.getPreParsedGeometry()
-                    .isEmpty()) {
-                digestMaps(digest, "structured-geometry", jsonBytes(data.getPreParsedGeometry()));
+            if (data.getPlayerPhysics() != null) {
+                digestMaps(
+                    digest,
+                    "physics",
+                    Map.of(
+                        "main",
+                        data.getPlayerPhysics()
+                            .encode()));
             }
+            digestStructured(digest, "structured-geometry", data.getPreParsedGeometry());
             digestMaps(digest, "texture", data.getTexture());
             digestMaps(digest, "animation", data.getAnimation());
-            if (data.getAnimation()
-                .isEmpty()
-                && !data.getPreParsedAnimations()
-                    .isEmpty()) {
-                digestMaps(digest, "structured-animation", jsonBytes(data.getPreParsedAnimations()));
-            }
+            digestStructured(digest, "structured-animation", data.getPreParsedAnimations());
             digestMaps(digest, "gui", data.getGuiImages());
             for (Map.Entry<String, Map<Integer, byte[]>> base : data.getPbrComponents()
                 .entrySet()) {
@@ -147,15 +217,15 @@ public final class ModelIdentities {
         }
     }
 
-    private static Map<String, byte[]> jsonBytes(Map<String, ?> values) {
-        Map<String, byte[]> result = new java.util.TreeMap<>();
-        for (Map.Entry<String, ?> entry : values.entrySet()) {
-            result.put(
-                entry.getKey(),
-                GSON.toJson(entry.getValue())
-                    .getBytes(StandardCharsets.UTF_8));
+    // RawModelSource.java:41-48 and ModelHashCanonicalizer.java:35-55 include every source by role.
+    // On this port a controller JSON and binary clips can coexist. Encode one structured file at a time.
+    private static void digestStructured(MessageDigest digest, String section, Map<String, ?> values) {
+        if (values.isEmpty()) return;
+        put(digest, section);
+        for (String name : new TreeSet<>(values.keySet())) {
+            put(digest, name);
+            put(digest, GSON.toJson(values.get(name)));
         }
-        return result;
     }
 
     private static void digestMaps(MessageDigest digest, String section, Map<String, byte[]> values) {
@@ -189,18 +259,5 @@ public final class ModelIdentities {
             out[i * 2 + 1] = digits[bytes[i] & 15];
         }
         return new String(out);
-    }
-
-    private static void scan(Set<String> fields, byte[] source) {
-        if (source == null || source.length == 0) return;
-        scan(fields, new String(source, StandardCharsets.UTF_8));
-    }
-
-    private static void scan(Set<String> fields, String source) {
-        if (source == null || source.isEmpty()) return;
-        Matcher matcher = ROAMING.matcher(source);
-        while (matcher.find()) fields.add(
-            matcher.group(1)
-                .toLowerCase(java.util.Locale.ROOT));
     }
 }

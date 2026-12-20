@@ -1,6 +1,9 @@
 package com.fox.ysmu.client.sync;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.Map;
 
 import net.minecraft.util.ResourceLocation;
@@ -9,8 +12,11 @@ import org.apache.commons.io.FileUtils;
 
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientPerfTimeline;
+import com.fox.ysmu.data.EncryptTools;
+import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
+import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
@@ -56,6 +62,11 @@ public final class LocalModelLoader {
      * @return int[3] = { 新注册数, 已存在跳过数, 失败数 }
      */
     public static int[] registerLocalModels() {
+        return registerLocalModels(ClientModelManager.currentGeneration());
+    }
+
+    /** A single local catalog publication owns every cache read and fallback in this batch. */
+    public static int[] registerLocalModels(long generation) {
         int registered = 0, skipped = 0, failed = 0;
         int cacheHits = 0, serverReads = 0;
         long started = System.nanoTime();
@@ -65,11 +76,8 @@ public final class LocalModelLoader {
         long sidecarWritesBefore = tracing ? CatalogSidecar.writeCount() : 0L;
         long sidecarReusesBefore = tracing ? CatalogSidecar.reuseCount() : 0L;
         Map<String, OpenYsmSyncInfo> index = ServerModelManager.OPEN_YSM_SYNC_INFO;
-        if (index == null || index.isEmpty()) {
-            ysmu.LOG.info("[YSMU-LOCAL] No locally scanned models to register");
-            return new int[] { 0, 0, 0 };
-        }
         for (OpenYsmSyncInfo info : index.values()) {
+            if (generation != ClientModelManager.currentGeneration()) break;
             ClientPerfTimeline.RegistrationTrace trace = tracing
                 ? ClientPerfTimeline.beginRegistrationTrace(info.getModelId())
                 : null;
@@ -87,7 +95,7 @@ public final class LocalModelLoader {
                 continue;
             }
             // 评审 06a：先试已经验签的 cache/client/0。有效命中时不再读服务端缓存、不再转码、不再写盘。
-            if (OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(info, trace)) {
+            if (OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(info, trace, generation)) {
                 cacheHits++;
                 registered++;
                 if (trace != null) {
@@ -97,6 +105,7 @@ public final class LocalModelLoader {
                 }
                 continue;
             }
+            if (generation != ClientModelManager.currentGeneration()) break;
             File serverCache = ServerModelManager.CACHE_SERVER.resolve(info.getCacheFileName())
                 .toFile();
             if (!serverCache.isFile()) {
@@ -115,7 +124,7 @@ public final class LocalModelLoader {
                 if (trace != null) {
                     trace.serverReadNanos = System.nanoTime() - readStart;
                 }
-                if (OpenYsmModelSyncClient.registerLocalModel(info, serverBytes, trace)) {
+                if (OpenYsmModelSyncClient.registerLocalModel(info, serverBytes, trace, generation)) {
                     registered++;
                     if (trace != null) {
                         trace.outcome = "queued-server";
@@ -140,6 +149,39 @@ public final class LocalModelLoader {
                 ysmu.LOG.warn("[YSMU-LOCAL] Failed to register local model {}: {}", info.getModelId(), e.getMessage());
             }
         }
+        // ClientCatalogProjection.java:136-164. The local publication also includes the old 1.7 folder and
+        // YSGP containers, for which there is no OpenYSM index entry. Only the local process owns these files.
+        for (var entry : ServerModelManager.CACHE_NAME_INFO.entrySet()) {
+            if (generation != ClientModelManager.currentGeneration()) break;
+            String name = entry.getKey();
+            if (index.containsKey(name)) continue;
+            var model = new ResourceLocation(ysmu.MODID, name);
+            if (ClientModelManager.isDefaultModelId(model)) continue;
+            if (ClientModelManager.isModelAvailable(ModelIdUtil.getMainId(model))) {
+                skipped++;
+                continue;
+            }
+            String file = entry.getValue()
+                .getMd5();
+            if (!ServerModelInfo.hasWellFormedCacheFileName(file)) continue;
+            var location = ServerModelManager.registeredLocation(name);
+            try {
+                serverReads++;
+                var data = readLocalLegacy(name, file);
+                OpenYsmModelSyncClient.scheduleOnClientThread(() -> {
+                    if (generation != ClientModelManager.currentGeneration()
+                        || ClientModelManager.isModelRegisteredByConnection(model)
+                        || !isLocalLegacy(name, file)) return;
+                    ClientModelManager.registerAll(data, "l:" + file, false, false, location);
+                    ClientModelManager.rememberLegacyModelCache(model, file, true);
+                    ClientModelManager.markCatalogContentReloadable(data);
+                });
+                registered++;
+            } catch (IOException | RuntimeException failure) {
+                failed++;
+                ysmu.LOG.warn("[YSMU-LOCAL] Failed to register legacy model {}: {}", name, failure.getMessage());
+            }
+        }
         ysmu.LOG.info(
             "[YSMU-LOCAL] Local model load complete: registered={}, skipped={}, failed={} cacheHits={}, serverReads={}, elapsedMs={}",
             registered,
@@ -160,6 +202,29 @@ public final class LocalModelLoader {
                 CatalogSidecar.reuseCount() - sidecarReusesBefore);
         }
         return new int[] { registered, skipped, failed };
+    }
+
+    private static boolean isLocalLegacy(String name, String file) {
+        var current = ServerModelManager.CACHE_NAME_INFO.get(name);
+        return current != null && !ServerModelManager.OPEN_YSM_SYNC_INFO.containsKey(name)
+            && ServerModelInfo.hasWellFormedCacheFileName(file)
+            && file.equals(current.getMd5());
+    }
+
+    /** Same source validation as PreviewSource.read, with the local process's existing cache reader. */
+    public static ModelData readLocalLegacy(String name, String file) throws IOException {
+        if (!isLocalLegacy(name, file)) throw new IOException("Retired local catalog member");
+        var path = ServerModelManager.CACHE_SERVER.resolve(file);
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Missing legacy model");
+        byte[] bytes;
+        try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            bytes = input.readAllBytes();
+        }
+        if (!ServerModelInfo.matchesCacheContent(file, bytes)) throw new IOException("Legacy cache content changed");
+        var data = EncryptTools.readLocalModel(bytes);
+        if (data == null || !name.equals(data.getModelId())) throw new IOException("Mismatched legacy model");
+        data.setBakeIdentity("l:" + file);
+        return data;
     }
 
     /** Keeps a specific in-stage reason (e.g. {@code not-bridgeable}) instead of overwriting it with the fallback. */

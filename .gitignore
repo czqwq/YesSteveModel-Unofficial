@@ -11,7 +11,9 @@
 /bin/
 /tmp/
 /tools/*
+!/tools/physics_recording/
 !/tools/port-review/
+!/tools/extension-review/
 /.agent-teams/
 /.agent/
 /config/

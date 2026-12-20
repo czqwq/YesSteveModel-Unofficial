@@ -2,12 +2,16 @@ package com.fox.ysmu.mixin;
 
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.nbt.NBTTagCompound;
 
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import com.fox.ysmu.data.VehicleModelStates;
+import com.fox.ysmu.data.VehicleModelStates.State;
 import com.fox.ysmu.network.message.S2CVehicleModelState;
 
 /**
@@ -30,7 +34,33 @@ import com.fox.ysmu.network.message.S2CVehicleModelState;
  * upstream asks - "is this player the vehicle's rider now" - and skips the write when the mount did not happen.
  */
 @Mixin(value = Entity.class, priority = 900)
-public abstract class MixinEntityMount {
+public abstract class MixinEntityMount implements VehicleModelStates.Host {
+
+    @Unique
+    private State ysmu$assignment;
+
+    @Unique
+    @Override
+    public State ysmu$getAssignment() {
+        return ysmu$assignment;
+    }
+
+    @Unique
+    @Override
+    public void ysmu$setAssignment(State value) {
+        ysmu$assignment = value;
+    }
+
+    // Entity.java:1501-1557,1560-1642 brackets subclass NBT for every arrow and vehicle.
+    @Inject(method = "writeToNBT", at = @At("TAIL"))
+    private void ysmu$writeAssignment(NBTTagCompound tag, CallbackInfo ci) {
+        if (ysmu$assignment != null) VehicleModelStates.write((Entity) (Object) this, tag);
+    }
+
+    @Inject(method = "readFromNBT", at = @At("TAIL"))
+    private void ysmu$readAssignment(NBTTagCompound tag, CallbackInfo ci) {
+        VehicleModelStates.read((Entity) (Object) this, tag);
+    }
 
     @Inject(method = "mountEntity(Lnet/minecraft/entity/Entity;)V", at = @At("TAIL"))
     private void ysmu$onMount(Entity vehicle, CallbackInfo ci) {

@@ -1,5 +1,5 @@
 // Opt-in init script. Uses the repository runClient25 task and its normal resolved dependencies.
-// Only the working/game directory and client heap change; no Gradle runtime, wrapper or cache is copied.
+// Uses isolated game and shared model directories; no Gradle runtime, wrapper or cache is copied.
 gradle.projectsEvaluated {
     def root = gradle.rootProject
     root.tasks.named('runClient25').configure { task ->
@@ -7,6 +7,8 @@ gradle.projectsEvaluated {
             def captureDir = root.file(root.providers.gradleProperty('captureGameDir').getOrElse('tmp/hand-loop-client'))
             if (!captureDir.isDirectory()) throw new GradleException('Prepare the dedicated capture directory first')
             task.workingDir = captureDir
+            // AssetDirectoryProbe.java:34-37. Never inspect a developer's real shared directory.
+            task.environment 'YSM_HOME', new File(captureDir.parentFile, captureDir.name + '-ysm-home').absolutePath
             task.minHeapSize = '256m'
             task.maxHeapSize = '3g'
             task.jvmArgs = task.jvmArgs.findAll { !it.startsWith('-Xms') && !it.startsWith('-Xmx') }

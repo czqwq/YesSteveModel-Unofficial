@@ -32,7 +32,8 @@ public class OpenModelFolderScreen extends GuiScreen {
         switch (button.id) {
             case 0:
                 try {
-                    File modelFolder = ServerModelManager.CUSTOM.toFile();
+                    File modelFolder = ServerModelManager.defaultModelsRoot()
+                        .toFile();
                     if (Desktop.isDesktopSupported()) {
                         Desktop.getDesktop()
                             .open(modelFolder);
@@ -42,7 +43,7 @@ public class OpenModelFolderScreen extends GuiScreen {
                 }
                 break;
             case 1:
-                this.mc.displayGuiScreen(this.screen);
+                screen.showSelectionPage(screen);
                 break;
         }
     }
@@ -59,5 +60,10 @@ public class OpenModelFolderScreen extends GuiScreen {
             currentY += this.fontRendererObj.FONT_HEIGHT;
         }
         super.drawScreen(pMouseX, pMouseY, pPartialTick);
+    }
+
+    @Override
+    public void onGuiClosed() {
+        screen.releaseSelectionGrant();
     }
 }

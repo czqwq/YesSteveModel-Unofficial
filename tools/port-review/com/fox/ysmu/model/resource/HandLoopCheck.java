@@ -52,7 +52,12 @@ public final class HandLoopCheck {
         try (var reader = new YSMFolderDeserializer(Path.of("src/main/resources/assets/ysmu/builtin/misc/3_default_boy"))) {
             defaults = reader.deserialize();
         }
-        check(ModelOriginVersion.fromModVersion(defaults.properties.originVer) == 33, "unversioned folder defaults current");
+        check("2.6.5".equals(defaults.properties.originVer), "builtin folder retains declared origin_ver");
+        try (var reader = new YSMFolderDeserializer(Path.of("tmp/hand-loop-fixtures/review_hand_unversioned"))) {
+            RawYsmModel unversioned = reader.deserialize();
+            check(ModelOriginVersion.fromModVersion(unversioned.properties.originVer) == ModelOriginVersion.CURRENT,
+                "unversioned folder defaults current");
+        }
         var mxc = MxcModelReader.read(Files.readAllBytes(Path.of("tmp/port-review-fixtures/review_mxc_arrow.mxc")));
         check(ModelOriginVersion.fromModVersion(mxc.properties.originVer) == 18, "MXC properties field 3 origin");
         Path genuine = Path.of("run/client/config/ysmu/custom/LaPluma2.5.3.ysm");

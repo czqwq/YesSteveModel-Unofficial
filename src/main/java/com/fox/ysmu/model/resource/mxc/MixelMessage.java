@@ -113,6 +113,13 @@ final class MixelMessage {
         return (int) value;
     }
 
+    /** AssetFileView.java:105-108 treats blob IDs as unsigned uint32, unlike array indices. */
+    int unsignedInteger(int id) throws IOException {
+        long value = number(id);
+        if (value < 0 || value > 0xffff_ffffL) throw new IOException("Protobuf uint32 out of range");
+        return (int) value;
+    }
+
     float scalar(int id) throws IOException {
         Field field = last(id);
         if (field == null) return 0;
@@ -183,17 +190,25 @@ final class MixelMessage {
     }
 
     List<Integer> integers(int id) throws IOException {
+        return integers(id, Integer.MAX_VALUE);
+    }
+
+    List<Integer> unsignedIntegers(int id) throws IOException {
+        return integers(id, 0xffff_ffffL);
+    }
+
+    private List<Integer> integers(int id, long maximum) throws IOException {
         List<Integer> result = new ArrayList<>();
         for (Field field : fields.getOrDefault(id, List.of())) {
             if (field.wire == 0) {
                 long value = (Long) field.value;
-                if (value < 0 || value > Integer.MAX_VALUE) throw new IOException("Integer out of range");
+                if (value < 0 || value > maximum) throw new IOException("Integer out of range");
                 result.add((int) value);
             } else if (field.wire == 2) {
                 ByteBuffer packed = ByteBuffer.wrap((byte[]) field.value);
                 while (packed.hasRemaining()) {
                     long value = varint(packed);
-                    if (value < 0 || value > Integer.MAX_VALUE) throw new IOException("Packed integer out of range");
+                    if (value < 0 || value > maximum) throw new IOException("Packed integer out of range");
                     result.add((int) value);
                 }
             } else throw new IOException("Expected packed integers");

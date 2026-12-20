@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -12,7 +13,9 @@ import org.apache.commons.io.FileUtils;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.CatalogLocation;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ThreadTools;
@@ -38,6 +41,7 @@ public class SendModelFileChunk implements IMessage {
     private static volatile long lastSweepMillis;
 
     private String fileName;
+    private CatalogLocation location;
     private int totalLength;
     private int offset;
     /** null marks a malformed/truncated packet; the handler ignores it instead of throwing (N-10). */
@@ -46,7 +50,12 @@ public class SendModelFileChunk implements IMessage {
     public SendModelFileChunk() {}
 
     public SendModelFileChunk(String fileName, int totalLength, int offset, byte[] data) {
+        this(fileName, totalLength, offset, data, null);
+    }
+
+    public SendModelFileChunk(String fileName, int totalLength, int offset, byte[] data, CatalogLocation location) {
         this.fileName = fileName;
+        this.location = location;
         this.totalLength = totalLength;
         this.offset = offset;
         this.data = data == null ? new byte[0] : data;
@@ -72,6 +81,7 @@ public class SendModelFileChunk implements IMessage {
             }
             this.data = new byte[length];
             buf.readBytes(this.data);
+            this.location = CatalogAddressCodec.read(buf);
         } catch (RuntimeException e) {
             ysmu.LOG.warn("Ignoring truncated YSM model chunk: {}", e.toString());
             this.data = null;
@@ -88,6 +98,7 @@ public class SendModelFileChunk implements IMessage {
         buf.writeInt(this.offset);
         buf.writeInt(safeData.length);
         buf.writeBytes(safeData);
+        CatalogAddressCodec.write(buf, this.location);
     }
 
     private static boolean isValidChunkRange(int totalLength, int offset, int length) {
@@ -108,7 +119,10 @@ public class SendModelFileChunk implements IMessage {
 
         @Override
         public IMessage onMessage(SendModelFileChunk message, MessageContext ctx) {
-            if (ctx.side == Side.CLIENT && message.data != null) {
+            if (ctx.side == Side.CLIENT && message.data != null
+                && ServerSwitchState.acceptsCatalog(
+                    ctx.getClientHandler()
+                        .getNetworkManager())) {
                 try {
                     receiveChunk(message);
                 } catch (Exception e) {
@@ -124,10 +138,17 @@ public class SendModelFileChunk implements IMessage {
                 return;
             }
 
+            long generation = ClientModelManager.currentGeneration();
             ChunkAccumulator accumulator = ACCUMULATORS.compute(
                 message.fileName,
-                (name, existing) -> existing != null && existing.totalLength == message.totalLength ? existing
-                    : new ChunkAccumulator(message.totalLength));
+                (name,
+                    existing) -> existing != null && existing.generation == generation
+                        && existing.totalLength == message.totalLength ? existing
+                            : new ChunkAccumulator(message.totalLength, message.location, generation));
+            if (!Objects.equals(accumulator.location, message.location)) {
+                ysmu.LOG.warn("Ignoring a model chunk with a conflicting catalog address for {}", message.fileName);
+                return;
+            }
 
             // Accumulator bookkeeping stays on the receiving thread (packet order is FML's), only the file IO is
             // moved off it (N-04).
@@ -212,8 +233,7 @@ public class SendModelFileChunk implements IMessage {
                 FileUtils.deleteQuietly(outputFile);
                 FileUtils.moveFile(partFile, outputFile);
                 ACCUMULATORS.remove(fileName, accumulator);
-                ClientModelManager.rememberCachedModel(fileName);
-                RequestLoadModel.loadModel(fileName);
+                RequestLoadModel.loadModel(fileName, accumulator.location, accumulator.generation);
                 if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SYNC) {
                     ysmu.LOG
                         .info("Received chunked YSM model cache file {} ({} bytes)", fileName, accumulator.totalLength);
@@ -287,6 +307,8 @@ public class SendModelFileChunk implements IMessage {
     private static final class ChunkAccumulator {
 
         private final int totalLength;
+        private final CatalogLocation location;
+        private final long generation;
         private final Set<Integer> offsets = new HashSet<>();
         private int receivedLength;
         private int acceptedWrites;
@@ -295,8 +317,10 @@ public class SendModelFileChunk implements IMessage {
         private boolean finished;
         private volatile long lastTouched = System.currentTimeMillis();
 
-        private ChunkAccumulator(int totalLength) {
+        private ChunkAccumulator(int totalLength, CatalogLocation location, long generation) {
             this.totalLength = totalLength;
+            this.location = location;
+            this.generation = generation;
         }
 
         private void touch() {

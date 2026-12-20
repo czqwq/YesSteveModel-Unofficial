@@ -7,6 +7,7 @@ import net.minecraft.network.NetHandlerPlayServer;
 import net.minecraft.network.NetworkManager;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.ResourceLocation;
+import net.minecraft.world.WorldServer;
 
 import com.fox.ysmu.Tags;
 import com.fox.ysmu.network.message.C2SCompleteFeedback17;
@@ -23,6 +24,7 @@ import com.fox.ysmu.network.message.OpenModelGuiMessage;
 import com.fox.ysmu.network.message.PacketEvalMolang;
 import com.fox.ysmu.network.message.PacketQueryMolangVar;
 import com.fox.ysmu.network.message.PacketResetMolang;
+import com.fox.ysmu.network.message.PreviewPacket;
 import com.fox.ysmu.network.message.RefreshModelManage;
 import com.fox.ysmu.network.message.RequestLoadModel;
 import com.fox.ysmu.network.message.RequestServerModelInfo;
@@ -158,10 +160,20 @@ public final class NetworkHandler {
     // 14 preserves source-origin semantics in baked model info; older peers ignore this compatibility level.
     // 15 adds clientbound reload progress (42); older clients must fail the handshake before receiving it.
     // 16 scopes model selection and roaming reports to one producer intent; roaming supports 128 fields.
-    public static final int NETWORK_PROTOCOL = 16;
+    // 17 adds preview query, admission, transfer, results and presentation messages (43/106), the LOCAL
+    // negotiation bit (97), runtime permissions (44) and model-session retirement (45).
+    // SyncPlayerUpdates carries model audio. SetModelAndTexture carries the roaming dictionary and
+    // initial values, and S2CRoamingState echoes the model-selection intent.
+    // S2CServerConfig carries model path exclusions. S2CModelGrants carries the strict runtime policy.
+    public static final int NETWORK_PROTOCOL = 17;
+    private static final int CLIENTBOUND_PREVIEW = 43;
+    private static final int CLIENTBOUND_RUNTIME_PERMISSION = 44;
+    private static final int CLIENTBOUND_SESSION_CLOSED = 45;
+    private static final int SERVERBOUND_PREVIEW = 106;
 
     public static final String CHANNEL_NAME = "ysmu_network";
-    public static final SimpleNetworkWrapper CHANNEL = NetworkRegistry.INSTANCE.newSimpleChannel(CHANNEL_NAME);
+    private static final NetworkTrace.Channel NETWORK = new NetworkTrace.Channel(CHANNEL_NAME);
+    public static final SimpleNetworkWrapper CHANNEL = NETWORK;
     private static final int CLIENTBOUND_RELOAD_PROGRESS = 42;
 
     // Packet ids are part of the wire protocol. Add new ids; do not renumber existing ones.
@@ -350,9 +362,10 @@ public final class NetworkHandler {
      */
     private static final int CLIENTBOUND_REQUEST_MODEL_UPLOAD = 38;
     /**
-     * The {@code CanSwitchModel} slice of upstream's server-config sync: the server-side switch the two client key
-     * handlers read, sent in answer to {@link com.fox.ysmu.network.message.HandshakeMessage} because 1.7.10 has no
-     * Forge config file exchange. Appended above the highest clientbound id in use (38); see
+     * The {@code CanSwitchModel} slice of upstream's server-config sync: a server-side switch retained by the client
+     * in {@code ServerSwitchState} for its key handlers and selection owner. Sent in answer to
+     * {@link com.fox.ysmu.network.message.HandshakeMessage} because 1.7.10 has no Forge config file exchange. Appended
+     * above the highest clientbound id in use (38); see
      * {@link #NETWORK_PROTOCOL} version 12. The sender is {@code HandshakeMessage.Handler}, the client half is
      * {@code client/input/ServerSwitchState}.
      */
@@ -370,9 +383,15 @@ public final class NetworkHandler {
         registerServerboundMessages();
         registerClientboundMessages();
         initBukkit();
+        NETWORK.observe(CHANNEL_NAME);
     }
 
     private static void registerServerboundMessages() {
+        CHANNEL.registerMessage(
+            PreviewPacket.ServerboundHandler.class,
+            PreviewPacket.Serverbound.class,
+            SERVERBOUND_PREVIEW,
+            Side.SERVER);
         CHANNEL.registerMessage(
             SyncModelFiles.Handler.class,
             SyncModelFiles.class,
@@ -445,6 +464,21 @@ public final class NetworkHandler {
     }
 
     private static void registerClientboundMessages() {
+        CHANNEL.registerMessage(
+            RuntimePermissionPublication.Handler.class,
+            RuntimePermissionPublication.class,
+            CLIENTBOUND_RUNTIME_PERMISSION,
+            Side.CLIENT);
+        CHANNEL.registerMessage(
+            RuntimePermissionPublication.Closed.Handler.class,
+            RuntimePermissionPublication.Closed.class,
+            CLIENTBOUND_SESSION_CLOSED,
+            Side.CLIENT);
+        CHANNEL.registerMessage(
+            PreviewPacket.ClientboundHandler.class,
+            PreviewPacket.Clientbound.class,
+            CLIENTBOUND_PREVIEW,
+            Side.CLIENT);
         // phase78: one authorized typed config action. Replaces the deleted raw-expression id 36 (see
         // CLIENTBOUND_CONFIG_ACTION); its consumer is client/roaming/ConfigActionRuntime.
         CHANNEL.registerMessage(
@@ -630,16 +664,23 @@ public final class NetworkHandler {
     }
 
     /**
-     * Sends a message to every client that could see {@code entity}, the entity's own client included when it is a
-     * player. Used by the roaming channel so a settings change reaches exactly the clients that render that player.
+     * ServerModelService.java:284-306,342-346. The observer set belongs to the world's tracker.
+     * Forge EntityTracker.java:354-360 returns an empty set before the subject starts being tracked.
+     * An owner directive carries an instance binding and must never be sent to observers.
      */
-    public static void sendToTrackingPlayers(IMessage message, Entity entity, double range) {
-        if (message == null || entity == null || entity.worldObj == null) {
-            return;
+    public static void sendTrackedState(IMessage message, Entity subject, boolean includeOwner) {
+        if (message == null || subject == null || !(subject.worldObj instanceof WorldServer world)) return;
+        for (EntityPlayer viewer : world.getEntityTracker()
+            .getTrackingPlayers(subject)) {
+            if (viewer != subject && viewer instanceof EntityPlayerMP player && ModelSession.active(player))
+                CHANNEL.sendTo(message, player);
         }
-        CHANNEL.sendToAllAround(
-            message,
-            new NetworkRegistry.TargetPoint(entity.dimension, entity.posX, entity.posY, entity.posZ, range));
+        if (includeOwner && subject instanceof EntityPlayerMP owner && ModelSession.active(owner))
+            CHANNEL.sendTo(message, owner);
+    }
+
+    public static void sendToTrackingPlayers(IMessage message, Entity entity, double range) {
+        sendToActivePlayersAround(message, entity, null, range);
     }
 
     /**
@@ -653,16 +694,8 @@ public final class NetworkHandler {
      * exclusion branch ({@code FMLOutboundHandler.java:189-209}). The sender's own squared distance to its own
      * position is 0, which passes the range test at {@code :201}, so the sender is always a recipient of
      * {@code sendToAllAround}. The exclusion therefore has to happen here, one {@code CHANNEL.sendTo} per recipient,
-     * with {@link TrackingRecipients} reproducing FML's two selection rules. The shared
-     * {@link #sendToTrackingPlayers} is deliberately left untouched: the roaming, NPC and vehicle broadcasts rely on
-     * including the entity's own player, which is what the reference does.
-     *
-     * <p>
-     * <b>First use was the roulette-expression echo</b> ({@code C2SSubmitRouletteExpression.Handler}), where the
-     * sender's client must not execute the program twice. phase78 deleted that packet (the wire no longer carries
-     * MoLang source; see {@link #NETWORK_PROTOCOL} version 13), so this helper currently has no production caller. It
-     * is kept with its measured FML behaviour for the next broadcast that genuinely needs an exclusion - a future
-     * sender that already applied the change locally - rather than letting that caller re-derive the platform rules.
+     * with {@link TrackingRecipients} reproducing FML's two selection rules. Both paths apply the same connection
+     * admission check, while {@link #sendToTrackingPlayers} includes the subject.
      *
      * @param excluded the player who must not receive the message; {@code null} means "nobody to exclude", which
      *                 would make this a plain {@code sendToAllAround} and is treated as a programming error by the
@@ -670,16 +703,20 @@ public final class NetworkHandler {
      */
     public static void sendToTrackingPlayersExcept(IMessage message, Entity tracked, EntityPlayerMP excluded,
         double range) {
-        if (message == null || tracked == null || tracked.worldObj == null || excluded == null) {
+        if (excluded != null) sendToActivePlayersAround(message, tracked, excluded, range);
+    }
+
+    private static void sendToActivePlayersAround(IMessage message, Entity tracked, EntityPlayerMP excluded,
+        double range) {
+        if (message == null || tracked == null || tracked.worldObj == null) {
             return;
         }
         MinecraftServer server = MinecraftServer.getServer();
         if (server == null || server.getConfigurationManager() == null) {
             return;
         }
-        // Same point, same rule, same dimension test as sendToTrackingPlayers above and as FML's own selection.
-        for (EntityPlayerMP player : TrackingRecipients
-            .excludingSender(excluded, server.getConfigurationManager().playerEntityList)) {
+        for (EntityPlayerMP player : server.getConfigurationManager().playerEntityList) {
+            if (player == excluded || !ModelSession.active(player)) continue;
             if (TrackingRecipients.withinTargetPoint(
                 tracked.dimension,
                 tracked.posX,

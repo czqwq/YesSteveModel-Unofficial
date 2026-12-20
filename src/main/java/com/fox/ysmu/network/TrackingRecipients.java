@@ -23,8 +23,8 @@ import java.util.List;
  * <b>What they are for.</b> The roulette-expression echo was the first caller: the sender's own client already
  * executed the program locally before sending it, so the server's echo existed only for the <em>other</em> clients that
  * render the sender. phase78 deleted that raw-expression packet (see {@code NetworkHandler.NETWORK_PROTOCOL} version
- * 13 - the wire no longer carries MoLang source), so these two primitives currently have no production caller; they
- * are kept because their FML behaviour is measured and the next exclusion broadcast should not re-derive it.
+ * 13 - the wire no longer carries MoLang source). Player-state broadcasts now use this same distance test to
+ * select only nearby recipients with an ACTIVE session.
  */
 public final class TrackingRecipients {
 

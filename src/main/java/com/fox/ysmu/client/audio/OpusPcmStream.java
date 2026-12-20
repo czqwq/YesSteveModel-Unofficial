@@ -5,6 +5,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
+import com.fox.ysmu.format.AssetLoadException;
 import com.fox.ysmu.model.resource.SupportedAudioProbe;
 
 import io.github.jaredmdobson.concentus.OpusDecoder;
@@ -17,6 +18,13 @@ import io.github.jaredmdobson.concentus.OpusException;
  */
 public final class OpusPcmStream implements Closeable {
 
+    @FunctionalInterface
+    interface EncodedWindow {
+
+        void requireThrough(int pageEnd) throws IOException;
+    }
+
+    private final EncodedWindow window;
     private byte[] encoded;
     private OpusDecoder decoder;
     private final SupportedAudioProbe.MediaInfo media;
@@ -32,10 +40,14 @@ public final class OpusPcmStream implements Closeable {
     private int body;
 
     public OpusPcmStream(byte[] data) throws IOException {
-        var inspection = SupportedAudioProbe.inspect(ByteBuffer.wrap(data));
+        this(data, SupportedAudioProbe.inspect(ByteBuffer.wrap(data)), null);
+    }
+
+    OpusPcmStream(byte[] data, SupportedAudioProbe.Inspection inspection, EncodedWindow window) throws IOException {
+        this.window = window;
         if (!inspection.playable() || inspection.media()
             .encoding() != SupportedAudioProbe.Encoding.OGG_OPUS) {
-            throw new IOException("Invalid Ogg Opus: " + inspection.diagnostic());
+            throw AssetLoadException.content("Invalid Ogg Opus: " + inspection.diagnostic());
         }
         encoded = data;
         media = inspection.media();
@@ -83,7 +95,7 @@ public final class OpusPcmStream implements Closeable {
     private void decodePacket() throws IOException {
         do {
             byte[] packet = nextPacket();
-            if (packet == null) throw new IOException("Opus ended before the admitted frame count");
+            if (packet == null) throw AssetLoadException.content("Opus ended before the admitted frame count");
             int frames = decode(packet);
             int discarded = (int) Math.min(skip, frames);
             skip -= discarded;
@@ -97,9 +109,9 @@ public final class OpusPcmStream implements Closeable {
         try {
             frames = decoder.decode(packet, 0, packet.length, pcm, 0, 5760, false);
         } catch (OpusException | RuntimeException failure) {
-            throw new IOException("Invalid Opus packet", failure);
+            throw AssetLoadException.content("Invalid Opus packet", failure);
         }
-        if (frames <= 0 || frames > 5760) throw new IOException("Opus decoder made no progress");
+        if (frames <= 0 || frames > 5760) throw AssetLoadException.content("Opus decoder made no progress");
         return frames;
     }
 
@@ -112,7 +124,7 @@ public final class OpusPcmStream implements Closeable {
     }
 
     /** Packet extraction is Parser.parsePage:168-177, after the complete upstream CRC/sequence/granule admission. */
-    private byte[] nextPacket() {
+    private byte[] nextPacket() throws IOException {
         ByteArrayOutputStream packet = new ByteArrayOutputStream();
         while (true) {
             if (segment == segmentEnd) {
@@ -124,6 +136,7 @@ public final class OpusPcmStream implements Closeable {
                 body = segmentEnd;
                 pageEnd = body;
                 for (int i = segment; i < segmentEnd; i++) pageEnd += encoded[i] & 255;
+                if (window != null) window.requireThrough(pageEnd);
                 if (count == 0) continue;
             }
             int size = encoded[segment++] & 255;

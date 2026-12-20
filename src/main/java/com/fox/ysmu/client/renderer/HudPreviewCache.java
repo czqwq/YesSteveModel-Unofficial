@@ -1,7 +1,5 @@
 package com.fox.ysmu.client.renderer;
 
-import java.util.Objects;
-
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.entity.player.EntityPlayer;
@@ -10,6 +8,7 @@ import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
+import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.util.FboCache;
 import com.fox.ysmu.util.RenderUtil;
 
@@ -66,8 +65,17 @@ public class HudPreviewCache {
     private double prevYawOffset;
     private int prevItemHash;
     private int prevArmorHash;
-    /** The model this player was last baked with; see the discrete-dirty check in {@link #render}. */
-    private AppliedModelRegistry.Applied prevDrawnModel;
+    private Presentation prevPresentation;
+
+    // ExtraPlayerScreen.java:14-34 draws every frame. In this port's FBO, the intrinsic default (no
+    // applied model yet) and vanilla must still differ when CustomHumanoidEntity.java:152-164 denies display.
+    record Presentation(boolean vanilla, AppliedModelRegistry.Applied applied) {
+
+        Presentation {
+            if (vanilla) applied = null;
+        }
+    }
+
     // Screen dimensions (pixels) when the FBO was last rendered
     private int prevScreenW;
     private int prevScreenH;
@@ -417,7 +425,7 @@ public class HudPreviewCache {
         needsUpdate = true;
         framesSinceBake = 0;
         refreshAccumMs = 0.0D;
-        prevDrawnModel = null;
+        prevPresentation = null;
         prevScreenW = 0;
         prevScreenH = 0;
         smoothRenderCostMs = 0.0F;
@@ -479,13 +487,15 @@ public class HudPreviewCache {
         // that made the renderer keep the model already on screen (AppliedModelRegistry), and the paper doll is baked
         // into an FBO - without this it would keep the previous model's bake until the next periodic refresh, while
         // the world already shows the new one.
-        AppliedModelRegistry.Applied drawnModel = AppliedModelRegistry.applied(player);
+        var info = ExtendedModelInfo.get(player);
+        boolean vanilla = Config.DISABLE_SELF_MODEL || info != null && info.isDisabled();
+        var presentation = new Presentation(vanilla, AppliedModelRegistry.applied(player));
         boolean discreteDirty = screenW != prevScreenW || screenH != prevScreenH
             || itemHash != prevItemHash
             || armorHash != prevArmorHash
             || scale != prevScale
             || yawOffset != prevYawOffset
-            || !Objects.equals(drawnModel, prevDrawnModel);
+            || !presentation.equals(prevPresentation);
 
         // ── Where the rate policy gets a second bound ──
         // In first person vanilla does not render the local player in the world at all
@@ -592,7 +602,7 @@ public class HudPreviewCache {
             prevYawOffset = yawOffset;
             prevItemHash = itemHash;
             prevArmorHash = armorHash;
-            prevDrawnModel = drawnModel;
+            prevPresentation = presentation;
             prevScreenW = screenW;
             prevScreenH = screenH;
         }

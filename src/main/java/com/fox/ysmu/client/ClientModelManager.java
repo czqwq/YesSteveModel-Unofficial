@@ -42,6 +42,7 @@ import javax.imageio.ImageIO;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.network.NetworkManager;
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.EnumChatFormatting;
@@ -55,8 +56,6 @@ import org.apache.commons.lang3.StringUtils;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.animation.AnimationDomain;
 import com.fox.ysmu.client.animation.condition.ConditionManager;
-import com.fox.ysmu.client.animation.controller.ModDependency;
-import com.fox.ysmu.client.animation.controller.ModDependencyRegistry;
 import com.fox.ysmu.client.animation.controller.OpenYsmAnimationControllerRegistry;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerExpressionEvaluator;
 import com.fox.ysmu.client.animation.molang.MolangInstructionExecutor;
@@ -67,13 +66,24 @@ import com.fox.ysmu.client.animation.store.AnimationStore;
 import com.fox.ysmu.client.animation.store.DefaultAnimationStores;
 import com.fox.ysmu.client.animation.store.JsonAnimationBinder;
 import com.fox.ysmu.client.animation.store.StructuredAnimationBinder;
+import com.fox.ysmu.client.asset.AssetManager;
+import com.fox.ysmu.client.asset.provider.AnimationProvider;
+import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.compat.AngelicaPbrCompat;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.model.AnimationPayload;
 import com.fox.ysmu.client.model.BakedGeometryCache;
 import com.fox.ysmu.client.model.CustomPlayerModel;
 import com.fox.ysmu.client.model.PreparedAnimations;
+import com.fox.ysmu.client.model.locator.FirstPersonLocator;
+import com.fox.ysmu.client.model.locator.PlayerLocator;
+import com.fox.ysmu.client.model.locator.ProjectileLocator;
+import com.fox.ysmu.client.model.locator.VehicleLocator;
+import com.fox.ysmu.client.preview.DetachedPreviewTarget;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
+import com.fox.ysmu.client.roaming.ClientRoamingKeys;
+import com.fox.ysmu.client.sync.LocalModelLoader;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
 import com.fox.ysmu.client.texture.CustomTextureManager;
 import com.fox.ysmu.client.texture.ModelTextureRegistry;
@@ -82,12 +92,14 @@ import com.fox.ysmu.client.texture.TextureHolder;
 import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.CatalogLocation;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.FolderFormat;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.resource.ModelImageConverter;
 import com.fox.ysmu.model.resource.ModelOriginVersion;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
+import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.YsmControllerResources;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
@@ -95,6 +107,7 @@ import com.fox.ysmu.nativebridge.NativeFaces;
 import com.fox.ysmu.nativebridge.NativeGeometry;
 import com.fox.ysmu.nativebridge.NativeGeometryReader;
 import com.fox.ysmu.network.NetworkHandler;
+import com.fox.ysmu.network.message.RequestLoadModel;
 import com.fox.ysmu.network.message.SyncModelFiles;
 import com.fox.ysmu.util.GsonHelper;
 import com.fox.ysmu.util.Md5Utils;
@@ -317,7 +330,7 @@ public class ClientModelManager {
      * The vehicle sub-entities a model declares ({@code files.vehicles} - keyed by the model id), same shape and same
      * reason as {@link #PROJECTILE_MODEL_IDS}: a vehicle model replaces a vanilla entity's renderer, and the renderer
      * has to find which of the model's sub-entities answers to the entity type it is drawing (the built-in default
-     * declares {@code #minecraft:boat}, {@code minecraft:chest_boat} and {@code minecraft:minecart}).
+     * declares {@code minecraft:boat}, {@code minecraft:chest_boat} and {@code minecraft:minecart}).
      */
     public static Map<ResourceLocation, List<String>> VEHICLE_MODEL_IDS = Maps.newHashMap();
     /**
@@ -457,6 +470,19 @@ public class ClientModelManager {
      */
     public static boolean isFallbackAvailable() {
         return fallbackAvailable;
+    }
+
+    // ClientModelRenderTargetManager.java:550-566 completes defaultInitialization only at a terminal result.
+    // Here preparation, client-tick installation and geometry publication are separate steps.
+    public static boolean isFallbackInitializing() {
+        if (fallbackAvailable) {
+            return false;
+        }
+        if (DEFAULT_PREPARE_IN_FLIGHT.get() || pendingDefaultData != null) {
+            return true;
+        }
+        ResourceLocation id = new ResourceLocation(ysmu.MODID, BUILT_IN_DEFAULT_MODEL);
+        return GEOMETRY_REQUESTED.containsKey(id) && PENDING_GEOMETRY.containsKey(id) && !GEOMETRY_FAILED.contains(id);
     }
 
     /**
@@ -824,6 +850,11 @@ public class ClientModelManager {
 
         private void captureIdentity() {
             if (identity != null) {
+                return;
+            }
+            if (isLocalLegacyBinding(cacheKey)) {
+                // Only cache/client files can be invalidated here. Local bakes are verified by the catalog reader.
+                identity = CacheFileIdentity.UNKNOWN;
                 return;
             }
             long startedAt = System.nanoTime();
@@ -1235,7 +1266,14 @@ public class ClientModelManager {
      */
     public static void registerAll(ModelData data, @Nullable String identity, boolean eager,
         boolean connectionDelivered) {
+        registerAll(data, identity, eager, connectionDelivered, null);
+    }
+
+    /** RemoteCatalogActivation.java:246-255. The address belongs to the advertised member, not the cache. */
+    public static void registerAll(ModelData data, @Nullable String identity, boolean eager,
+        boolean connectionDelivered, @Nullable CatalogLocation location) {
         ResourceLocation modelId = getModelId(data);
+        if (connectionDelivered && !ClientModelAccess.permitsRuntimeContent(modelId)) return;
         if (connectionDelivered) {
             CONNECTION_REGISTERED_MODELS.add(modelId);
         } else {
@@ -1251,6 +1289,7 @@ public class ClientModelManager {
             signature = contentSignature(data);
         }
         if (signature != null && signature.equals(REGISTERED_MODEL_CONTENT.get(modelId))) {
+            ModelIdentities.relocate(modelId, location);
             ysmu.LOG.info("YSM client skipping model {}: identical content is already registered", modelId);
             return;
         }
@@ -1259,6 +1298,16 @@ public class ClientModelManager {
         // its publish section either finishes before this point or observes the new epoch and discards its result.
         synchronized (GEOMETRY_STATE_LOCK) {
             bumpRegistrationEpochLocked(modelId);
+            if (REGISTERED_MODEL_CONTENT.containsKey(modelId)) {
+                // TargetSoundResources.java:95-135 ties sounds to a single representation. Even a silent
+                // replacement must drop the old bytes. A queued prefetch may start before remember* installs
+                // the new path. Detach both legacy and OpenYSM bindings, keeping the files on disk.
+                ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
+                YSMSoundManager.retireModelSounds(mainId);
+                OPENYSM_CACHE_FORMAT.remove(mainId);
+                CACHED_MODEL_MD5.remove(mainId);
+                CLIENT_LOCAL_CACHE_MODELS.remove(mainId);
+            }
             // A non-duplicate registration is a real payload replacement. Retire the old payload's runtime lifecycle
             // here, before the new catalog entry becomes visible. A finished BuiltModel for the old bytes is left in
             // COMPLETED_BUILDS/PENDING_TEXTURE_UPLOADS; its ownership check will fail and it will only release its
@@ -1281,9 +1330,20 @@ public class ClientModelManager {
         // The model's GUI presentation images are indexed here for the same reason the texture list is: the selection
         // screen needs them to draw a tile, and nothing about them needs the geometry build.
         indexGuiImages(modelId, data.getGuiImages());
-        com.fox.ysmu.data.WheelDeclarations.Values declarations = data.getWheelDeclarations()
+        var declarations = data.getWheelDeclarations()
             .values();
-        ModelIdentities.accept(modelId, declarations, data);
+        ModelIdentities.accept(modelId, declarations, data, location);
+        // CatalogModelMetadata.java:21-32. The browser needs text and the declared skin before any tile is baked.
+        ClientModelMetadataRegistry.acceptExtraInfo(modelId, declarations.catalogInfo);
+        String catalogDefault = data.getInfo()
+            .getDeclaredDefaultTexture();
+        if (catalogDefault != null && !catalogDefault.isEmpty()) {
+            var texture = ModelIdUtil.getSubModelId(modelId, catalogDefault);
+            if (MODELS.getOrDefault(modelId, Collections.emptyList())
+                .contains(texture)) {
+                DECLARED_DEFAULT_TEXTURES.put(modelId, texture);
+            }
+        }
         com.fox.ysmu.client.gui.ModelConfigRegistry
             .accept(modelId, declarations.buttons, declarations.classifies, declarations.animations);
         com.fox.ysmu.client.roaming.ClientRoamingKeys.accept(modelId, declarations.sha256);
@@ -1462,6 +1522,7 @@ public class ClientModelManager {
         // The eager path is only used for a model that must be drawable immediately, so it is ready as soon as the
         // synchronous build returns.
         markGeometryReady(modelId);
+        publishTargets(built);
         deferAnimations(modelId, data);
         // Eager path: this model must be drawable immediately, so its animations are installed here rather than
         // waiting for the loader thread (see ensureAnimationsImmediately).
@@ -1478,7 +1539,7 @@ public class ClientModelManager {
      * same answer in every reachable state - so a second name for it would only invite the two to drift apart.
      */
     public static boolean isModelAvailable(@Nullable ResourceLocation id) {
-        if (id == null) {
+        if (id == null || !ClientModelAccess.permitsRuntimeContent(id)) {
             return false;
         }
         if (isModelPublished(id) || PENDING_GEOMETRY.containsKey(id)) {
@@ -1518,7 +1579,7 @@ public class ClientModelManager {
      * so every model in that state looks the same.
      */
     public static boolean isModelPublished(@Nullable ResourceLocation id) {
-        return id != null && GEOMETRY_READY.contains(id);
+        return id != null && GEOMETRY_READY.contains(id) && ClientModelAccess.permitsRuntimeContent(id);
     }
 
     /**
@@ -1553,7 +1614,7 @@ public class ClientModelManager {
      * {@code :297-302} does the same when the catalog loses the applied model's content).
      */
     public static boolean hasModelContent(@Nullable ResourceLocation modelOrSubId) {
-        if (modelOrSubId == null) {
+        if (modelOrSubId == null || !ClientModelAccess.permitsRuntimeContent(modelOrSubId)) {
             return false;
         }
         // The texture list is keyed by the model's own id, so a sub-model id is answered by its parent - while an id
@@ -1567,7 +1628,17 @@ public class ClientModelManager {
      * of a shared id.
      */
     public static boolean isModelRegisteredByConnection(@Nullable ResourceLocation modelOrSubId) {
-        return isConnectionRegistered(modelOrSubId);
+        return isConnectionRegistered(modelOrSubId) && ClientModelAccess.permitsRuntimeContent(modelOrSubId);
+    }
+
+    /** The same immutable bake key used by both connection registration paths. */
+    @Nullable
+    public static String previewContentKey(ResourceLocation model) {
+        return ClientModelAccess.permitsRuntimeContent(model) ? REGISTERED_MODEL_CONTENT.get(model) : null;
+    }
+
+    public static boolean previewFailed(ResourceLocation model) {
+        return GEOMETRY_FAILED.contains(model) || CATALOG_RELOAD_FAILED.contains(model);
     }
 
     /** Whether this model's build failed, so it is treated as one this client never received. */
@@ -1593,6 +1664,7 @@ public class ClientModelManager {
         if (id == null) {
             return true;
         }
+        if (!ClientModelAccess.permitsRuntimeContent(id)) return false;
         if (GEOMETRY_READY.contains(id)) {
             // Reference wiring, adapted to this port's single geometry choke point. The reference's
             // render paths each ask the framework for the geometry they are about to draw
@@ -1611,16 +1683,16 @@ public class ClientModelManager {
             // (AssetCache.java:112-117), so an unmanaged id costs nothing; `get()` is only asked for
             // an engine geometry key whose geometry is really missing from the cache, which is what
             // an eviction leaves behind.
-            if (com.fox.ysmu.client.asset.AssetManager.isEnabled() && !MODELS.containsKey(id)
+            if (AssetManager.isEnabled() && !MODELS.containsKey(id)
                 && !ModelIdUtil.getSubNameFromId(id)
                     .isEmpty()) {
                 if (GeckoLibCache.getInstance()
                     .getGeoModels()
                     .get(id) == null) {
-                    com.fox.ysmu.client.asset.AssetManager.geo(id)
+                    AssetManager.geo(id)
                         .get();
                 } else {
-                    com.fox.ysmu.client.asset.AssetManager.geo(id)
+                    AssetManager.geo(id)
                         .touch();
                 }
             }
@@ -1899,7 +1971,9 @@ public class ClientModelManager {
                 .entrySet()) {
                 try {
                     long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
-                    images.put(entry.getKey(), OuterFileTexture.decode(entry.getValue()));
+                    images.put(
+                        entry.getKey(),
+                        OuterFileTexture.decodePrepared(modelId, entry.getKey(), 0, entry.getValue()));
                     if (stageTiming) {
                         decodeNanos += System.nanoTime() - stageStartedAt;
                     }
@@ -1939,7 +2013,10 @@ public class ClientModelManager {
                         .entrySet()) {
                         try {
                             long stageStartedAt = stageTiming ? System.nanoTime() : 0L;
-                            roles.put(role.getKey(), OuterFileTexture.decode(role.getValue()));
+                            roles.put(
+                                role.getKey(),
+                                OuterFileTexture
+                                    .decodePrepared(modelId, base.getKey(), role.getKey(), role.getValue()));
                             if (stageTiming) {
                                 pbrNanos += System.nanoTime() - stageStartedAt;
                             }
@@ -2048,7 +2125,7 @@ public class ClientModelManager {
         // unloadUnusedCaches). This port's client tick is the equivalent hook; AssetManager
         // rate-limits its own scan to the same order of magnitude and no-ops entirely while
         // Config.ENABLE_IDLE_ASSET_EVICTION is off.
-        com.fox.ysmu.client.asset.AssetManager.tick();
+        AssetManager.tick();
         // The render-thread step of the texture release mechanism: drain the cleanup events that texture holders
         // becoming unreachable produced, then perform the releases whose grace delay has run out. Upstream drives
         // the same call from its client tick (upstream client/event/ClientTickEvent.java:28 ->
@@ -2081,6 +2158,54 @@ public class ClientModelManager {
             ClientPerfTimeline.markPublish(System.nanoTime() - publishStarted, published);
         }
         installPreparedAnimations();
+        Minecraft client = Minecraft.getMinecraft();
+        ModelTargetRetention.INSTANCE.releaseRemovedEntities(client == null ? null : client.theWorld);
+        synchronized (GEOMETRY_STATE_LOCK) {
+            ModelTargetRetention.INSTANCE.evictUnused(
+                Config.MODEL_RETENTION_COUNT,
+                ClientModelManager::finishedInstalling,
+                ClientModelManager::releaseUnusedTarget);
+        }
+    }
+
+    private static boolean finishedInstalling(ResourceLocation modelId) {
+        ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
+        return !animationsPending(mainId) && !ANIMATION_PREPARATION_IN_FLIGHT.contains(mainId);
+    }
+
+    /** Called under GEOMETRY_STATE_LOCK on the host tick, never from a consumer or a worker. */
+    private static void releaseUnusedTarget(ResourceLocation modelId) {
+        ModelData source = CATALOG_CONTENT.get(modelId);
+        if (source == null || !GEOMETRY_READY.contains(modelId) || isDefaultModelId(modelId)) return;
+        // A 1.7 target is the complete group published in finishPublishedModel. Keep the directory, texture
+        // names and source intact. The next ensureGeometry can park that same source and rebuild the group.
+        for (ResourceLocation id : allIdsOf(modelId)) GEOMETRY_READY.remove(id);
+        ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
+        CATALOG_ANIMATIONS_ACTIVATED.remove(modelId);
+        AssetManager.releaseCatalogAnimations(mainId);
+        if (ANIMATION_STORES.containsKey(mainId)) AnimationProvider.releaseInstalled(mainId);
+        Map<ResourceLocation, GeoModel> models = GeckoLibCache.getInstance()
+            .getGeoModels();
+        for (String key : geometryKeys(source)) {
+            ResourceLocation id = ModelIdUtil.getSubModelId(modelId, key);
+            AssetManager.releaseCatalogGeometry(id);
+            GeoModel model = models.remove(id);
+            if (model != null) {
+                releaseNativeGeometry(model);
+                CustomPlayerModel.onGeoModelReleased(model);
+            }
+        }
+        for (String name : source.getTexture()
+            .keySet()) {
+            ResourceLocation textureId = ModelIdUtil.getSubModelId(modelId, name);
+            TRANSLUCENT_TEXTURES.remove(textureId);
+            ModelTextureRegistry.releaseTexture(textureId);
+        }
+    }
+
+    /** The optional legacy timer must not release individual parts out from under an active model. */
+    public static boolean keepAssetResident(ResourceLocation id) {
+        return isDefaultModelId(id) || ModelTargetRetention.INSTANCE.inUse(ModelIdUtil.getParentModelId(id));
     }
 
     /**
@@ -2383,9 +2508,14 @@ public class ClientModelManager {
                     }
                 }
                 markGeometryReady(built.modelId);
+                // Fixed default and manually registered models have no re-loadable catalog source.
+                if (!isDefaultModelId(built.modelId) && CATALOG_CONTENT.containsKey(built.modelId)) {
+                    ModelTargetRetention.INSTANCE.publish(built.modelId);
+                }
                 committed = true;
             }
             if (committed) {
+                publishTargets(built.geometry);
                 ClientPerfTimeline.markUploadComplete(built.modelId);
             }
             if (committed && isDefaultModelId(built.modelId)) {
@@ -2493,7 +2623,7 @@ public class ClientModelManager {
      * Whether any quad of {@code model} samples a texel of {@code image} that is not fully opaque. Package-visible so
      * a test can drive exactly the rule the publish uses, in particular that an opaque texture never trips it.
      */
-    static boolean samplesTranslucentTexel(BufferedImage image, GeoModel model) {
+    public static boolean samplesTranslucentTexel(BufferedImage image, GeoModel model) {
         if (image == null || model == null) {
             return false;
         }
@@ -2634,6 +2764,12 @@ public class ClientModelManager {
             PENDING_GEOMETRY.remove(id);
         }
         GEOMETRY_REQUESTED.remove(modelId);
+    }
+
+    private static void publishTargets(List<BuiltGeo> geometry) {
+        for (BuiltGeo geo : geometry) {
+            if (geo != null) ModelResourceDiagnostics.published(geo.id, geo.model);
+        }
     }
 
     private static void markGeometryReady(ResourceLocation modelId) {
@@ -2885,6 +3021,9 @@ public class ClientModelManager {
             // server thread; reading it there would be a read concurrent with that write.
             return null;
         }
+        var preview = DetachedPreviewTarget.current(animationFileId);
+        if (preview != null) return preview.animationStores()
+            .get(animationFileId);
         if (isDefaultModelId(animationFileId)) {
             ensureDefaultAnimationStores();
             return DefaultAnimationStores.instance()
@@ -3014,28 +3153,20 @@ public class ClientModelManager {
         DefaultAnimationStores pinned = DefaultAnimationStores.instance();
         for (String domain : AnimationDomain.ALL) {
             List<AnimationBinder> binders = bindersByDomain.get(domain);
-            AnimationBinder binder = name -> {
-                // Payload order, later file wins - the override rule the old merged file applied, so a store answers
-                // the
-                // clip that file would have answered.
-                for (int i = binders.size() - 1; i >= 0; i--) {
-                    Animation bound = binders.get(i)
-                        .bind(name);
-                    if (bound != null) {
-                        return bound;
-                    }
-                }
-                return null;
-            };
             // A domain the default does not publish yet gets no fallback rather than a pointer to the store that is
             // about to be replaced; a model whose own store has no fallback simply answers its own names until the
             // default is published (which the eager default install makes happen before any synced model registers).
             AnimationStore fallback = !pinned.isPublished(domain) ? null : pinned.store(domain);
             ANIMATION_STORES.put(
                 AnimationDomain.animationFileId(baseId, domain),
-                AnimationStore.lazy(binderNamesByDomain.get(domain), binder, fallback));
+                createAnimationStore(binders, binderNamesByDomain.get(domain), fallback));
         }
         refreshInstalledAnimationNames();
+    }
+
+    public static AnimationStore createAnimationStore(List<AnimationBinder> binders, Set<String> names,
+        @Nullable AnimationStore fallback) {
+        return AnimationStore.lazy(names, AnimationBinder.composite(binders), fallback);
     }
 
     /**
@@ -3050,18 +3181,8 @@ public class ClientModelManager {
     private static void installSubModelAnimationStores(Map<ResourceLocation, List<AnimationBinder>> subModelBinders,
         Map<ResourceLocation, Set<String>> subModelNames) {
         for (Map.Entry<ResourceLocation, List<AnimationBinder>> entry : subModelBinders.entrySet()) {
-            List<AnimationBinder> binders = entry.getValue();
-            AnimationBinder binder = name -> {
-                for (int i = binders.size() - 1; i >= 0; i--) {
-                    Animation bound = binders.get(i)
-                        .bind(name);
-                    if (bound != null) {
-                        return bound;
-                    }
-                }
-                return null;
-            };
-            ANIMATION_STORES.put(entry.getKey(), AnimationStore.lazy(subModelNames.get(entry.getKey()), binder, null));
+            ANIMATION_STORES
+                .put(entry.getKey(), createAnimationStore(entry.getValue(), subModelNames.get(entry.getKey()), null));
         }
         refreshInstalledAnimationNames();
     }
@@ -3091,6 +3212,7 @@ public class ClientModelManager {
      * at all - the scheduling throws synchronously and the install happens inline as before.
      */
     public static void ensureAnimations(@Nullable ResourceLocation mainId) {
+        if (DetachedPreviewTarget.current(mainId) != null) return;
         if (mainId == null) {
             return;
         }
@@ -3182,8 +3304,8 @@ public class ClientModelManager {
         // reloadability test documented on hasReloadableClientCache - a payload this port cannot re-read must never
         // be adopted by a cache whose whole job is to evict it. What is cached is the animation map itself, i.e. the
         // install rule's own input - which is exactly what the parking lot keeps now (see PENDING_ANIMATIONS).
-        if (com.fox.ysmu.client.asset.AssetManager.isEnabled() && hasReloadableClientCache(mainId)) {
-            com.fox.ysmu.client.asset.AssetManager.registerAnim(mainId, animations);
+        if (AssetManager.isEnabled() && hasReloadableClientCache(mainId)) {
+            AssetManager.registerAnim(mainId, animations);
         }
     }
 
@@ -3231,16 +3353,14 @@ public class ClientModelManager {
      * quiet instead of starting a load that is bound to fail.
      */
     private static void keepAnimationsResident(ResourceLocation mainId) {
-        if (!com.fox.ysmu.client.asset.AssetManager.isEnabled()
-            || !com.fox.ysmu.client.asset.AssetManager.managesAnimations(mainId)
-            || !hasReloadableClientCache(mainId)) {
+        if (!AssetManager.isEnabled() || !AssetManager.managesAnimations(mainId) || !hasReloadableClientCache(mainId)) {
             return;
         }
         if (!isAnimationStoreInstalled(mainId)) {
-            com.fox.ysmu.client.asset.AssetManager.anim(mainId)
+            AssetManager.anim(mainId)
                 .get();
         } else {
-            com.fox.ysmu.client.asset.AssetManager.anim(mainId)
+            AssetManager.anim(mainId)
                 .touch();
         }
     }
@@ -3317,6 +3437,7 @@ public class ClientModelManager {
         }
         for (ResourceLocation animationFileId : released) {
             ANIMATION_STORES.remove(animationFileId);
+            ConditionManager.release(animationFileId);
         }
         refreshInstalledAnimationNames();
     }
@@ -3348,6 +3469,17 @@ public class ClientModelManager {
             }
         }
         markGeometryReady(id);
+        publishTargets(built);
+    }
+
+    /**
+     * ClientModelRenderTargetManager.java:379-396. Does not publish the geometry or mark its id ready.
+     * The preview worker owns the returned model and releases any native handle after the draw.
+     */
+    public static GeoModel buildPreviewGeometry(ResourceLocation main, byte[] bytes) throws IOException {
+        var built = buildGeo(main, bytes);
+        if (built == null) throw new IOException("Cannot build preview geometry " + main);
+        return built.model;
     }
 
     /** One model's geometry, baked but not yet installed; see {@link #buildGeo} and {@link #publishGeo}. */
@@ -3383,6 +3515,7 @@ public class ClientModelManager {
             this.renderLayersFirst = Boolean.TRUE.equals(model.properties.getRenderLayersFirst());
             this.declaredDefaultTexture = declaredDefaultTexture(id, model.properties.getDefaultTexture());
             this.extraInfo = model.properties.getExtraInfo();
+            ModelResourceDiagnostics.prepared(id, model);
         }
 
         /**
@@ -3704,6 +3837,29 @@ public class ClientModelManager {
     /** Builds one sub-model from whichever form the payload carries; see {@link #geometryKeys(ModelData)}. */
     @Nullable
     private static BuiltGeo buildGeometry(ResourceLocation modelId, ModelData data, String key) {
+        BuiltGeo built = buildGeometryAsset(modelId, data, key);
+        // RenderTargetView.java:80-105. Bind the admitted definition even on a geometry cache hit.
+        if (built != null && "main".equals(key) && data.getPlayerPhysics() != null) {
+            var bones = new ArrayList<String>();
+            var pending = new ArrayDeque<>(built.model.topLevelBones);
+            while (!pending.isEmpty()) {
+                var bone = pending.removeFirst();
+                bones.add(bone.getName());
+                for (int i = bone.childBones.size() - 1; i >= 0; --i) pending.addFirst(bone.childBones.get(i));
+            }
+            try {
+                built.model.playerPhysics = data.getPlayerPhysics()
+                    .prepare(bones);
+            } catch (IOException | IllegalArgumentException failure) {
+                releaseNativeGeometry(built.model);
+                throw new IllegalArgumentException("Cannot compile physics for " + modelId, failure);
+            }
+        }
+        return built;
+    }
+
+    @Nullable
+    private static BuiltGeo buildGeometryAsset(ResourceLocation modelId, ModelData data, String key) {
         ResourceLocation subModelId = ModelIdUtil.getSubModelId(modelId, key);
         String identity = data.getBakeIdentity();
         // The digest is only worth computing when the cache is on; it walks the same arrays the bake will.
@@ -3767,6 +3923,15 @@ public class ClientModelManager {
         BakedGeometryCache.store(identity, key, digest, built.model);
     }
 
+    // GeoModel.java:27-44. Both normal publication and the eviction reload have the sub-model key.
+    public static void bindLocators(ResourceLocation id, GeoModel model) {
+        String part = ModelIdUtil.getSubNameFromId(id);
+        if ("main".equals(part)) model.bindLocators(PlayerLocator.get());
+        else if ("arm".equals(part)) model.bindLocators(FirstPersonLocator.get());
+        else if (part.startsWith("projectile_")) model.bindLocators(ProjectileLocator.get());
+        else if (part.startsWith("vehicle_")) model.bindLocators(VehicleLocator.get());
+    }
+
     /** Installs one baked geometry file; client thread only. */
     private static void publishGeo(@Nullable BuiltGeo built) {
         if (built == null) {
@@ -3774,6 +3939,7 @@ public class ClientModelManager {
         }
         // 同一 id 的旧几何被替换时，它持有的原生 handle 随旧模型一起过期，必须在这里归还；
         // 否则每次重同步/重新烘焙都会留下一个直到连接清理才释放的 handle。
+        bindLocators(built.id, built.model);
         GeoModel replaced = GeckoLibCache.getInstance()
             .getGeoModels()
             .put(built.id, built.model);
@@ -3811,8 +3977,8 @@ public class ClientModelManager {
         // nothing at all. The reloadability test is the port-specific safety gate documented on
         // hasReloadableClientCache: a geometry the port cannot re-read must never be adopted by a
         // cache whose whole job is to evict it.
-        if (com.fox.ysmu.client.asset.AssetManager.isEnabled() && hasReloadableClientCache(built.id)) {
-            com.fox.ysmu.client.asset.AssetManager.registerGeo(built.id, built.model);
+        if (AssetManager.isEnabled() && hasReloadableClientCache(built.id)) {
+            AssetManager.registerGeo(built.id, built.model);
         }
     }
 
@@ -3825,10 +3991,11 @@ public class ClientModelManager {
      * cheap no-op. Calling it twice (or after {@code NativeGeometry.releaseAll}) is safe: the field is
      * cleared first and the native registry drops an unknown handle silently.
      */
-    private static void releaseNativeGeometry(@Nullable GeoModel model) {
+    public static void releaseNativeGeometry(@Nullable GeoModel model) {
         if (model == null) {
             return;
         }
+        ModelResourceDiagnostics.released(model);
         long handle = model.nativeHandle;
         if (handle == 0L) {
             return;
@@ -4155,10 +4322,6 @@ public class ClientModelManager {
             binderNamesByDomain.put(domain, new LinkedHashSet<>());
         }
         Map<String, byte[]> controllerFiles = new LinkedHashMap<>();
-        // 动画名 → 该动画**自身** JSON 引用到的可选模组 modId 集合，注册控制器后交给
-        // OpenYsmAnimationControllerRegistry.scanAnimKeyframesForDeps 展开依赖。
-        // (reference branch ClientModelManager.java:1083-1115, :700-703)
-        Map<String, Set<String>> animToModIds = new LinkedHashMap<>();
         // A projectile sub-entity's animation and controller files must NOT merge into the player's single animation
         // namespace: a pack's arrow animation set and its player set both define `parallel0`, and merging them lets
         // one overwrite the other for whichever is drawn second. Each projectile therefore gets its own store under its
@@ -4180,13 +4343,11 @@ public class ClientModelManager {
                     baseId,
                     key,
                     structured,
-                    animToModIds,
                     bindersByDomain,
                     binderNamesByDomain,
                     subModelBinders,
                     subModelNames,
-                    parser,
-                    prepared);
+                    parser);
                 continue;
             }
             byte[] entryBytes = payload.bytes(key);
@@ -4277,32 +4438,9 @@ public class ClientModelManager {
             String domain = AnimationDomain.ofAnimationSet(key);
             JsonAnimationBinder binder = JsonAnimationBinder.fromClipTexts(key, clipTexts, parser);
             bindersByDomain.get(domain)
-                .add(binder);
+                .add(binder.withSource(id, key, parser));
             binderNamesByDomain.get(domain)
                 .addAll(binder.names());
-            // 逐动画扫描关键帧 Molang 表达式里对可选模组控制变量（如 ctrl.tac_hold_gun）的引用：
-            // 控制器的 animation 条目可能只是裸动画名、自己不带任何 condition，引用藏在动画关键帧里。
-            // 逐动画（而不是逐文件）是必须的：某个模型的 main.animation.json 里只有 sneak/sneaking
-            // 引用 ctrl.tac_，逐文件标记会把 pre_parallel0-7/表情/衣服全部误标为 tacz 依赖，
-            // 于是 tacz 未加载时 pre_parallel_0 控制器被整体跳过（衣服/表情永不播放）。
-            // (reference branch ClientModelManager.java:1073-1115)
-            if (prepared == null) {
-                for (Map.Entry<String, String> animationEntry : clipTexts.entrySet()) {
-                    for (ModDependency dependency : ModDependencyRegistry.getAll()) {
-                        if (dependency.matches(animationEntry.getValue())) {
-                            animToModIds.computeIfAbsent(animationEntry.getKey(), ignored -> new LinkedHashSet<>())
-                                .add(dependency.getModId());
-                        }
-                    }
-                }
-            } else {
-                // The loader thread already scanned this file; reuse its answer instead of re-reading the JSON text.
-                for (Map.Entry<String, Set<String>> modEntry : prepared.modsForFile(key)
-                    .entrySet()) {
-                    animToModIds.computeIfAbsent(modEntry.getKey(), ignored -> new LinkedHashSet<>())
-                        .addAll(modEntry.getValue());
-                }
-            }
         }
         // The per-model stores are built from the payload's binders: a name the model does not define is answered by
         // the store's fallback pointer to the built-in default's pinned store, not by a copy.
@@ -4317,51 +4455,21 @@ public class ClientModelManager {
         // gives the default's own registration a store to read its names from - its ids resolve to the pinned stores.
         if (isDefaultModelId(id)) {
             for (String domain : AnimationDomain.ALL) {
+                var warnings = new ArrayList<AnimationStore.ExpressionWarning>();
+                AnimationFile file = eagerAnimationFile(
+                    bindersByDomain.get(domain),
+                    binderNamesByDomain.get(domain),
+                    warnings);
                 DefaultAnimationStores.instance()
-                    .publish(domain, eagerAnimationFile(bindersByDomain.get(domain), binderNamesByDomain.get(domain)));
+                    .publish(domain, file, warnings);
             }
             refreshInstalledAnimationNames();
         }
-        // Condition names are registered per domain, under the id that domain's animatable reads, which is upstream's
-        // two-store split (`ModelRenderTargetAssembler.java:53-60`: the player's own names into `conditionManager`, the
-        // `fp_arm` set's into `fpArmConditionManager`). The body's controllers look their conditional names up with the
-        // model's `main` id and the first-person arm's with the model's `arm` id
-        // (`ConditionManager#armorFor`), so each table must hold exactly its own domain's names - a name the `fp_arm`
-        // set declares is not a name the body's armor controller may play.
-        //
-        // The names come from the store: `names()` is the model's own clips plus the fallback's (the built-in
-        // default's), and `localNames()` is exactly the model's own set. The split matters because a name the model
-        // merely inherits is not this model's to report: the built-in default model's own registration reports it once,
-        // and without the split every model inheriting an unclassifiable default clip (`hold_mainhand:lance` on all 22
-        // wine_fox models) would warn about content its own files never mention.
-        AnimationStore mainStore = registrationStore(AnimationDomain.animationFileId(baseId, AnimationDomain.MAIN));
-        if (mainStore != null) {
-            Set<String> ownNames = mainStore.localNames();
-            for (String name : mainStore.names()) {
-                try {
-                    ConditionManager.addTest(id, name, ownNames.contains(name));
-                } catch (Exception e) {
-                    ysmu.LOG.warn("Failed to register animation condition {} for model {}", name, id, e);
-                }
-            }
-        }
+        // ModelRenderTargetAssembler.java:47-54. An installation owns two fresh condition tables.
         ResourceLocation firstPersonId = AnimationDomain.animationFileId(baseId, AnimationDomain.FIRST_PERSON);
-        AnimationStore firstPersonStore = registrationStore(firstPersonId);
-        if (firstPersonStore != null) {
-            Set<String> ownNames = firstPersonStore.localNames();
-            for (String name : firstPersonStore.names()) {
-                try {
-                    com.fox.ysmu.client.animation.condition.FPArmConditionManager
-                        .addTest(firstPersonId, name, ownNames.contains(name));
-                } catch (Exception e) {
-                    ysmu.LOG.warn(
-                        "Failed to register first-person animation condition {} for model {}",
-                        name,
-                        firstPersonId,
-                        e);
-                }
-            }
-        }
+        ConditionManager.install(id, registrationStore(AnimationDomain.animationFileId(baseId, AnimationDomain.MAIN)));
+        ConditionManager.install(firstPersonId, registrationStore(firstPersonId));
+
         // The animation set the controller registry validates its states against: both domains' effective names (the
         // model's own plus the built-in default's through the store fallback), which is exactly what the old merged
         // files held.
@@ -4393,17 +4501,6 @@ public class ClientModelManager {
                 // per file, so this only catches something escaping that - an Error. Letting it through would make the
                 // caller report the whole model as failed when its animations are in fact usable.
                 ysmu.LOG.warn("Failed to register OpenYSM controllers for model {}", id, failure);
-            }
-        }
-        // 注册之后才展开依赖：scanAnimKeyframesForDeps 查的是已经建立的 ControllerSet。
-        // (reference branch ClientModelManager.java:697-703)
-        if (!animToModIds.isEmpty()) {
-            try {
-                OpenYsmAnimationControllerRegistry.scanAnimKeyframesForDeps(id, animToModIds);
-            } catch (Throwable failure) {
-                // 依赖展开只是优化（未加载模组的控制器被跳过）；失败时控制器照常按自己的条件运行，
-                // 不能因此把整个模型的注册判为失败。
-                ysmu.LOG.warn("Failed to scan animation keyframes for mod dependencies for model {}", id, failure);
             }
         }
         // The projectile controllers live under the projectile's own sub-model id, which is also the id its geometry
@@ -4460,21 +4557,16 @@ public class ClientModelManager {
      * the payload's own, so this is the only place the default's clips are built - its own lazy store binds the few
      * clips it actually plays.
      */
-    private static AnimationFile eagerAnimationFile(List<AnimationBinder> binders, Set<String> names) {
+    private static AnimationFile eagerAnimationFile(List<AnimationBinder> binders, Set<String> names,
+        List<AnimationStore.ExpressionWarning> warnings) {
         AnimationFile file = new AnimationFile();
+        AnimationBinder binder = AnimationBinder.composite(binders);
         for (String name : names) {
-            for (int i = binders.size() - 1; i >= 0; i--) {
-                try {
-                    Animation animation = binders.get(i)
-                        .bind(name);
-                    if (animation != null) {
-                        file.putAnimation(name, animation);
-                        break;
-                    }
-                } catch (Exception failure) {
-                    ysmu.LOG.warn("Failed to build built-in default animation {}", name, failure);
-                    break;
-                }
+            try {
+                Animation animation = binder.bind(name, warnings::add);
+                if (animation != null) file.putAnimation(name, animation);
+            } catch (Exception failure) {
+                ysmu.LOG.warn("Failed to build built-in default animation {}", name, failure);
             }
         }
         return file;
@@ -4550,7 +4642,7 @@ public class ClientModelManager {
             return;
         }
         JsonAnimationBinder binder = JsonAnimationBinder.fromClipTexts(key, clipTexts, parser);
-        addSubModelBinder(binders, names, subModelId, binder, binder.names());
+        addSubModelBinder(binders, names, subModelId, binder.withSource(subModelId, key, parser), binder.names());
     }
 
     /**
@@ -4569,21 +4661,12 @@ public class ClientModelManager {
         try {
             Map<String, Map<String, String>> clips = new LinkedHashMap<>();
             Set<String> controllerFiles = new LinkedHashSet<>();
-            Map<String, Map<String, Set<String>>> mods = new LinkedHashMap<>();
             for (String key : payload.keys()) {
                 if (YsmControllerResources.isControllerResource(key)) {
                     controllerFiles.add(key);
                     continue;
                 }
-                RawYsmModel.RawAnimationFile structured = payload.structured(key);
-                if (structured != null) {
-                    Map<String, Set<String>> perAnimation = new LinkedHashMap<>();
-                    scanStructuredModIds(structured, perAnimation);
-                    if (!perAnimation.isEmpty()) {
-                        mods.put(key, perAnimation);
-                    }
-                    continue;
-                }
+                if (payload.structured(key) != null) continue;
                 byte[] bytes = payload.bytes(key);
                 if (bytes == null || bytes.length == 0) {
                     continue;
@@ -4603,7 +4686,6 @@ public class ClientModelManager {
                     continue;
                 }
                 Map<String, String> clipTexts = new LinkedHashMap<>();
-                Map<String, Set<String>> perAnimation = new LinkedHashMap<>();
                 for (Map.Entry<String, JsonElement> animationEntry : JsonAnimationUtils.getAnimations(jsonObject)) {
                     JsonElement element = animationEntry.getValue();
                     if (element == null || !element.isJsonObject()) {
@@ -4611,24 +4693,15 @@ public class ClientModelManager {
                     }
                     String animationJson = element.toString();
                     clipTexts.put(animationEntry.getKey(), animationJson);
-                    for (ModDependency dependency : ModDependencyRegistry.getAll()) {
-                        if (dependency.matches(animationJson)) {
-                            perAnimation.computeIfAbsent(animationEntry.getKey(), ignored -> new LinkedHashSet<>())
-                                .add(dependency.getModId());
-                        }
-                    }
                 }
                 clips.put(key, clipTexts);
-                if (!perAnimation.isEmpty()) {
-                    mods.put(key, perAnimation);
-                }
             }
             if (PENDING_ANIMATIONS.get(mainId) != payload) {
                 // The payload was installed (or replaced) while this parse ran; the client thread has already built
                 // what it needs and keeping this bundle would only hold a second copy of the texts.
                 return;
             }
-            PREPARED_ANIMATIONS.put(mainId, new PreparedAnimations(payload, clips, controllerFiles, mods));
+            PREPARED_ANIMATIONS.put(mainId, new PreparedAnimations(payload, clips, controllerFiles));
         } catch (Throwable failure) {
             // Preparation is an optimisation: the client thread still parses on demand. Record the failure so
             // ensureAnimations stops waiting for a bundle that will never arrive and installs inline.
@@ -4638,50 +4711,17 @@ public class ClientModelManager {
     }
 
     /**
-     * Fills "animation name -> optional mod ids" from structures, matching the JSON-text scan the install path uses.
-     */
-    private static void scanStructuredModIds(RawYsmModel.RawAnimationFile file, Map<String, Set<String>> into) {
-        if (file.nativeResource != null) {
-            for (Map.Entry<String, String> entry : file.nativeResource.animationScanTexts()
-                .entrySet()) {
-                for (ModDependency dependency : ModDependencyRegistry.getAll()) {
-                    if (dependency.matches(entry.getValue()))
-                        into.computeIfAbsent(entry.getKey(), ignored -> new LinkedHashSet<>())
-                            .add(dependency.getModId());
-                }
-            }
-            return;
-        }
-        for (Map.Entry<String, RawYsmModel.RawAnimation> animationEntry : file.animations.entrySet()) {
-            RawYsmModel.RawAnimation animation = animationEntry.getValue();
-            if (animation == null) {
-                continue;
-            }
-            String scanText = com.fox.ysmu.client.animation.RawAnimationBuilder.modScanText(animation);
-            for (ModDependency dependency : ModDependencyRegistry.getAll()) {
-                if (dependency.matches(scanText)) {
-                    into.computeIfAbsent(animationEntry.getKey(), ignored -> new LinkedHashSet<>())
-                        .add(dependency.getModId());
-                }
-            }
-        }
-    }
-
-    /**
      * Routes one animation file that arrived as structures instead of JSON text - the OpenYSM binary channel.
      *
      * <p>
      * Same routing as the byte branch of {@link #registerAnimations}: a sub-entity's set stays under its own id (a
      * pack's arrow set and its player set both define {@code parallel0}, so merging would let one overwrite the other),
-     * everything else becomes a binder of its {@link AnimationDomain}. The mod-dependency scan that runs off the
-     * animation text on the JSON side runs off {@link com.fox.ysmu.client.animation.RawAnimationBuilder#modScanText}
-     * here - the same expression strings, without the JSON punctuation that no dependency pattern can name.
+     * everything else becomes a binder of its {@link AnimationDomain}.
      */
     private static void registerStructuredAnimationFile(ResourceLocation id, ResourceLocation baseId, String key,
-        RawYsmModel.RawAnimationFile file, Map<String, Set<String>> animToModIds,
-        Map<String, List<AnimationBinder>> bindersByDomain, Map<String, Set<String>> binderNamesByDomain,
-        Map<ResourceLocation, List<AnimationBinder>> subModelBinders, Map<ResourceLocation, Set<String>> subModelNames,
-        MolangParser parser, @Nullable PreparedAnimations prepared) {
+        RawYsmModel.RawAnimationFile file, Map<String, List<AnimationBinder>> bindersByDomain,
+        Map<String, Set<String>> binderNamesByDomain, Map<ResourceLocation, List<AnimationBinder>> subModelBinders,
+        Map<ResourceLocation, Set<String>> subModelNames, MolangParser parser) {
         if (key.startsWith(PROJECTILE_KEY_PREFIX)) {
             String matchId = key.substring(PROJECTILE_KEY_PREFIX.length());
             if (matchId.isEmpty()) {
@@ -4689,7 +4729,12 @@ public class ClientModelManager {
             }
             ResourceLocation projectileId = ModelIdUtil.getSubModelId(baseId, PROJECTILE_KEY_PREFIX + matchId);
             StructuredAnimationBinder binder = new StructuredAnimationBinder(key, file, parser);
-            addSubModelBinder(subModelBinders, subModelNames, projectileId, binder, binder.names());
+            addSubModelBinder(
+                subModelBinders,
+                subModelNames,
+                projectileId,
+                binder.withSource(projectileId, key, parser),
+                binder.names());
             return;
         }
         if (key.startsWith(VEHICLE_KEY_PREFIX)) {
@@ -4699,30 +4744,20 @@ public class ClientModelManager {
             }
             ResourceLocation vehicleId = ModelIdUtil.getSubModelId(baseId, VEHICLE_KEY_PREFIX + matchId);
             StructuredAnimationBinder binder = new StructuredAnimationBinder(key, file, parser);
-            addSubModelBinder(subModelBinders, subModelNames, vehicleId, binder, binder.names());
+            addSubModelBinder(
+                subModelBinders,
+                subModelNames,
+                vehicleId,
+                binder.withSource(vehicleId, key, parser),
+                binder.names());
             return;
-        }
-        if (prepared != null) {
-            for (Map.Entry<String, Set<String>> modEntry : prepared.modsForFile(key)
-                .entrySet()) {
-                animToModIds.computeIfAbsent(modEntry.getKey(), ignored -> new LinkedHashSet<>())
-                    .addAll(modEntry.getValue());
-            }
-        } else {
-            // Scan into the caller's map (the helper above builds into a scratch map for the preparation path).
-            Map<String, Set<String>> scanned = new LinkedHashMap<>();
-            scanStructuredModIds(file, scanned);
-            for (Map.Entry<String, Set<String>> modEntry : scanned.entrySet()) {
-                animToModIds.computeIfAbsent(modEntry.getKey(), ignored -> new LinkedHashSet<>())
-                    .addAll(modEntry.getValue());
-            }
         }
         // The store's lazy binder for this file: the structures are the payload's own form, so binding one clip on
         // demand is a direct RawAnimationBuilder call and the store never has to hold a whole built file.
         String domain = AnimationDomain.ofAnimationSet(key);
         StructuredAnimationBinder binder = new StructuredAnimationBinder(key, file, parser);
         bindersByDomain.get(domain)
-            .add(binder);
+            .add(binder.withSource(id, key, parser));
         binderNamesByDomain.get(domain)
             .addAll(binder.names());
     }
@@ -4849,7 +4884,7 @@ public class ClientModelManager {
         ResourceLocation modelId = getModelId(data);
         // 资源重载要重新上传纹理并重建引擎几何；content signature 只用于同一连接内的去重，所以安装前显式清掉。
         REGISTERED_MODEL_CONTENT.remove(modelId);
-        registerAll(data, "b:default", false);
+        registerAll(data, "b:default", false, false, CatalogLocation.BUILTIN_DEFAULT);
         // Default must install this tick, so activate its catalog entry explicitly instead of waiting for a draw.
         CATALOG_CONTENT.remove(modelId);
         parkGeometry(modelId, data);
@@ -5080,6 +5115,9 @@ public class ClientModelManager {
         if (modelId == null || task == null || task.cachePath == null || task.cachePath.isEmpty()) {
             return;
         }
+        // A local legacy binding reads the process catalog. It owns no file in cache/client and must never
+        // invalidate a network cache with the same name. Only a new scan replaces a broken local bake.
+        if (isLocalLegacyBinding(task.cacheKey)) return;
         Path root = ServerModelManager.CACHE_CLIENT.toAbsolutePath()
             .normalize();
         Path file = root.resolve(task.cachePath)
@@ -5132,7 +5170,8 @@ public class ClientModelManager {
                 }
                 // The path+digest identified one file version, so every mapping to this path is the same failed copy.
                 CACHED_MODEL_MD5.entrySet()
-                    .removeIf(entry -> task.cachePath.equals(entry.getValue()));
+                    .removeIf(
+                        entry -> task.cachePath.equals(entry.getValue()) && !isLocalLegacyBinding(entry.getKey()));
                 OPENYSM_CACHE_FORMAT.removeIf(id -> !CACHED_MODEL_MD5.containsKey(id));
                 CLIENT_LOCAL_CACHE_MODELS.removeIf(id -> !CACHED_MODEL_MD5.containsKey(id));
             }
@@ -5210,29 +5249,79 @@ public class ClientModelManager {
      * runtime caches and the cache directory all belong to the client thread, so the work is scheduled there.
      */
     public static void sendSyncModelMessage() {
+        var handler = Minecraft.getMinecraft()
+            .getNetHandler();
+        if (handler != null) sendSyncModelMessage(handler.getNetworkManager());
+    }
+
+    public static void sendSyncModelMessage(NetworkManager connection) {
+        if (!ServerSwitchState.acceptsCatalog(connection)) return;
         Minecraft mc = Minecraft.getMinecraft();
         if (mc.func_152345_ab()) {
             // Already on the client thread; func_152344_a would run this inline anyway.
-            ClientModelManager.prepareModelSync();
+            prepareModelSync(connection);
             return;
         }
-        mc.func_152344_a(ClientModelManager::prepareModelSync);
+        mc.func_152344_a(() -> prepareModelSync(connection));
+    }
+
+    private static long beginCatalogGeneration() {
+        synchronized (RequestLoadModel.class) {
+            long generation = ++SYNC_GENERATION;
+            PASSWORD = null;
+            PASSWORD_UUID = null;
+            RequestLoadModel.clearPendingLoads();
+            pendingModelSync = null;
+            return generation;
+        }
+    }
+
+    /**
+     * ClientCatalogProjection.java:121-164. In 1.7 the local and remote catalogs share one set of render tables.
+     * At LOCAL join reuse the startup catalog if still valid. After a remote session (or a new local publication)
+     * replace the old tables on the client thread, without advertising cache files or requesting a server catalog.
+     */
+    public static void activateLocalCatalog() {
+        activateLocalCatalog(false);
+    }
+
+    static void activateLocalCatalog(boolean newPublication) {
+        if (newPublication || !MODELS.keySet()
+            .stream()
+            .allMatch(ClientModelManager::matchesLocalCatalog)) {
+            beginCatalogGeneration();
+            clearCachedModelMd5(false);
+            clearRuntimeModelCaches();
+            loadDefaultModel();
+        }
+        long generation = currentGeneration();
+        ThreadTools.THREAD_POOL.submit(() -> LocalModelLoader.registerLocalModels(generation));
+    }
+
+    static boolean matchesLocalCatalog(ResourceLocation model) {
+        if (isConnectionRegistered(model) || !ClientRoamingKeys.isKnown(model)
+            || ModelIdentities.identity(model) == null) return false;
+        if (isDefaultModelId(model)) return true;
+        String name = model.getResourcePath();
+        if (!Objects.equals(ModelIdentities.location(model), ServerModelManager.registeredLocation(name))) return false;
+        var info = ServerModelManager.OPEN_YSM_SYNC_INFO.get(name);
+        if (info == null) {
+            var legacy = ServerModelManager.CACHE_NAME_INFO.get(name);
+            return legacy != null && legacy.getMd5() != null
+                && ("l:" + legacy.getMd5()).equals(REGISTERED_MODEL_CONTENT.get(model));
+        }
+        String signature = "o:" + Long.toHexString(info.getHash1()) + ":" + Long.toHexString(info.getHash2());
+        return signature.equals(REGISTERED_MODEL_CONTENT.get(model));
     }
 
     /** Client thread: resets the sync state, clears the runtime caches, then reads the cache directory. */
-    private static void prepareModelSync() {
+    private static void prepareModelSync(NetworkManager connection) {
+        // A request queued before disconnect must not clear the next connection's LOCAL catalog.
+        if (!ServerSwitchState.acceptsCatalog(connection)) return;
         boolean tracing = ClientPerfTimeline.perfTraceEnabled();
         long prepareStart = tracing ? System.nanoTime() : 0L;
-        final long generation;
-        synchronized (com.fox.ysmu.network.message.RequestLoadModel.class) {
-            generation = SYNC_GENERATION + 1L;
-            SYNC_GENERATION = generation;
-            PASSWORD = null;
-            PASSWORD_UUID = null;
-            com.fox.ysmu.network.message.RequestLoadModel.clearPendingLoads();
-        }
+        final long generation = beginCatalogGeneration();
         long generationDone = tracing ? System.nanoTime() : 0L;
-        pendingModelSync = null;
         ysmu.LOG.info(
             "YSM client starting model sync: currentModels={}, rememberedCachedModels={}",
             MODELS.size(),
@@ -5241,7 +5330,14 @@ public class ClientModelManager {
         long md5Cleared = tracing ? System.nanoTime() : 0L;
         // CUI-01: the cache reset and the cache-directory listing run in this one client task, in this order, so
         // the reply describes the state the client is actually in when it is built.
+        // ClientModelRenderTargetManager.java:550-566 initializes the default independently of the catalog.
+        // Only a build between submission and texture upload is lost when our shared queues are cleared.
+        boolean interruptedDefault = !fallbackAvailable
+            && PENDING_GEOMETRY.containsKey(new ResourceLocation(ysmu.MODID, BUILT_IN_DEFAULT_MODEL));
         clearRuntimeModelCaches();
+        if (interruptedDefault && pendingDefaultData == null) {
+            loadDefaultModel();
+        }
         long cachesCleared = tracing ? System.nanoTime() : 0L;
         long deadline = System.currentTimeMillis() + SYNC_WORLD_WAIT_MILLIS;
         // M-10: a name is only a claim until the bytes behind it are checked, and that is file IO. 评审 15 moves the
@@ -5255,7 +5351,7 @@ public class ClientModelManager {
             String[] candidates = getMd5Info();
             long listingNanos = traceEnabled ? System.nanoTime() - listingStart : -1L;
             LegacyVerificationTrace verifyTrace = traceEnabled ? new LegacyVerificationTrace() : null;
-            verifyCachedModelFiles(candidates, generation, deadline, verifyTrace);
+            verifyCachedModelFiles(connection, candidates, generation, deadline, verifyTrace);
             if (traceEnabled) {
                 ysmu.LOG.info(
                     "[YSMU-PERF] model sync prepare generationMs={} md5ClearMs={} runtimeClearMs={} listingMs={} verifyMs={} candidates={} checked={} verified={} hashed={} hashMs={} aborted={}",
@@ -5295,8 +5391,8 @@ public class ClientModelManager {
     }
 
     /** Pool thread: keeps the names whose file content really hashes to them, then reschedules the reply. */
-    private static void verifyCachedModelFiles(String[] candidates, long generation, long deadline,
-        @Nullable LegacyVerificationTrace trace) {
+    private static void verifyCachedModelFiles(NetworkManager connection, String[] candidates, long generation,
+        long deadline, @Nullable LegacyVerificationTrace trace) {
         List<String> verified = new ArrayList<>(candidates.length);
         if (trace != null) {
             trace.total = candidates.length;
@@ -5352,15 +5448,15 @@ public class ClientModelManager {
         String[] md5Info = verified.toArray(new String[0]);
         // Called from the pool, so func_152344_a queues and the client thread runs it on its next tick.
         Minecraft.getMinecraft()
-            .func_152344_a(() -> armModelSyncReply(md5Info, generation, deadline));
+            .func_152344_a(() -> armModelSyncReply(connection, md5Info, generation, deadline));
     }
 
     /** Client thread: makes this reply the current one and tries to send it. */
-    private static void armModelSyncReply(String[] md5Info, long generation, long deadline) {
+    private static void armModelSyncReply(NetworkManager connection, String[] md5Info, long generation, long deadline) {
         if (generation != SYNC_GENERATION) {
             return;
         }
-        PendingModelSync send = new PendingModelSync(md5Info, deadline);
+        PendingModelSync send = new PendingModelSync(connection, md5Info, deadline);
         pendingModelSync = send;
         trySendModelSync(send);
     }
@@ -5372,6 +5468,7 @@ public class ClientModelManager {
         }
         if (Minecraft.getMinecraft().theWorld != null) {
             pendingModelSync = null;
+            if (!ServerSwitchState.acceptsCatalog(send.connection)) return;
             ysmu.LOG.info(
                 "YSM client sending model sync md5 list: count={}, values={}",
                 send.md5Info.length,
@@ -5421,10 +5518,12 @@ public class ClientModelManager {
     /** A model sync reply that is waiting for {@code theWorld}, with the point in time it stops being worth sending. */
     private static final class PendingModelSync {
 
+        private final NetworkManager connection;
         private final String[] md5Info;
         private final long deadline;
 
-        private PendingModelSync(String[] md5Info, long deadline) {
+        private PendingModelSync(NetworkManager connection, String[] md5Info, long deadline) {
+            this.connection = connection;
             this.md5Info = md5Info;
             this.deadline = deadline;
         }
@@ -5533,25 +5632,29 @@ public class ClientModelManager {
      * @param mainModelId 主模型 id（如 "ysmu:model_id/main"）
      */
     @Nullable
-    public static com.fox.ysmu.model.resource.pojo.RawYsmModel loadRawModelFromCache(ResourceLocation mainModelId) {
-        // The cache file is re-read for lazy sound playback and for the catalog reload. Both may start before a
-        // disconnect and finish after the next round has replaced the same id; the generation captured here is what
-        // keeps that old read from repopulating the sound registry of the new connection.
-        long generation = currentGeneration();
-        if (!OPENYSM_CACHE_FORMAT.contains(mainModelId)) {
-            return null;
+    public static RawYsmModel loadRawModelFromCache(ResourceLocation mainModelId) {
+        // A local and a connection-owned representation may share an id within one generation. Use the
+        // catalog reload's registration epoch and path as well, including for a read begun by sound prefetch.
+        final long generation;
+        final long epoch;
+        final String path;
+        if (!ClientModelAccess.permitsRuntimeContent(mainModelId)) return null;
+        synchronized (GEOMETRY_STATE_LOCK) {
+            if (!OPENYSM_CACHE_FORMAT.contains(mainModelId)) return null;
+            generation = currentGeneration();
+            epoch = registrationEpoch(mainModelId);
+            path = CACHED_MODEL_MD5.get(mainModelId);
         }
-        String path = CACHED_MODEL_MD5.get(mainModelId);
         if (path == null || path.isEmpty()) return null;
         try {
-            java.io.File cacheFile = ServerModelManager.CACHE_CLIENT.resolve(path)
+            File cacheFile = ServerModelManager.CACHE_CLIENT.resolve(path)
                 .toFile();
             if (!cacheFile.isFile()) return null;
             CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
             byte[] fileBytes;
             long readStartedAt = profile == null ? -1L : System.nanoTime();
             try {
-                fileBytes = org.apache.commons.io.FileUtils.readFileToByteArray(cacheFile);
+                fileBytes = FileUtils.readFileToByteArray(cacheFile);
             } finally {
                 if (profile != null) {
                     profile.readNanos = System.nanoTime() - readStartedAt;
@@ -5561,13 +5664,13 @@ public class ClientModelManager {
                 profile.bytes = fileBytes.length;
             }
             passRawCacheReadFenceForTest();
-            if (generation != currentGeneration()) {
+            if (generation != currentGeneration() || epoch != registrationEpoch(mainModelId)) {
                 return null;
             }
             byte[] clearBytes;
             long decryptStartedAt = profile == null ? -1L : System.nanoTime();
             try {
-                clearBytes = com.fox.ysmu.client.sync.OpenYsmModelSyncClient.readClientCacheToClearBytes(fileBytes);
+                clearBytes = OpenYsmModelSyncClient.readClientCacheToClearBytes(fileBytes);
             } finally {
                 if (profile != null) {
                     profile.decryptNanos = System.nanoTime() - decryptStartedAt;
@@ -5575,22 +5678,18 @@ public class ClientModelManager {
             }
             if (clearBytes == null) return null;
             long deserializeStartedAt = profile == null ? -1L : System.nanoTime();
-            try (
-                com.fox.ysmu.model.resource.YSMBinaryDeserializer deserializer = new com.fox.ysmu.model.resource.YSMBinaryDeserializer(
-                    clearBytes,
-                    32)) {
-                com.fox.ysmu.model.resource.pojo.RawYsmModel raw = deserializer.deserializeKeepOpen();
+            try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(clearBytes, 32)) {
+                RawYsmModel raw = deserializer.deserializeKeepOpen();
                 deserializer.parseYSMFooter(raw);
-                raw.modelId = com.fox.ysmu.util.ModelIdUtil.getModelIdFromMainId(mainModelId)
+                raw.modelId = ModelIdUtil.getModelIdFromMainId(mainModelId)
                     .getResourcePath();
-                if (generation != currentGeneration()) {
-                    // The payload was read for a connection that is no longer current. Returning it would let its
-                    // sound bytes land in the new round's registry under the same model id.
-                    return null;
+                if (!ClientModelAccess.permitsRuntimeContent(mainModelId)) return null;
+                synchronized (GEOMETRY_STATE_LOCK) {
+                    if (generation != currentGeneration() || epoch != registrationEpoch(mainModelId)
+                        || !OPENYSM_CACHE_FORMAT.contains(mainModelId)
+                        || !path.equals(CACHED_MODEL_MD5.get(mainModelId))) return null;
+                    YSMSoundManager.cacheModelSounds(mainModelId, raw);
                 }
-                // 后台线程预暖音效：模型首次使用时顺带把音效字节填入内存缓存，
-                // 使首播不再在主线程解密（消除 ~0.5s 卡顿）。
-                com.fox.ysmu.client.audio.YSMSoundManager.cacheModelSounds(mainModelId, raw);
                 return raw;
             } finally {
                 if (profile != null) {
@@ -5619,22 +5718,39 @@ public class ClientModelManager {
      */
     @Nullable
     public static ModelData loadLegacyModelData(ResourceLocation mainModelId) {
-        if (mainModelId == null) {
+        if (mainModelId == null || !ClientModelAccess.permitsRuntimeContent(mainModelId)) {
             return null;
         }
-        String cachePath = CACHED_MODEL_MD5.get(mainModelId);
+        final long generation;
+        final long epoch;
+        final String cachePath;
+        final boolean openYsmCache;
+        final boolean local;
+        synchronized (GEOMETRY_STATE_LOCK) {
+            generation = currentGeneration();
+            epoch = registrationEpoch(mainModelId);
+            cachePath = CACHED_MODEL_MD5.get(mainModelId);
+            openYsmCache = OPENYSM_CACHE_FORMAT.contains(mainModelId);
+            local = CLIENT_LOCAL_CACHE_MODELS.contains(mainModelId);
+        }
         CatalogReloadProfile profile = CATALOG_RELOAD_PROFILE.get();
-        boolean openYsmCache = OPENYSM_CACHE_FORMAT.contains(mainModelId);
         if (profile != null) {
             profile.source = cachePath != null && !openYsmCache ? "legacy" : openYsmCache ? "openysm" : "unknown";
         }
-        if (cachePath != null && !openYsmCache) {
-            ModelData legacy = loadLegacyCachedModelData(mainModelId, cachePath);
-            if (legacy != null) {
-                return legacy;
+        if (cachePath == null) return null;
+        if (!openYsmCache) {
+            // ClientCatalogSnapshot.java:40-54. A retired legacy read cannot fall through to a newly bound
+            // OpenYSM representation of the same model, or install results after a strict access change.
+            ModelData legacy = loadLegacyCachedModelData(mainModelId, cachePath, local);
+            if (legacy == null || !ClientModelAccess.permitsRuntimeContent(mainModelId)) return null;
+            synchronized (GEOMETRY_STATE_LOCK) {
+                return generation == currentGeneration() && epoch == registrationEpoch(mainModelId)
+                    && !OPENYSM_CACHE_FORMAT.contains(mainModelId)
+                    && local == CLIENT_LOCAL_CACHE_MODELS.contains(mainModelId)
+                    && cachePath.equals(CACHED_MODEL_MD5.get(mainModelId)) ? legacy : null;
             }
         }
-        com.fox.ysmu.model.resource.pojo.RawYsmModel raw = loadRawModelFromCache(mainModelId);
+        RawYsmModel raw = loadRawModelFromCache(mainModelId);
         if (raw == null) {
             return null;
         }
@@ -5650,7 +5766,11 @@ public class ClientModelManager {
             }
             // Give the reload the same content identity the original registration used, so an evicted-then-reloaded
             // geometry can come back from the baked cache instead of being rebuilt from the payload.
-            if (cachePath != null) {
+            if (!ClientModelAccess.permitsRuntimeContent(mainModelId)) return null;
+            synchronized (GEOMETRY_STATE_LOCK) {
+                if (generation != currentGeneration() || epoch != registrationEpoch(mainModelId)
+                    || !OPENYSM_CACHE_FORMAT.contains(mainModelId)
+                    || !cachePath.equals(CACHED_MODEL_MD5.get(mainModelId))) return null;
                 data.setBakeIdentity("l:" + cachePath);
             }
             return data;
@@ -5665,7 +5785,17 @@ public class ClientModelManager {
      * 文件本身按 MD5 内容命名；这一条路径只运行在模型 loader 后台线程。
      */
     @Nullable
-    private static ModelData loadLegacyCachedModelData(ResourceLocation mainModelId, String cachePath) {
+    private static ModelData loadLegacyCachedModelData(ResourceLocation mainModelId, String cachePath, boolean local) {
+        if (local) {
+            try {
+                String name = ModelIdUtil.getModelIdFromMainId(mainModelId)
+                    .getResourcePath();
+                return LocalModelLoader.readLocalLegacy(name, cachePath);
+            } catch (IOException | RuntimeException failure) {
+                ysmu.LOG.warn("Failed to reload local legacy model {}: {}", mainModelId, failure.getMessage());
+                return null;
+            }
+        }
         byte[] password = PASSWORD;
         UUID passwordUuid = PASSWORD_UUID;
         if (password == null || passwordUuid == null) {
@@ -5829,6 +5959,7 @@ public class ClientModelManager {
             ANIMATION_PREPARATION_IN_FLIGHT.clear();
             ANIMATION_PREPARATION_FAILED.clear();
             PENDING_GEOMETRY.clear();
+            ModelTargetRetention.INSTANCE.clear();
             CATALOG_CONTENT.clear();
             CATALOG_ANIMATIONS_ACTIVATED.clear();
             CATALOG_RELOADABLE.clear();
@@ -5893,7 +6024,7 @@ public class ClientModelManager {
         // Reference wiring: the reference releases the framework's assets at this point too
         // (reference ClientModelManager.java:2036 `AssetManager.clearAll()`). No-op while the
         // switch is off, in which case the caches are empty anyway.
-        com.fox.ysmu.client.asset.AssetManager.clearAll();
+        AssetManager.clearAll();
         // 防滑步的每玩家平滑倍速状态与表达式解析缓存随模型清空一起丢掉，避免换世界/重同步时
         // 把上一个世界的倍速带到下一个。参考分支在同一个位置调用
         // （reference ClientModelManager.java:2040 `MovementSpeedMatcher.clearAll()`）。
@@ -6035,13 +6166,15 @@ public class ClientModelManager {
      */
     /** 评审 16：legacy 加密缓存路径；与 OpenYSM 格式分开，loadLegacyModelData 才能走对应解密器。 */
     public static void rememberLegacyModelCache(ResourceLocation modelId, String cachePath) {
-        if (modelId != null && cachePath != null && !cachePath.isEmpty()) {
-            ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
-            CACHED_MODEL_MD5.put(mainId, cachePath);
-            OPENYSM_CACHE_FORMAT.remove(mainId);
-            CLIENT_LOCAL_CACHE_MODELS.remove(mainId);
-            onCacheBindingChanged(modelId, mainId);
-        }
+        rememberLegacyModelCache(modelId, cachePath, false);
+    }
+
+    private static boolean isLocalLegacyBinding(ResourceLocation mainModelId) {
+        return CLIENT_LOCAL_CACHE_MODELS.contains(mainModelId) && !OPENYSM_CACHE_FORMAT.contains(mainModelId);
+    }
+
+    public static void rememberLegacyModelCache(ResourceLocation modelId, String cachePath, boolean clientLocal) {
+        rememberModelCache(modelId, cachePath, clientLocal, false);
     }
 
     public static void rememberOpenYsmModelCache(ResourceLocation modelId, String cachePath) {
@@ -6054,17 +6187,7 @@ public class ClientModelManager {
      *                    server's file as if it belonged to the local model.
      */
     public static void rememberOpenYsmModelCache(ResourceLocation modelId, String cachePath, boolean clientLocal) {
-        if (modelId != null && cachePath != null && !cachePath.isEmpty()) {
-            ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
-            CACHED_MODEL_MD5.put(mainId, cachePath);
-            OPENYSM_CACHE_FORMAT.add(mainId);
-            if (clientLocal) {
-                CLIENT_LOCAL_CACHE_MODELS.add(mainId);
-            } else {
-                CLIENT_LOCAL_CACHE_MODELS.remove(mainId);
-            }
-            onCacheBindingChanged(modelId, mainId);
-        }
+        rememberModelCache(modelId, cachePath, clientLocal, true);
     }
 
     /**
@@ -6073,8 +6196,16 @@ public class ClientModelManager {
      * on the client thread from the registration callback, after {@code registerAll}; the retired task may still be
      * running, but its generation/epoch checks will discard its result and it will not delete the new file.
      */
-    private static void onCacheBindingChanged(ResourceLocation modelId, ResourceLocation mainId) {
+    private static void rememberModelCache(ResourceLocation modelId, String cachePath, boolean clientLocal,
+        boolean openYsm) {
+        if (modelId == null || cachePath == null || cachePath.isEmpty()) return;
+        ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
         synchronized (GEOMETRY_STATE_LOCK) {
+            CACHED_MODEL_MD5.put(mainId, cachePath);
+            if (openYsm) OPENYSM_CACHE_FORMAT.add(mainId);
+            else OPENYSM_CACHE_FORMAT.remove(mainId);
+            if (clientLocal) CLIENT_LOCAL_CACHE_MODELS.add(mainId);
+            else CLIENT_LOCAL_CACHE_MODELS.remove(mainId);
             long nextEpoch = REGISTRATION_EPOCH.merge(mainId, 1L, Long::sum);
             CatalogReloadTask existing = CATALOG_RELOADING.get(modelId);
             if (existing != null && existing.epoch < nextEpoch) {
@@ -6096,6 +6227,7 @@ public class ClientModelManager {
 
     /** Caller holds {@link #GEOMETRY_STATE_LOCK}. Drops the old payload's runtime state, not the new catalog entry. */
     private static void retireReplacedGeometryLocked(ResourceLocation modelId) {
+        ModelTargetRetention.INSTANCE.retire(modelId);
         ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
         for (ResourceLocation id : allIdsOf(modelId)) {
             PENDING_GEOMETRY.remove(id);
@@ -6110,6 +6242,17 @@ public class ClientModelManager {
         // Texture ids are sub-ids of the model (model/skin.png), so their parent is the model id.
         TRANSLUCENT_TEXTURES.removeIf(textureId -> modelId.equals(ModelIdUtil.getParentModelId(textureId)));
         CATALOG_CONTENT.remove(modelId);
+    }
+
+    /** A disk cache inventory is not a publication. Replay only this connection's bound legacy members. */
+    public static void reloadBoundLegacyModels() {
+        long generation = currentGeneration();
+        CACHED_MODEL_MD5.forEach((mainId, fileName) -> {
+            if (OPENYSM_CACHE_FORMAT.contains(mainId)) return;
+            var model = ModelIdUtil.getModelIdFromMainId(mainId);
+            if (CONNECTION_REGISTERED_MODELS.contains(model))
+                RequestLoadModel.loadModel(fileName, ModelIdentities.location(model), generation);
+        });
     }
 
     public static List<String> getCachedModelSnapshot() {
@@ -6167,7 +6310,13 @@ public class ClientModelManager {
         clearCachedModelMd5(true);
         // These structures are all concurrent, so writing them from whichever thread raises the disconnect is safe.
         synchronized (GEOMETRY_STATE_LOCK) {
+            // An entity request must never keep the departed client world alive. Passing null doesn't read
+            // that world or dispose engine resources on the disconnect thread.
+            ModelTargetRetention.INSTANCE.releaseRemovedEntities(null);
             dropConnectionDelivered(PENDING_GEOMETRY);
+            for (ResourceLocation modelId : CONNECTION_REGISTERED_MODELS) {
+                ModelTargetRetention.INSTANCE.retire(modelId);
+            }
             dropConnectionDelivered(CATALOG_CONTENT);
             CATALOG_ANIMATIONS_ACTIVATED.clear();
             // A local model's payload may still be re-read from its own cache after the connection ends, while a
@@ -6200,6 +6349,8 @@ public class ClientModelManager {
             // match, removes each stale entry and releases its lease. The completed queue above is a concurrent queue
             // and can be drained safely from this thread.
             // The ownership mark has done its work for this boundary; the next registration describes its own source.
+            ModelIdentities.withdraw(CONNECTION_REGISTERED_MODELS);
+            dropConnectionDelivered(REGISTERED_MODEL_CONTENT);
             CONNECTION_REGISTERED_MODELS.clear();
         }
         // The plain HashMaps are deliberately not touched here - MODELS, SCALE_INFO, RENDER_LAYERS_FIRST, EXTRA_INFO
@@ -6228,7 +6379,7 @@ public class ClientModelManager {
      *
      * <p>
      * <b>How it is answered.</b> {@link #isConnectionDeliveredModel} already answers "was this payload delivered by
-     * the connection" from the client's own catalogue ({@link ServerModelManager#OPEN_YSM_SYNC_INFO}, the index
+     * the connection" from the client's own catalogue ({@link ServerModelManager#CACHE_NAME_INFO}, the index
      * {@code LocalModelLoader} registers from). A model that is not in that catalogue came from the server, hence is
      * not
      * client-only. The built-in pack is the exception the catalogue test cannot see: the client carries its own copy of
@@ -6271,7 +6422,7 @@ public class ClientModelManager {
      * client's own catalogue of models scanned from {@code config/ysmu/{builtin,custom,auth}}.
      *
      * <p>
-     * {@link com.fox.ysmu.model.ServerModelManager#OPEN_YSM_SYNC_INFO} is that catalogue - the index
+     * {@link ServerModelManager#CACHE_NAME_INFO} includes both local legacy and OpenYSM members. It is the index
      * {@code ServerModelManager.reloadPacks} builds on this side too, and the one
      * {@link com.fox.ysmu.client.sync.LocalModelLoader} registers from - so this asks the structure that owns the
      * answer instead of keeping a second record of which ids were registered locally.
@@ -6285,10 +6436,10 @@ public class ClientModelManager {
         // The catalogue is keyed by the model's own id, which may itself contain slashes (a model inside a pack
         // folder). Check the id itself before stripping a sub-model segment, otherwise a local pack model would be
         // mistaken for a connection payload because only its parent directory name is absent from the catalogue.
-        if (ServerModelManager.OPEN_YSM_SYNC_INFO.containsKey(modelOrSubId.getResourcePath())) {
+        if (ServerModelManager.CACHE_NAME_INFO.containsKey(modelOrSubId.getResourcePath())) {
             return false;
         }
-        return !ServerModelManager.OPEN_YSM_SYNC_INFO.containsKey(
+        return !ServerModelManager.CACHE_NAME_INFO.containsKey(
             ModelIdUtil.getParentModelId(modelOrSubId)
                 .getResourcePath());
     }

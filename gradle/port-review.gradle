@@ -15,10 +15,32 @@ tasks.register('historicalBinaryCheck', JavaExec) {
 def mainSources = extensions.getByType(SourceSetContainer).getByName('main')
 def checkClasses = layout.buildDirectory.dir('port-review-classes')
 def compileReview = tasks.register('compilePortReview', JavaCompile) {
-    source = fileTree('tools/port-review') { include '**/*.java' }
+    source = fileTree('tools/port-review') {
+        include '**/*.java'
+        exclude 'packaged/**'
+    }
     classpath = files(mainSources.output, mainSources.runtimeClasspath)
     destinationDirectory.set(checkClasses)
     options.encoding = 'UTF-8'
+    options.compilerArgs += ['-proc:none']
+}
+
+tasks.register('molangPortCheck', JavaExec) {
+    group = 'verification'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.client.animation.MolangPortCheck')
+}
+
+// External MoreAnimation corpus stays with the host. Pass -PysmClipFixture=<unknown.animation.json>.
+tasks.register('ysmClipCheck', JavaExec) {
+    group = 'verification'
+    dependsOn compileReview
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.YsmAnimationClipCheck')
+    def fixture = providers.gradleProperty('ysmClipFixture').orNull
+    if (fixture) args project.file(fixture).absolutePath
+    onlyIf { fixture != null }
 }
 
 tasks.register('nativeModelCheck', JavaExec) {
@@ -358,4 +380,91 @@ tasks.register('modelInspect', JavaExec) {
     mainClass.set('com.fox.ysmu.model.resource.ModelInspect')
     doFirst { args providers.gradleProperty('modelInspectPath').get(), 'tmp/dragon-investigation' }
     workingDir = projectDir
+}
+
+// Isolate the distributed frontend from development classes. Only the base bytecode needs host stubs.
+tasks.register('packagedMolangCheck', JavaExec) {
+    group = 'verification'
+    dependsOn compileReview, 'assemble'
+    classpath = files(checkClasses, fileTree(layout.buildDirectory.dir("libs")) { include "*-${project.version}.jar" })
+    if (providers.gradleProperty('checkBaseClasses').isPresent()) {
+        systemProperty 'jdk.util.jar.enableMultiRelease', 'false'
+        // Match the downgrader used by the jar. No API stubs are bundled in the distributed artifact.
+        classpath += configurations.detachedConfiguration(
+            dependencies.create('xyz.wagyourtail.jvmdowngrader:jvmdowngrader-java-api:2.0.1:downgraded-8')
+        )
+    }
+    mainClass.set('com.fox.ysmu.model.resource.PackagedMolangCheck')
+}
+
+// Upstream expression-verification.gradle and PackagedExpressionRuntimeSmoke.java:62-126.
+// Compile against the *shaded* distribution. The development engine or a loose compiler would mask missing classes.
+def expressionSmokeClasses = layout.buildDirectory.dir('packaged-expression-check')
+def packagedMod = fileTree(layout.buildDirectory.dir('libs')) { include "*-${project.version}.jar" }
+def hostExpressionLibraries = configurations.compileClasspath.filter {
+    it.name.startsWith('fastutil-') || it.name.startsWith('asm-')
+}
+def compilePackagedExpressionCheck = tasks.register('compilePackagedExpressionCheck', JavaCompile) {
+    dependsOn 'assemble'
+    source = fileTree('tools/port-review/packaged') { include '**/*.java' }
+    classpath = files(packagedMod, hostExpressionLibraries)
+    destinationDirectory = expressionSmokeClasses
+    options.compilerArgs += ['-proc:none']
+    options.encoding = 'UTF-8'
+}
+tasks.register('packagedExpressionCheck', JavaExec) {
+    group = 'verification'
+    dependsOn compilePackagedExpressionCheck
+    classpath = files(expressionSmokeClasses, packagedMod, hostExpressionLibraries)
+    mainClass.set('com.fox.ysmu.verification.PackagedExpressionCheck')
+    if (providers.gradleProperty('checkBaseClasses').isPresent()) {
+        systemProperty 'jdk.util.jar.enableMultiRelease', 'false'
+        classpath += configurations.detachedConfiguration(
+            dependencies.create('xyz.wagyourtail.jvmdowngrader:jvmdowngrader-java-api:2.0.1:downgraded-8')
+        )
+    }
+}
+tasks.register('scanReportCheck', JavaExec) {
+    group = 'verification'
+    dependsOn compileReview, 'processResources'
+    classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+    mainClass.set('com.fox.ysmu.model.ScanReportCheck')
+    workingDir = file('tmp/scan-report-check')
+    doFirst { workingDir.mkdirs() }
+}
+
+[
+    conditionPortCheck: 'com.fox.ysmu.client.animation.condition.ConditionPortCheck',
+    animationWarningCheck: 'com.fox.ysmu.client.gui.overlay.AnimationWarningCheck',
+    syncTraceCheck: 'com.fox.ysmu.diagnostics.SyncTraceCheck',
+    resourceTraceCheck: 'com.fox.ysmu.diagnostics.ResourceTraceCheck',
+    resourceDiagnosticsCheck: 'com.fox.ysmu.util.ResourceDiagnosticsCheck',
+    modelAuthorityCheck: 'com.fox.ysmu.network.message.ModelAuthorityCheck',
+    modelRestoreCheck: 'com.fox.ysmu.model.ModelRestoreCheck',
+    playerControllerCheck: 'com.fox.ysmu.client.animation.controller.PlayerControllerCheck',
+    modelRetentionCheck: 'com.fox.ysmu.client.ModelRetentionCheck',
+    restrictedModelPolicyCheck: 'com.fox.ysmu.model.RestrictedModelPolicyCheck',
+    resourceDispatchCheck: 'com.fox.ysmu.network.sync.ResourceDispatchCheck',
+    localSessionCheck: 'com.fox.ysmu.network.LocalSessionCheck',
+    cacheMaintenanceCheck: 'com.fox.ysmu.model.storage.CacheMaintenanceCheck',
+    mxcExportCheck: 'com.fox.ysmu.model.resource.mxc.MxcExportCheck',
+    mxcProgramExportCheck: 'com.fox.ysmu.model.resource.mxc.MxcProgramExportCheck',
+    modelExportServiceCheck: 'com.fox.ysmu.model.ModelExportServiceCheck',
+    previewAdminCheck: 'com.fox.ysmu.model.preview.PreviewAdminCheck',
+    providerLifecycleCheck: 'com.fox.ysmu.expression.host.ProviderLifecycleCheck',
+    previewRepairCheck: 'com.fox.ysmu.model.preview.PreviewRepairCheck',
+    subControllerCheck: 'com.fox.ysmu.client.animation.controller.SubControllerCheck',
+    soundMediaGenerationCheck: 'com.fox.ysmu.model.resource.SoundMediaGenerationCheck',
+    externalAudioCheck: 'com.fox.ysmu.client.audio.ExternalAudioCheck',
+    commandDefaultTextureCheck: 'com.fox.ysmu.command.CommandDefaultTextureCheck',
+    texturePreviewCheck: 'com.fox.ysmu.client.gui.TexturePreviewCheck'
+].each { name, entry ->
+    tasks.register(name, JavaExec) {
+        group = 'verification'
+        dependsOn compileReview, 'processResources'
+        classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath)
+        mainClass.set(entry)
+        if (name in ['mxcExportCheck', 'mxcProgramExportCheck', 'modelExportServiceCheck']) maxHeapSize = '1g'
+        workingDir = projectDir
+    }
 }

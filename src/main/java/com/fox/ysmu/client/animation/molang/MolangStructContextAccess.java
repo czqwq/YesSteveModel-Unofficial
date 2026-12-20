@@ -8,6 +8,7 @@ import com.eliotlash.mclib.math.MathBuilder;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 
 import software.bernie.geckolib3.core.molang.MolangParser;
+import software.bernie.geckolib3.geo.RenderContext;
 
 /**
  * 箭头表达式（{@code a -> b}）的宿主实现：把右边放进左边指出的上下文里求值。
@@ -65,16 +66,17 @@ public final class MolangStructContextAccess implements MathBuilder.StructAccess
                 Entity previousEntity = ParticleEffectUtil.getCurrentEntity();
                 Entity previousSubject = MolangFrameContext.getFrameEntity();
                 ResourceLocation previousModelId = MolangFrameContext.getMainModelId();
+                RenderContext previousRenderContext = MolangFrameContext.getRenderContext();
                 try {
                     ParticleEffectUtil.setCurrentEntity(subject);
                     // 子上下文不带模型 id：上游那个子上下文是按实体造出来的，本渲染路径并不知道**它**正被哪个模型
                     // 画着。传 null 而不是沿用抛射物自己的 id——后者会让按模型 id 取值的名字拿到错误的答案。
-                    MolangFrameContext.begin(subject, null);
+                    MolangFrameContext.begin(subject, null, previousRenderContext);
                     return right.get();
                 } finally {
                     ParticleEffectUtil.setCurrentEntity(previousEntity);
                     if (previousSubject != null) {
-                        MolangFrameContext.begin(previousSubject, previousModelId);
+                        MolangFrameContext.begin(previousSubject, previousModelId, previousRenderContext);
                     } else {
                         MolangFrameContext.end();
                     }

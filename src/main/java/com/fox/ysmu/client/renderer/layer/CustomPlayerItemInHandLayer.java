@@ -30,6 +30,7 @@ import software.bernie.geckolib3.core.IAnimatable;
 import software.bernie.geckolib3.core.util.Color;
 import software.bernie.geckolib3.geo.GeoLayerRenderer;
 import software.bernie.geckolib3.geo.IGeoRenderer;
+import software.bernie.geckolib3.geo.RiderPose;
 import software.bernie.geckolib3.geo.raw.pojo.ExtraInfo;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
@@ -191,6 +192,7 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
             return;
         }
         for (GeoBone locator : locators) {
+            if (!RiderPose.isActiveLocator(locator)) continue;
             GL11.glPushMatrix();
             try {
                 applyHeldItemRenderState();
@@ -248,6 +250,8 @@ public class CustomPlayerItemInHandLayer<T extends EntityLivingBase & IAnimatabl
         // null stack. Dereferencing getItem() further down would throw after the two glPushMatrix calls below and never
         // reach their pops, leaking two GL matrices every frame for the rest of the session.
         if (stack == null || stack.getItem() == null || bones.isEmpty()) return;
+        // YSM CustomPlayerItemInHandLayer.java:69. Check both numbered hands and the cached exact-name chain.
+        if (!RiderPose.isActiveLocator(bones.get(bones.size() - 1))) return;
 
         GL11.glPushMatrix();
         // R-04：所有状态改动都放进 try/finally——物品渲染（MinecraftForgeClient/RenderBlocks）对畸形物品

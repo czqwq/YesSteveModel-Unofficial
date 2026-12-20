@@ -27,6 +27,7 @@ import com.fox.ysmu.model.format.FolderFormat;
 import com.fox.ysmu.model.format.YsmFormat;
 import com.fox.ysmu.model.format.ZipModelFormat;
 import com.fox.ysmu.model.resource.GeometryParseCheck;
+import com.fox.ysmu.client.render.PhysicsHistoryCheck;
 import com.fox.ysmu.model.resource.LegacyArrow;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
@@ -113,6 +114,25 @@ public final class PortReviewCheck {
         byte[] mxc = container(raw, files.get("skin.png"), files.get("arrow.png"), false, false);
         Files.write(OUT.resolve("review_mxc_arrow.mxc"), mxc);
         RawYsmModel decoded = MxcModelReader.read(mxc);
+        byte[] skin = files.get("skin.png"), arrow = files.get("arrow.png");
+        MxcFormatCheck.run(raw, OUT);
+        MxcProgramsCheck.run(raw, skin, arrow);
+        var current = MxcModelReader.read(container(raw, skin, arrow, false, false, null, List.of("motion")));
+        check(current.properties.roamingFields.equals(List.of("motion")), "MXC 0.1.3 MAIN declaration");
+        expectFailure(() -> MxcModelReader.read(container(raw, skin, arrow, false, false, null, List.of())),
+            "MXC missing MAIN field rejected");
+        expectFailure(() -> MxcModelReader.read(container(raw, skin, arrow, false, false, null, List.of("extra", "motion"))),
+            "MXC surplus MAIN field rejected");
+        var compiled = MixelMessage.read(decoded.mainEntity.physics.prepare(decoded.mainEntity.physics.pose()
+            .preorder().stream().map(i -> decoded.mainEntity.physics.pose().bone(i).name()).toList()).specification());
+        check(compiled.message(2).scalar(2) == -9.8f
+            && compiled.messages(3).size() == decoded.mainEntity.mainModel.bones.size(), "compiled MXC gravity and bones");
+        expectFailure(() -> PlayerPhysics.decode(field(5, field(1, field(2, new byte[] { 1 }))),
+            decoded.mainEntity.mainModel), "invalid physics program rejected");
+        check(decoded.mainEntity.physics != null && decoded.mainEntity.physics.pose().size()
+            == decoded.mainEntity.mainModel.bones.size(), "MXC player physics binding");
+        expectFailure(() -> PlayerPhysics.fromTarget(List.of(MixelMessage.read(text(1, "arm"))),
+            decoded.mainEntity.mainModel), "MXC physics requires main key");
         check(sameGeometry(raw.mainEntity.mainModel, decoded.mainEntity.mainModel), "MXC main geometry equals source including faces");
         check(sameGeometry(raw.mainEntity.armModel, decoded.mainEntity.armModel), "MXC arm geometry equals source");
         check(sameGeometry(raw.projectiles.get("arrow").model, decoded.projectiles.get("arrow").model), "MXC arrow geometry equals source");
@@ -147,6 +167,10 @@ public final class PortReviewCheck {
         expectFailure(() -> PortableMolang.source(MixelMessage.read(join(integer(1, 1), field(2, new byte[]{1, 127})))), "unknown portable node rejected");
         expectFailure(() -> MixelMessage.utf8(new byte[]{(byte) 0xc0}), "invalid protobuf UTF-8 rejected");
         GeometryParseCheck.run();
+        PhysicsHistoryCheck.run();
+        var argsWithSpaces = PhysicsDebug.arguments(new String[] {"physics", "select", "pair", "\"one", "two\"", "'0'"});
+        check(argsWithSpaces.length == 5 && argsWithSpaces[3].equals("\"one two\"") && argsWithSpaces[4].equals("'0'"),
+            "quoted physics names");
         System.out.println("PORT_REVIEW_RESULT pass=" + passed + " fail=0 fixtures=" + OUT.toAbsolutePath());
     }
 
@@ -178,7 +202,7 @@ public final class PortReviewCheck {
         check(data.getTexture().containsKey("projectile_arrow_arrow.png"), route + " arrow texture key");
     }
     private static boolean sameGeometry(RawGeometry a, RawGeometry b) throws IOException { return Arrays.equals(geometry(a), geometry(b)); }
-    private static byte[] geometry(RawGeometry source) throws IOException {
+    static byte[] geometry(RawGeometry source) throws IOException {
         ByteArrayOutputStream bones = new ByteArrayOutputStream(), cubes = new ByteArrayOutputStream();
         for (var bone : source.bones) {
             bones.write(field(1, join(text(1, bone.name), text(2, bone.parentName), floats(3, bone.pivot), floats(4, bone.rotation), integer(6, bone.cubes.size()))));
@@ -219,6 +243,21 @@ public final class PortReviewCheck {
             Files.readAllBytes(root.resolve("wine_fox/01_taisho_maid/textures/arrow.png")), false, false, audio);
     }
     private static byte[] container(RawYsmModel raw, byte[] skin, byte[] arrow, boolean alignManifest, boolean badPreview, byte[] audio) throws IOException {
+        return container(raw, skin, arrow, alignManifest, badPreview, audio, null);
+    }
+
+    private static byte[] container(RawYsmModel raw, byte[] skin, byte[] arrow, boolean alignManifest,
+        boolean badPreview, byte[] audio, List<String> declaration) throws IOException {
+        return container(raw, skin, arrow, alignManifest, badPreview, audio, declaration, null);
+    }
+
+    static byte[] programs(RawYsmModel raw, byte[] skin, byte[] arrow, List<String> declaration,
+        MxcProgramsCheck.Programs programs) throws IOException {
+        return container(raw, skin, arrow, false, false, null, declaration, programs);
+    }
+
+    private static byte[] container(RawYsmModel raw, byte[] skin, byte[] arrow, boolean alignManifest,
+        boolean badPreview, byte[] audio, List<String> declaration, MxcProgramsCheck.Programs programs) throws IOException {
         byte[] modelId = new byte[32]; Arrays.fill(modelId, (byte) 0x42);
         if (audio != null) modelId = hash(audio);
         StringBuilder identity = new StringBuilder();
@@ -226,10 +265,27 @@ public final class PortReviewCheck {
         byte[] keyframe = join(scalar(1, 20), integer(2, 1), field(3, scalar(1, 10)), field(3, scalar(1, 20)), field(3, scalar(1, 30)));
         byte[] animation = join(text(1, "review_motion"), scalar(2, 40), integer(3, 2),
             field(5, join(text(1, raw.mainEntity.mainModel.bones.get(0).name), field(2, keyframe))));
+        identity.insert(0, "hash:");
+        modelId = identity.toString().getBytes(StandardCharsets.US_ASCII);
+        if (declaration != null && programs == null) {
+            // One portable symbol read in the animation blend weight.
+            byte[] symbol = "__ysm_roaming_motion".getBytes(StandardCharsets.UTF_8);
+            byte[] program = join(new byte[] { 1, 5, 1 }, varint(symbol.length), symbol, new byte[] { 0 });
+            animation = join(animation, field(4, field(2, join(integer(1, 1), field(2, program)))));
+        }
         byte[] player = join(field(1, join(text(1, "main"), field(2, geometry(raw.mainEntity.mainModel)))), field(1, join(text(1, "arm"), field(2, geometry(raw.mainEntity.armModel)))),
             field(2, join(text(1, "main"), field(2, field(1, animation)))));
+        byte[] physics = programs == null ? field(1, join(scalar(1, 0), scalar(2, -9.8f), scalar(3, 0)))
+            : programs.physics();
+        if (physics.length > 0) player = join(player, field(4, join(text(1, "main"), field(2, physics))));
         byte[] projectile = field(1, join(text(1, "main"), field(2, geometry(raw.projectiles.get("arrow").model))));
-        byte[] info = join(field(2, join(field(1, modelId), integer(2, 1), text(3, "2.4.2-snapshot-21"))), field(3, text(4, "skin")), integer(6, 1));
+        byte[] settings = text(4, "skin");
+        if (programs != null) {
+            player = join(player, programs.player());
+            projectile = join(projectile, programs.projectile());
+            settings = join(settings, programs.settings());
+        }
+        byte[] info = join(field(2, join(field(1, modelId), integer(2, 1), text(3, "2.4.2-snapshot-21"))), field(3, settings), integer(6, 1));
         byte[] common = new byte[0]; int headEnd = 0;
         if (audio != null) {
             headEnd = 27 + (audio[26] & 255);
@@ -239,7 +295,14 @@ public final class PortReviewCheck {
                 integer(5, (int) media.frames()), field(6, Arrays.copyOf(audio, headEnd)), integer(7, 5));
             common = field(2, field(1, sound));
         }
-        byte[] manifest = join(field(1, target("player", 1, 1, 2, skin, "skin")), field(1, target("arrow", 3, 3, 4, arrow, "default")), field(3, info), common);
+        byte[] target = target("player", 1, 1, 2, skin, "skin");
+        if (declaration != null) for (String name : declaration) target = join(target, text(8, name));
+        byte[] shot = target("arrow", 3, 3, 4, arrow, "default");
+        if (programs != null) {
+            for (String name : programs.projectileFields()) shot = join(shot, text(8, name));
+            if (programs.strings().length > 0) common = field(2, integer(2, 5));
+        }
+        byte[] manifest = join(field(1, target), field(1, shot), field(3, info), common);
         var preview = ImageIO.read(new ByteArrayInputStream(skin));
         List<Chunk> chunks = new ArrayList<>(List.of(new Chunk("verification", "BLAKE3", new byte[34], 0, 0),
             new Chunk("manifest", "", manifest, 0, alignManifest ? 8 : 0),
@@ -247,8 +310,10 @@ public final class PortReviewCheck {
             new Chunk("blob-1", "", player, 0, 0), new Chunk("blob-2", "", skin, 0, 0),
             new Chunk("blob-3", "", projectile, 0, 0), new Chunk("blob-4", "", arrow, 0, 0)));
         if (audio != null) chunks.add(new Chunk("blob-5", "", Arrays.copyOfRange(audio, headEnd, audio.length), 0, 0));
+        if (programs != null && programs.strings().length > 0)
+            chunks.add(new Chunk("blob-5", "", programs.strings(), 0, 0));
         ByteArrayOutputStream props = new ByteArrayOutputStream(), table = new ByteArrayOutputStream();
-        for (var entry : Map.of(0, "0.1.1-unstable", 1, "ysmu-review", 2, identity.toString()).entrySet()) { props.write(le(entry.getKey(), 2)); props.write(shortString(entry.getValue())); }
+        for (var entry : Map.of(0, "0.1.3-unstable", 1, "ysmu-review", 2, identity.toString()).entrySet()) { props.write(le(entry.getKey(), 2)); props.write(shortString(entry.getValue())); }
         for (Chunk chunk : chunks) {
             table.write(shortString(chunk.name)); table.write(shortString(chunk.encoding));
             table.write(le(chunk.data.length, 4)); table.write(le(chunk.decoded, 4)); table.write(le(0, 4)); table.write(chunk.shift);
@@ -256,7 +321,7 @@ public final class PortReviewCheck {
         }
         ByteArrayOutputStream preamble = new ByteArrayOutputStream();
         preamble.write(new byte[]{(byte) 239, (byte) 187, (byte) 191, 'Y', 'S', 'G', 'P', '2', 10, 10, 0});
-        preamble.write(le(64, 2)); preamble.write(0); preamble.write(le(1, 2)); preamble.write(le(0, 2));
+        preamble.write(le(64, 2)); preamble.write(0); preamble.write(le(1, 2)); preamble.write(le(2, 2));
         preamble.write(fixed("unstable", 13)); preamble.write(fixed("mixel/character", 32));
         preamble.write(le(3, 2)); preamble.write(le(chunks.size(), 2)); preamble.write(le(props.size(), 4)); preamble.write(le(table.size(), 4));
         preamble.write(props.toByteArray()); preamble.write(table.toByteArray());
@@ -270,15 +335,15 @@ public final class PortReviewCheck {
     }
     private static byte[] hash(byte[] bytes) { return Blake3.initHash().update(bytes).doFinalize(32); }
     private static byte[] fixed(String text, int length) { return Arrays.copyOf(text.getBytes(StandardCharsets.UTF_8), length); }
-    private static byte[] shortString(String text) throws IOException { byte[] data = text.getBytes(StandardCharsets.UTF_8); return join(le(data.length, 2), data); }
+    private static byte[] shortString(String text) throws IOException { byte[] data = text.getBytes(StandardCharsets.US_ASCII); return join(le(data.length, 1), data); }
     private static byte[] le(int n, int length) { return Arrays.copyOf(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(n).array(), length); }
     private static byte[] varint(long n) { ByteArrayOutputStream out = new ByteArrayOutputStream(); do { int b = (int) (n & 127); n >>>= 7; out.write(n == 0 ? b : b | 128); } while (n != 0); return out.toByteArray(); }
-    private static byte[] integer(int id, int n) throws IOException { return join(varint(id << 3), varint(n)); }
-    private static byte[] field(int id, byte[] data) throws IOException { return join(varint(id << 3 | 2), varint(data.length), data); }
-    private static byte[] text(int id, String text) throws IOException { return field(id, text.getBytes(StandardCharsets.UTF_8)); }
-    private static byte[] scalar(int id, float value) throws IOException { return join(varint(id << 3 | 5), le(Float.floatToIntBits(value), 4)); }
+    static byte[] integer(int id, int n) throws IOException { return join(varint(id << 3), varint(n)); }
+    static byte[] field(int id, byte[] data) throws IOException { return join(varint(id << 3 | 2), varint(data.length), data); }
+    static byte[] text(int id, String text) throws IOException { return field(id, text.getBytes(StandardCharsets.UTF_8)); }
+    static byte[] scalar(int id, float value) throws IOException { return join(varint(id << 3 | 5), le(Float.floatToIntBits(value), 4)); }
     private static byte[] floats(int id, float[] values) throws IOException { ByteBuffer b = ByteBuffer.allocate(values.length * 4).order(ByteOrder.LITTLE_ENDIAN); for (float f : values) b.putFloat(f); return field(id, b.array()); }
-    private static byte[] join(byte[]... parts) throws IOException { ByteArrayOutputStream out = new ByteArrayOutputStream(); for (byte[] part : parts) out.write(part); return out.toByteArray(); }
+    static byte[] join(byte[]... parts) throws IOException { ByteArrayOutputStream out = new ByteArrayOutputStream(); for (byte[] part : parts) out.write(part); return out.toByteArray(); }
     private static void check(boolean result, String label) { if (!result) throw new AssertionError(label); passed++; System.out.println("PASS " + label); }
     private interface Throwing { void run() throws Exception; }
     private static void expectFailure(Throwing action, String label) throws Exception { try { action.run(); } catch (IOException expected) { check(true, label); return; } throw new AssertionError(label); }

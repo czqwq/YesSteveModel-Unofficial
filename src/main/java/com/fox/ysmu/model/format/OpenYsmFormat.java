@@ -18,12 +18,16 @@ import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.data.WheelDeclarations;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.CatalogRoot;
+import com.fox.ysmu.model.preview.PreviewKey;
+import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.mxc.MxcContainer;
 import com.fox.ysmu.model.resource.mxc.MxcModelReader;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
@@ -89,6 +93,7 @@ public final class OpenYsmFormat {
                 }
             });
         } catch (IOException e) {
+            ServerModelManager.scanFailure(rootPath, rootPath, e);
             ysmu.LOG.warn("Failed to scan OpenYSM models under {}", rootPath, e);
         }
     }
@@ -130,6 +135,7 @@ public final class OpenYsmFormat {
                     .info("[YSMU-MODEL] Folder model {} ({}): textures={}", display.getFileName(), modelId, texCount);
             }
             if (!RawYsmModelAdapter.isBridgeable(raw)) {
+                ServerModelManager.scanFailure(rootPath, display, null);
                 ysmu.LOG.warn("OpenYSM folder model {} parsed but cannot be bridged to legacy ModelData", display);
                 return;
             }
@@ -144,7 +150,7 @@ public final class OpenYsmFormat {
                         WheelDeclarations.from(raw.properties)
                             .values());
                     ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
-                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
+                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, deserializer.diagnostics());
                     return;
                 } catch (Exception | LinkageError openYsmFailure) {
                     ysmu.LOG.warn(
@@ -155,6 +161,8 @@ public final class OpenYsmFormat {
             }
             ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
+            if (raw.previewImage != null) PreviewStore.server()
+                .embedded(PreviewKey.of(data.getModelId(), info, null), raw.previewImage);
             // phase78：服务端设置声明快照（只留 button id/form 类型/label 名）与登记一起交出，服务端 config 动作
             // 授权与 roaming modelKey 校验都用它；来源就是模型自己的 ysm.json 声明，客户端读的是同一份。
             ConfigDeclarations declarations = ConfigDeclarations.from(
@@ -173,23 +181,24 @@ public final class OpenYsmFormat {
                     display,
                     RawYsmModelAdapter.countBakedFaces(raw.mainEntity.mainModel),
                     RawYsmModelAdapter.countBakedFaces(raw.mainEntity.armModel));
-                ModelIndexCache.remember(source, modelId, info, null, declarations);
+                ModelIndexCache.remember(source, modelId, info, null, declarations, deserializer.diagnostics());
                 return;
             }
             if (openYsmOnly) {
                 if (syncInfo != null) {
                     ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
-                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
+                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, deserializer.diagnostics());
                 } else {
-                    ModelIndexCache.remember(source, modelId, info, null, declarations);
+                    ModelIndexCache.remember(source, modelId, info, null, declarations, deserializer.diagnostics());
                 }
                 return;
             }
             syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId);
             ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
-            ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
+            ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, deserializer.diagnostics());
         } catch (Exception | LinkageError e) {
             // S-02:类加载/链接期错误(缺类、版本不匹配)也应按"跳过并 warn"处理,而不是中断整次扫描。
+            ServerModelManager.scanFailure(rootPath, display, e);
             ysmu.LOG.warn("Failed to load OpenYSM folder model {}", display, e);
         }
     }
@@ -262,6 +271,7 @@ public final class OpenYsmFormat {
                     ysmu.LOG.info("[YSMU-MODEL] isBridgeable({}) = {}", modelId, RawYsmModelAdapter.isBridgeable(raw));
                 }
                 if (!RawYsmModelAdapter.isBridgeable(raw)) {
+                    ServerModelManager.scanFailure(rootPath, file, null);
                     ysmu.LOG.info("OpenYSM binary model {} parsed but cannot be bridged to legacy ModelData", file);
                     return;
                 }
@@ -287,6 +297,8 @@ public final class OpenYsmFormat {
                 }
                 ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, modelId);
                 ServerModelInfo info = ModelCacheWriter.write(data);
+                if (raw.previewImage != null) PreviewStore.server()
+                    .embedded(PreviewKey.of(data.getModelId(), info, null), raw.previewImage);
                 // phase78：同 folder 路径，服务端声明快照与登记一起交出（.ysm 二进制的 properties 随 footer 到达）。
                 ConfigDeclarations declarations = ConfigDeclarations.from(
                     WheelDeclarations.from(raw.properties)
@@ -318,8 +330,10 @@ public final class OpenYsmFormat {
                 ModelIndexCache.remember(source, modelId, info, syncInfo, declarations);
             }
         } catch (UnsupportedOperationException e) {
+            ServerModelManager.scanFailure(rootPath, file, e);
             ysmu.LOG.warn("Unsupported OpenYSM binary model {}: {}", file, e.getMessage(), e);
         } catch (Exception | LinkageError e) {
+            ServerModelManager.scanFailure(rootPath, file, e);
             ysmu.LOG.warn("Failed to load OpenYSM binary model {}", file, e);
             if (Config.DEBUG_MODEL_LOAD && (Config.DEBUG_MODEL_SCAN || ysmu.LOG.isDebugEnabled())) {
                 ysmu.LOG.warn("[YSMU-MODEL] OpenYSM binary model {} load failure detail", file, e);
@@ -358,6 +372,8 @@ public final class OpenYsmFormat {
             }
             ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, id);
             ServerModelInfo info = ModelCacheWriter.write(data);
+            if (raw.previewImage != null) PreviewStore.server()
+                .embedded(PreviewKey.of(data.getModelId(), info, null), raw.previewImage);
             ConfigDeclarations declarations = ConfigDeclarations.from(
                 WheelDeclarations.from(raw.properties)
                     .values());
@@ -367,6 +383,7 @@ public final class OpenYsmFormat {
             ServerModelManager.registerModel(id, info, sync, file, root, declarations);
             ModelIndexCache.remember(source, id, info, sync, declarations);
         } catch (Exception | LinkageError failure) {
+            ServerModelManager.scanFailure(root, file, failure);
             ysmu.LOG.warn("Rejected MXC model {}", file, failure);
         }
     }
@@ -430,7 +447,7 @@ public final class OpenYsmFormat {
     }
 
     private static byte[] readSource(Path file) throws IOException {
-        byte[] bytes = Files.readAllBytes(file);
+        byte[] bytes = StorageFile.readAllBytes(file, StorageFile.Target.MODEL);
         LoadingPerf.sourceFullRead(bytes.length);
         return bytes;
     }
@@ -440,7 +457,10 @@ public final class OpenYsmFormat {
      * —— 相对 root 的路径 + 正斜杠。分散实现会让嵌套目录的模型在不同扫描器里得到不同的 id。
      */
     public static String toModelName(Path rootPath, Path path) {
-        return rootPath.relativize(path)
+        // CatalogLocation.java:7-32. The 1.7 channel keys payloads by an encoded model name.
+        // Include the global namespace before encoding so the same path can exist in both regions.
+        String prefix = ServerModelManager.isGlobalRoot(rootPath) ? CatalogRoot.GLOBAL.prefix() : "";
+        return prefix + rootPath.relativize(path)
             .toString()
             .replace('\\', '/');
     }

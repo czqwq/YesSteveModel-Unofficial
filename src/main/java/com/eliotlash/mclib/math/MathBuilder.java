@@ -98,13 +98,16 @@ public class MathBuilder {
         return this.parseSymbols(this.breakdownChars(this.breakdown(expression)));
     }
 
+    protected boolean validCharacters(String expression) {
+        return expression.matches("^[\\w\\d\\s_+-/*%^&|<>=!?:.,()\\[\\]]+$");
+    }
+
     /**
      * 分解表达式
      */
     public String[] breakdown(String expression) throws Exception {
         // 如果给定的字符串包含非法字符，则无法解析。方括号是 args[i] 需要的语法。
-        // 字符串字面量在 MolangParser#breakdown 里已经被替换成字符串池 id，不需要在这里放行引号。
-        if (!expression.matches("^[\\w\\d\\s_+-/*%^&|<>=!?:.,()\\[\\]]+$")) {
+        if (!validCharacters(expression)) {
             throw new Exception("Given expression '" + expression + "' contains illegal characters!");
         }
         // 删除所有空格以及前导和尾随括号

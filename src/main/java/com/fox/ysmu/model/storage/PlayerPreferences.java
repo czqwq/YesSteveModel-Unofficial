@@ -21,12 +21,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Supplier;
 
+import com.fox.ysmu.diagnostics.ResourceTrace;
+import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.roaming.ModelRoamingLimits;
 import com.fox.ysmu.nativebridge.NativePlayerData;
 
 /**
- * UUID-scoped preferences. Upstream PlayerPreferences.java:110-208 and PreferenceCodec.java:18-166.
+ * UUID-scoped preferences. Upstream PlayerPreferences.java:109-222 and PreferenceValidation.java:8-27.
  * The port keeps its existing config/ysmu root; one ordered I/O owner replaces DatabaseWork's host service.
  * Completions describe storage only: the client owner decides whether a result still belongs to its connection.
  */
@@ -41,6 +43,22 @@ public final class PlayerPreferences implements AutoCloseable {
     });
     private NativePlayerData database;
     private boolean closed;
+    private PendingPatch queuedPatch;
+
+    // StorageWriteBuffer.java:218-247,272-312 merges pending patches within a write window.
+    // 1.7 has one local producer, and uses the existing FIFO worker for the persistence boundary.
+    private static final class PendingPatch {
+
+        private final UUID player;
+        private final String identity;
+        private final Map<String, Double> changes = new LinkedHashMap<>();
+        private CompletableFuture<Void> result;
+
+        private PendingPatch(UUID player, String identity) {
+            this.player = player;
+            this.identity = identity;
+        }
+    }
 
     public record LocalSelection(String identity, String model, String texture, String location) {}
 
@@ -69,7 +87,13 @@ public final class PlayerPreferences implements AutoCloseable {
 
     private synchronized <T> CompletableFuture<T> submit(Supplier<T> operation) {
         if (closed) return CompletableFuture.failedFuture(new IllegalStateException("Preferences closed"));
-        return CompletableFuture.supplyAsync(operation, work);
+        queuedPatch = null;
+        var trace = ResourceTrace.client();
+        return CompletableFuture.supplyAsync(() -> {
+            try (var binding = StorageTrace.batch(trace)) {
+                return operation.get();
+            }
+        }, work);
     }
 
     private byte[] read(UUID player, int kind, String identity) {
@@ -151,7 +175,7 @@ public final class PlayerPreferences implements AutoCloseable {
 
     public CompletableFuture<Void> writeTexture(UUID player, String identity, String texture) {
         byte[] bytes = utf8(texture);
-        if (bytes.length == 0 || bytes.length > 256 || texture.indexOf(0) >= 0)
+        if (texture.isBlank() || bytes.length > 256 || texture.indexOf(0) >= 0)
             throw new IllegalArgumentException("Invalid texture preference");
         return submit(() -> {
             put(player, 3, identity, bytes, false);
@@ -202,6 +226,12 @@ public final class PlayerPreferences implements AutoCloseable {
                         value = row.getValue();
                     }
                 }
+                // PlayerPreferences.java:138-166 selects the newest lower version, then the unversioned family.
+                if (donor == null) value = read(
+                    player,
+                    0,
+                    target.family()
+                        .orElseThrow());
                 if (value != null) restored = layout(decodeRoaming(value), fields);
             }
             return layout(decodeRoaming(put(player, 0, identity, encodeRoaming(restored), true)), fields);
@@ -214,6 +244,31 @@ public final class PlayerPreferences implements AutoCloseable {
             put(player, 0, identity, snapshot, false);
             return null;
         });
+    }
+
+    /** PlayerPreferenceSession.java:209-220 writes a patch, preserving fields outside this installation's layout. */
+    public synchronized CompletableFuture<Void> patchRoaming(UUID player, String identity,
+        Map<String, Double> changes) {
+        if (closed) return CompletableFuture.failedFuture(new IllegalStateException("Preferences closed"));
+        if (queuedPatch != null && queuedPatch.player.equals(player) && queuedPatch.identity.equals(identity)) {
+            queuedPatch.changes.putAll(changes);
+            return queuedPatch.result;
+        }
+        var pending = new PendingPatch(player, identity);
+        pending.changes.putAll(changes);
+        pending.result = submit(() -> {
+            synchronized (PlayerPreferences.this) {
+                if (queuedPatch == pending) queuedPatch = null;
+            }
+            byte[] existing = read(player, 0, identity);
+            Map<String, Double> merged = new LinkedHashMap<>();
+            if (existing != null) merged.putAll(decodeRoaming(existing));
+            merged.putAll(pending.changes);
+            put(player, 0, identity, encodeRoaming(merged), false);
+            return null;
+        });
+        queuedPatch = pending;
+        return pending.result;
     }
 
     private Map<String, byte[]> all(UUID player, int kind) {
@@ -240,23 +295,32 @@ public final class PlayerPreferences implements AutoCloseable {
     }
 
     private static Map<String, Double> layout(Map<String, Double> values, Set<String> allowed) {
-        if (!allowed.containsAll(values.keySet()))
-            throw new IllegalArgumentException("Stored roaming fields no longer belong to this model");
-        return values;
+        // NamedRoamingSnapshot.retain:32-49. A removed field does not invalidate the other stored values.
+        if (allowed.containsAll(values.keySet())) return values;
+        Map<String, Double> kept = new LinkedHashMap<>(values);
+        kept.keySet()
+            .retainAll(allowed);
+        return Collections.unmodifiableMap(kept);
     }
 
     private static byte[] encodeRoaming(Map<String, Double> values) {
-        if (values.size() > ModelRoamingLimits.MAX_VARIABLES_PER_MODEL)
+        if (values.size() > ModelRoamingLimits.MAX_LOCAL_VARIABLES)
             throw new IllegalArgumentException("Too many roaming fields");
-        ByteBuffer bytes = ByteBuffer.allocate(2 + values.size() * 37)
-            .put((byte) 1)
+        // Preserve the deployed v1 row for 0..128 entries. Wider, local-only snapshots need a 16-bit count.
+        boolean wide = values.size() > ModelRoamingLimits.MAX_VARIABLES_PER_MODEL;
+        ByteBuffer bytes = ByteBuffer.allocate((wide ? 3 : 2) + values.size() * 37);
+        if (wide) bytes.put((byte) 2)
+            .putShort((short) values.size());
+        else bytes.put((byte) 1)
             .put((byte) values.size());
         for (Map.Entry<String, Double> entry : new TreeMap<>(values).entrySet()) {
             byte[] name = utf8(entry.getKey());
             float value = entry.getValue()
                 .floatValue();
-            if (name.length == 0 || name.length > 32 || !Float.isFinite(value))
-                throw new IllegalArgumentException("Invalid roaming value");
+            if (name.length == 0 || name.length > 32
+                || entry.getKey()
+                    .indexOf(0) >= 0
+                || !Float.isFinite(value)) throw new IllegalArgumentException("Invalid roaming value");
             bytes.put((byte) name.length)
                 .put(name)
                 .putFloat(value);
@@ -266,9 +330,10 @@ public final class PlayerPreferences implements AutoCloseable {
 
     private static Map<String, Double> decodeRoaming(byte[] value) {
         ByteBuffer bytes = ByteBuffer.wrap(value);
-        version(bytes);
-        int count = Byte.toUnsignedInt(bytes.get());
-        if (count > ModelRoamingLimits.MAX_VARIABLES_PER_MODEL)
+        int format = Byte.toUnsignedInt(bytes.get());
+        if (format != 1 && format != 2) throw new IllegalArgumentException("Unknown roaming preference format");
+        int count = format == 1 ? Byte.toUnsignedInt(bytes.get()) : Short.toUnsignedInt(bytes.getShort());
+        if (count > (format == 1 ? ModelRoamingLimits.MAX_VARIABLES_PER_MODEL : ModelRoamingLimits.MAX_LOCAL_VARIABLES))
             throw new IllegalArgumentException("Too many roaming fields");
         Map<String, Double> result = new LinkedHashMap<>();
         for (int i = 0; i < count; i++) {
@@ -276,7 +341,7 @@ public final class PlayerPreferences implements AutoCloseable {
             if (size == 0 || size > 32) throw new IllegalArgumentException("Invalid roaming name");
             String name = text(bytes, size);
             float number = bytes.getFloat();
-            if (!Float.isFinite(number) || result.put(name, (double) number) != null)
+            if (name.indexOf(0) >= 0 || !Float.isFinite(number) || result.put(name, (double) number) != null)
                 throw new IllegalArgumentException("Invalid roaming field");
         }
         end(bytes);

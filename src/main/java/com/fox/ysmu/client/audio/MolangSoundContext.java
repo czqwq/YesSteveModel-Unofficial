@@ -3,6 +3,8 @@ package com.fox.ysmu.client.audio;
 import net.minecraft.entity.Entity;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
+
 /** Explicit, nestable legacy evaluator context; closing restores evaluation, it does not stop playback. */
 public final class MolangSoundContext implements AutoCloseable {
 
@@ -18,13 +20,14 @@ public final class MolangSoundContext implements AutoCloseable {
     private MolangSoundContext(Object owner, Entity entity, ResourceLocation model, Object localManager, boolean ui,
         boolean allowEmitting) {
         this.owner = owner;
-        this.entity = entity;
+        this.entity = entity == null && ui && owner instanceof CustomGuiPlayerEntity preview ? preview.getQueryPlayer()
+            : entity;
         this.model = model;
         this.localManager = localManager;
         this.ui = ui;
         this.allowEmitting = allowEmitting;
         this.previous = CURRENT.get();
-        MolangSoundPlayback.bindOwner(owner, model, localManager);
+        MolangSoundPlayback.bindOwner(owner, model);
         CURRENT.set(this);
     }
 
@@ -39,7 +42,8 @@ public final class MolangSoundContext implements AutoCloseable {
     }
 
     public boolean allowsEmitting() {
-        return allowEmitting;
+        // SoundInstanceManager.java:23-26 checks permission when the model emits an instance.
+        return allowEmitting && (!(owner instanceof CustomGuiPlayerEntity preview) || preview.canPlayModelSound());
     }
 
     public Entity entity() {

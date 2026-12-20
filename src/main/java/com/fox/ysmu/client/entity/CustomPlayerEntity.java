@@ -13,7 +13,11 @@ import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.animation.AnimationManager;
 import com.fox.ysmu.client.animation.condition.ConditionArmor;
+import com.fox.ysmu.client.animation.controller.HandItemController;
 import com.fox.ysmu.client.animation.molang.MolangInstructionExecutor;
+import com.fox.ysmu.client.audio.MolangSoundContext;
+import com.fox.ysmu.client.audio.MolangSoundPlayback;
+import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.compat.tacz.TACZCompat;
 import com.fox.ysmu.client.model.CustomPlayerModel;
 
@@ -48,8 +52,10 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
      * <p>
      * Transition lengths are upstream's, from
      * {@code client/controller/collections/PlayerControllerCollection.java:31-71}: the parallel axes, the pre/post
-     * slots and the armor slots are 0, {@code main} is 0.1, both hold controllers are 0.1, {@code swing} is 0,
-     * {@code use} is 0.1, {@code cap} is 0 and the two GUI preview channels are 0. They are not cosmetic: the engine
+     * slots and the armor slots are 0, {@code main} is 0.1 seconds (2 ticks), both hold controllers are 0.1 seconds (2
+     * ticks), {@code swing} is 0,
+     * {@code use} is 0.1 seconds (2 ticks), {@code cap} is 0 and the two GUI preview channels are 0. They are not
+     * cosmetic: the engine
      * pins a controller's clock at 0 in {@code AnimationState.Transitioning} until {@code tick >=
      * transitionLengthTicks} ({@code AnimationController#process}), so a longer length spends the first frames of
      * every state change blending into the clip's first frame and cuts the tail off short one-shots. A model may
@@ -75,12 +81,7 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
                     0,
                     manager.scripted(e -> manager.predicateParallel(e, animationName))));
         }
-        // 具名并行槽位（player.pre_parallel_<非数字后缀>）的备用池：wiki 只定义数字槽位，
-        // 但官方对非数字后缀也发控制器，模型会把整块状态机挂在上面。池子固定 + 运行时路由
-        // （见 OpenYsmPlayerControllerRuntime.resolveControllers），因为 registerControllers
-        // 对每个 animatable 只跑一次，而模型可以随时切换，动态注册会在换模型后失效。
-        // 谓词用 predicateOpenYsmSlot（走状态机），不是 predicateParallel（直接播同名动画）。
-        // 数量由配置 NamedParallelExtraSlots 决定（默认 8，上限见 ControllerUtils）。
+        // Preallocate only the reserve. PlayerControllerOrder binds every discovered name before evaluation.
         for (int i = 0; i < Config.NAMED_PARALLEL_EXTRA_SLOTS; i++) {
             data.addAnimationController(
                 new AnimationController(
@@ -89,18 +90,20 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
                     0,
                     manager.scripted(manager::predicateOpenYsmSlot)));
         }
-        // B-04: upstream registers `player.vehicle` right after the pre-parallel axis, with a 0.1 tick transition
-        // (client/controller/collections/PlayerControllerCollection.java:36).
+        // B-04: upstream registers `player.vehicle` with a 0.1-second transition
+        // (client/controller/collections/PlayerControllerCollection.java:36). The local GeckoLib 3 constructor
+        // stores ticks, so 0.1 seconds is 2 ticks here.
         data.addAnimationController(
-            new AnimationController(this, VEHICLE_CONTROLLER, 0.1f, manager.scripted(manager::predicateVehicle)));
+            new AnimationController(this, VEHICLE_CONTROLLER, 2.0f, manager.scripted(manager::predicateVehicle)));
         data.addAnimationController(
             new AnimationController(
                 this,
                 OPENYSM_PRE_MAIN_CONTROLLER,
                 0,
                 manager.scripted(manager::predicateOpenYsmSlot)));
+        // Upstream PlayerControllerCollection.java:40 uses 0.1 seconds. This constructor is tick-based.
         data.addAnimationController(
-            new AnimationController(this, MAIN_CONTROLLER, 0.1f, manager.scripted(manager::predicateMain)));
+            new AnimationController(this, MAIN_CONTROLLER, 2.0f, manager.scripted(manager::predicateMain)));
         data.addAnimationController(
             new AnimationController(
                 this,
@@ -114,17 +117,9 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
                 0,
                 manager.scripted(manager::predicateOpenYsmSlot)));
         data.addAnimationController(
-            new AnimationController(
-                this,
-                HOLD_OFFHAND_CONTROLLER,
-                0.1f,
-                manager.scripted(manager::predicateOffhandHold)));
+            new HandItemController(this, HOLD_OFFHAND_CONTROLLER, manager.scripted(manager::predicateOffhandHold)));
         data.addAnimationController(
-            new AnimationController(
-                this,
-                HOLD_MAINHAND_CONTROLLER,
-                0.1f,
-                manager.scripted(manager::predicateMainhandHold)));
+            new HandItemController(this, HOLD_MAINHAND_CONTROLLER, manager.scripted(manager::predicateMainhandHold)));
         data.addAnimationController(
             new AnimationController(
                 this,
@@ -157,23 +152,20 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
                 OPENYSM_PRE_USE_CONTROLLER,
                 0,
                 manager.scripted(manager::predicateOpenYsmSlot)));
+        // Upstream PlayerControllerCollection.java:59 uses 0.1 seconds. This constructor is tick-based.
         data.addAnimationController(
-            new AnimationController(this, USE_CONTROLLER, 0.1f, manager.scripted(manager::predicateUse)));
+            new AnimationController(this, USE_CONTROLLER, 2.0f, manager.scripted(manager::predicateUse)));
         data.addAnimationController(
             new AnimationController(
                 this,
                 OPENYSM_POST_USE_CONTROLLER,
                 0,
                 manager.scripted(manager::predicateOpenYsmSlot)));
-        // Upstream registers `player.passenger` after the use axis, also at 0.1
-        // (PlayerControllerCollection.java:59).
+        // Upstream registers `player.passenger` after the use axis at 0.1 seconds
+        // (PlayerControllerCollection.java:62-63). This constructor is tick-based.
         data.addAnimationController(
-            new AnimationController(this, PASSENGER_CONTROLLER, 0.1f, manager.scripted(manager::predicatePassenger)));
-        // 槽位后缀控制器（player.<slot>_<后缀>）的共享备用池（SOURCE CustomPlayerEntity.java:98-110）：
-        // 位置与 SOURCE 一致——所有基槽位之后、cap_controller 之前；池控制器名里没有模型信息，
-        // 由运行时按当前模型路由。构造与具名并行池相同（manager.scripted 包装 + predicateOpenYsmSlot），
-        // 不加 .setAdditiveRotation(true)：SOURCE 的槽位后缀池没有它（只有具名并行池 parallel_extra_* 有，见下）。
-        // 数量由配置 SlotExtraControllers 决定（默认 8，上限见 ControllerUtils）。
+            new AnimationController(this, PASSENGER_CONTROLLER, 2.0f, manager.scripted(manager::predicatePassenger)));
+        // PlayerControllerOrder moves the bound pool entries beside their owning pre/post family.
         for (int i = 0; i < Config.SLOT_EXTRA_CONTROLLERS; i++) {
             data.addAnimationController(
                 new AnimationController(
@@ -188,6 +180,13 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
         // cap 会以覆盖方式写回同一根骨骼，把 parallel 的旋转贡献整条抹掉。
         data.addAnimationController(
             new AnimationController(this, CAP_CONTROLLER, 0f, manager.scripted(manager::predicateCap)));
+        // PlayerControllerCollection.java:67-76,97-100. Preview-only channels precede additive parallel clips.
+        if (this instanceof CustomGuiPlayerEntity) {
+            data.addAnimationController(
+                new AnimationController(this, HOVER_CONTROLLER, 0f, manager.scripted(manager::predicateHover)));
+            data.addAnimationController(
+                new AnimationController(this, FOCUS_CONTROLLER, 0f, manager.scripted(manager::predicateFocus)));
+        }
         for (int i = 0; i < 8; i++) {
             String controllerName = String.format("parallel_%d_controller", i);
             String animationName = String.format("parallel%d", i);
@@ -201,7 +200,7 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
                         // 不含位移/缩放）。见 AnimationController#setAdditiveRotation。
                         .setAdditiveRotation(true));
         }
-        // 高优先级并行族的具名槽位，同样的固定池（parallel_* 有旋转叠加语义，
+        // 高优先级并行族的具名槽位，同样的预留池（parallel_* 有旋转叠加语义，
         // 池控制器走同一条 predicateOpenYsmSlot → tryApplyController 混合路径）。
         for (int i = 0; i < Config.NAMED_PARALLEL_EXTRA_SLOTS; i++) {
             data.addAnimationController(
@@ -213,22 +212,18 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
                         // SOURCE CustomPlayerEntity.java:133 同样给具名并行池打开旋转叠加。
                         .setAdditiveRotation(true));
         }
-        // 为每个盔甲槽位注册控制器，使用1-4的索引值
-        for (int slotIndex = 1; slotIndex <= 4; slotIndex++) {
-            String controllerName = String.format("%s_controller", ConditionArmor.getSlotNameFromIndex(slotIndex));
-            int finalSlotIndex = slotIndex;
-            data.addAnimationController(
-                new AnimationController(
-                    this,
-                    controllerName,
-                    0,
-                    manager.scripted(e -> manager.predicateArmor(e, finalSlotIndex))));
+        // ArmorControllerDiscovery.java:49-55 excludes preview subjects, including their scripted slots.
+        if (!(this instanceof CustomGuiPlayerEntity)) {
+            for (int slotIndex : ConditionArmor.EQUIPMENT_SLOTS) {
+                String controllerName = ConditionArmor.bodyControllerName(slotIndex);
+                data.addAnimationController(
+                    new AnimationController(
+                        this,
+                        controllerName,
+                        0,
+                        manager.scripted(e -> manager.predicateArmor(e, slotIndex))));
+            }
         }
-        // GUI preview channels, after the cap controller so a hover/focus animation wins for the bones they share.
-        data.addAnimationController(
-            new AnimationController(this, HOVER_CONTROLLER, 0f, manager.scripted(manager::predicateHover)));
-        data.addAnimationController(
-            new AnimationController(this, FOCUS_CONTROLLER, 0f, manager.scripted(manager::predicateFocus)));
         wireControllerListeners(data);
     }
 
@@ -243,29 +238,42 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
     protected void wireControllerListeners(AnimationData data) {
         data.getAnimationControllers()
             .values()
-            .forEach(controller -> {
-                controller.registerPlaybackStoppedListener(com.fox.ysmu.client.audio.MolangSoundPlayback::stopAll);
-                controller.registerCustomInstructionListener(event -> {
-                    try (com.fox.ysmu.client.audio.MolangSoundContext ignored = soundContext(event.getController())) {
-                        // Diagnostic attribution (controller name) rides along so a malformed timeline instruction
-                        // failure names its controller instead of leaving a bare fragment.
-                        MolangInstructionExecutor.execute(
-                            event.program,
-                            event.getController()
-                                .getName());
-                    }
-                });
-                // Player/NPC world sounds belong to their real entity, not the renderer's shared animatable.
-                // Detached GUI tiles own an independent UI scope; each concurrent holder owns its local token.
-                controller.registerSoundListener(event -> {
-                    try (com.fox.ysmu.client.audio.MolangSoundContext ignored = soundContext(event.getController())) {
-                        String ctrlName = event.getController()
-                            .getName();
-                        com.fox.ysmu.client.audio.YSMSoundManager
-                            .onSoundKeyframe(getPlayer(), ctrlName, event.sound, getMainModel());
-                    }
-                });
-            });
+            .forEach(this::wireController);
+    }
+
+    /** Extra discovered names receive the same script, timeline, sound and stop hooks as the initial set. */
+    public void registerExtraController(AnimationData data, String name, boolean additive) {
+        AnimationManager manager = AnimationManager.getInstance();
+        var controller = new AnimationController<CustomPlayerEntity>(
+            this,
+            name,
+            0,
+            manager.scripted(manager::predicateOpenYsmSlot)).setAdditiveRotation(additive);
+        wireController(controller);
+        data.addAnimationController(controller);
+    }
+
+    private void wireController(AnimationController<?> controller) {
+        controller.registerPlaybackStoppedListener(MolangSoundPlayback::stopAll);
+        controller.registerCustomInstructionListener(event -> {
+            try (MolangSoundContext ignored = soundContext(event.getController())) {
+                // Diagnostic attribution (controller name) rides along so a malformed timeline instruction
+                // failure names its controller instead of leaving a bare fragment.
+                MolangInstructionExecutor.execute(
+                    event.program,
+                    event.getController()
+                        .getName());
+            }
+        });
+        // Player/NPC world sounds belong to their real entity, not the renderer's shared animatable.
+        // Detached GUI tiles own an independent UI scope; each concurrent holder owns its local token.
+        controller.registerSoundListener(event -> {
+            try (MolangSoundContext ignored = soundContext(event.getController())) {
+                String ctrlName = event.getController()
+                    .getName();
+                YSMSoundManager.onSoundKeyframe(getPlayer(), ctrlName, event.sound, getMainModel());
+            }
+        });
     }
 
     /** Detached GUI animatables override the query owner without changing preview predicate routing. */
@@ -273,12 +281,12 @@ public class CustomPlayerEntity implements IAnimatable, IMolangPhysicsScope {
         return getPlayer();
     }
 
-    private com.fox.ysmu.client.audio.MolangSoundContext soundContext(AnimationController<?> controller) {
+    private MolangSoundContext soundContext(AnimationController<?> controller) {
         net.minecraft.entity.Entity entity = getMolangEntity();
         boolean ui = entity == null || this instanceof CustomGuiPlayerEntity;
         // World renderer reuses one animatable: the real entity is the stable owner.
         Object owner = ui ? this : entity == null ? this : entity;
-        return com.fox.ysmu.client.audio.MolangSoundContext.push(
+        return MolangSoundContext.push(
             owner,
             ui ? null : entity,
             getMainModel(),

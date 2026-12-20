@@ -8,6 +8,7 @@ import javax.annotation.Nullable;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.model.roaming.ModelRoamingKey;
+import com.fox.ysmu.util.DeferredWork;
 
 /**
  * Which roaming-variable namespace a model uses, remembered on the client from the OpenYSM sync payload.
@@ -41,12 +42,16 @@ public final class ClientRoamingKeys {
         if (modelId == null) {
             return;
         }
-        KEYS.put(modelId, ModelRoamingKey.of(modelHashHex, modelId.toString()));
+        int key = ModelRoamingKey.of(modelHashHex, modelId.toString());
+        KEYS.put(modelId, key);
         // The identity the config-action wire compares is the same content hash the roaming key is derived from: the
         // client has no other model digest (upstream compares the config identity its server-side Settings proto
         // recomputes, network/forge/ExpressionProtocol.java:55-70, and .agent/model-config-upstream-research.md §2.7
         // maps that to RawProperties.sha256). File it beside the key rather than deriving it again at the call site.
         CONTENT_HASHES.put(modelId, modelHashHex == null ? "" : modelHashHex);
+        // Model metadata may be published after the server's tracking snapshot or after an engine cache reset.
+        if (ClientRoamingStore.containsModel(key))
+            DeferredWork.client(() -> ClientRoamingSync.modelAvailable(modelId, key));
     }
 
     /**

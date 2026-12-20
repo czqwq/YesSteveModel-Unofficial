@@ -8,6 +8,8 @@ import java.util.Map;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.google.gson.Gson;
 
+import software.bernie.geckolib3.geo.raw.pojo.ExtraInfo;
+
 /**
  * A detached snapshot of the settings declarations, never an image or geometry resource.
  * Upstream ModelInfoView:69-87,133-142 keeps ordered pairs, buttons/forms and classifications together.
@@ -21,8 +23,11 @@ public final class WheelDeclarations {
 
     public static final class Values {
 
+        // CatalogModelMetadata.java:11-29. Keep searchable text available before loading the geometry.
+        public ExtraInfo catalogInfo;
         public String sha256 = "";
         public String stableModelId = "";
+        public boolean hasRoamingDeclaration;
         public List<String> roamingFields = new ArrayList<>();
         public Map<String, String> animations = new LinkedHashMap<>();
         public List<RawYsmModel.ExtraAnimationButton> buttons = new ArrayList<>();
@@ -34,16 +39,31 @@ public final class WheelDeclarations {
         json = GSON.toJson(values);
     }
 
+    public static WheelDeclarations snapshot(Values values) {
+        return new WheelDeclarations(values);
+    }
+
     public static WheelDeclarations empty() {
         return new WheelDeclarations(new Values());
     }
 
     public static WheelDeclarations from(RawYsmModel.RawProperties properties) {
+        return from(properties, properties == null ? null : properties.roamingFields);
+    }
+
+    public static WheelDeclarations from(RawYsmModel.RawProperties properties, List<String> fields) {
+        return from(properties, fields, null);
+    }
+
+    public static WheelDeclarations from(RawYsmModel.RawProperties properties, List<String> fields,
+        ExtraInfo catalogInfo) {
         Values values = new Values();
+        values.catalogInfo = catalogInfo;
+        values.roamingFields = fields == null ? new ArrayList<>() : fields;
         if (properties != null) {
+            values.hasRoamingDeclaration = properties.hasRoamingDeclaration;
             values.sha256 = properties.sha256;
             values.stableModelId = properties.stableModelId == null ? "" : properties.stableModelId;
-            values.roamingFields = properties.roamingFields == null ? new ArrayList<>() : properties.roamingFields;
             values.animations = properties.extraAnimations;
             values.buttons = properties.extraAnimationButtons;
             values.classifies = properties.extraAnimationClassifies;

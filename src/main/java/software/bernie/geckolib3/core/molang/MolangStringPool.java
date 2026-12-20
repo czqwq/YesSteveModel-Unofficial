@@ -3,6 +3,8 @@ package software.bernie.geckolib3.core.molang;
 import java.util.HashMap;
 import java.util.Map;
 
+import com.eliotlash.mclib.math.Constant;
+
 public final class MolangStringPool {
 
     public static final int EMPTY_ID = 0;
@@ -24,6 +26,23 @@ public final class MolangStringPool {
     private static int nextId = STRING_ID_BASE;
 
     private MolangStringPool() {}
+
+    /** A literal still evaluates to the legacy number. Overloaded calls can recover its exact text. */
+    public static final class Literal extends Constant {
+
+        private static final long serialVersionUID = 1L;
+        public final String text;
+
+        Literal(int handle) {
+            super(handle);
+            text = handle == EMPTY_ID ? "" : MolangStringPool.get(handle);
+        }
+
+        // A baked graph can be read in a new JVM with different pool assignments.
+        private Object readResolve() {
+            return new Literal(intern(text));
+        }
+    }
 
     public static synchronized int intern(String value) {
         if (value == null || value.isEmpty()) {

@@ -1,9 +1,11 @@
 package com.fox.ysmu.client.animation.store;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
@@ -80,6 +82,9 @@ import software.bernie.geckolib3.file.AnimationFile;
  */
 public final class AnimationStore implements AutoCloseable {
 
+    /** RenderTargetExpressionModule.java:84-86,215-216. The 1.7 binder learns warnings lazily, one clip at a time. */
+    public record ExpressionWarning(String modelPath, String sourceLocation, String detail) {}
+
     @Nullable
     private AnimationBinder binder;
     @Nullable
@@ -88,6 +93,8 @@ public final class AnimationStore implements AutoCloseable {
     private final Map<String, Animation> local = new LinkedHashMap<>();
     /** Names whose bind threw, or which the payload turned out not to define. Never retried. */
     private final Set<String> failures = new LinkedHashSet<>();
+    private final List<ExpressionWarning> warnings = new ArrayList<>();
+    private final List<ExpressionWarning> warningView = Collections.unmodifiableList(warnings);
     private boolean closed;
 
     private AnimationStore(@Nullable AnimationBinder binder, @Nullable AnimationStore fallback) {
@@ -139,7 +146,12 @@ public final class AnimationStore implements AutoCloseable {
      * @param animations the clips, normally {@link AnimationFile#animations}; {@code null} means the empty store
      */
     public static AnimationStore eager(@Nullable Map<String, Animation> animations) {
+        return eager(animations, List.of());
+    }
+
+    static AnimationStore eager(@Nullable Map<String, Animation> animations, List<ExpressionWarning> warnings) {
         AnimationStore store = new AnimationStore(null, null);
+        store.warnings.addAll(warnings);
         if (animations != null) {
             animations.forEach((name, animation) -> {
                 if (name == null || animation == null || isRejectedName(name)) {
@@ -222,6 +234,11 @@ public final class AnimationStore implements AutoCloseable {
         return this.closed;
     }
 
+    /** Like AnimationStore.java:206-207, these belong to this execution only, never its default fallback. */
+    public List<ExpressionWarning> statementWarnings() {
+        return warningView;
+    }
+
     /**
      * Releases every bound clip and drops the payload reference, after which the store answers absence - upstream's
      * {@code close} ({@code :324-331}).
@@ -238,6 +255,7 @@ public final class AnimationStore implements AutoCloseable {
         this.closed = true;
         this.local.clear();
         this.failures.clear();
+        this.warnings.clear();
         this.binder = null;
         this.fallback = null;
     }
@@ -270,7 +288,7 @@ public final class AnimationStore implements AutoCloseable {
         }
         Animation built;
         try {
-            built = this.binder.bind(name);
+            built = this.binder.bind(name, warnings::add);
         } catch (Exception failure) {
             this.failures.add(name);
             reportFailure(name, failure);

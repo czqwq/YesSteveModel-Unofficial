@@ -34,6 +34,7 @@
     }
   },
   "properties": {
+    "origin_ver": "2.6.5",
     "height_scale": 0.7,
     "width_scale": 0.7,
     "extra_animation": {
@@ -68,7 +69,7 @@
     "render_layers_first": false,
     "free": true,
     "disable_preview_rotation": false,
-    "all_cutout": false
+    "force_culling": false
   },
   "files": {
     "player": {

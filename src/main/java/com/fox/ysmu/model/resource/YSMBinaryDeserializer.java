@@ -160,6 +160,12 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         this.format = format;
         this.model = new RawYsmModel();
         this.model.formatVersion = this.format;
+        int flags = SyncPlayerUpdates.flags(decompressedData);
+        if (flags != 0) {
+            reader.getRawBuf()
+                .skipBytes(SyncPlayerUpdates.payloadOffset(decompressedData, flags));
+            framedPayload = decompressedData;
+        }
         this.model.properties.originVer = ModelOriginVersion.toModVersion(ModelOriginVersion.LEGACY);
         this.bakedPayload = true;
     }
@@ -206,6 +212,8 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         }
     }
 
+    private byte[] framedPayload;
+
     private RawYsmModel deserializeInternal(boolean closeOnExit) {
         if (nativeBacked) {
             if (closeOnExit) reader.close();
@@ -234,6 +242,10 @@ public class YSMBinaryDeserializer implements AutoCloseable {
         }
         try {
             deserializeModern();
+            if (framedPayload != null) {
+                SyncPlayerUpdates.apply(model, SyncPlayerUpdates.flags(framedPayload), framedPayload);
+                framedPayload = null;
+            }
             return model;
         } catch (RuntimeException | Error failure) {
             markFailure("modern");

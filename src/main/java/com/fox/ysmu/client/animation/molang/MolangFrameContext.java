@@ -8,8 +8,10 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
 import com.eliotlash.mclib.math.Operation;
+import com.fox.ysmu.client.preview.DetachedPreviewTarget;
 import com.fox.ysmu.model.resource.ModelOriginVersion;
 
+import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
@@ -31,6 +33,8 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * <li>{@code ysm.play_sound}/{@code ysm.stop_sound}/{@code ysm.stop_all_sounds} need the model the frame belongs
  * to, so a sound name is resolved against the model that declared it rather than against every model the client
  * happens to hold ({@link #getMainModelId()}).</li>
+ * <li>{@code ysm.rendering_in_shadow()} reads the render pass attached to the same frame event, exposed here because
+ * the keyframe parser's {@code Function} instances do not receive an {@code AnimationEvent} parameter.</li>
  * </ul>
  *
  * <p>
@@ -41,7 +45,8 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * <li>non-players: {@code AnimationManager#predicateEntityLocomotion}, the only per-frame entry that sees a
  * non-player animatable.</li>
  * </ul>
- * Both run on the render thread. The deltas use the same definition as {@code AnimationRegister}'s
+ * Both run on the render thread. The event-backed entry points publish the event's {@link RenderContext} alongside
+ * the entity. The deltas use the same definition as {@code AnimationRegister}'s
  * {@code query.position_delta} variable ({@code posX - prevPosX} and friends). Outside a published frame - a
  * preview, or before the first render - the accessors answer 0/null rather than a previous entity's values,
  * because every publish overwrites the whole record.
@@ -58,6 +63,7 @@ public final class MolangFrameContext {
      */
     private Entity entity;
     private ResourceLocation mainModelId;
+    private RenderContext renderContext = RenderContext.NONE;
     private double deltaX;
     private double deltaY;
     private double deltaZ;
@@ -77,6 +83,13 @@ public final class MolangFrameContext {
      * {@code null} when the caller has no model to name.
      */
     public static void begin(Entity entity, @Nullable ResourceLocation mainModelId) {
+        begin(entity, mainModelId, RenderContext.NONE);
+    }
+
+    /** Publishes the render pass attached to the current animation event alongside its frame subject. */
+    public static void begin(Entity entity, @Nullable ResourceLocation mainModelId,
+        @Nullable RenderContext renderContext) {
+        QueryDebugOutputFunction.clear();
         MolangFrameContext context = CURRENT.get();
         if (entity == null) {
             context.clear();
@@ -84,10 +97,13 @@ public final class MolangFrameContext {
         }
         context.entity = entity;
         context.mainModelId = mainModelId;
-        GeoModel model = mainModelId == null ? null
-            : GeckoLibCache.getInstance()
-                .getGeoModels()
-                .get(mainModelId);
+        context.renderContext = renderContext == null ? RenderContext.NONE : renderContext;
+        var preview = DetachedPreviewTarget.current(mainModelId);
+        GeoModel model = preview != null ? preview.model()
+            : mainModelId == null ? null
+                : GeckoLibCache.getInstance()
+                    .getGeoModels()
+                    .get(mainModelId);
         String release = model == null || model.properties == null ? null : model.properties.getOriginRelease();
         if (release == null && model != null
             && model.properties != null
@@ -100,8 +116,22 @@ public final class MolangFrameContext {
         context.deltaZ = entity.posZ - entity.prevPosZ;
     }
 
-    /** Clears the frame's subject; safe to call repeatedly. */
+    /** The pass attached to the current animation event, or {@link RenderContext#NONE} outside that frame. */
+    public static RenderContext getRenderContext() {
+        return CURRENT.get().renderContext;
+    }
+
+    /** Temporarily binds an animation event's pass and returns the pass that must be restored afterward. */
+    public static RenderContext swapRenderContext(@Nullable RenderContext renderContext) {
+        MolangFrameContext context = CURRENT.get();
+        RenderContext previous = context.renderContext;
+        context.renderContext = renderContext == null ? RenderContext.NONE : renderContext;
+        return previous;
+    }
+
+    /** Upstream RenderBuiltins.renderingInShadow reads the active event's irisShadow flag. */
     public static void end() {
+        QueryDebugOutputFunction.clear();
         CURRENT.get()
             .clear();
     }
@@ -167,6 +197,7 @@ public final class MolangFrameContext {
         Operation.setDivZeroFallback(false);
         this.entity = null;
         this.mainModelId = null;
+        this.renderContext = RenderContext.NONE;
         this.deltaX = 0.0D;
         this.deltaY = 0.0D;
         this.deltaZ = 0.0D;

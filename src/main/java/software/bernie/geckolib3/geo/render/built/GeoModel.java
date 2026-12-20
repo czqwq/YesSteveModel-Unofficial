@@ -3,12 +3,17 @@ package software.bernie.geckolib3.geo.render.built;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 import javax.annotation.Nullable;
+
+import com.fox.ysmu.client.model.locator.VehicleLocator;
+import com.fox.ysmu.model.resource.mxc.PlayerPhysics;
 
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import software.bernie.geckolib3.geo.raw.pojo.ModelProperties;
@@ -40,6 +45,7 @@ public class GeoModel implements Serializable {
      * engine cache while keeping the pinned default's.
      */
     public transient long nativeHandle = 0L;
+    public transient PlayerPhysics.Prepared playerPhysics;
 
     /**
      * Lazily built locator-group index, keyed by group base name (see {@link #locatorGroup(String)}).
@@ -151,7 +157,7 @@ public class GeoModel implements Serializable {
         if (bone == null) {
             return;
         }
-        if (isLocatorGroupName(bone.name, baseName)) {
+        if (baseName.equals(GeoLocatorType.groupName(bone.name))) {
             found.add(bone);
         }
         for (GeoBone childBone : bone.childBones) {
@@ -159,19 +165,35 @@ public class GeoModel implements Serializable {
         }
     }
 
-    /** Upstream's {@code GeoLocatorType#getByBoneName} name rule, kept character-for-character. */
-    private static boolean isLocatorGroupName(String boneName, String baseName) {
-        if (boneName == null || boneName.isEmpty()) {
-            return false;
+    /** GeoModel.java:40-70,88-98. The deserialized 1.7 cache binds its domain at publication. */
+    private transient GeoLocatorType locatorType;
+    private transient Map<Integer, GeoBone> passengerBones;
+
+    public void bindLocators(GeoLocatorType type) {
+        locatorType = type;
+        passengerBones = null;
+        if (type instanceof VehicleLocator vehicle) {
+            passengerBones = new HashMap<>();
+            for (GeoBone bone : locatorGroup(vehicle.passenger)) {
+                int seat = vehicle.passengerSeat(bone.name);
+                if (seat >= 0) passengerBones.put(seat, bone);
+            }
         }
-        int suffixStart = boneName.length();
-        while (suffixStart > 0 && Character.isDigit(boneName.charAt(suffixStart - 1))) {
-            suffixStart--;
-        }
-        if (suffixStart > 0 && suffixStart < boneName.length()) {
-            boneName = boneName.substring(0, suffixStart);
-        }
-        return boneName.equals(baseName);
+    }
+
+    public GeoLocatorType locatorType() {
+        return locatorType;
+    }
+
+    public List<GeoBone> locatorGroup(GeoLocator locator) {
+        return locator != null && locator.type() == locatorType ? locatorGroup(locator.name())
+            : Collections.emptyList();
+    }
+
+    /** The Java renderer consumes a bone directly instead of a native matrix index. */
+    @Nullable
+    public GeoBone passengerBone(int seat) {
+        return passengerBones == null ? null : passengerBones.get(seat);
     }
 
     /**

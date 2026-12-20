@@ -1,8 +1,22 @@
 package com.fox.ysmu.model.resource;
 
+import com.fox.ysmu.nativebridge.NativePhysics;
+import com.fox.ysmu.model.resource.mxc.RecordingCheck;
+import com.fox.ysmu.client.render.PhysicsBonePose;
+import software.bernie.geckolib3.geo.render.built.GeoBone;
+import software.bernie.geckolib3.geo.render.built.GeoModel;
+import com.fox.ysmu.nativebridge.NativePhysics.Root;
+import com.fox.ysmu.nativebridge.NativePhysics.Action;
+import com.fox.ysmu.nativebridge.NativePhysics.Result;
+import com.fox.ysmu.model.resource.mxc.PlayerPhysics.Prepared;
+
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+
+import com.fox.ysmu.Config;
+import com.eliotlash.mclib.math.IValue;
+import software.bernie.geckolib3.core.molang.MolangActionPermission;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -79,6 +93,60 @@ public final class GeometryParseCheck {
 
     // ---------------------------------------------------------------- end to end
 
+    // PlayerUpdatePropertiesTest.java:47-108, including absent vs explicit false across host sync.
+    private static void checkPlayerUpdates(Path model) throws Exception {
+        for (String key : List.of("individual_extra_player_update", "individual_shadow_player_update")) {
+            for (String bad : List.of("null", "1", "0", "\"false\"", "\"true\"", "[]", "{}")) {
+                String value = "{\"properties\":{\"" + key + "\":" + bad + "}," + ysmJson().substring(1);
+                Files.write(model.resolve("ysm.json"), utf8(value));
+                try (var loader = new YSMFolderDeserializer(model)) {
+                    loader.deserialize();
+                    check(false, "accepted " + key + " " + bad);
+                } catch (IOException failure) {
+                    check(failure.getMessage().contains("properties." + key), "diagnostic " + key + " " + bad);
+                }
+            }
+        }
+        Boolean[] values = { null, false, true };
+        for (String version : List.of("2.6.5", "3.0.0", "3.0.0-rc.1", "4.0.0", "", "2..5")) {
+            for (Boolean extra : values) {
+                for (Boolean shadow : values) {
+                    String properties = "\"origin_ver\":\"" + version + "\""
+                        + (extra == null ? "" : ",\"individual_extra_player_update\":" + extra)
+                        + (shadow == null ? "" : ",\"individual_shadow_player_update\":" + shadow);
+                    Files.write(model.resolve("ysm.json"), utf8("{\"properties\":{" + properties + "}," + ysmJson().substring(1)));
+                    boolean nativeEnabled = Config.ENABLE_RUST_NATIVE;
+                    try (var loader = new YSMFolderDeserializer(model);
+                        var payload = YSMBinarySerializer.serialize(loader.deserialize(), 32, true)) {
+                        byte[] bytes = payload.toArray();
+                        for (boolean nativeMode : new boolean[] { false, true }) {
+                            Config.ENABLE_RUST_NATIVE = nativeMode;
+                            try (var reader = new YSMBinaryDeserializer(bytes, 32)) {
+                                var copy = reader.deserializeKeepOpen();
+                                reader.parseYSMFooter(copy);
+                                check(copy.properties.individualExtraPlayerUpdate == extra
+                                    && copy.properties.individualShadowPlayerUpdate == shadow, "update presence " + properties);
+                                boolean legacy = version.equals("2.6.5");
+                                for (boolean direct : new boolean[] { true, false }) {
+                                    var data = RawYsmModelAdapter.toLegacyModelData(copy, "display", direct);
+                                    var geometry = direct ? data.getPreParsedGeometry().get("main")
+                                        : Converter.fromJsonString(new String(data.getModel().get("main"), StandardCharsets.UTF_8));
+                                    var props = geometry.getMinecraftGeometry()[0].getProperties();
+                                    check(props.individualExtraPlayerUpdate() == (extra == null ? legacy : extra)
+                                        && props.individualShadowPlayerUpdate() == (shadow == null ? legacy : shadow),
+                                        "update defaults " + properties + " direct " + direct);
+                                }
+                                check(copy.footer.time == 0 && copy.footer.unkInt1 == 0, "footer alignment");
+                            }
+                        }
+                    } finally {
+                        Config.ENABLE_RUST_NATIVE = nativeEnabled;
+                    }
+                }
+            }
+        }
+    }
+
     private static void checkEndToEnd(Path root) throws Exception {
         Path model = root.resolve("model");
         Files.createDirectories(model.resolve("models"));
@@ -95,6 +163,17 @@ public final class GeometryParseCheck {
         try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(model)) {
             raw = deserializer.deserialize();
         }
+        check(!raw.properties.allCutout, "no culling property");
+        checkPlayerUpdates(model);
+        checkPhysics(model);
+        for (String properties : List.of("\"force_culling\":true", "\"all_cutout\":true",
+            "\"force_culling\":false,\"all_cutout\":true", "\"all_cutout\":false,\"force_culling\":true")) {
+            Files.write(model.resolve("ysm.json"), utf8("{\"properties\":{" + properties + "}," + ysmJson().substring(1)));
+            try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(model)) {
+                check(deserializer.deserialize().properties.allCutout, "culling aliases " + properties);
+            }
+        }
+        Files.write(model.resolve("ysm.json"), utf8(ysmJson()));
         check(raw.mainEntity.mainModel != null, "main geometry parsed");
         check("geometry.main".equals(raw.mainEntity.mainModel.identifier), "main geometry identifier");
         check(raw.mainEntity.mainModel.bones.size() == 2, "main geometry bone count");
@@ -121,6 +200,192 @@ public final class GeometryParseCheck {
         check(
             "geometry.boat".equals(raw.vehicles.get("vehicle_0").model.identifier),
             "vehicle geometry identifier");
+        checkTargetMaterials(raw);
+    }
+
+    private static void checkTargetMaterials(RawYsmModel raw) throws Exception {
+        var projectile = raw.projectiles.get("projectile_0");
+        var vehicle = raw.vehicles.get("vehicle_0");
+        projectile.model.sourceJson = null;
+        vehicle.model.sourceJson = null;
+        projectile.matchIds = new String[] { "arrow" };
+        vehicle.matchIds = new String[] { "boat" };
+        raw.properties.defaultTexture = "alternate";
+        raw.properties.originVer = "2.6.0";
+        raw.properties.allCutout = true;
+        var variant = new RawYsmModel.RawTexture();
+        variant.name = "alternate";
+        variant.sourceFileName = "unrelated.png";
+        variant.imageFormat = 2;
+        variant.data = pngBytes();
+        projectile.textures.put(variant.name, variant);
+        for (boolean direct : new boolean[] { true, false }) {
+            var model = RawYsmModelAdapter.toLegacyModelData(raw, "display", direct);
+            for (String part : List.of("projectile_arrow", "vehicle_boat")) {
+                var geometry = direct ? model.getPreParsedGeometry().get(part)
+                    : Converter.fromJsonString(new String(model.getModel().get(part), StandardCharsets.UTF_8));
+                var props = geometry.getMinecraftGeometry()[0].getProperties();
+                var expected = part.equals("projectile_arrow") ? "alternate.png" : "skin.png";
+                check(expected.equals(props.getDefaultTexture()), "target texture " + part + " direct=" + direct);
+                check(model.getTexture().containsKey(part + "_" + expected), "published texture " + part);
+                check(Boolean.TRUE.equals(props.getForceCulling())
+                    && props.getOriginVersion() == ModelOriginVersion.fromModVersion(raw.properties.originVer),
+                    "target material settings " + part + " direct=" + direct);
+            }
+        }
+    }
+
+    private static void checkNativePhysics(Prepared plan, float[] initial, float[] sample) {
+        if (!NativePhysics.available()) {
+            check(!System.getProperty("os.name").startsWith("Windows") || !System.getProperty("os.arch").equals("amd64"),
+                "bundled Windows physics library");
+            return;
+        }
+        float[] pose = new float[28];
+        for (int i : new int[] {6, 7, 8, 20, 21, 22}) pose[i] = 1;
+        var root = new Root(0, 0, 0, 0, 0, 0, 1);
+        float[] delta = new float[7];
+        var binding = new NativePhysics(plan, initial, sample);
+        try (binding) {
+            var header = RecordingCheck.header(plan, binding);
+            check(plan.dynamicCount == 1 && binding.boneIndex(0) == 1, "native sorted dynamic indices");
+            check(binding.process(0, Action.HOLD, 0, root, pose, null, delta) == Result.SKIPPED, "validate hold");
+            binding.setDebugContactCapture(0, true);
+            if (initial != null) check(binding.resolve(initial), "native template resolution");
+            check(binding.process(0, Action.RESET, 0, root, pose, sample, delta) == Result.RESET, "native reset");
+            var resetSnapshot = binding.snapshot(0, true);
+            check(binding.process(0, Action.REUSE, 0, root, pose, null, delta) == Result.SKIPPED, "native reuse");
+            check(binding.process(1, Action.RESET, 0, root, pose, sample, delta) == Result.RESET, "inventory world");
+            check(binding.process(0, Action.ADVANCE, 0.05, new Root(0.1, 0, 0, 0, 0, 0, 1), pose, sample, delta)
+                == Result.OK, "native advance");
+            for (float value : delta) check(Float.isFinite(value), "finite Jolt delta");
+            check(Math.abs(delta[0]) + Math.abs(delta[3]) + Math.abs(delta[4]) + Math.abs(delta[5]) > 0.000001,
+                "physical displacement " + Arrays.toString(delta));
+            var diagnostic = binding.snapshot(0, true);
+            check(diagnostic.contactsSampled() && diagnostic.hasGravityFactors() && diagnostic.bodyCount() == 3
+                && diagnostic.jointCount() == 1 && diagnostic.distanceJointCount() == 0, "recording snapshot");
+            check(diagnostic.body(0).shape() == 1 && diagnostic.joint(0).bodyA() != diagnostic.joint(0).bodyB()
+                && diagnostic.gravity().y() == sample[1], "debug layout");
+            RecordingCheck.run(header, pose, delta, resetSnapshot, diagnostic);
+            binding.setDebugContactCapture(0, false);
+            var model = new GeoModel();
+            var parent = new GeoBone();
+            var child = new GeoBone();
+            parent.name = "root";
+            child.name = "child";
+            child.parent = parent;
+            parent.childBones.add(child);
+            model.topLevelBones.add(parent);
+            var draw = new PhysicsBonePose(model, plan.bones, plan.dynamicCount);
+            child.setRotationX(0.125f);
+            child.setPositionX(3);
+            float[] before = draw.capture().clone();
+            draw.apply(binding, delta);
+            check(child.getPositionX() == 3 - 16 * delta[0] && parent.getPositionX() == 0,
+                "parent-local metre to pixel conversion");
+            draw.restore();
+            check(Arrays.equals(before, draw.capture()), "restore animation after Jolt draw");
+            float half = (float) Math.sqrt(0.5);
+            draw.apply(binding, new float[] {1, 2, 3, half, 0, 0, half});
+            check(Math.abs(child.getRotationX() - Math.PI / 2 - 0.125) < 1e-5 && child.getPositionX() == -13
+                && child.getPositionY() == 32 && child.getPositionZ() == 48, "compose rotation and translation");
+            draw.restore();
+            check(Arrays.equals(before, draw.capture()), "no cross-draw contamination");
+            pose[6] = -1;
+            check(binding.process(0, Action.ADVANCE, 0.05, root, pose, sample, delta) == Result.INVALID_INPUT
+                && binding.invalidInput().contains("root"), "invalid scale and diagnostic");
+        }
+        binding.close();
+        try {
+            binding.process(0, Action.RESET, 0, root, pose, sample, delta);
+            check(false, "closed world");
+        } catch (IllegalStateException expected) {
+            check(true, "closed world");
+        }
+    }
+
+    private static void checkPhysics(Path model) throws Exception {
+        String manifest = ysmJson().replace("\"player\":{", "\"player\":{\"physics\":\"physics.json\",");
+        Files.write(model.resolve("ysm.json"), utf8(manifest));
+        Path path = model.resolve("physics.json");
+        for (String bad : List.of("", "{\"gravity\":[0,-101,0]}", "{\"unsupported\":true}",
+            "{\"chains\":[{\"root_bone\":\"missing\",\"radius\":0.05}]}", "{\"rigid_bodies\":[{}]}", "{\"chains\":[{\"root_bone\":\"child\"}]}",
+            "{\"distance_joints\":[{\"body_a\":0,\"body_b\":1}]}")) {
+            if (!bad.isEmpty()) Files.write(path, utf8(bad));
+            try (var loader = new YSMFolderDeserializer(model)) {
+                loader.deserialize();
+                check(false, "invalid physics accepted " + bad);
+            } catch (IOException expected) {
+                check(expected.getMessage().contains("physics"), "physics diagnostics " + bad);
+            }
+        }
+        String collider = "{\"bone\":\"root\",\"shape\":{\"type\":\"sphere\",\"radius\":0.1}}";
+        String chain = "{\"root_bone\":\"child\",\"radius\":0.05,\"endpoint_offset\":[0,-0.2,0]}";
+        String source = "{\"gravity\":[0,\"-9.8 + query.health\",0],\"colliders\":[" + collider
+            + "],\"chains\":[" + chain + "]}";
+        Files.write(path, utf8(source));
+        boolean saved = Config.ENABLE_RUST_NATIVE;
+        try (var loader = new YSMFolderDeserializer(model)) {
+            var raw = loader.deserialize();
+            var physics = raw.mainEntity.physics;
+            check(physics != null && physics.bodyCount() == 3 && physics.jointCount() == 1, "chain expansion");
+            check(physics.pose().indexOf("child") == 1 && physics.pose().bone(1).parentIndex() == 0, "bind pose");
+            check(physics.sourceCount() == 1, "compiled gravity program");
+            var prepared = physics.prepare(List.of("root", "child"));
+            check(prepared.specification().length > 0 && prepared.newInitial() == null, "compiled physics");
+            check(prepared.programs().size() == 1 && prepared.programs().get(0).contains("health"), "source inventory");
+            var values = prepared.newSample();
+            check(prepared.sample(new IValue[] { () -> MolangActionPermission.isAllowed() ? 0 : -150 }, values)
+                && values.length == 3 && values[1] == -100, "gravity limit and permission");
+            check(prepared.sample(new IValue[] { () -> -10 }, values) && values[1] == -10, "sample reuse");
+            checkNativePhysics(prepared, null, values);
+            check(!prepared.sample(new IValue[] { () -> Double.NaN }, values), "reject invalid parameter");
+            try {
+                physics.prepare(List.of("child", "root"));
+                check(false, "bad render order");
+            } catch (IllegalArgumentException expected) {
+                check(true, "render order rejected");
+            }
+            Files.write(path, utf8(source.replace("\"radius\":0.05", "\"radius\":\"query.health\"")));
+            try (var another = new YSMFolderDeserializer(model)) {
+                var plan = another.deserialize().mainEntity.physics.prepare(List.of("root", "child"));
+                var initial = plan.newInitial();
+                check(initial.length == 1 && plan.programs().size() == 2, "initial vs sample inventory");
+                check(!plan.initialize(new IValue[] { () -> 1, () -> -1 }, initial), "negative radius rejected");
+                check(plan.initialize(new IValue[] { () -> 1, () -> 0.125 }, initial) && initial[0] == 0.125f,
+                    "radius bound in source order");
+                check(plan.sample(new IValue[] { () -> -9, () -> Double.NaN }, values) && values[1] == -9,
+                    "sample skips installation expression");
+                checkNativePhysics(plan, initial, values);
+            }
+            raw.properties.individualExtraPlayerUpdate = false;
+            try (var payload = YSMBinarySerializer.serialize(raw, 32, true)) {
+                byte[] bytes = payload.toArray();
+                byte[] truncated = Arrays.copyOf(bytes, SyncPlayerUpdates.SIZE + 3);
+                try {
+                    SyncPlayerUpdates.payloadOffset(truncated, SyncPlayerUpdates.flags(truncated));
+                    check(false, "truncated physics frame");
+                } catch (IllegalArgumentException expected) {
+                    check(true, "truncated physics frame rejected");
+                }
+                for (boolean nativeMode : new boolean[] { false, true }) {
+                    Config.ENABLE_RUST_NATIVE = nativeMode;
+                    try (var reader = new YSMBinaryDeserializer(bytes, 32)) {
+                        var copy = reader.deserializeKeepOpen();
+                        reader.parseYSMFooter(copy);
+                        check(Boolean.FALSE.equals(copy.properties.individualExtraPlayerUpdate), "physics and options");
+                        check(Arrays.equals(copy.mainEntity.physics.encode(), physics.encode()), "physics round trip");
+                        check(copy.mainEntity.physics.pose().size() == 2, "sync bind pose");
+                        for (boolean structured : new boolean[] { false, true }) {
+                            check(RawYsmModelAdapter.toLegacyModelData(copy, "display", structured).getPlayerPhysics()
+                                == copy.mainEntity.physics, "retain definition in model payload");
+                        }
+                    }
+                }
+            }
+        } finally {
+            Config.ENABLE_RUST_NATIVE = saved;
+        }
     }
 
     private static String ysmJson() {

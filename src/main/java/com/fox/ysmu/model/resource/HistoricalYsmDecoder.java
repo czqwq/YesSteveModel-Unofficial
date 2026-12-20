@@ -16,6 +16,7 @@ import java.util.function.Supplier;
 
 import javax.imageio.ImageIO;
 
+import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.ConfigForm;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.ExtraAnimationButton;
@@ -96,9 +97,9 @@ final class HistoricalYsmDecoder {
     void decode() {
         if (format < 19) legacy();
         else modern();
-        // decoder.cc:1755-1781: model identity, unlike source hashes, is hexadecimal.
-        String hash = model.properties.sha256;
-        if (!hash.matches("[0-9a-fA-F]{32}")) throw invalid("Model hash is not 32 hexadecimal characters");
+        // Preserve the original wire hash for cache naming. Only the logical id is normalized.
+        model.properties.stableModelId = ModelId.fromLegacyHash(model.properties.sha256)
+            .toString();
     }
 
     void finish(RawYsmModel target) {

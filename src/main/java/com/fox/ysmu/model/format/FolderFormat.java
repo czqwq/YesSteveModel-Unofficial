@@ -14,8 +14,9 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
+import java.util.Locale;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.stream.Stream;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.filefilter.FileFileFilter;
@@ -23,11 +24,13 @@ import org.jetbrains.annotations.NotNull;
 
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.data.ModelData;
-import com.fox.ysmu.model.resource.LegacyArrow;
 import com.fox.ysmu.model.resource.LegacyInfo;
+import com.fox.ysmu.model.resource.ModelHashCanonicalizer;
+import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
-import com.google.common.collect.Maps;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 
 public final class FolderFormat {
 
@@ -88,6 +91,7 @@ public final class FolderFormat {
                 }
             });
         } catch (IOException e) {
+            scanFailure(rootPath, rootPath, e);
             ysmu.LOG.warn("Failed to scan legacy folder models under {}", rootPath, e);
         }
     }
@@ -105,7 +109,7 @@ public final class FolderFormat {
         // Modern work runs before this fallback, including when both were discovered before either was processed.
         if (Files.isRegularFile(dir.resolve("ysm.json")) && hasOpenYsmRegistration(root, dir)) return;
         if (ModelIndexCache.restoreIfHit(source, modelId)) return;
-        BakedModel baked = cacheModel(dir, modelId);
+        BakedModel baked = cacheModel(root, dir, modelId, dir);
         if (baked != null) {
             registerModel(modelId, baked.info, null, dir, root, baked.declarations);
             ModelIndexCache.remember(source, modelId, baked.info, null, baked.declarations);
@@ -147,6 +151,7 @@ public final class FolderFormat {
     private static boolean hasTextureFile(Collection<File> files) {
         for (File file : files) {
             if (file.getName()
+                .toLowerCase(Locale.ROOT)
                 .endsWith(".png")) {
                 return true;
             }
@@ -171,10 +176,6 @@ public final class FolderFormat {
         return FileUtils.listFiles(dir.toFile(), FileFileFilter.FILE, null);
     }
 
-    private static BakedModel cacheModel(Path modelPath, String modelId) {
-        return cacheModel(modelPath, modelId, modelPath);
-    }
-
     /**
      * 解析并烘一个 legacy 平铺模型目录，登记留给调用方。{@link ZipModelFormat} 用它在 {@code .zip} 解出的暂存目录
      * 上跑**与磁盘平铺目录完全相同**的解析：上游的 raw directory 与 archive 走同一个 parser
@@ -183,11 +184,11 @@ public final class FolderFormat {
      *
      * @param displayPath 日志里显示的来源（ZIP 传 {@code .zip} 文件，不把暂存目录名写进日志）
      */
-    static BakedModel cacheExtractedFolderModel(Path modelPath, String modelId, Path displayPath) {
-        return cacheModel(modelPath, modelId, displayPath == null ? modelPath : displayPath);
+    static BakedModel cacheExtractedFolderModel(Path root, Path modelPath, String modelId, Path displayPath) {
+        return cacheModel(root, modelPath, modelId, displayPath == null ? modelPath : displayPath);
     }
 
-    private static BakedModel cacheModel(Path modelPath, String modelId, Path displayPath) {
+    private static BakedModel cacheModel(Path root, Path modelPath, String modelId, Path displayPath) {
         try {
             ModelData data = getModelDataFromPath(modelPath, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
@@ -200,6 +201,7 @@ public final class FolderFormat {
                         .values()));
         } catch (Exception | LinkageError e) {
             // M-16/M-18:统一日志,且单个模型失败不影响其余模型。
+            scanFailure(root, displayPath, e);
             ysmu.LOG.warn("Failed to cache legacy folder model {}", displayPath, e);
         }
         return null;
@@ -223,86 +225,38 @@ public final class FolderFormat {
 
     @NotNull
     private static ModelData getModelDataFromPath(Path modelPath, String modelId) throws IOException {
-        Map<String, byte[]> model = Maps.newHashMap();
-        byte[] mainModel = getBytes(modelPath, MAIN_MODEL_FILE_NAME);
-        // A flat (pre-ysm.json) model's metadata lives in info.json, which upstream reads as its legacy manifest
-        // (tmp/YesSteveModel-dev-1.20/.../format/parser/LegacyManifestBuilder.java:18,72-93). The legacy payload has no
-        // metadata field, so the manifest is folded into the geometry's `ysm_extra_info` block - the carrier the client
-        // already reads for name/tips/authors/license/extra labels (see model/resource/LegacyInfo). A model without
-        // info.json keeps its bytes untouched.
-        model.put("main", LegacyInfo.mergeIntoGeometry(mainModel, LegacyInfo.readFile(modelPath)));
-        model.put("arm", getBytes(modelPath, ARM_MODEL_FILE_NAME));
-
-        Map<String, byte[]> texture = Maps.newHashMap();
-        Collection<File> textures = FileUtils.listFiles(modelPath.toFile(), new String[] { "png" }, false);
-        for (File png : textures) {
-            String fileName = png.getName();
-            if (PACK_ICON_FILE_NAME.equals(fileName)) {
-                // 包封面是包自己的资源，不是模型贴图；把它当贴图会让模型默认皮肤变成那张封面。
-                continue;
-            }
-            if (ARROW_TEXTURE_FILE_NAME.equals(fileName)) {
-                // 平铺模型根下这个 png 是**箭的**贴图，不是玩家皮肤：上游的 legacy 清单把根目录每个 png 都收成
-                // 玩家贴图，唯独把这个名字单独拿去建 arrow 替换目标
-                // （format/parser/LegacyManifestBuilder.java:22,49-66）。
-                continue;
-            }
-            texture.put(fileName, getBytes(modelPath, fileName));
+        var sources = new ModelHashCanonicalizer();
+        YSMFolderDeserializer.addLegacyCommonSources(modelPath, sources);
+        List<String> names;
+        try (Stream<Path> files = Files.list(modelPath)) {
+            names = files.filter(Files::isRegularFile)
+                .map(
+                    path -> path.getFileName()
+                        .toString())
+                .toList();
         }
-
-        Map<String, byte[]> animation = Maps.newHashMap();
-        animation.put("main", getBytes(modelPath, MAIN_ANIMATION_FILE_NAME));
-        animation.put("arm", getBytes(modelPath, ARM_ANIMATION_FILE_NAME));
-        animation.put("extra", getBytes(modelPath, EXTRA_ANIMATION_FILE_NAME));
-
-        LegacyArrow.append(
-            model,
-            texture,
-            animation,
-            readOptional(modelPath, LegacyArrow.MODEL_FILE),
-            readOptional(modelPath, LegacyArrow.TEXTURE_FILE),
-            readOptional(modelPath, LegacyArrow.ANIMATION_FILE));
-
-        return new ModelData(modelId, Type.FOLDER, model, texture, animation);
+        return LegacyModelFiles.assemble(modelId, Type.FOLDER, sources, names, name -> {
+            if (MAIN_MODEL_FILE_NAME.equals(name) || ARM_MODEL_FILE_NAME.equals(name)) {
+                byte[] geometry = Files.readAllBytes(modelPath.resolve(name));
+                if (!isGeometryObject(new String(geometry, StandardCharsets.UTF_8)))
+                    throw new IOException("Invalid geometry JSON " + modelPath.resolve(name));
+                return geometry;
+            }
+            if (LegacyInfo.FILE_NAME.equals(name)) {
+                try {
+                    return readOptional(modelPath, name);
+                } catch (IOException failure) {
+                    ysmu.LOG.warn("Cannot read the legacy model manifest {}", modelPath.resolve(name), failure);
+                    return null;
+                }
+            }
+            return readOptional(modelPath, name);
+        });
     }
 
     private static byte[] readOptional(Path root, String fileName) throws IOException {
         Path file = root.resolve(fileName);
         return Files.isRegularFile(file) ? Files.readAllBytes(file) : null;
-    }
-
-    private static byte[] getBytes(Path root, String fileName) throws IOException {
-        Path filePath = root.resolve(fileName);
-        // M1/D7:模型自己没带这份动画时落到内置 default。SOURCE 的 FolderFormat.getBytes(:202-237) 只有
-        // CUSTOM/default 一条路径（连它自己都没修），本仓按实际布局补上内置回退，见
-        // ServerModelManager.defaultAnimationFile。
-        if (MAIN_ANIMATION_FILE_NAME.equals(fileName) && !filePath.toFile()
-            .isFile()) {
-            filePath = defaultAnimationFile(MAIN_ANIMATION_FILE_NAME);
-        }
-        if (ARM_ANIMATION_FILE_NAME.equals(fileName) && !filePath.toFile()
-            .isFile()) {
-            filePath = defaultAnimationFile(ARM_ANIMATION_FILE_NAME);
-        }
-        if (EXTRA_ANIMATION_FILE_NAME.equals(fileName) && !filePath.toFile()
-            .isFile()) {
-            filePath = defaultAnimationFile(EXTRA_ANIMATION_FILE_NAME);
-        }
-
-        if (MAIN_MODEL_FILE_NAME.equals(fileName) || ARM_MODEL_FILE_NAME.equals(fileName)) {
-            String modelJson = FileUtils.readFileToString(filePath.toFile(), StandardCharsets.UTF_8);
-            // Only refuse a file that is not a geometry object at all; the JSON itself is what gets cached.
-            // This used to run Converter.fromJsonString and throw the parsed model away, which built the whole
-            // Bundle of POJOs for every geometry of every changed folder on the server's scan. The client still
-            // parses the real JSON with Converter when it builds the model, and /ysm upload still runs the full
-            // ModelFileValidator, so no gate downstream loses its answer here.
-            if (!isGeometryObject(modelJson)) {
-                throw new IOException("Invalid geometry JSON " + filePath);
-            }
-            return modelJson.getBytes(StandardCharsets.UTF_8);
-        }
-
-        return FileUtils.readFileToByteArray(filePath.toFile());
     }
 
     /**
@@ -313,7 +267,7 @@ public final class FolderFormat {
      */
     private static boolean isGeometryObject(String modelJson) {
         try {
-            com.google.gson.JsonElement element = new com.google.gson.JsonParser().parse(modelJson);
+            JsonElement element = new JsonParser().parse(modelJson);
             return element != null && element.isJsonObject()
                 && element.getAsJsonObject()
                     .has("minecraft:geometry");

@@ -22,11 +22,15 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 import javax.annotation.Nullable;
 
+import com.fox.ysmu.diagnostics.ResourceTrace;
+import com.fox.ysmu.diagnostics.TraceCategory;
+import com.fox.ysmu.format.AssetLoadException;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ThreadTools;
@@ -153,15 +157,20 @@ public final class BakedGeometryCache {
         }
         prepareAsync();
         Path file = fileFor(identity, subModelKey, inputDigest);
+        var trace = ResourceTrace.client();
         if (!Files.isRegularFile(file)) {
+            ResourceTrace.info(trace, "geometry_cache_load", file.getFileName(), "miss");
             return null;
         }
+        GeoModel model;
         LOCK.lock();
         try {
-            return read(file, identity, subModelKey, inputDigest);
+            model = read(file, identity, subModelKey, inputDigest);
         } finally {
             LOCK.unlock();
         }
+        if (model != null) ResourceTrace.info(trace, "geometry_cache_load", file.getFileName(), "success");
+        return model;
     }
 
     /**
@@ -181,8 +190,10 @@ public final class BakedGeometryCache {
         if (Files.isRegularFile(target)) {
             return;
         }
+        var trace = ResourceTrace.client();
         byte[] payload = serialize(model);
         if (payload == null) {
+            ResourceTrace.info(trace, "geometry_cache_write", target.getFileName(), "failed");
             return;
         }
         LOCK.lock();
@@ -197,6 +208,7 @@ public final class BakedGeometryCache {
                 } catch (IOException atomicUnsupported) {
                     Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
                 }
+                ResourceTrace.info(trace, "geometry_cache_write", target.getFileName(), "committed");
             } finally {
                 try {
                     Files.deleteIfExists(temporary);
@@ -205,6 +217,7 @@ public final class BakedGeometryCache {
                 }
             }
         } catch (IOException e) {
+            ResourceTrace.info(trace, "geometry_cache_write", target.getFileName(), "failed");
             ysmu.LOG.warn("YSM client could not write the baked geometry cache file {}", target, e);
         } finally {
             LOCK.unlock();
@@ -465,12 +478,31 @@ public final class BakedGeometryCache {
             return discard(
                 file,
                 e.getClass()
-                    .getSimpleName());
+                    .getSimpleName(),
+                e);
         }
     }
 
     @Nullable
     private static GeoModel discard(Path file, String reason) {
+        return discard(file, reason, null);
+    }
+
+    @Nullable
+    private static GeoModel discard(Path file, String reason, @Nullable Throwable failure) {
+        var trace = ResourceTrace.client();
+        if (trace.enabled(TraceCategory.RESOURCE)) {
+            if (failure instanceof CancellationException) {
+                ResourceTrace.info(trace, "geometry_cache_load", file.getFileName(), "cancelled");
+            } else {
+                ResourceTrace.info(trace, "geometry_cache_load", file.getFileName(), "failed");
+                ResourceTrace.error(
+                    trace,
+                    "geometry_cache_load",
+                    file.getFileName(),
+                    failure == null ? AssetLoadException.content(reason) : failure);
+            }
+        }
         ysmu.LOG.warn("YSM client discarding baked geometry cache entry {}: {}", file, reason);
         try {
             Files.deleteIfExists(file);

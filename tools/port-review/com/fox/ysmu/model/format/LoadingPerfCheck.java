@@ -302,7 +302,8 @@ public final class LoadingPerfCheck {
 
         ModelIndexCache cache = new ModelIndexCache(cacheDir, "perf-check", "server-key-fp", "password-fp");
         ModelIndexCache.Source modelSource = ModelIndexCache.Source.of(ModelIndexCache.Scanner.OPEN_YSM, root, source);
-        ServerModelInfo info = new ServerModelInfo(new LinkedHashSet<>(List.of("skin.png")), Type.FOLDER);
+        ServerModelInfo info = new ServerModelInfo(new LinkedHashSet<>(List.of("skin.png", "variant.png")),
+            Type.FOLDER, "variant.png");
         OpenYsmSyncInfo sync = new OpenYsmSyncInfo(modelId, cacheFileName, hash1, hash2, 32, false);
         cache.record(modelSource, modelId, info, sync, null);
         check(cache.save(), "04 index fixture saved");
@@ -317,6 +318,8 @@ public final class LoadingPerfCheck {
             OpenYsmFormat.cacheAllModels(root);
             LoadingPerf.Snapshot hit = LoadingPerf.snapshotAndReset();
             check(hit.indexHits == 1, "04 hot modern model took the index hit");
+            check("variant.png".equals(ServerModelManager.CACHE_NAME_INFO.get(modelId).getDeclaredDefaultTexture()),
+                "04 hot model keeps the declared default player texture");
             check(hit.sourceFullReads == 1, "04 hot modern model read the source fully once, got " + hit.sourceFullReads);
             check(hit.sourceHeaderReads == 1, "04 hot modern model used one short header read");
             check(hit.indexSourceReadBytes == Files.size(source), "04 full read was the fingerprint read");

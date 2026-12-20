@@ -31,12 +31,16 @@ import javax.imageio.ImageIO;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.sync.LocalModelLoader;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.CatalogLocation;
+import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
@@ -47,6 +51,7 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.nativebridge.NativeImages;
 import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.nativebridge.NativeWebpFallbackCheck;
+import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
@@ -149,6 +154,8 @@ public final class CatalogLifecycleCheck {
         localRegistrationBoundToItsGeneration();
         localRegistrationTraceStages();
         rawCacheReadBindsGeneration();
+        rawCacheReadBindsRepresentation();
+        localLegacyRegistration();
         checkRealTargetWebpParity();
 
         ClientModelManager.installCatalogReloadHooksForTest(null, null);
@@ -662,15 +669,24 @@ public final class CatalogLifecycleCheck {
         registerLocalCatalogueModel(name, h1, h2, localPayload());
         check(registerLocal() == 1, "B2 shared: the local version registers first");
         drainClientTasks();
+        check(ClientModelManager.matchesLocalCatalog(id), "B2 shared: the process catalog matches the local payload");
+        long oldGeneration = ClientModelManager.currentGeneration();
 
         // The server then delivers a model with the same id and a different payload.
-        ClientModelManager.registerAll(model(name, "remote_only"), "o:local_shared_remote", false, true);
+        var remoteLocation = CatalogLocation.parse("global:Remote/local_shared.YsM");
+        ClientModelManager.registerAll(model(name, "remote_only"), "o:local_shared_remote", false, true, remoteLocation);
         ClientModelManager.rememberOpenYsmModelCache(id, "remote_folder/remote_payload", false);
         ClientModelManager.markCatalogContentReloadable(id);
         check(ClientModelManager.isModelRegisteredByConnection(id),
             "B2 shared: the remote payload owns the id while connected");
+        check(remoteLocation.equals(ModelIdentities.location(id)) && !ClientModelManager.matchesLocalCatalog(id),
+            "B2 shared: a remote payload replaces ownership and public address together");
 
         ClientModelManager.clearConnectionState();
+        check(ModelIdentities.location(id) == null && !ClientModelManager.matchesLocalCatalog(id),
+            "B2 shared: a stale render-table entry cannot count as a local catalog after disconnect");
+        check(LocalModelLoader.registerLocalModels(oldGeneration)[0] == 0,
+            "B2 shared: a queued local batch cannot adopt a new connection's generation");
         check(!ClientModelManager.hasReloadableClientCache(id),
             "B2 shared: the remote file association is not kept for the local id");
         check(!ClientModelManager.isModelAvailable(id),
@@ -682,6 +698,8 @@ public final class CatalogLifecycleCheck {
         int sharedRegistered = registerLocal();
         check(sharedRegistered == 1, "B2 shared: LocalModelLoader re-registers the local version");
         drainClientTasks();
+        check(ClientModelManager.matchesLocalCatalog(id) && !remoteLocation.equals(ModelIdentities.location(id)),
+            "B2 shared: registration restores local ownership without an old remote address");
         ClientModelManager.installCatalogReloadHooksForTest(null, RELOADS);
         ClientModelManager.ensureGeometry(id);
         waitUntil(() -> ClientModelManager.catalogHasContentForTest(id),
@@ -689,6 +707,75 @@ public final class CatalogLifecycleCheck {
         ModelData rebuilt = ClientModelManager.catalogContentForTest(id);
         check(hasGeometry(rebuilt, "main") && !hasGeometry(rebuilt, "remote_only"),
             "B2 shared: the rebuilt content is the local version");
+    }
+
+    /** A legacy-only disk member is loaded locally even with neither a network password nor an OpenYSM entry. */
+    private static void localLegacyRegistration() throws Exception {
+        String name = "local_legacy_only";
+        reset(name);
+        var id = id(name);
+        EncryptTools.createRandomPassword();
+        var source = model(name, "main");
+        byte[] bytes = EncryptTools.assembleEncryptModels(source);
+        String file = Md5Utils.md5Hex(bytes);
+        var info = source.getInfo();
+        info.setMd5(file);
+        var path = WORK.resolve("server").resolve(file);
+        Files.createDirectories(path.getParent());
+        Files.write(path, bytes);
+        ServerModelManager.registerModel(name, info, null, ServerModelManager.CUSTOM.resolve("Mixed.ysm"),
+            ServerModelManager.CUSTOM);
+        check(!ServerModelManager.OPEN_YSM_SYNC_INFO.containsKey(name),
+            "LOCAL legacy: the fixture has no OpenYSM entry");
+        registerLocal();
+        check(ClientModelManager.matchesLocalCatalog(id) && ClientModelManager.hasReloadableClientCache(id)
+            && !ClientModelManager.catalogHasContentForTest(id), "LOCAL legacy: reloadable registration");
+        check(CatalogLocation.parse("local:Mixed.ysm").equals(ModelIdentities.location(id)),
+            "LOCAL legacy: preserve the full published address");
+        var main = ModelIdUtil.getMainId(id);
+        var rebuilt = ClientModelManager.loadLegacyModelData(main);
+        check(rebuilt != null && name.equals(rebuilt.getModelId()) && hasGeometry(rebuilt, "main"),
+            "LOCAL legacy: reopens its own model without remote credentials");
+        check(ClientModelManager.loadRawModelFromCache(main) == null,
+            "LOCAL legacy: silent containers are never submitted to the OpenYSM audio reader");
+        try {
+            ClientModelAccess.update(List.of(name), List.of(), false);
+            check(ClientModelManager.loadLegacyModelData(main) != null,
+                "LOCAL legacy: a selection lock still permits runtime content");
+            ClientModelAccess.update(List.of(name), List.of(), true);
+            check(ClientModelManager.loadLegacyModelData(main) == null,
+                "LOCAL legacy: strict runtime denial also covers lazy reads");
+            ClientModelAccess.update(List.of(name), List.of(name), true);
+            check(ClientModelManager.loadLegacyModelData(main) != null,
+                "LOCAL legacy: a grant allows the same retained file again");
+        } finally {
+            ClientModelAccess.clear();
+        }
+        var replacement = model(name, "new_only");
+        ClientModelManager.registerAll(replacement, "o:local_legacy_replaced", false, false);
+        check(!ClientModelManager.hasReloadableClientCache(main) && ClientModelManager.loadLegacyModelData(main) == null,
+            "LOCAL legacy: replacement detaches the old file before a new binding arrives");
+        var audioPath = seedLocalClientCache(hash(139), hash(140), localPayload());
+        ClientModelManager.rememberOpenYsmModelCache(id, audioPath, true);
+        var sounds = new RawYsmModel();
+        sounds.modelId = name;
+        sounds.soundFiles.put("probe", new RawYsmModel.RawDataFile("probe", new byte[] { 1, 2, 3 }));
+        YSMSoundManager.cacheModelSounds(main, sounds);
+        check(YSMSoundManager.getSoundFiles().containsKey(main + "::probe"),
+            "LOCAL legacy: the temporary OpenYSM representation has prepared sound");
+        var position = ServerModelManager.registeredLocation(name);
+        ClientModelManager.registerAll(rebuilt, "l:" + file, false, false, position);
+        ClientModelManager.rememberLegacyModelCache(id, file, true);
+        ClientModelManager.markCatalogContentReloadable(rebuilt);
+        check(!YSMSoundManager.getSoundFiles().containsKey(main + "::probe")
+            && ClientModelManager.loadRawModelFromCache(main) == null
+            && ClientModelManager.loadLegacyModelData(main) != null,
+            "LOCAL legacy: a silent replacement retires OpenYSM audio and reopens its own bytes");
+        ClientModelManager.clearConnectionState();
+        check(ClientModelManager.loadLegacyModelData(main) != null,
+            "LOCAL legacy: the process's own cache remains readable after disconnect");
+        Files.write(path, new byte[] { 1, 2, 3 });
+        check(ClientModelManager.loadLegacyModelData(main) == null, "LOCAL legacy: changed bytes rejected");
     }
 
     /** A local task that started before a remote round must not publish after it. */
@@ -992,6 +1079,44 @@ public final class CatalogLifecycleCheck {
         check(!reader.isAlive(), "B2 raw cache: the read completed");
         check(result[0] == null, "B2 raw cache: the stale read does not return content for the new connection");
         ClientModelManager.installRawCacheReadFenceForTest(null);
+    }
+
+    /** A same-id replacement can arrive without a disconnect, including one whose sound table is empty. */
+    private static void rawCacheReadBindsRepresentation() throws Exception {
+        String name = "raw_sound_replacement";
+        reset(name);
+        ResourceLocation id = id(name);
+        ResourceLocation mainId = ModelIdUtil.getMainId(id);
+        ResourceLocation other = ModelIdUtil.getMainId(id(name + "_other"));
+        String path = seedLocalClientCache(hash(137), hash(138), localPayload());
+        ModelData original = model(name, "old_only");
+        bind(id, original, path, true);
+        check(ClientModelManager.loadRawModelFromCache(mainId) != null, "sound cache baseline reads the first payload");
+        var sounds = new RawYsmModel();
+        sounds.modelId = name;
+        sounds.soundFiles.put("probe", new RawYsmModel.RawDataFile("probe", new byte[] { 1, 2, 3 }));
+        YSMSoundManager.cacheModelSounds(mainId, sounds);
+        YSMSoundManager.cacheModelSounds(other, sounds);
+        ClientModelManager.registerAll(original, "o:" + path, false, false);
+        check(YSMSoundManager.getSoundFiles().containsKey(mainId + "::probe"),
+            "identical content preserves the prepared sound");
+        long generation = ClientModelManager.currentGeneration();
+        ClientModelManager.installRawCacheReadFenceForTest(() -> registerRemote(id, model(name, "new_only")));
+        try {
+            check(ClientModelManager.loadRawModelFromCache(mainId) == null,
+                "read started under the previous registration is discarded");
+        } finally {
+            ClientModelManager.installRawCacheReadFenceForTest(null);
+        }
+        check(generation == ClientModelManager.currentGeneration(), "replacement ran within one connection");
+        check(!YSMSoundManager.getSoundFiles().containsKey(mainId + "::probe")
+            && YSMSoundManager.getSoundFiles().containsKey(other + "::probe"),
+            "silent replacement retires only its own previous sounds");
+        check(ClientModelManager.loadRawModelFromCache(mainId) == null,
+            "a queued prefetch cannot use the superseded path before the new binding arrives");
+        ClientModelManager.rememberOpenYsmModelCache(id, path, false);
+        check(ClientModelManager.loadRawModelFromCache(mainId) != null,
+            "the replacement can bind the existing cache file again");
     }
 
     private static void registerRemote(ResourceLocation id, ModelData data) {

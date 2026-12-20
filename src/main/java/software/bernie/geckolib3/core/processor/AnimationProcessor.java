@@ -7,6 +7,10 @@ import java.util.Map;
 
 import org.apache.commons.lang3.tuple.Pair;
 
+import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
+import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
+
 import software.bernie.geckolib3.core.IAnimatable;
 import software.bernie.geckolib3.core.IAnimatableModel;
 import software.bernie.geckolib3.core.controller.AnimationController;
@@ -15,9 +19,11 @@ import software.bernie.geckolib3.core.keyframe.AnimationPoint;
 import software.bernie.geckolib3.core.keyframe.BoneAnimationQueue;
 import software.bernie.geckolib3.core.manager.AnimationData;
 import software.bernie.geckolib3.core.molang.MolangParser;
+import software.bernie.geckolib3.core.molang.MolangStringPool;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 import software.bernie.geckolib3.core.snapshot.DirtyTracker;
 import software.bernie.geckolib3.core.util.MathUtil;
+import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.model.provider.data.EntityModelData;
 
@@ -187,6 +193,10 @@ public class AnimationProcessor<T extends IAnimatable> {
         boolean completed = false;
         try {
             // Store the current value of each bone rotation/position/scale
+            if (entity instanceof CustomPlayerEntity player && !(player instanceof CustomGuiPlayerEntity)
+                && player.firesHumanoidHooks()
+                && event.getRenderContext() == RenderContext.NONE)
+                DebugAnimationScreen.before(player.getPlayer(), manager.playerSession(player.getMainModel()), parser);
             updateBoneSnapshots(manager.getBoneSnapshotCollection());
             HashMap<String, Pair<IBone, BoneSnapshot>> boneSnapshots = manager.getBoneSnapshotCollection();
             // YSMU: 与本 tick 的 DirtyTracker 表同一个复用槽位（见 pointDataGroupForThisTick）。
@@ -248,11 +258,14 @@ public class AnimationProcessor<T extends IAnimatable> {
                     }
                     if (rXPoint != null && rYPoint != null && rZPoint != null) {
                         float valueX = MathUtil
-                            .lerpValues(rXPoint, controller.easingType, controller.customEasingMethod);
+                            .lerpValues(rXPoint, controller.easingType, controller.customEasingMethod)
+                            * controller.rotationWeight();
                         float valueY = MathUtil
-                            .lerpValues(rYPoint, controller.easingType, controller.customEasingMethod);
+                            .lerpValues(rYPoint, controller.easingType, controller.customEasingMethod)
+                            * controller.rotationWeight();
                         float valueZ = MathUtil
-                            .lerpValues(rZPoint, controller.easingType, controller.customEasingMethod);
+                            .lerpValues(rZPoint, controller.easingType, controller.customEasingMethod)
+                            * controller.rotationWeight();
                         // YSMU: wiki「并行动画」——`parallel` 族的旋转是"特殊的混合"：与低优先级层相加，
                         // 而不是覆盖（"这个混合仅会混合旋转，不会混合位移和缩放"；OpenYSM 对 parallel
                         // 注册 deprecatedMode=true，走 vector3f.add(value)）。position/scale 仍然覆盖。
@@ -275,11 +288,14 @@ public class AnimationProcessor<T extends IAnimatable> {
                     // If there's any position points for this bone
                     if (pXPoint != null && pYPoint != null && pZPoint != null) {
                         bone.setPositionX(
-                            MathUtil.lerpValues(pXPoint, controller.easingType, controller.customEasingMethod));
+                            MathUtil.lerpValues(pXPoint, controller.easingType, controller.customEasingMethod)
+                                * controller.positionWeight());
                         bone.setPositionY(
-                            MathUtil.lerpValues(pYPoint, controller.easingType, controller.customEasingMethod));
+                            MathUtil.lerpValues(pYPoint, controller.easingType, controller.customEasingMethod)
+                                * controller.positionWeight());
                         bone.setPositionZ(
-                            MathUtil.lerpValues(pZPoint, controller.easingType, controller.customEasingMethod));
+                            MathUtil.lerpValues(pZPoint, controller.easingType, controller.customEasingMethod)
+                                * controller.positionWeight());
                         snapshot.positionOffsetX = bone.getPositionX();
                         snapshot.positionOffsetY = bone.getPositionY();
                         snapshot.positionOffsetZ = bone.getPositionZ();
@@ -291,11 +307,14 @@ public class AnimationProcessor<T extends IAnimatable> {
                     // If there's any scale points for this bone
                     if (sXPoint != null && sYPoint != null && sZPoint != null) {
                         bone.setScaleX(
-                            MathUtil.lerpValues(sXPoint, controller.easingType, controller.customEasingMethod));
+                            controller.weightedScale(
+                                MathUtil.lerpValues(sXPoint, controller.easingType, controller.customEasingMethod)));
                         bone.setScaleY(
-                            MathUtil.lerpValues(sYPoint, controller.easingType, controller.customEasingMethod));
+                            controller.weightedScale(
+                                MathUtil.lerpValues(sYPoint, controller.easingType, controller.customEasingMethod)));
                         bone.setScaleZ(
-                            MathUtil.lerpValues(sZPoint, controller.easingType, controller.customEasingMethod));
+                            controller.weightedScale(
+                                MathUtil.lerpValues(sZPoint, controller.easingType, controller.customEasingMethod)));
                         snapshot.scaleValueX = bone.getScaleX();
                         snapshot.scaleValueY = bone.getScaleY();
                         snapshot.scaleValueZ = bone.getScaleZ();
@@ -337,7 +356,9 @@ public class AnimationProcessor<T extends IAnimatable> {
 
                 if (!tracker.getValue().hasRotationChanged) {
                     if (saveSnapshot.isCurrentlyRunningRotationAnimation) {
-                        saveSnapshot.mostRecentResetRotationTick = 0; // TODO 原为(float) seekTime，旋转问题相关
+                        // Match upstream's lastRotationUpdateTime. The fade starts when this channel stops receiving
+                        // keyframes, not at animation time zero. YSM dev/1.20 AnimationProcessor.java:172-187.
+                        saveSnapshot.mostRecentResetRotationTick = (float) seekTime;
                         saveSnapshot.isCurrentlyRunningRotationAnimation = false;
                     }
 
@@ -362,23 +383,11 @@ public class AnimationProcessor<T extends IAnimatable> {
                 }
                 if (!tracker.getValue().hasPositionChanged) {
                     if (saveSnapshot.isCurrentlyRunningPositionAnimation) {
-                        // YSMU fix: start the reset timer at 0 (matching the rotation
-                        // reset above) so a bone whose position animation stops
-                        // lerps back to its bind-pose offset. Previously this was
-                        // set to (float) seekTime, making percentageReset always 0 —
-                        // the bone kept its last animated position forever. That
-                        // caused pose bleed: e.g. after sneaking_Control (Root
-                        // lowered to [0,-7.625,0]) the moving-sneak 行走 pose never
-                        // returned the body to standing height.
-                        //
-                        // YSM 语义依据: YSM 中未被当前动画覆盖的骨骼应回到绑定姿势
-                        // (bind pose), 而非停留在上一个动画的最后一帧 position。
-                        // 该修复与此语义一致, 且与 rotation reset 逻辑对称。
-                        // 注意: 本修复不是"移动潜行显示站立潜行"问题的根因——
-                        // 那个根因是 main_controller legacy 潜行动画覆盖了 pre_main
-                        // (见 AnimationManager.predicateMain 的 OpenYSM 潜行跳过),
-                        // 但 position reset 仍是防御性的正确修复, 防止类似姿势残留。
-                        saveSnapshot.mostRecentResetPositionTick = 0;
+                        // Match upstream's lastPositionUpdateTime. The fade starts when this channel stops receiving
+                        // keyframes, not at animation time zero.
+                        // YSM dev/1.20 AnimationProcessor.java:191-206 records the last animated tick, then fades
+                        // this saved offset to the bind pose over resetTickLength.
+                        saveSnapshot.mostRecentResetPositionTick = (float) seekTime;
                         saveSnapshot.isCurrentlyRunningPositionAnimation = false;
                     }
 
@@ -430,6 +439,9 @@ public class AnimationProcessor<T extends IAnimatable> {
                     }
                 }
             }
+            // PhysicsCapture.java:61-72. Publish only after the complete pose was processed.
+            if (event.playback() != null) manager.lastPlayback = event.playback()
+                .samples();
             manager.isFirstTick = false;
             completed = true;
         } finally {
@@ -575,6 +587,12 @@ public class AnimationProcessor<T extends IAnimatable> {
      */
     public IBone getBone(String boneName) {
         return currentRegistration.byNameFirst.get(boneName);
+    }
+
+    /** YSM AnimationProcessor.java:270-274 uses the animation registration's last-write name index. */
+    public BoneView getBone(int pooledName) {
+        String name = MolangStringPool.get(pooledName);
+        return name == null ? null : currentRegistration.byName.get(name);
     }
 
     /**

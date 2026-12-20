@@ -22,6 +22,8 @@ public final class HistoricalBinaryCheck {
                 byte[] bytes = fixture(version, exported, false, false);
                 RawYsmModel model = decode(bytes);
                 check(model.formatVersion == version, "version " + version);
+                check(("hash:" + HASH + "00000000000000000000000000000000").equals(model.properties.stableModelId),
+                    "padded historical model identity " + version);
                 check(model.properties.heightScale == (version == 1 ? 0.8f : 1.2f)
                     && model.properties.widthScale == (version == 1 ? 0.9f : 0.6f), "scales " + version);
                 check(model.mainEntity.mainModel.scriptVariables.get("v.test").equals("3"), "geometry script " + version);
@@ -79,6 +81,17 @@ public final class HistoricalBinaryCheck {
         byte[] utf = fixture(32, true, false, false);
         int marker = indexOf(utf, "order".getBytes(StandardCharsets.UTF_8)); utf[marker] = (byte) 0xff;
         rejects(utf, "invalid UTF-8");
+        byte[] upper = fixture(32, true, false, false);
+        int hashOffset = indexOf(upper, HASH.getBytes(StandardCharsets.US_ASCII));
+        byte[] mixedCase = "0123456789ABCDEF0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(mixedCase, 0, upper, hashOffset, mixedCase.length);
+        RawYsmModel uppercase = decode(upper);
+        check(("hash:" + HASH + "00000000000000000000000000000000").equals(uppercase.properties.stableModelId),
+            "mixed-case historical hash keeps textual byte order");
+        check(uppercase.properties.sha256.equals(new String(mixedCase, StandardCharsets.US_ASCII)),
+            "cache source preserves original case");
+        upper[hashOffset] = 'g';
+        rejects(upper, "non-hexadecimal historical hash");
         transport();
         check(HistoricalYsmDecoder.animationKey(8).equals("swem"), "historical SWEM domain");
         int realCount = 0;
@@ -194,6 +207,7 @@ public final class HistoricalBinaryCheck {
         try (var payload = YSMBinarySerializer.serialize(source,32,true); var parser = new YSMBinaryDeserializer(payload.toArray(),32)) {
             RawYsmModel result = parser.deserializeKeepOpen(); parser.parseYSMFooter(result);
             check(result.properties.heightScale == 1.2f && result.properties.widthScale == 0.6f, "sync scales");
+            check(result.properties.stableModelId.equals(source.properties.stableModelId), "sync historical identity");
             check(Arrays.equals(result.projectiles.values().iterator().next().matchIds, new String[] {"arrow","snowball"}), "sync all matches");
             check(result.mainEntity.animationControllerFiles.get(0).controllers.get("ctrl").states.get(0).transitionEntries.size() == 2, "sync repeated transitions");
             check(result.properties.extraAnimationButtons.get(0).sound.equals("click"), "sync button sound");

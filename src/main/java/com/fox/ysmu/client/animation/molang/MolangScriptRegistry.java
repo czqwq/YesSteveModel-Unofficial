@@ -8,10 +8,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import net.minecraft.util.ResourceLocation;
 
 import org.apache.commons.lang3.StringUtils;
+
+import com.fox.ysmu.client.preview.DetachedPreviewTarget;
 
 /**
  * 每模型的 {@code functions/*.molang} 脚本表（YSM-wiki: molang/script）。
@@ -37,7 +40,7 @@ public final class MolangScriptRegistry {
     public static final String EVENT_SYNC = "sync";
 
     /** 一个模型的脚本表。 */
-    private static final class Entry {
+    public static final class Entry {
 
         /** 函数名（小写）→ 函数体正文。 */
         final Map<String, String> functions = new LinkedHashMap<>();
@@ -45,6 +48,32 @@ public final class MolangScriptRegistry {
         final Map<String, List<String>> events = new LinkedHashMap<>();
         /** 动画控制脚本：槽位名（小写，如 {@code main}、{@code parallel_6}）→ 正文。 */
         final Map<String, String> controlScripts = new LinkedHashMap<>();
+    }
+
+    /** OpenYsmModelSyncClient.java:1900-1934 applies the same assignment rules in its normal catalog. */
+    public static Entry detached(Map<String, byte[]> files) {
+        Entry entry = new Entry();
+        for (var file : files.entrySet()) {
+            String body = decode(file.getValue());
+            if (body == null || body.isBlank()) continue;
+            String slot = controlSlotOf(file.getKey());
+            if (slot != null) {
+                entry.controlScripts.putIfAbsent(MolangEventCatalog.controllerEventName(slot), body);
+                continue;
+            }
+            String name = functionNameOf(file.getKey());
+            if (name == null) continue;
+            entry.functions.put(name, body);
+            String event = eventOf(file.getKey());
+            if (event != null) entry.events.computeIfAbsent(event, key -> new ArrayList<>())
+                .add(name);
+        }
+        return entry.functions.isEmpty() && entry.controlScripts.isEmpty() ? null : entry;
+    }
+
+    private static Entry entry(ResourceLocation modelId) {
+        var preview = DetachedPreviewTarget.current(modelId);
+        return preview == null ? MODELS.get(modelId) : preview.scripts();
     }
 
     private static final Map<ResourceLocation, Entry> MODELS = new ConcurrentHashMap<>();
@@ -58,7 +87,7 @@ public final class MolangScriptRegistry {
      * 脚本可以先于/晚于控制器登记。这里给出一个全局单调版本号，缓存带上算出的版本，
      * 版本不匹配就重算。假阳性（脚本变了但槽位没变）只是多算一次，不会读错。
      */
-    private static final java.util.concurrent.atomic.AtomicLong GENERATION = new java.util.concurrent.atomic.AtomicLong();
+    private static final AtomicLong GENERATION = new AtomicLong();
 
     private MolangScriptRegistry() {}
 
@@ -94,46 +123,21 @@ public final class MolangScriptRegistry {
         return "main".equals(slot) || "pre_main".equals(slot);
     }
 
-    /**
-     * 这个文件名对应的**函数名**（小写）；它不是一个可调用函数时返回 null。
-     * <p>
-     * 规则：wiki 的函数名只能由字母/下划线/数字组成，所以含 {@code @} 的文件名只有
-     * "名字@已知事件"才算函数（见 {@link #eventOf}）。其余带 {@code @} 的都是**动画控制脚本**
-     * —— 参考库里既有 {@code @player_ctrl_pre_main.molang}，也有加了描述前缀的
-     * {@code car_stuff@player_ctrl_parallel_6.molang} 这种写法，两者都只做状态→动画的静态提取，
-     * 不能登记成函数（否则描述前缀可能顶掉同名的真函数）。
-     */
+    /** ModelProgramInventory.java:450-492. The first separator divides two independent registrations. */
     public static String functionNameOf(String fileName) {
         String base = baseName(fileName);
-        if (base.isEmpty()) {
-            return null;
-        }
-        int at = base.lastIndexOf('@');
-        if (at < 0) {
-            return base.toLowerCase(Locale.ROOT);
-        }
-        if (at == 0 || eventOf(base) == null) {
-            return null;
-        }
-        return base.substring(0, at)
-            .toLowerCase(Locale.ROOT);
+        int at = base.indexOf('@');
+        if (base.isEmpty() || at == 0) return null;
+        return (at < 0 ? base : base.substring(0, at)).toLowerCase(Locale.ROOT);
     }
 
-    /**
-     * 这个文件名订阅的**事件名**（小写）；不是事件订阅返回 null。
-     * <p>
-     * 只有 {@code 名字@已知事件} 才算订阅：{@code @player_ctrl_main} 没有名字，
-     * {@code 名字@其他后缀} 只是普通函数（后缀是名字的一部分）。
-     */
+    /** Event-only sources are valid. Coded controllers are routed separately by controlSlotOf. */
     public static String eventOf(String fileName) {
         String base = baseName(fileName);
-        int at = base.lastIndexOf('@');
-        if (at <= 0 || at == base.length() - 1) {
-            return null;
-        }
-        String event = base.substring(at + 1)
-            .toLowerCase(Locale.ROOT);
-        return isKnownEvent(event) ? event : null;
+        int at = base.indexOf('@');
+        if (at < 0) return null;
+        String suffix = MolangEventCatalog.declaredSuffix(base.substring(at + 1));
+        return isKnownEvent(suffix) ? suffix : null;
     }
 
     /** 是否是 YSMU 会触发的事件（{@code sync} 需要网络包，暂未接入）。 */
@@ -161,12 +165,12 @@ public final class MolangScriptRegistry {
      */
     public static String controlSlotOf(String fileName) {
         String base = baseName(fileName);
-        int at = base.lastIndexOf('@');
+        int at = base.indexOf('@');
         if (at < 0 || at == base.length() - 1) {
             return null;
         }
-        String suffix = base.substring(at + 1);
-        if (!suffix.regionMatches(true, 0, CONTROL_PREFIX, 0, CONTROL_PREFIX.length())) {
+        String suffix = MolangEventCatalog.declaredSuffix(base.substring(at + 1));
+        if (suffix == null || !suffix.startsWith(CONTROL_PREFIX)) {
             return null;
         }
         String slot = suffix.substring(CONTROL_PREFIX.length())
@@ -202,8 +206,9 @@ public final class MolangScriptRegistry {
      */
     public static void register(ResourceLocation modelId, Map<String, String> functions,
         Map<String, List<String>> events, Map<String, String> controlScripts) {
-        if (modelId == null
-            || (functions.isEmpty() && events.isEmpty() && (controlScripts == null || controlScripts.isEmpty()))) {
+        if (modelId == null) return;
+        if (functions.isEmpty() && events.isEmpty() && (controlScripts == null || controlScripts.isEmpty())) {
+            if (MODELS.remove(modelId) != null) GENERATION.incrementAndGet();
             return;
         }
         Entry entry = new Entry();
@@ -214,10 +219,8 @@ public final class MolangScriptRegistry {
         if (controlScripts != null) {
             for (Map.Entry<String, String> control : controlScripts.entrySet()) {
                 if (control.getKey() != null && control.getValue() != null) {
-                    entry.controlScripts.put(
-                        control.getKey()
-                            .toLowerCase(Locale.ROOT),
-                        control.getValue());
+                    entry.controlScripts
+                        .putIfAbsent(MolangEventCatalog.controllerEventName(control.getKey()), control.getValue());
                 }
             }
         }
@@ -230,8 +233,8 @@ public final class MolangScriptRegistry {
         if (modelId == null || slot == null) {
             return null;
         }
-        Entry entry = MODELS.get(modelId);
-        return entry == null ? null : entry.controlScripts.get(slot.toLowerCase(Locale.ROOT));
+        Entry entry = entry(modelId);
+        return entry == null ? null : entry.controlScripts.get(MolangEventCatalog.controllerEventName(slot));
     }
 
     /** 该模型声明了动画控制脚本的槽位名（小写，按文件顺序）。 */
@@ -239,7 +242,7 @@ public final class MolangScriptRegistry {
         if (modelId == null) {
             return Collections.emptyList();
         }
-        Entry entry = MODELS.get(modelId);
+        Entry entry = entry(modelId);
         if (entry == null || entry.controlScripts.isEmpty()) {
             return Collections.emptyList();
         }
@@ -251,7 +254,7 @@ public final class MolangScriptRegistry {
         if (modelId == null || name == null) {
             return null;
         }
-        Entry entry = MODELS.get(modelId);
+        Entry entry = entry(modelId);
         return entry == null ? null : entry.functions.get(name.toLowerCase(Locale.ROOT));
     }
 
@@ -260,7 +263,7 @@ public final class MolangScriptRegistry {
         if (modelId == null || event == null) {
             return Collections.emptyList();
         }
-        Entry entry = MODELS.get(modelId);
+        Entry entry = entry(modelId);
         if (entry == null) {
             return Collections.emptyList();
         }
@@ -283,7 +286,7 @@ public final class MolangScriptRegistry {
         if (modelId == null || event == null) {
             return Collections.emptyList();
         }
-        Entry entry = MODELS.get(modelId);
+        Entry entry = entry(modelId);
         if (entry == null) {
             return Collections.emptyList();
         }
@@ -293,7 +296,7 @@ public final class MolangScriptRegistry {
 
     /** 该模型是否登记过任何脚本（用于快速跳过每帧的脚本阶段）。 */
     public static boolean hasScripts(ResourceLocation modelId) {
-        return modelId != null && MODELS.containsKey(modelId);
+        return modelId != null && entry(modelId) != null;
     }
 
     public static void clear() {

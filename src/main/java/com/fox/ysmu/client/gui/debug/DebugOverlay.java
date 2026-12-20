@@ -100,6 +100,8 @@ public final class DebugOverlay {
             scrollOffset = 0;
             refreshSnapshot();
             rebuildDisplayList();
+        } else {
+            searchMode = false;
         }
         // 帧快照按需捕获：overlay 打开/关闭就是"是否需要"的一次变化。
         MolangDebugSnapshot.refreshCaptureDemand();
@@ -124,7 +126,7 @@ public final class DebugOverlay {
 
     /** 是否处于搜索模式（输入焦点在过滤框，需拦截其他快捷键） */
     public static boolean isSearching() {
-        return searchMode;
+        return active && searchMode;
     }
 
     /** 设置过滤文本 */

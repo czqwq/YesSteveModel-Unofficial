@@ -300,18 +300,30 @@ public final class NativeGeometryReader {
         // uvs: it rounds the vector into `normal` (which must equal the stored integers - checked below) and
         // copies the precise vector into `normalVector`, keeping an arbitrary poly-mesh normal intact.
         GeoQuad quad = new GeoQuad(vertices, normalVector);
-        if (quad.normal.getX() != normalX || quad.normal.getY() != normalY || quad.normal.getZ() != normalZ) {
+        if (!matchesNormal(direction, normalX, normalVector.x, quad.normal.getX())
+            || !matchesNormal(direction, normalY, normalVector.y, quad.normal.getY())
+            || !matchesNormal(direction, normalZ, normalVector.z, quad.normal.getZ())) {
             throw new IllegalStateException(
                 "native geometry blob: quad normal " + normalX
                     + ","
                     + normalY
                     + ","
                     + normalZ
-                    + " does not round to itself");
+                    + " disagrees with vector "
+                    + normalVector
+                    + " at byte "
+                    + (cursor.buffer.position() - 109));
         }
         quad.direction = direction < 0 ? null : EnumFacing.values()[direction];
         quad.uvRotation = uvRotation;
         return quad;
+    }
+
+    // baked_model.cc:459 uses the float normal. Older ABI 3 builds rounded its redundant integer
+    // with (f32 + 0.5).floor(). Only the float immediately below +0.5 differs for a unit normal.
+    // Keep GeoQuad's Java rounding on read, including on hosts with a prebuilt older library.
+    private static boolean matchesNormal(int direction, int stored, float component, int rounded) {
+        return stored == rounded || direction == -1 && stored == 1 && component == Math.nextDown(0.5f);
     }
 
     private static ModelProperties readProperties(Cursor cursor) {

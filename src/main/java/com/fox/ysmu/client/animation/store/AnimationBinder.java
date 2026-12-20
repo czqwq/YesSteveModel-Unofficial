@@ -1,8 +1,22 @@
 package com.fox.ysmu.client.animation.store;
 
+import java.util.List;
+import java.util.function.Consumer;
+
 import javax.annotation.Nullable;
 
+import net.minecraft.util.ResourceLocation;
+
+import com.fox.ysmu.client.animation.AnimationDomain;
+import com.fox.ysmu.client.animation.store.AnimationStore.ExpressionWarning;
+import com.fox.ysmu.diagnostics.MolangTrace;
+import com.fox.ysmu.diagnostics.RuntimeTrace;
+import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.ResourceDiagnostics;
+
 import software.bernie.geckolib3.core.builder.Animation;
+import software.bernie.geckolib3.core.molang.MolangException;
+import software.bernie.geckolib3.core.molang.MolangParser;
 
 /**
  * Turns one animation name into the engine's {@link Animation}, on demand.
@@ -39,4 +53,80 @@ public interface AnimationBinder {
      */
     @Nullable
     Animation bind(String name) throws Exception;
+
+    @Nullable
+    default Animation bind(String name, Consumer<ExpressionWarning> warnings) throws Exception {
+        return bind(name);
+    }
+
+    /** Forward the owning store's sink through composed and source-aware binders, including nested binds. */
+    @FunctionalInterface
+    interface Reporting extends AnimationBinder {
+
+        @Override
+        @Nullable
+        Animation bind(String name, Consumer<ExpressionWarning> warnings) throws Exception;
+
+        @Override
+        @Nullable
+        default Animation bind(String name) throws Exception {
+            return bind(name, ignored -> {});
+        }
+    }
+
+    static AnimationBinder composite(List<AnimationBinder> binders) {
+        return (Reporting) (name, warnings) -> {
+            // Same override order as the merged file. A later payload wins.
+            for (int i = binders.size() - 1; i >= 0; i--) {
+                Animation bound = binders.get(i)
+                    .bind(name, warnings);
+                if (bound != null) return bound;
+            }
+            return null;
+        };
+    }
+
+    // CatalogReconciler.java:315-318. Here the engine parses expressions lazily, sometimes while another
+    // model is being drawn. Take identity from the payload, including for default and sub-model clips.
+    default AnimationBinder withSource(ResourceLocation model, String file, MolangParser parser) {
+        return (Reporting) (name, warnings) -> {
+            var previous = parser.swapParseDiagnostics((expression, failure) -> {
+                Throwable cause = failure;
+                while (cause.getCause() != null) cause = cause.getCause();
+                int segment = failure instanceof MolangException molang ? molang.segmentIndex : -1;
+                int offset = failure instanceof MolangException molang ? molang.sourceOffset : -1;
+                MolangTrace.parseFailure(
+                    RuntimeTrace.clientIfStarted(),
+                    model.toString(),
+                    file + "/" + name,
+                    segment,
+                    offset,
+                    cause + " expression=" + expression);
+                if (failure instanceof MolangException.RecoveredStatement) {
+                    // MolangSourceParser.recoverStatement emitted UNSET. A failed parse alone is not a warning.
+                    String set = ModelIdUtil.getSubNameFromId(model);
+                    if (set.isEmpty() || "main".equals(set)) set = AnimationDomain.ofAnimationSet(file);
+                    warnings.accept(
+                        new ExpressionWarning(
+                            ModelIdUtil.getModelDisplayName(ModelIdUtil.getParentModelId(model)),
+                            set + "/" + file + "/" + name + " segment=" + segment + " offset=" + offset,
+                            failure.getMessage()));
+                }
+            });
+            try {
+                Animation bound = bind(name, warnings);
+                if (bound != null) {
+                    // AnimationProtoMapper.java:37-42. Observe only a clip the engine actually materialized.
+                    int bones = bound.boneAnimations == null ? 0 : bound.boneAnimations.size();
+                    ResourceDiagnostics.track(
+                        ResourceDiagnostics.Kind.ANIM,
+                        bound,
+                        file + "/" + name + " bones=" + bones + " ticks=" + bound.animationLength);
+                }
+                return bound;
+            } finally {
+                parser.swapParseDiagnostics(previous);
+            }
+        };
+    }
 }

@@ -20,14 +20,22 @@ public class ServerModelInfo {
 
     @Expose
     private final Set<String> textures;
+    /** Player texture key for ModelCommand.java:77-80. Server catalog metadata, outside the legacy network shape. */
+    @Expose(serialize = false, deserialize = false)
+    private final String declaredDefaultTexture;
     @Expose(serialize = false, deserialize = false)
     private final Type type;
     @Expose(serialize = false, deserialize = false)
     private String md5;
 
     public ServerModelInfo(Set<String> textures, Type type) {
+        this(textures, type, "");
+    }
+
+    public ServerModelInfo(Set<String> textures, Type type, String declaredDefaultTexture) {
         this.textures = textures;
         this.type = type;
+        this.declaredDefaultTexture = declaredDefaultTexture;
     }
 
     /**
@@ -68,6 +76,10 @@ public class ServerModelInfo {
 
     public Set<String> getTextures() {
         return textures;
+    }
+
+    public String getDeclaredDefaultTexture() {
+        return declaredDefaultTexture;
     }
 
     public Optional<String> getTexture() {

@@ -12,6 +12,7 @@ import com.fox.ysmu.data.ConfigAction;
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
@@ -274,6 +275,7 @@ public class C2SConfigAction implements IMessage {
         /** 照上游 {@code ControlHandler.authorizeConfigAction}（{@code :216-226}）的顺序逐条校验后广播。 */
         private static void handle(EntityPlayerMP sender, String identity, ConfigAction action) {
             try {
+                if (!ModelSession.active(sender) || !ServerModelManager.isCurrentConnection(sender)) return;
                 if (sender.isDead || sender.worldObj == null) {
                     trace("server dropped: sender {} is dead or has no world", sender.getCommandSenderName());
                     return;
@@ -311,9 +313,8 @@ public class C2SConfigAction implements IMessage {
                 // 上游广播的事件带服务端自己算出的 identity（:223-225 用 message.identity()，只在已与本地权威相等
                 // 时到达这里）；这里发服务端声明里的那一份，收件端拿它和本地模型内容哈希比对。
                 S2CConfigAction event = new S2CConfigAction(sender.getEntityId(), expectedIdentity, action);
-                // sendToTrackingPlayers 包含发送者自己（1.7.10 sendToAllAround 对自身距离 0 通过范围判定），
-                // 与上游 broadcastToVisiblePlayersAndSelf（ControlHandler.java:111）一致：发送端不本地执行，靠回显。
-                NetworkHandler.sendToTrackingPlayers(event, sender, 128.0d);
+                // ControlHandler.java:111. The sender executes the same echo as its observers.
+                NetworkHandler.sendTrackedState(event, sender, true);
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to authorize a YSM config action", e);
             }

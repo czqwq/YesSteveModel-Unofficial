@@ -162,8 +162,8 @@ public class Animation implements Serializable {
     }
 
     /**
-     * Parses {@link #blendWeight} once per (animation, text) and returns the expression, or {@code null} when the
-     * animation declares none or its text does not parse. See {@link #parsedBlendWeight}.
+     * A declared blend weight is an animation sample (AnimationPrograms.java:45-51). A malformed
+     * statement has the same recovery as a bone component. Absence retains the default blend behavior.
      */
     public MolangExpression blendWeightExpression(MolangParser parser) {
         String source = this.blendWeight;
@@ -173,7 +173,12 @@ public class Animation implements Serializable {
         if (source.equals(this.parsedBlendWeightSource)) {
             return this.parsedBlendWeight;
         }
-        MolangExpression parsed = parseQuietly(parser, source);
+        MolangExpression parsed;
+        try {
+            parsed = parser.parseAnimationSample(source);
+        } catch (RuntimeException | MolangException rejected) {
+            parsed = null;
+        }
         if (parsed != null && isReusableParse(parsed)) {
             // Expression first, then the source it belongs to: a reader that sees the new source must see the
             // matching result, otherwise a concurrent pass could read "parsed" with a stale null.

@@ -5,11 +5,33 @@ import org.gradle.api.tasks.compile.JavaCompile
 // 原生库：默认把 native/<platform>/ 下预分发的二进制打进 assets/ysmu/native/；-PysmuNative=build 时改用本机 cargo 重编 host 平台。
 // Rust 源码仍在 rust/；没有对应平台产物时 NativeLoader 自动回退 Java，所以缺平台不会导致构建失败。
 def buildNative = providers.gradleProperty('ysmuNative').getOrElse('prebuilt') == 'build'
-def osName = System.getProperty('os.name').toLowerCase()
-def arch = System.getProperty('os.arch').toLowerCase()
-def archTag = (arch.contains('aarch64') || arch.contains('arm64')) ? 'aarch64' : 'x86_64'
-def platform = osName.contains('win') ? "windows-$archTag" : (osName.contains('mac') ? "macos-$archTag" : "linux-$archTag")
-def libraryName = osName.contains('win') ? 'ysmu_native.dll' : (osName.contains('mac') ? 'libysmu_native.dylib' : 'libysmu_native.so')
+// Keep tags and filenames aligned with NativePlatform. Darwin contains "win" and cannot use a DLL.
+def osName = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def arch = System.getProperty('os.arch').toLowerCase(Locale.ROOT)
+def archTag = ['aarch64', 'arm64'].contains(arch) ? 'aarch64' :
+    (['amd64', 'x86_64', 'x86-64', 'x64'].contains(arch) ? 'x86_64' : null)
+def systemTag = osName.startsWith('windows') ? 'windows' :
+    ((osName.startsWith('mac') || osName.startsWith('darwin')) ? 'macos' :
+        (osName.startsWith('linux') ? 'linux' : null))
+def platform = systemTag && archTag ? "${systemTag}-${archTag}".toString() : null
+def nativeName = { String stem ->
+    systemTag == 'windows' ? "${stem}.dll".toString() :
+        (systemTag == 'macos' ? "lib${stem}.dylib".toString() : "lib${stem}.so".toString())
+}
+def requirePlatform = {
+    if (!platform) throw new GradleException("Unsupported native build host: $osName / $arch")
+}
+def libraryName = nativeName('ysmu_native')
+def physicsMode = providers.gradleProperty('ysmuPhysics').getOrElse('prebuilt')
+if (!['prebuilt', 'build', 'android'].contains(physicsMode)) {
+    throw new GradleException('ysmuPhysics must be prebuilt, build or android')
+}
+def androidPhysics = physicsMode == 'android'
+def buildPhysics = physicsMode != 'prebuilt'
+def physicsPlatform = androidPhysics ? 'android-aarch64' : platform
+def physicsName = androidPhysics ? 'libysmu_physics.so' : nativeName('ysmu_physics')
+def physicsDir = androidPhysics ? 'physics-android' : 'physics'
+def physicsArtifact = layout.buildDirectory.file("$physicsDir/$physicsName")
 def cargoOut = layout.buildDirectory.dir('generated/rust-resources')
 def cargoTarget = layout.buildDirectory.dir('rust-target')
 def cargoTemp = layout.buildDirectory.dir('rust-tmp')
@@ -41,9 +63,10 @@ def cargoBuild = tasks.register('cargoBuild') {
         if (!buildNative) {
             throw new GradleException('cargoBuild needs -PysmuNative=build; without it the jar packages native/')
         }
+        requirePlatform()
         def out = cargoOut.get().asFile
         out.deleteDir()
-        runCargo('build', '--release')
+        runCargo('build', '--release', '--locked')
         def artifact = new File(cargoTarget.get().asFile, "release/$libraryName")
         if (!artifact.isFile()) {
             throw new GradleException("cargo build succeeded but $artifact is missing")
@@ -61,8 +84,15 @@ tasks.named('processResources') {
         exclude '**/*.md'
         // 本机重编时用 cargo 产物覆盖本平台预分发文件，避免 jar 里同路径出现两份。
         if (buildNative) {
-            exclude "${platform}/**"
+            exclude "${platform}/${libraryName}"
         }
+        if (buildPhysics) {
+            exclude "${physicsPlatform}/${physicsName}"
+        }
+    }
+    if (buildPhysics) {
+        dependsOn 'physicsBuild'
+        from(physicsArtifact) { into "assets/ysmu/native/$physicsPlatform" }
     }
     if (buildNative) {
         dependsOn cargoBuild
@@ -113,5 +143,67 @@ tasks.register('nativeParity', JavaExec) {
     def parityArgs = findProperty('parityArgs')
     if (parityArgs) {
         setArgs(parityArgs.toString().split(' ') as List)
+    }
+}
+
+// Native-dev docs/build.md:11-40 and third-party/jolt/patches/platform-build.patch.
+// Keep the VS environment for both configure and build on Windows. The Android NDK supplies JNI itself.
+def msvcBuild = systemTag == 'windows' && !androidPhysics
+def physicsConfigure = tasks.register('physicsConfigure', Exec) {
+    group = 'build'
+    description = 'Configure the standalone visual physics library with CMake and Ninja.'
+    onlyIf { !msvcBuild }
+    environment 'JAVA_HOME', System.getProperty('java.home')
+    commandLine 'cmake', '-S', 'physics', '-B', layout.buildDirectory.dir(physicsDir).get().asFile,
+        '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release'
+    doFirst {
+        if (androidPhysics) {
+            def ndk = providers.environmentVariable('ANDROID_NDK_HOME').orNull
+            if (!ndk) throw new GradleException('Android physics requires ANDROID_NDK_HOME')
+            args "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
+                '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-28', '-DANDROID_STL=c++_static'
+        } else {
+            requirePlatform()
+            if (systemTag == 'macos') args "-DCMAKE_OSX_ARCHITECTURES=${archTag == 'aarch64' ? 'arm64' : 'x86_64'}"
+        }
+    }
+}
+
+tasks.register('physicsBuild', Exec) {
+    group = 'build'
+    description = 'Build the standalone Jolt bridge from local source checkouts (physics/README.md).'
+    dependsOn physicsConfigure
+    environment 'JAVA_HOME', System.getProperty('java.home')
+    if (msvcBuild) {
+        commandLine 'cmd.exe', '/d', '/c', 'physics\\build.cmd', archTag ?: 'unsupported'
+    } else {
+        commandLine 'cmake', '--build', layout.buildDirectory.dir(physicsDir).get().asFile,
+            '--target', 'ysmu_physics', '--parallel', '6'
+    }
+    doFirst {
+        if (!androidPhysics) requirePlatform()
+    }
+    doLast {
+        def artifact = physicsArtifact.get().asFile
+        if (!artifact.isFile() || !artifact.length()) {
+            throw new GradleException("CMake did not produce $artifact")
+        }
+        logger.lifecycle("[physics] built $physicsName for $physicsPlatform (${artifact.length()} bytes)")
+    }
+}
+
+tasks.register('nativePlatformCheck', JavaExec) {
+    group = 'verification'
+    description = 'Verify native platform dispatch, release JAR binaries and host JNI loading.'
+    dependsOn 'compilePortReview', 'assemble'
+    classpath = files(layout.buildDirectory.dir('port-review-classes'), mainSourceSet.output,
+        mainSourceSet.runtimeClasspath, mainSourceSet.compileClasspath)
+    mainClass.set('com.fox.ysmu.nativebridge.NativePlatformCheck')
+    workingDir = layout.buildDirectory.dir('native-platform-check').get().asFile
+    doFirst {
+        workingDir.mkdirs()
+        def jarFile = fileTree(layout.buildDirectory.dir('libs')) { include "*-${project.version}.jar" }.singleFile
+        args jarFile.absolutePath, (platform ?: 'unsupported'), (buildPhysics ? physicsPlatform : 'prebuilt'),
+            physicsArtifact.get().asFile.absolutePath
     }
 }

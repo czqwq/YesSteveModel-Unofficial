@@ -75,14 +75,14 @@ public final class EntityQueryBindings {
         "ysm.delta_movement_length", "ysm.on_ladder", "ysm.input_vertical", "query.distance_from_camera",
         // living entity
         "query.health", "query.max_health", "query.hurt_time", "query.is_sprinting", "query.is_sneaking",
-        "query.is_sleeping", "ysm.is_sneak", "ysm.is_sleep", "ysm.armor_value", "ysm.hurt_time", "ysm.swinging",
-        "ysm.swing_time", "ysm.mainhand_charged_crossbow", "ysm.food_level",
+        "query.is_sleeping", "ysm.is_sneak", "ysm.is_sleep", "ysm.armor_value", "ysm.arrow_count", "ysm.hurt_time",
+        "ysm.swinging", "ysm.swing_time", "ysm.mainhand_charged_crossbow", "ysm.food_level",
         // player
         "query.is_jumping", "query.is_eating", "query.is_using_item", "query.is_blocking", "query.item_in_use_duration",
         "query.item_max_use_duration", "query.item_remaining_use_duration", "query.equipment_count", "query.has_cape",
-        "query.player_level", "ysm.has_helmet", "ysm.has_chest_plate", "ysm.has_leggings", "ysm.has_boots",
-        "ysm.has_mainhand", "ysm.has_offhand", "ysm.swinging_arm", "ysm.offhand_charged_crossbow", "ysm.has_elytra",
-        "ysm.elytra_rot_x", "ysm.elytra_rot_y", "ysm.elytra_rot_z" };
+        "query.cape_flap_amount", "query.player_level", "ysm.has_helmet", "ysm.has_chest_plate", "ysm.has_leggings",
+        "ysm.has_boots", "ysm.has_mainhand", "ysm.has_offhand", "ysm.swinging_arm", "ysm.offhand_charged_crossbow",
+        "ysm.has_elytra", "ysm.elytra_rot_x", "ysm.elytra_rot_y", "ysm.elytra_rot_z" };
 
     private EntityQueryBindings() {}
 
@@ -223,6 +223,7 @@ public final class EntityQueryBindings {
         // A player's inventory is the only armor source 1.7.10 has for this query.
         parser.setValue("query.equipment_count", () -> player == null ? 0.0D : (double) getEquipmentCount(player));
         parser.setValue("query.has_cape", () -> MolangUtils.booleanToFloat(hasCape(player)));
+        parser.setValue("query.cape_flap_amount", () -> capeFlapAmount(player, partialTicks));
         // Remote players take packet 11's synced value; the local player keeps its own entity value (see the class
         // javadoc and #playerLevel/#foodLevel).
         parser.setValue("query.player_level", () -> player == null ? 0.0D : (double) playerLevel(player));
@@ -240,6 +241,8 @@ public final class EntityQueryBindings {
         parser.setValue("ysm.has_offhand", () -> MolangUtils.booleanToFloat(player != null && getSlotValue(player, 5)));
         // Upstream: livingEntityVar (YSMBinding.java:122-123).
         parser.setValue("ysm.armor_value", () -> living == null ? 0.0D : (double) living.getTotalArmorValue());
+        // EntityBuiltins.java:268-271. The living subject owns the count, including non-player riders.
+        parser.setValue("ysm.arrow_count", () -> living == null ? 0.0D : (double) living.getArrowCountInEntity());
         parser.setValue("ysm.hurt_time", () -> living == null ? 0.0D : (double) living.hurtTime);
         parser.setValue("ysm.swinging", () -> MolangUtils.booleanToFloat(living != null && living.isSwingInProgress));
         parser.setValue("ysm.swing_time", () -> living == null ? 0.0D : (double) living.swingProgressInt);
@@ -307,6 +310,34 @@ public final class EntityQueryBindings {
             }
         }
         return count;
+    }
+
+    // 9f11443 LivingBuiltins.java:75-96. Keep cloak and position interpolation in double until subtraction.
+    private static float capeFlapAmount(EntityPlayer player, float partial) {
+        if (player == null) return 0;
+        float x = cloakDelta(partial, player.field_71091_bM, player.field_71094_bP, player.prevPosX, player.posX);
+        float y = cloakDelta(partial, player.field_71096_bN, player.field_71095_bQ, player.prevPosY, player.posY);
+        float z = cloakDelta(partial, player.field_71097_bO, player.field_71085_bR, player.prevPosZ, player.posZ);
+        float yaw = player.prevRenderYawOffset + (player.renderYawOffset - player.prevRenderYawOffset);
+        float bob = player.prevCameraYaw + partial * (player.cameraYaw - player.prevCameraYaw);
+        float walk = player.prevDistanceWalkedModified
+            + partial * (player.distanceWalkedModified - player.prevDistanceWalkedModified);
+        return capeFlap(x, y, z, yaw, bob, walk, player.isSneaking());
+    }
+
+    static float cloakDelta(float partial, double prevCloak, double cloak, double prevPos, double pos) {
+        return (float) ((prevCloak + partial * (cloak - prevCloak)) - (prevPos + partial * (pos - prevPos)));
+    }
+
+    static float capeFlap(float x, float y, float z, float yaw, float bob, float walk, boolean sneaking) {
+        float rotation = yaw * ((float) Math.PI / 180f);
+        float vertical = MathHelper.clamp_float(y * 10, -6, 32);
+        float forward = MathHelper
+            .clamp_float((x * MathHelper.sin(rotation) - z * MathHelper.cos(rotation)) * 100, 0, 150);
+        vertical += MathHelper.sin(walk * 6) * 32 * bob;
+        if (sneaking) vertical += 25;
+        float result = MathHelper.clamp_float((6 + forward / 2 + vertical) / 108, 0, 1);
+        return Float.isFinite(result) ? result : 0;
     }
 
     /** The player path's cape test, unchanged ({@code func_152122_n} is 1.7.10's "cape is available"). */

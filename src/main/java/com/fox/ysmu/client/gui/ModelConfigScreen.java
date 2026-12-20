@@ -14,7 +14,6 @@ import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.resources.I18n;
 import net.minecraft.util.ResourceLocation;
 
-import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
 import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
@@ -23,10 +22,8 @@ import com.fox.ysmu.client.gui.button.FlatColorButton;
 import com.fox.ysmu.client.gui.button.FlatSlider;
 import com.fox.ysmu.client.model.CustomPlayerModel;
 import com.fox.ysmu.client.roaming.ConfigActionRuntime;
-import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.util.RenderUtil;
-import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
@@ -80,6 +77,9 @@ public class ModelConfigScreen extends GuiScreen {
     private static final int LIST_NEXT_ID = 21;
     private static final int FORM_PREV_ID = 22;
     private static final int FORM_NEXT_ID = 23;
+    private static final int RESET_ID = 24;
+    private ModelActionSource source;
+    private FlatColorButton resetButton;
     /** Form widgets (sliders, checkboxes, radio buttons) start here, clear of the fixed ids above. */
     private static final int FORM_WIDGET_FIRST_ID = 100;
 
@@ -197,6 +197,10 @@ public class ModelConfigScreen extends GuiScreen {
 
     @Override
     public void initGui() {
+        if (source == null && mc != null && mc.thePlayer != null) {
+            source = parent instanceof AnimationRouletteScreen wheel ? wheel.actionSource()
+                : new ModelActionSource(mc.thePlayer, modelId);
+        }
         // 只服务本地玩家当前穿戴的模型：玩家换了模型/离开世界就退回上一级（上游在 init 里比对安装代次，
         // AnimationRouletteScreen.java:157-165）。这里必须在建控件之前退出，避免旧模型的路由落进新安装。
         if (shouldCloseForModelChange()) {
@@ -237,6 +241,17 @@ public class ModelConfigScreen extends GuiScreen {
                 18,
                 I18n.format("gui.yes_steve_model.model.return")));
 
+        // A config reply can request a reset while this screen (the wheel's separate 1.7 form column) is open.
+        resetButton = new FlatColorButton(
+            RESET_ID,
+            Math.min(panelX + 303, width - 117),
+            panelY,
+            112,
+            18,
+            I18n.format("gui.yes_steve_model.roulette.apply_reset"));
+        resetButton.visible = source.resetRequested();
+        buttonList.add(resetButton);
+
         if (this.panels.isEmpty()) {
             return;
         }
@@ -246,32 +261,20 @@ public class ModelConfigScreen extends GuiScreen {
         this.addFormPage();
     }
 
-    /**
-     * 本屏是否必须因为"不再是本地玩家当前穿戴、且本地有声明的模型"而关闭。
-     * <p>
-     * 两个条件缺一不可：本地玩家不能为空（没有本地世界就没有可读写的真实作用域），且
-     * {@link ConfigActionRuntime#isLocalModel} 认可该模型（当前穿戴 + 本地声明存在）。上游在 {@code init}/
-     * {@code tick} 里比对安装代次并在变化时 {@code onClose}（{@code AnimationRouletteScreen.java:157-165,399-406}）；
-     * 移植没有"安装代次"这个对外概念，等价物就是运行时对 (本地玩家, 当前模型) 的这条判定取反。
-     */
+    /** A replaced session must invalidate both the panel and callbacks held by the previous widget list. */
     private boolean shouldCloseForModelChange() {
-        boolean close = this.mc == null || this.mc.thePlayer == null || !ConfigActionRuntime.isLocalModel(this.modelId);
-        if (close && this.mc != null && this.mc.thePlayer != null && Config.DEBUG_MODEL_LOAD) {
-            // 静默关闭会让"点了没反应"无从排查：把三个条件各自的答案打出来（phase78 回归诊断）。
-            ExtendedModelInfo info = ExtendedModelInfo.get(this.mc.thePlayer);
-            ysmu.LOG.info(
-                "[YSMU-CONFIG] ModelConfigScreen closing: model={} playerModel={} hasSettings={} localModel=false",
-                this.modelId,
-                info == null ? null : info.getModelId(),
-                ModelConfigRegistry.hasSettings(this.modelId));
-        }
-        return close;
+        return source == null || !source.canInteract(this) || !ConfigActionRuntime.isLocalModel(modelId);
+    }
+
+    @Override
+    public void updateScreen() {
+        if (mc.currentScreen == this && shouldCloseForModelChange()) closeToParent();
     }
 
     /** 兜底退出：回到上一级，行为等价于上游代次变化时的 {@code onClose}（{@code AnimationRouletteScreen.java:162-165}）。 */
     private void closeToParent() {
-        if (this.mc != null) {
-            this.mc.displayGuiScreen(this.parent);
+        if (this.mc != null && mc.currentScreen == this) {
+            this.mc.displayGuiScreen(parent instanceof AnimationRouletteScreen ? null : parent);
         }
     }
 
@@ -607,8 +610,11 @@ public class ModelConfigScreen extends GuiScreen {
                 resolved.form.step,
                 Double.isFinite(current) ? (float) current : 0f,
                 // 上游同理：滑条只在 applyValue() 里提交新值（FlatSlider.java:33-41），widget 参数只是为了接口签名。
-                (changed, value) -> ConfigActionRuntime
-                    .submit(this.modelId, resolved.buttonId, resolved.formIndex, value));
+                (changed, value) -> {
+                    if (buttonList.contains(changed) && !shouldCloseForModelChange()) {
+                        ConfigActionRuntime.submit(modelId, resolved.buttonId, resolved.formIndex, value);
+                    }
+                });
             this.buttonList.add(slider);
             this.visibleForms.add(VisibleForm.range(resolved, slider));
         } else if ("checkbox".equals(resolved.type)) {
@@ -675,6 +681,11 @@ public class ModelConfigScreen extends GuiScreen {
 
     @Override
     protected void actionPerformed(GuiButton button) {
+        if (button == resetButton && button.visible) {
+            source.confirmReset(this);
+            return;
+        }
+        if (shouldCloseForModelChange() || !buttonList.contains(button)) return;
         if (button.id == BACK_BUTTON_ID) {
             this.mc.displayGuiScreen(this.parent);
             return;
@@ -765,6 +776,7 @@ public class ModelConfigScreen extends GuiScreen {
             return;
         }
         this.drawDefaultBackground();
+        resetButton.visible = source.resetRequested();
         this.refreshConfigValues();
         renderFormPreview();
         RawYsmModel.ExtraAnimationButton panel = selected();
@@ -795,6 +807,13 @@ public class ModelConfigScreen extends GuiScreen {
         // After the widgets: a button fills its own row, so a highlight drawn underneath would be invisible.
         this.drawSelectedRowBorder();
         this.drawHoverTips(mouseX, mouseY);
+        if (resetButton.visible && resetButton.func_146115_a()) {
+            func_146283_a(
+                fontRendererObj
+                    .listFormattedStringToWidth(I18n.format("gui.yes_steve_model.roulette.apply_reset_hint"), 180),
+                mouseX,
+                mouseY);
+        }
     }
 
     /** "1/2" under each column that has more than one page. */
@@ -942,6 +961,7 @@ public class ModelConfigScreen extends GuiScreen {
 
     @Override
     public void onGuiClosed() {
+        this.buttonList.clear();
         this.visibleForms.clear();
         this.formRoutes.clear();
         this.hoverTips.clear();

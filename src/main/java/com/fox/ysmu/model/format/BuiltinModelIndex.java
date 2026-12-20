@@ -23,6 +23,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+import com.fox.ysmu.model.catalog.ModelId;
+import com.fox.ysmu.model.resource.YSMFolderDeserializer;
+import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 import com.google.gson.JsonArray;
@@ -54,7 +57,8 @@ import com.google.gson.JsonParser;
  * 而且哈希对象是 materialize 之后的载荷（{@code ConvertedObjectStore:97}）。本仓没有那层 protobuf/容器，
  * 所以字段直接叫 {@code sha256}，值是**模型目录整棵文件树的内容摘要**（定义见
  * {@link #sha256OfModelDir(Path)}），用 JDK 的 {@code MessageDigest} 算，不引任何新依赖。</li>
- * <li><b>不算 {@code dedupProfileHash}</b>：上游根字段里有它（{@code :39}），本仓不搬。</li>
+ * <li>MXC 动画的 {@code dedupProfileHash} 由 {@code DefaultAnimationProfile} 从随包 default 动画和历史清单生成，
+ * 与此处旧目录的文件树摘要分开。</li>
  * <li><b>不符时只报，绝不丢根</b>：上游 {@code validateCoverage} 抛 {@code IOException} 后
  * {@code CatalogReconciler:105-109} 直接 {@code continue} —— 整个内置根被跳过，内置模型全部消失。本仓
  * 的内置兜底模型是客户端启动的硬依赖，所以 {@link Report} 只是数据，由调用方
@@ -201,6 +205,7 @@ public final class BuiltinModelIndex {
             return Contract.unavailable("models must be an array");
         }
         Map<String, String> hashes = new LinkedHashMap<>();
+        Map<ModelId, String> reserved = new LinkedHashMap<>();
         for (JsonElement element : modelsElement.getAsJsonArray()) {
             if (!element.isJsonObject()) {
                 return Contract.unavailable("each models entry must be an object");
@@ -218,7 +223,18 @@ public final class BuiltinModelIndex {
             if (hashes.put(path, hash) != null) {
                 return Contract.unavailable("duplicate model path: " + path);
             }
+            // Upstream model/catalog/builtin/BuiltinModelIndex.java:144-157. The directory digest used
+            // by the 1.7 extraction stamp is not the source identity used by the catalog.
+            if (model.has("modelHash")) {
+                String identity = readString(model, "modelHash");
+                if (!ModelId.isValid(identity)) return Contract.unavailable("invalid modelHash for " + path);
+                if (reserved.put(ModelId.parse(identity), path) != null)
+                    return Contract.unavailable("duplicate modelHash for " + path);
+            }
         }
+        // Older format-1 directory manifests have no identities at all.
+        if (!reserved.isEmpty() && reserved.size() != hashes.size())
+            return Contract.unavailable("incomplete builtin modelHash coverage");
         if (!hashes.containsKey(REQUIRED_MODEL_PATH)) {
             // 上游 requireDefault:293-297 在构建契约时就拒绝没有 default 的索引。
             return Contract.unavailable("contract does not declare the required model: " + REQUIRED_MODEL_PATH);
@@ -255,7 +271,7 @@ public final class BuiltinModelIndex {
                 .unavailable("path declared both as a model and as intentionally absent: " + forbiddenDeclared);
         }
 
-        return Contract.available(jsonBytes, hashes, absent);
+        return Contract.available(jsonBytes, hashes, absent, reserved);
     }
 
     private static String readString(JsonObject object, String key) {
@@ -324,7 +340,7 @@ public final class BuiltinModelIndex {
         for (String relative : relativePaths) {
             canonical.append(relative)
                 .append('\u0000')
-                .append(sha256Hex(Files.readAllBytes(modelDir.resolve(relative))))
+                .append(sha256Hex(StorageFile.readAllBytes(modelDir.resolve(relative), StorageFile.Target.MODEL)))
                 .append('\n');
         }
         String sha256 = sha256Hex(
@@ -477,6 +493,9 @@ public final class BuiltinModelIndex {
             JsonObject model = new JsonObject();
             model.addProperty("path", path);
             model.addProperty("sha256", sha256OfModelDir(builtRoot.resolve(path)));
+            try (var parser = new YSMFolderDeserializer(builtRoot.resolve(path))) {
+                model.addProperty("modelHash", parser.deserialize().properties.stableModelId);
+            }
             models.add(model);
         }
         root.add("models", models);
@@ -518,30 +537,38 @@ public final class BuiltinModelIndex {
         private final String failure;
         private final byte[] raw;
         private final Map<String, String> hashes;
+        private final Map<ModelId, String> reserved;
         private final Map<String, String> absent;
         private final String fingerprint;
 
         private Contract(boolean available, String failure, byte[] raw, Map<String, String> hashes,
-            Map<String, String> absent) {
+            Map<String, String> absent, Map<ModelId, String> reserved) {
             this.available = available;
             this.failure = failure;
             this.raw = raw;
             this.hashes = hashes;
+            this.reserved = reserved;
             this.absent = absent;
             this.fingerprint = raw == null ? null : sha256Hex(raw);
         }
 
-        static Contract available(byte[] raw, Map<String, String> hashes, Map<String, String> absent) {
+        static Contract available(byte[] raw, Map<String, String> hashes, Map<String, String> absent,
+            Map<ModelId, String> reserved) {
             return new Contract(
                 true,
                 null,
                 raw,
                 Collections.unmodifiableMap(new LinkedHashMap<>(hashes)),
-                Collections.unmodifiableMap(new LinkedHashMap<>(absent)));
+                Collections.unmodifiableMap(new LinkedHashMap<>(absent)),
+                Map.copyOf(reserved));
         }
 
         static Contract unavailable(String failure) {
-            return new Contract(false, failure, null, Collections.emptyMap(), Collections.emptyMap());
+            return new Contract(false, failure, null, Collections.emptyMap(), Collections.emptyMap(), Map.of());
+        }
+
+        public Map<ModelId, String> reservedIdentities() {
+            return reserved;
         }
 
         public boolean available() {

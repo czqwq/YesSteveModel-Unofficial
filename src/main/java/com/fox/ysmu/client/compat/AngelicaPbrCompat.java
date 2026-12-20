@@ -68,9 +68,10 @@ public final class AngelicaPbrCompat {
                         OuterFileTexture base = (OuterFileTexture) args[0];
                         Map<Integer, PbrComponentTexture> components = base
                             .preparePbr((net.minecraft.client.resources.IResourceManager) args[1]);
-                        PbrPublication.publish(
-                            components,
-                            (role, component) -> (role == 1 ? normal : specular).invoke(args[2], component));
+                        PbrPublication.publish(components, (role, component) -> {
+                            (role == 1 ? normal : specular).invoke(args[2], component);
+                            base.trackPbr(role, component);
+                        });
                         return null;
                     }
                     if (method.getName()

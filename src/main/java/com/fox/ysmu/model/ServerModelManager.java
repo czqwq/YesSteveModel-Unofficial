@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -53,10 +54,17 @@ import com.fox.ysmu.Tags;
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.WheelDeclarations;
+import com.fox.ysmu.diagnostics.ResourceTrace;
+import com.fox.ysmu.diagnostics.StorageTrace;
+import com.fox.ysmu.diagnostics.TraceContext;
 import com.fox.ysmu.model.ReloadProgress.Mode;
 import com.fox.ysmu.model.ReloadProgress.Phase;
 import com.fox.ysmu.model.catalog.CatalogAccess;
+import com.fox.ysmu.model.catalog.CatalogLocation;
 import com.fox.ysmu.model.catalog.CatalogRootKind;
+import com.fox.ysmu.model.catalog.ModelId;
+import com.fox.ysmu.model.catalog.ModelScanReport;
+import com.fox.ysmu.model.catalog.ServerModelSelectors;
 import com.fox.ysmu.model.format.BuiltinModelIndex;
 import com.fox.ysmu.model.format.FolderFormat;
 import com.fox.ysmu.model.format.LoadingPerf;
@@ -70,6 +78,9 @@ import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.ServerPackData;
 import com.fox.ysmu.model.format.YsmFormat;
 import com.fox.ysmu.model.format.ZipModelFormat;
+import com.fox.ysmu.model.storage.CacheMaintenance;
+import com.fox.ysmu.nativebridge.AssetDirectoryProbe;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.RequestSyncModel;
 import com.fox.ysmu.network.message.S2CReloadProgress;
@@ -95,6 +106,28 @@ public final class ServerModelManager {
      * 自定义模型所放置的文件夹
      */
     public static final Path CUSTOM = FOLDER.resolve("custom");
+
+    @Nullable
+    private static volatile Path globalModels;
+
+    /** ModelRuntime.java:65-85. Set before the first scan in CommonProxy.preInit, fixed for the process. */
+    public static void initializeModelRoots(Path game, Map<String, String> environment) {
+        globalModels = AssetDirectoryProbe.modelsRoot(game, environment);
+    }
+
+    /** AssetPaths.java:95-97. Keep the 1.7 instance directory as the local fallback. */
+    public static Path defaultModelsRoot() {
+        Path global = globalModels;
+        return global == null ? CUSTOM : global;
+    }
+
+    public static boolean isGlobalRoot(@Nullable Path root) {
+        Path global = globalModels;
+        return global != null && root != null
+            && global.equals(
+                root.toAbsolutePath()
+                    .normalize());
+    }
 
     /**
      * 内置模型的运行时落点：jar 内 {@code assets/ysmu/builtin/} 的整棵树在每次 reload 时先清空本目录、再解压到这里，
@@ -228,13 +261,80 @@ public final class ServerModelManager {
         final Map<String, RegisteredSource> packSources = new ConcurrentHashMap<>();
         final AtomicInteger modelConflicts = new AtomicInteger();
         final AtomicInteger packConflicts = new AtomicInteger();
+        @Nullable
+        Config.ModelAccess access;
+        boolean indexPublished;
+        boolean confirmsAbsence;
+        @Nullable
+        volatile ServerModelSelectors publishedSelectors;
+        ModelScanReport.Builder scan;
+        ModelScanReport report = ModelScanReport.empty();
         long loadTimeMillis;
         ReloadSession session;
+    }
+
+    /** Opaque lifetime of the published catalog. A new publication retires queued resource transfers. */
+    public static Object catalogIdentity() {
+        return publishedCatalog;
+    }
+
+    /** CatalogSnapshot.java:89-102. An empty complete scan differs from an unobserved catalog. */
+    public static boolean confirmsAbsence() {
+        return publishedCatalog.confirmsAbsence;
+    }
+
+    private static volatile Runnable localCatalogListener;
+
+    /** 1.7.10 shares the catalog between the client and the integrated server. The client owns its refresh. */
+    public static void setLocalCatalogListener(Runnable listener) {
+        localCatalogListener = listener;
+    }
+
+    static Catalog previewCatalog() {
+        return publishedCatalog;
     }
 
     private static Catalog catalog() {
         Catalog candidate = BUILDING.get();
         return candidate == null ? publishedCatalog : candidate;
+    }
+
+    /** The published local disk catalog is not replaced when a remote server sends its model list. */
+    public static ModelScanReport lastReport() {
+        return publishedCatalog.report;
+    }
+
+    public static void scanFailure(Path root, Path source, Throwable failure) {
+        Catalog candidate = BUILDING.get();
+        if (candidate == null) return;
+        candidate.scan.failure(rootKindOf(root), relativePathOf(root, source), failure);
+    }
+
+    /** Unhandled worker failures still identify the actual scan root without revealing arbitrary absolute paths. */
+    public static void scanFailure(Path source, Throwable failure) {
+        if (source == null || BUILDING.get() == null) return;
+        var normalized = source.toAbsolutePath()
+            .normalize();
+        Path global = globalModels;
+        if (global != null && normalized.startsWith(global)) {
+            scanFailure(global, source, failure);
+            return;
+        }
+        for (Path root : List.of(CUSTOM, AUTH, BUILT)) {
+            if (normalized.startsWith(
+                root.toAbsolutePath()
+                    .normalize())) {
+                scanFailure(root, source, failure);
+                return;
+            }
+        }
+        scanFailure(source, source, failure);
+    }
+
+    public static void scanWarning(Path root, Path source, ModelScanReport.Diagnostic diagnostic) {
+        Catalog candidate = BUILDING.get();
+        if (candidate == null) return;
+        candidate.scan.warning(rootKindOf(root), relativePathOf(root, source), diagnostic);
     }
 
     /** Propagate the candidate into bounded catalog workers; never publish a partial worker result. */
@@ -897,6 +997,8 @@ public final class ServerModelManager {
             }
             return;
         }
+        // ModelSessionDelivery.java:94-103. A local client receives runtime permissions only.
+        if (!ModelSession.active(player)) return;
         if (Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
             NetworkHandler.sendToClientPlayer(new S2CVersionCheck17(NetworkHandler.PROTOCOL_VERSION), player);
         }
@@ -919,7 +1021,7 @@ public final class ServerModelManager {
     public static void reloadPacks() {
         // Startup has no connected consumers. Session keys stay stable during later background reloads.
         beginScanPhases();
-        try {
+        try (var binding = StorageTrace.batch(ResourceTrace.server())) {
             long start = phaseStart();
             createConfigDirectories();
             phaseEnd("createDirs", start);
@@ -931,7 +1033,6 @@ public final class ServerModelManager {
             phaseEnd("openYsmIndex", start);
             Catalog candidate = prepareCatalog(ServerModelManager::scanPacks);
             publishCatalog(candidate);
-            pruneCaches();
         } finally {
             finishScanPhases();
         }
@@ -1143,6 +1244,16 @@ public final class ServerModelManager {
      */
     public static boolean deferStartupSelection(@Nullable EntityPlayerMP player, String modelId, String textureId,
         long intentId) {
+        return deferStartupSelection(player, modelId, textureId, intentId, Map.of());
+    }
+
+    public static boolean deferStartupSelection(@Nullable EntityPlayerMP player, String modelId, String textureId,
+        long intentId, Map<String, Double> initialRoaming) {
+        return deferStartupSelection(player, modelId, textureId, intentId, initialRoaming, null);
+    }
+
+    public static boolean deferStartupSelection(@Nullable EntityPlayerMP player, String modelId, String textureId,
+        long intentId, Map<String, Double> initialRoaming, @Nullable SetModelAndTexture.Request request) {
         if (!STARTUP_RELOADING.get() || player == null || modelId == null || textureId == null) {
             return false;
         }
@@ -1150,7 +1261,7 @@ public final class ServerModelManager {
         if (connection == null) {
             return false;
         }
-        STARTUP_PENDING.queueSelection(connection, intentId, modelId, textureId);
+        STARTUP_PENDING.queueSelection(connection, intentId, modelId, textureId, initialRoaming, request);
         return true;
     }
 
@@ -1280,8 +1391,14 @@ public final class ServerModelManager {
             // The same call the immediate packet path uses, so the token/authorization gate is not duplicated. It is
             // quiet: the NPC/vehicle/roaming propagation runs in the global world-state phase instead, after every
             // connection's selection has been decided.
-            if (SetModelAndTexture
-                .applyFromClient(player, selection.modelId, selection.textureId, selection.intentId, true)) {
+            if (SetModelAndTexture.applyFromClient(
+                player,
+                selection.modelId,
+                selection.textureId,
+                selection.intentId,
+                true,
+                selection.initialRoaming,
+                selection.request)) {
                 work.selectionApplied = true;
             }
         }, (phase, player, work) -> {
@@ -1479,14 +1596,14 @@ public final class ServerModelManager {
     public enum ReplayPhase {
         /** Settle selections/authorization/join state; no catalog-dependent model info or FULL may be sent here. */
         PREPARE,
+        /** player-state.md:40,84. Grant and catalog publication precede the initial owner directive. */
+        AUTHORITY,
         /** Publish every connection's own model info and star models. */
         SELF_STATE,
         /** Publish the model info of the players each connection tracks; every self state is already out. */
         TRACKED_STATE,
         /** Publish tracked NPC/vehicle resends and every roaming FULL. */
         WORLD_STATE,
-        /** Publish authorization facts and the sync request. */
-        AUTHORITY,
         /** Clear dirty only for connections whose own state was published. */
         CLEANUP
     }
@@ -1497,6 +1614,12 @@ public final class ServerModelManager {
      * step to its phase, so this order is also the within-phase order.
      */
     public enum ReplayStep {
+        /** Send the authorization facts. */
+        GRANTS,
+        /** Send the server-side NPC overrides to a freshly logged-in player. */
+        NPC_DATA,
+        /** Ask the client to start a model sync. */
+        SYNC_REQUEST,
         /** Re-send the joined player's own model info and star models. */
         JOIN_WORLD,
         /** Re-send the observed players' model info and roaming FULL to this tracker. */
@@ -1505,12 +1628,6 @@ public final class ServerModelManager {
         TRACKED_ENTITIES,
         /** Publish one roaming FULL after the model info, so the report baseline matches the settled model. */
         ROAMING_FULL,
-        /** Send the authorization facts. */
-        GRANTS,
-        /** Send the server-side NPC overrides to a freshly logged-in player. */
-        NPC_DATA,
-        /** Ask the client to start a model sync. */
-        SYNC_REQUEST,
         /** Clear the EEP dirty flag now that its state was published by the replay. */
         CLEAR_DIRTY
     }
@@ -1550,12 +1667,18 @@ public final class ServerModelManager {
 
         /**
          * The replay order. Selection is not listed because {@link #replayStartupWork} applies it before this plan;
-         * the test fixture asserts this exact order so a future edit cannot move grants or the sync request ahead
-         * of the model info.
+         * grants and the directory must reach the client before the owner can resume a persisted selection.
          */
         public List<ReplayStep> replayPlan() {
             List<ReplayStep> steps = new ArrayList<>();
-            if (joinedWorld) {
+            if (loggedIn) {
+                steps.add(ReplayStep.GRANTS);
+                steps.add(ReplayStep.NPC_DATA);
+                steps.add(ReplayStep.SYNC_REQUEST);
+            } else if (syncRequested) {
+                steps.add(ReplayStep.SYNC_REQUEST);
+            }
+            if (joinedWorld || loggedIn) {
                 steps.add(ReplayStep.JOIN_WORLD);
             }
             if (!trackedPlayers.isEmpty()) {
@@ -1567,16 +1690,8 @@ public final class ServerModelManager {
             if (joinedWorld || loggedIn || !trackedPlayers.isEmpty()) {
                 steps.add(ReplayStep.ROAMING_FULL);
             }
-            if (loggedIn) {
-                steps.add(ReplayStep.GRANTS);
-                steps.add(ReplayStep.NPC_DATA);
-                steps.add(ReplayStep.SYNC_REQUEST);
-            } else if (syncRequested) {
-                steps.add(ReplayStep.SYNC_REQUEST);
-            }
-            // Only a joined player receives the authoritative SyncModelInfo to itself; without that clear the
-            // per-tick dirty drain would still owe this state to any observer.
-            if (joinedWorld) {
+            // Both a first admission and a joined replacement receive their own settled state.
+            if (joinedWorld || loggedIn) {
                 steps.add(ReplayStep.CLEAR_DIRTY);
             }
             return steps;
@@ -1589,7 +1704,14 @@ public final class ServerModelManager {
             public final String modelId;
             public final String textureId;
 
-            private Selection(long intentId, String modelId, String textureId) {
+            public final Map<String, Double> initialRoaming;
+            @Nullable
+            public final SetModelAndTexture.Request request;
+
+            private Selection(long intentId, String modelId, String textureId, Map<String, Double> initialRoaming,
+                @Nullable SetModelAndTexture.Request request) {
+                this.request = request;
+                this.initialRoaming = Map.copyOf(initialRoaming);
                 this.intentId = intentId;
                 this.modelId = modelId;
                 this.textureId = textureId;
@@ -1670,12 +1792,28 @@ public final class ServerModelManager {
          * connection.
          */
         synchronized void queueSelection(Object connection, long intentId, String modelId, String textureId) {
+            queueSelection(connection, intentId, modelId, textureId, Map.of());
+        }
+
+        synchronized void queueSelection(Object connection, long intentId, String modelId, String textureId,
+            Map<String, Double> initialRoaming) {
+            queueSelection(connection, intentId, modelId, textureId, initialRoaming, null);
+        }
+
+        synchronized void queueSelection(Object connection, long intentId, String modelId, String textureId,
+            Map<String, Double> initialRoaming, @Nullable SetModelAndTexture.Request request) {
             Entry entry = touch(connection);
             StartupWork.Selection existing = entry.selection;
-            if (existing != null && !supersedes(existing, intentId, modelId, textureId)) {
+            if (existing != null && (!supersedes(existing, intentId, modelId, textureId)
+                || intentId > 0 && intentId == existing.intentId && !sameRequest(existing.request, request))) {
                 return;
             }
-            entry.selection = new StartupWork.Selection(intentId, modelId, textureId);
+            entry.selection = new StartupWork.Selection(intentId, modelId, textureId, initialRoaming, request);
+        }
+
+        private static boolean sameRequest(@Nullable SetModelAndTexture.Request previous,
+            @Nullable SetModelAndTexture.Request next) {
+            return previous == null ? next == null : previous.equals(next);
         }
 
         private static boolean supersedes(StartupWork.Selection existing, long intentId, String modelId,
@@ -1765,17 +1903,43 @@ public final class ServerModelManager {
 
     private static boolean reloadPacksAsync(Mode mode, Runnable validate, Consumer<Long> completed,
         Consumer<Throwable> failed, boolean allowIndexRestore) {
+        return reloadPacksAsync(
+            mode,
+            validate,
+            completed,
+            failed,
+            allowIndexRestore,
+            DeferredWork::server,
+            ResourceTrace.server());
+    }
+
+    /** ClientModelCommand.java:25-43. A remote client has no server tick to consume its completion. */
+    public static boolean reloadLocalPacksAsync(Consumer<Long> completed, Consumer<Throwable> failed) {
+        return reloadPacksAsync(
+            Mode.FULL,
+            () -> {},
+            completed,
+            failed,
+            false,
+            DeferredWork::client,
+            ResourceTrace.client());
+    }
+
+    private static boolean reloadPacksAsync(Mode mode, Runnable validate, Consumer<Long> completed,
+        Consumer<Throwable> failed, boolean allowIndexRestore, Consumer<Runnable> owner, TraceContext trace) {
         ReloadSession session = new ReloadSession(mode, allowIndexRestore);
         return RELOAD.start(() -> reloadSession = session, () -> {
             beginScanPhases();
-            return prepareCatalog(() -> {
-                long start = phaseStart();
-                validate.run();
-                phaseEnd("validate", start);
-                scanPacks();
-            }, session);
+            try (var binding = StorageTrace.batch(trace)) {
+                return prepareCatalog(() -> {
+                    long start = phaseStart();
+                    validate.run();
+                    phaseEnd("validate", start);
+                    scanPacks();
+                }, session);
+            }
         }, candidate -> {
-            try {
+            try (var binding = StorageTrace.batch(trace)) {
                 publishCatalog(candidate);
                 // Async reloads can overlap in-flight transfers; stale cache files are kept until the next idle
                 // startup.
@@ -1791,7 +1955,7 @@ public final class ServerModelManager {
                 finishScanPhases();
             }
             failed.accept(failure);
-        });
+        }, owner);
     }
 
     public static ReloadProgress reloadProgress() {
@@ -1841,6 +2005,7 @@ public final class ServerModelManager {
         long prepareStart = phaseStart();
         Catalog candidate = new Catalog();
         candidate.session = session;
+        candidate.scan = new ModelScanReport.Builder();
         ModelCacheWriter.resetBakeStats();
         long started = System.nanoTime();
         BUILDING.set(candidate);
@@ -1851,8 +2016,15 @@ public final class ServerModelManager {
             } finally {
                 phaseEnd("scan", scanStart);
             }
+            selectModelIdentities(candidate);
+            classify(candidate, Config.reloadModelAccess());
+            // ReloadableModelCatalog.java:725-741 attaches the completed report to the same candidate.
+            candidate.report = candidate.scan.finish();
+            candidate.scan = null;
             candidate.loadTimeMillis = (System.nanoTime() - started) / 1_000_000L;
             awaitBarrier(startupBeforePublishBarrier);
+            // ReloadableModelCatalog.java:468-511. Only the complete startup observation can retire cache entries.
+            if (session == null || STARTUP_RELOADING.get()) pruneCaches(candidate);
             return candidate;
         } finally {
             BUILDING.remove();
@@ -1860,9 +2032,81 @@ public final class ServerModelManager {
         }
     }
 
+    // CatalogReconciler.java:113-116 and ReloadableModelCatalog.java:657-677,823-837. A worker finishing
+    // first does not win a stable identity. Replay the published address order after all source jobs join.
+    // The source index still records each input so a later scan can promote a previously shadowed file.
+    private static void selectModelIdentities(Catalog candidate) {
+        var ordered = new TreeMap<CatalogLocation, String>();
+        for (String name : candidate.modelSources.keySet()) {
+            var location = registeredLocation(candidate, name);
+            if (location != null) ordered.put(location, name);
+        }
+        // CatalogReconciler.java:71-74,213-217 reserves even an unavailable built-in's identity.
+        var reserved = BuiltinModelIndex.shipped()
+            .reservedIdentities();
+        var accepted = new HashMap<ModelId, CatalogLocation>();
+        for (var entry : ordered.entrySet()) {
+            String name = entry.getValue();
+            var identity = ServerModelSelectors.identity(candidate.declarations.get(name));
+            if (identity == null) continue;
+            var location = entry.getKey();
+            var builtin = reserved.get(identity);
+            var winner = builtin != null && effectiveRoot(candidate.modelSources.get(name)) != CatalogRootKind.BUILTIN
+                ? ServerModelSelectors.location(CatalogRootKind.BUILTIN, builtin)
+                : accepted.putIfAbsent(identity, location);
+            if (winner == null) continue;
+            var source = candidate.modelSources.remove(name);
+            candidate.models.remove(name);
+            candidate.syncModels.remove(name);
+            candidate.declarations.remove(name);
+            candidate.modelConflicts.incrementAndGet();
+            candidate.scan.conflict(source.rootKind, source.relativePath);
+            ysmu.LOG.warn("Duplicate model identity {} at {} conflicts with {}", identity, location, winner);
+        }
+    }
+
+    /**
+     * RestrictedModelPolicy.java:57-76 and ServerModelService.java:121-135. The full scan and the index-hit
+     * path share this step. Only the winning source's address and stable identity can classify a registration.
+     * The old auth directory remains a restricted source for installed 1.7 packs.
+     */
+    private static void classify(Catalog candidate, @Nullable Config.ModelAccess access) {
+        candidate.access = access;
+        if (access == null) {
+            // A failed access configuration excludes every user entry, without proving any was deleted.
+            candidate.confirmsAbsence = false;
+            candidate.modelSources.values()
+                .removeIf(source -> effectiveRoot(source) != CatalogRootKind.BUILTIN);
+            candidate.models.keySet()
+                .retainAll(candidate.modelSources.keySet());
+            candidate.syncModels.keySet()
+                .retainAll(candidate.modelSources.keySet());
+            candidate.declarations.keySet()
+                .retainAll(candidate.modelSources.keySet());
+            candidate.packSources.values()
+                .removeIf(source -> effectiveRoot(source) != CatalogRootKind.BUILTIN);
+            candidate.packs.keySet()
+                .retainAll(candidate.packSources.keySet());
+            return;
+        }
+        var policy = access.policy();
+        if (policy.isEmpty()) return;
+        candidate.modelSources.forEach((name, source) -> {
+            CatalogRootKind kind = effectiveRoot(source);
+            if (kind != CatalogRootKind.CUSTOM && kind != CatalogRootKind.GLOBAL) return;
+            var location = registeredLocation(candidate, name);
+            var identity = ServerModelSelectors.identity(candidate.declarations.get(name));
+            if (policy.restricted(location == null ? null : location.value(), identity))
+                source.access = CatalogAccess.AUTHORIZED;
+        });
+    }
+
     static void publishCatalog(Catalog candidate) {
         long start = phaseStart();
         try {
+            // CatalogSnapshot.java:19-49,118-156. Only a completed catalog owns a fixed lookup index.
+            candidate.publishedSelectors = candidate.confirmsAbsence ? indexSelectors(candidate) : null;
+            if (candidate.access != null) Config.RESTRICTED_AUTH = candidate.access.restrictedAuth();
             publishedCatalog = candidate;
             LAST_LOAD_TIME_MS = candidate.loadTimeMillis;
             ysmu.LOG.info(
@@ -1875,6 +2119,14 @@ public final class ServerModelManager {
                 candidate.loadTimeMillis);
         } finally {
             phaseEnd("publish", start);
+        }
+        var listener = localCatalogListener;
+        if (listener != null) {
+            try {
+                listener.run();
+            } catch (RuntimeException failure) {
+                ysmu.LOG.warn("Cannot schedule client refresh for the published model catalog", failure);
+            }
         }
     }
 
@@ -1929,13 +2181,17 @@ public final class ServerModelManager {
         }
     }
 
-    private static void pruneCaches() {
+    private static void pruneCaches(Catalog candidate) {
         long start = phaseStart();
         try {
-            int removed = ModelCacheWriter.pruneUnregisteredCaches(CACHE_NAME_INFO, OPEN_YSM_SYNC_INFO);
+            int removed = CacheMaintenance.finishStartupScan(
+                candidate.access != null && candidate.indexPublished,
+                candidate.report,
+                candidate.models,
+                candidate.syncModels);
             SCAN_PHASES.pruneRemoved(removed);
         } catch (Exception | LinkageError e) {
-            ysmu.LOG.warn("Failed to prune stale model caches; keeping every existing cache file", e);
+            ysmu.LOG.warn("Failed to prune stale model caches, retaining retired ownership for a future startup", e);
         } finally {
             phaseEnd("prune", start);
         }
@@ -1947,6 +2203,8 @@ public final class ServerModelManager {
      */
     static void clearModelCaches() {
         Catalog current = catalog();
+        current.publishedSelectors = null;
+        current.confirmsAbsence = false;
         current.models.clear();
         current.syncModels.clear();
         current.packs.clear();
@@ -2011,14 +2269,17 @@ public final class ServerModelManager {
         final int priority;
         /** 排序键的一半：上游 {@code CatalogModelLocation.path()}，相对扫描根、{@code /} 分隔。 */
         final String relativePath;
-        /** 这个来源属于哪个扫描根；决定模型是 {@link CatalogAccess#PUBLIC} 还是 {@code AUTHORIZED}。 */
+        /** The physical scan root is also used for the 1.7 legacy auth directory. */
         final CatalogRootKind rootKind;
+        /** Finalized on the isolated candidate before its volatile publication. */
+        CatalogAccess access;
 
         RegisteredSource(Path source, int priority, String relativePath, CatalogRootKind rootKind) {
             this.source = source;
             this.priority = priority;
             this.relativePath = relativePath;
             this.rootKind = rootKind;
+            this.access = rootKind == CatalogRootKind.AUTH ? CatalogAccess.AUTHORIZED : CatalogAccess.PUBLIC;
         }
     }
 
@@ -2082,6 +2343,8 @@ public final class ServerModelManager {
             current.modelConflicts)) {
             return;
         }
+        // Direct 1.7 registrations outside a scan must not retain an earlier snapshot.
+        current.publishedSelectors = null;
         current.models.put(modelId, info);
         if (syncInfo != null) {
             current.syncModels.put(modelId, syncInfo);
@@ -2215,6 +2478,10 @@ public final class ServerModelManager {
         }
         conflicts.incrementAndGet();
         boolean wins = compareRank(priority, relativePath, existing) < 0;
+        Catalog candidate = BUILDING.get();
+        if (candidate != null) {
+            candidate.scan.conflict(wins ? existing.rootKind : rootKind, wins ? existing.relativePath : relativePath);
+        }
         // 上游同一句话："Catalog source conflicts with a selected model"（ReloadableModelCatalog:626-627）；
         // 这里连两个来源路径与两个优先级一起打，才能不看代码就定位是哪一个目录赢了。
         ysmu.LOG.warn(
@@ -2238,6 +2505,7 @@ public final class ServerModelManager {
      * 一档（PUBLIC），不会因为一个路径没被认出来就意外把模型变成受限。
      */
     static CatalogRootKind rootKindOf(Path scanRoot) {
+        if (isGlobalRoot(scanRoot)) return CatalogRootKind.GLOBAL;
         if (isBuiltinRoot(scanRoot)) {
             return CatalogRootKind.BUILTIN;
         }
@@ -2272,10 +2540,7 @@ public final class ServerModelManager {
     }
 
     /**
-     * 该模型对玩家是公开的还是需要授权——上游
-     * {@code model/catalog/snapshot/CatalogRecord.localEntry:32-33}
-     * （{@code access = rootKind == AUTH ? AUTHORIZED : PUBLIC}）的对应物，只不过这里的"记录"是
-     * 已发布目录里生效的那条来源。
+     * Reads the published classification for the winning source, including RestrictedModelList.
      *
      * <p>
      * 拼写规范化与 {@link #isBuiltinModel(ResourceLocation)} 同一套（裸磁盘名、{@code ysmu:} 全名、
@@ -2285,42 +2550,97 @@ public final class ServerModelManager {
      * </p>
      */
     public static CatalogAccess accessOf(ResourceLocation modelId) {
-        if (modelId == null) {
-            return CatalogAccess.PUBLIC;
-        }
-        String path = modelId.getResourcePath();
-        CatalogRootKind kind = registeredRootKind(path);
-        if (kind == null) {
-            kind = registeredRootKind(modelId.toString());
-        }
-        if (kind == null) {
-            kind = registeredRootKind(ModelIdUtil.getInternalModelId(path));
-        }
-        if (kind == null) {
-            kind = registeredRootKind(ModelIdUtil.getInternalModelId(modelId.toString()));
-        }
-        return kind == CatalogRootKind.AUTH ? CatalogAccess.AUTHORIZED : CatalogAccess.PUBLIC;
+        var source = registeredSource(modelId);
+        return source == null ? CatalogAccess.PUBLIC : source.access;
     }
 
-    /** 该模型是否由 auth 根提供；{@link #accessOf(ResourceLocation)} 的布尔半边。 */
+    /** Whether the current publication requires a grant for this model. */
     public static boolean isAuthModel(ResourceLocation modelId) {
         return accessOf(modelId) == CatalogAccess.AUTHORIZED;
     }
 
-    private static CatalogRootKind registeredRootKind(String modelId) {
+    /** CatalogCardActions.java:18-22 takes the registered source, never a path reconstructed from a display name. */
+    @Nullable
+    public static Path registeredModelSource(ResourceLocation modelId) {
+        var entry = registeredSource(modelId);
+        return entry != null && (entry.rootKind == CatalogRootKind.CUSTOM || entry.rootKind == CatalogRootKind.GLOBAL)
+            ? entry.source
+            : null;
+    }
+
+    @Nullable
+    private static RegisteredSource registeredSource(ResourceLocation modelId) {
+        if (modelId == null) return null;
+        var sources = catalog().modelSources;
+        var entry = sources.get(modelId.getResourcePath());
+        if (entry == null) entry = sources.get(modelId.toString());
+        if (entry == null) entry = sources.get(ModelIdUtil.getInternalModelId(modelId.getResourcePath()));
+        if (entry == null) entry = sources.get(ModelIdUtil.getInternalModelId(modelId.toString()));
+        return entry;
+    }
+
+    @Nullable
+    public static CatalogRootKind registeredRootKind(String modelId) {
         RegisteredSource registered = catalog().modelSources.get(modelId);
-        return registered == null ? null : registered.rootKind;
+        return registered == null ? null : effectiveRoot(registered);
+    }
+
+    private static CatalogRootKind effectiveRoot(RegisteredSource registered) {
+        return registered.rootKind == CatalogRootKind.BUILTIN && registered.priority != PRIORITY_BUILTIN
+            ? CatalogRootKind.CUSTOM
+            : registered.rootKind;
+    }
+
+    /** ModelSourceDiscovery.java:58-65. The public address includes the original case and file extension. */
+    @Nullable
+    public static CatalogLocation registeredLocation(String modelId) {
+        return registeredLocation(catalog(), modelId);
+    }
+
+    @Nullable
+    static CatalogLocation registeredLocation(Catalog current, String modelId) {
+        var registered = current.modelSources.get(modelId);
+        if (registered == null) return null;
+        try {
+            return ServerModelSelectors.location(effectiveRoot(registered), registered.relativePath);
+        } catch (IllegalArgumentException invalid) {
+            // A legacy registration outside the scan root is not a public catalog address.
+            return null;
+        }
+    }
+
+    /** Resolve suggestions and commands against a single published catalog, even during reload. */
+    public static ServerModelSelectors selectors() {
+        return selectors(catalog());
+    }
+
+    static ServerModelSelectors selectors(Catalog current) {
+        var index = current.publishedSelectors;
+        return index == null ? indexSelectors(current) : index;
+    }
+
+    private static ServerModelSelectors indexSelectors(Catalog current) {
+        return new ServerModelSelectors(
+            current.models.keySet(),
+            current.declarations,
+            id -> registeredLocation(current, id));
+    }
+
+    @Nullable
+    static Path exportSource(Catalog current, String modelId) {
+        var registered = current.modelSources.get(modelId);
+        return registered == null || effectiveRoot(registered) == CatalogRootKind.BUILTIN ? null : registered.source;
     }
 
     /**
-     * 生效来源属于 {@link CatalogRootKind#AUTH} 的每个登记键，即服务端当前受限的模型集合（上游
+     * 读取完整已发布目录中所有受限模型的登记键，包括配置规则与旧版授权目录（上游
      * {@code CatalogSnapshot.byModelId} 里 {@code access == AUTHORIZED} 那些条目）。菜单与诊断用；
      * 集合按登记表实时算，所以 reload 之后立刻正确。
      */
     public static Set<String> authModelIds() {
         Set<String> ids = new TreeSet<>();
         for (Map.Entry<String, RegisteredSource> entry : catalog().modelSources.entrySet()) {
-            if (entry.getValue().rootKind == CatalogRootKind.AUTH) {
+            if (entry.getValue().access == CatalogAccess.AUTHORIZED) {
                 ids.add(entry.getKey());
             }
         }
@@ -2384,8 +2704,11 @@ public final class ServerModelManager {
         // The first observer call is the post-discovery barrier (ModelScanWork.execute:148), so it marks the
         // discovery/processing split without adding a hook to the worker pool.
         long[] discoveryEnd = { 0L };
+        Path global = globalModels;
         try {
             ModelScanWork.execute(() -> {
+                // ModelCatalogSources.java:36-42. The optional region precedes local user models.
+                if (global != null) cacheRoot("global", global);
                 cacheRoot("custom", CUSTOM);
                 cacheRoot("auth", AUTH);
                 cacheRoot("builtin", BUILT);
@@ -2413,7 +2736,11 @@ public final class ServerModelManager {
             SCAN_PHASES.loadingPerf(LoadingPerf.snapshot());
             // 与 beginReload 成对：合并本轮记录并原子落盘，失败只 warn。
             long commitStart = phaseStart();
-            ModelIndexCache.commitReload();
+            var result = global == null ? ModelIndexCache.finalizeCatalog(BUILT, CUSTOM, AUTH)
+                : ModelIndexCache.finalizeCatalog(BUILT, global, CUSTOM, AUTH);
+            var candidate = catalog();
+            candidate.indexPublished = result.indexPublished();
+            candidate.confirmsAbsence = result.confirmsAbsence();
             phaseEnd("indexCommit", commitStart);
         }
     }
@@ -2429,30 +2756,31 @@ public final class ServerModelManager {
         long start = phaseStart();
         try {
             ModelScanWork.withScanTree(root, () -> {
-                runCacheStep(label, "packs", "packs (" + label + ")", () -> PackFormat.cacheAllPacks(root));
-                runCacheStep(label, "openysm", "OpenYSM (" + label + ")", () -> {
+                runCacheStep(root, label, "packs", "packs (" + label + ")", () -> PackFormat.cacheAllPacks(root));
+                runCacheStep(root, label, "openysm", "OpenYSM (" + label + ")", () -> {
                     OpenYsmFormat.cacheAllModels(root);
                     ModelScanWork
                         .submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.OPEN_YSM, root));
                 });
-                runCacheStep(label, "zip", "zip (" + label + ")", () -> {
+                runCacheStep(root, label, "zip", "zip (" + label + ")", () -> {
                     ZipModelFormat.cacheAllModels(root);
                     ModelScanWork.submit(null, () -> ModelIndexCache.scanCompleted(ModelIndexCache.Scanner.ZIP, root));
                 });
-                runCacheStep(label, "legacy", "legacy (" + label + ")", () -> cacheAllModels(root));
+                runCacheStep(root, label, "legacy", "legacy (" + label + ")", () -> cacheAllModels(root));
             });
         } finally {
             phaseEnd("root." + label, start);
         }
     }
 
-    private static void runCacheStep(String label, String step, String displayName, Runnable action) {
+    private static void runCacheStep(Path root, String label, String step, String displayName, Runnable action) {
         long start = phaseStart();
         try {
             action.run();
         } catch (Exception | LinkageError e) {
             // LinkageError 覆盖类加载/引擎版本不匹配（例如旧 jar 缺方法），此时跳过本步而不是让
             // 整个 preInit 失败。
+            scanFailure(root, root, e);
             ysmu.LOG.warn("Model cache step '{}' failed; continuing with the remaining steps", displayName, e);
         } finally {
             phaseEnd("discover." + label + "." + step, start);

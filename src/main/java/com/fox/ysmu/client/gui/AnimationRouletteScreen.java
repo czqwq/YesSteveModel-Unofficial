@@ -28,14 +28,14 @@ import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.api.EntityAnimationApi;
+import com.fox.ysmu.client.ClientModelActions;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.gui.button.FlatColorButton;
 import com.fox.ysmu.client.input.ExtraAnimationKey;
 import com.fox.ysmu.client.input.WheelAnimationLock;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
-import com.fox.ysmu.network.NetworkHandler;
-import com.fox.ysmu.network.message.SetPlayAnimation;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
@@ -112,11 +112,28 @@ public class AnimationRouletteScreen extends GuiScreen {
      * {@code getMessage()} override does.
      */
     private FlatColorButton lockButton;
+    private FlatColorButton resetButton;
+    private ModelActionSource source;
+
+    ModelActionSource actionSource() {
+        return source;
+    }
+
+    private boolean canInteract() {
+        return source != null && source.canInteract(this);
+    }
+
+    @Override
+    public void updateScreen() {
+        if (mc.currentScreen == this && !canInteract()) mc.displayGuiScreen(null);
+    }
+
     /** The two labels of {@link #lockButton}, resolved once in {@link #initGui} (CU-16: not per frame). */
     private String lockOnText;
     private String lockOffText;
     /** The model whose wheel this screen shows; see {@link #resolveNames}. */
     private ResourceLocation modelId;
+    private final ModelTargetRetention.Binding binding = new ModelTargetRetention.Binding();
     private String[] names;
     /** CU-16: 按键提示文本只在 initGui 时构造一次，避免每帧重复建 ChatComponent 并格式化。 */
     private String[] keyTexts = new String[KEY_COUNT];
@@ -125,7 +142,11 @@ public class AnimationRouletteScreen extends GuiScreen {
     /** The same entries as a list, rebuilt only when {@link #entries} changes. */
     private List<Map.Entry<String, String>> entryList = Collections.emptyList();
     /** The sub-page ids the user descended through, outermost first; empty at the root. */
-    private final List<String> navigation = new ArrayList<>();
+    private final List<Level> navigation = new ArrayList<>();
+
+    // AnimationRouletteScreen.java:628-659 keeps a page number with each classification.
+    private record Level(String classifyId, int parentPage) {}
+
     /** Which page of {@link #entryList} is shown; eight entries per page. */
     private int page;
 
@@ -139,7 +160,7 @@ public class AnimationRouletteScreen extends GuiScreen {
      */
     public AnimationRouletteScreen(@Nullable String classifyId) {
         if (classifyId != null && !classifyId.isEmpty()) {
-            this.navigation.add(classifyId);
+            this.navigation.add(new Level(classifyId, 0));
         }
     }
 
@@ -151,19 +172,38 @@ public class AnimationRouletteScreen extends GuiScreen {
         // initGui runs again when the window is resized, and this screen is the only writer of its own button list.
         this.buttonList.clear();
         this.lockButton = null;
+        this.resetButton = null;
 
         if (mc != null && mc.thePlayer != null) {
             this.addLockButton();
+            // AnimationRouletteScreen.java:173-176,417-425,442,542-548.
             ExtendedModelInfo eep = ExtendedModelInfo.get(mc.thePlayer);
+            if (source == null) source = new ModelActionSource(mc.thePlayer, eep == null ? null : eep.getModelId());
+            if (!canInteract()) {
+                if (mc.currentScreen == this) mc.displayGuiScreen(null);
+                return;
+            }
+            resetButton = new FlatColorButton(
+                1,
+                x - 56,
+                y + 105,
+                112,
+                20,
+                I18n.format("gui.yes_steve_model.roulette.apply_reset"));
+            resetButton.visible = source.resetRequested();
+            buttonList.add(resetButton);
             if (eep != null) {
                 ResourceLocation modelId = eep.getModelId();
                 // Ask for the model's geometry. This only *queues* the build - the table the labels come from is
                 // filled when the build is published on a later tick - which is why the labels are re-resolved while
                 // the screen is open rather than captured once here; see resolveNames.
+                binding.bind(modelId);
                 ClientModelManager.ensureGeometry(modelId);
                 this.modelId = modelId;
                 resolveNames();
+                int previousPage = page;
                 this.setEntries(this.entriesForLevel());
+                if (previousPage < pageCount()) page = previousPage;
                 if (Config.DEBUG_WHEEL) {
                     dumpWheelData(modelId);
                 }
@@ -185,8 +225,10 @@ public class AnimationRouletteScreen extends GuiScreen {
             return;
         }
         String[] resolved = ClientModelManager.EXTRA_ANIMATION_NAME.get(ModelIdUtil.getMainId(this.modelId));
-        if (resolved != null) {
-            this.names = resolved;
+        if (resolved != null && resolved != names) {
+            names = resolved;
+            // A legacy wheel can open before its geometry publishes the labels. Populate actual slots as well.
+            if (navigation.isEmpty() && entries.isEmpty()) setEntries(wheelEntriesFor(modelId));
         }
     }
 
@@ -222,7 +264,8 @@ public class AnimationRouletteScreen extends GuiScreen {
     /** The entries of the level {@link #navigation} names; an id that no longer resolves drops out of the path. */
     private Map<String, String> entriesForLevel() {
         while (!this.navigation.isEmpty()) {
-            String classifyId = this.navigation.get(this.navigation.size() - 1);
+            String classifyId = this.navigation.get(this.navigation.size() - 1)
+                .classifyId();
             RawYsmModel.ExtraAnimationClassify classify = ModelConfigRegistry.classifyFor(this.modelId, classifyId);
             if (classify != null) {
                 return classify.extras;
@@ -419,10 +462,13 @@ public class AnimationRouletteScreen extends GuiScreen {
         this.buttonList.add(this.lockButton);
     }
 
-    /** The lock button is this screen's only widget ({@link #LOCK_BUTTON_ID}). */
     @Override
     protected void actionPerformed(GuiButton button) {
-        if (button == this.lockButton) {
+        if (button == resetButton && resetButton.visible && mc.currentScreen == this) {
+            source.confirmReset(this);
+            return;
+        }
+        if (button == this.lockButton && canInteract()) {
             WheelAnimationLock.switchLock();
         }
     }
@@ -445,11 +491,26 @@ public class AnimationRouletteScreen extends GuiScreen {
             // the key binding shows up without the button being rebuilt.
             this.lockButton.displayString = WheelAnimationLock.isLocked() ? this.lockOnText : this.lockOffText;
         }
+        if (resetButton != null) {
+            resetButton.visible = source.resetRequested();
+        }
         super.drawScreen(pMouseX, pMouseY, pPartialTick);
+        if (resetButton != null && resetButton.mousePressed(mc, pMouseX, pMouseY)) {
+            func_146283_a(
+                fontRendererObj
+                    .listFormattedStringToWidth(I18n.format("gui.yes_steve_model.roulette.apply_reset_hint"), 180),
+                pMouseX,
+                pMouseY);
+        }
     }
 
     @Override
     protected void mouseClicked(int pMouseX, int pMouseY, int pButton) {
+        if (resetButton != null && resetButton.mousePressed(mc, pMouseX, pMouseY)) {
+            if (pButton == 0) super.mouseClicked(pMouseX, pMouseY, pButton);
+            return;
+        }
+        if (!canInteract()) return;
         // Right-click is the port's "back" idiom (PlayerModelScreen uses it to leave a folder): it leaves a sub-page
         // and closes the wheel at the root. Upstream needs a "#return" entry or its Return button for the same thing
         // (AnimationRouletteScreen.java:686-694), and LaPluma ships neither - only a hint entry.
@@ -479,6 +540,7 @@ public class AnimationRouletteScreen extends GuiScreen {
 
     @Override
     protected void keyTyped(char typedChar, int keyCode) {
+        if (!canInteract()) return;
         // ESC leaves a sub-page first and only closes the wheel at the root, so a mis-click into a sub-page is never a
         // dead end (1.7.10's GuiScreen.keyTyped closes the screen on ESC).
         if (keyCode == Keyboard.KEY_ESCAPE && !this.navigation.isEmpty()) {
@@ -491,7 +553,8 @@ public class AnimationRouletteScreen extends GuiScreen {
     @Override
     public void handleMouseInput() {
         super.handleMouseInput();
-        int dWheel = Mouse.getDWheel();
+        if (!canInteract()) return;
+        int dWheel = Mouse.getEventDWheel();
         if (dWheel == 0 || this.pageCount() <= 1) {
             return;
         }
@@ -562,7 +625,7 @@ public class AnimationRouletteScreen extends GuiScreen {
             }
             return;
         }
-        this.navigation.add(classifyId);
+        this.navigation.add(new Level(classifyId, page));
         this.setEntries(classify.extras);
     }
 
@@ -572,8 +635,9 @@ public class AnimationRouletteScreen extends GuiScreen {
             this.mc.displayGuiScreen(null);
             return;
         }
-        this.navigation.remove(this.navigation.size() - 1);
+        Level exited = this.navigation.remove(this.navigation.size() - 1);
         this.setEntries(this.entriesForLevel());
+        if (exited.parentPage() < pageCount()) page = exited.parentPage();
     }
 
     /** Opens the settings panel of the button an entry's <em>value</em> references ("#坐标/大小"). */
@@ -623,7 +687,7 @@ public class AnimationRouletteScreen extends GuiScreen {
      * question against the animation file the renderer will actually read, including the built-in default fallback, so
      * a name that would be dropped is never sent.
      *
-     * @return {@code true} when the request was sent.
+     * @return {@code true} when the local action was applied.
      */
     static boolean sendPlayRequest(Minecraft mc, @Nullable ResourceLocation modelId, String name) {
         if (mc == null || mc.thePlayer == null || StringUtils.isBlank(name) || name.startsWith(SPEC_PREFIX)) {
@@ -633,7 +697,9 @@ public class AnimationRouletteScreen extends GuiScreen {
             ysmu.LOG.info("[YSMU-WHEEL] {} does not declare '{}'; not sending it", modelId, name);
             return false;
         }
-        NetworkHandler.CHANNEL.sendToServer(new SetPlayAnimation(name));
+        ExtendedModelInfo info = ExtendedModelInfo.get(mc.thePlayer);
+        if (info == null || modelId == null || !modelId.equals(info.getModelId())) return false;
+        ClientModelActions.playSelfAnimation(info, name);
         return true;
     }
 
@@ -661,7 +727,7 @@ public class AnimationRouletteScreen extends GuiScreen {
             .getKey();
         if (SPEC_RETURN.equals(key)) {
             if (eep != null && eep.isPlayAnimation()) {
-                NetworkHandler.CHANNEL.sendToServer(SetPlayAnimation.stop());
+                ClientModelActions.stopSelfAnimation(eep);
             }
             return;
         }
@@ -797,5 +863,11 @@ public class AnimationRouletteScreen extends GuiScreen {
         tessellator.addVertex(x + rIn * MathHelper.cos(endDeg), y + rIn * MathHelper.sin(endDeg), 0);
         tessellator.addVertex(x + rOut * MathHelper.cos(endDeg), y + rOut * MathHelper.sin(endDeg), 0);
         tessellator.draw();
+    }
+
+    @Override
+    public void onGuiClosed() {
+        binding.close();
+        super.onGuiClosed();
     }
 }

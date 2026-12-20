@@ -1,5 +1,6 @@
 package com.fox.ysmu.client.animation.controller;
 
+import software.bernie.geckolib3.core.molang.MolangMath;
 import software.bernie.geckolib3.core.molang.MolangRandom;
 
 /**
@@ -24,10 +25,8 @@ import software.bernie.geckolib3.core.molang.MolangRandom;
  * </p>
  *
  * <p>
- * One guard is retained from the prior port and is stated at its call site: a degenerate
- * {@link #dieRollInteger} span answers its single value instead of upstream's {@code nextInt(0)}, which
- * throws {@code IllegalArgumentException} and would kill the whole expression; and the die-roll family
- * stops after {@link #MAX_ROLLS} rolls, a guard upstream does not have (see its javadoc).
+ * The die-roll bodies are shared with the keyframe parser through {@link MolangRandom}, including upstream's
+ * 1024-roll ceiling, long integer range, and degenerate-span result.
  * </p>
  */
 final class ControllerMath {
@@ -102,68 +101,19 @@ final class ControllerMath {
         return com.eliotlash.mclib.utils.Interpolations.lerpYaw((float) from, (float) to, (float) factor);
     }
 
-    /**
-     * Upstream {@code .../builtin/math/DieRoll.java:15-30}: the roll count is truncated ({@code getAsInt}), the
-     * two bounds are put in order, and each roll is {@code min + nextFloat() * range} - a float sum over
-     * {@code [min, max)}. Both axes run this one body, so they cannot drift for the {@code math.roll} aliases
-     * either.
-     */
-    static double dieRoll(double count, double min, double max) {
-        int rolls = Math.min((int) count, MAX_ROLLS);
-        double low = Math.min(min, max);
-        double span = Math.abs(max - min);
-        double total = 0.0d;
-        for (int i = 0; i < rolls; i++) {
-            total += low + MolangRandom.source()
-                .nextFloat() * span;
-        }
-        return total;
+    /** Smoothstep hermite helper shared with the keyframe parser. */
+    static double hermiteBlend(double value) {
+        return MolangMath.hermiteBlend((float) value);
     }
 
-    /**
-     * The die-roll family's roll count is capped here. Upstream loops {@code while (i-- > 0)} with
-     * {@code i = getAsInt(getAsFloat(0))} and has <b>no</b> cap ({@code DieRoll.java:15,27} /
-     * {@code DieRollInteger.java:15,27}), so a pack that writes a wrong count loops for the whole render
-     * frame and hangs the client thread - the failure mode AGENTS.md records for the reference branch's
-     * {@code DieRoll.java:26-28}. The cap was carried by <em>both</em> axes before the axes were merged
-     * (player axis {@code OpenYsmControllerExpressionEvaluator.dieRoll}, projectile axis
-     * {@code Math.min(rolls, 100)}), so it is a port guard, not a new invention; it is kept in the one
-     * shared body so the two axes cannot disagree about it. It is the only place this class answers
-     * differently from upstream, and it only differs for a count above it.
-     */
-    private static final int MAX_ROLLS = 100;
+    /** Upstream RandomBuiltins.java:79-101, shared with the keyframe parser. */
+    static double dieRoll(double count, double min, double max) {
+        return MolangRandom.dieRoll(count, min, max);
+    }
 
-    /**
-     * Upstream {@code .../builtin/math/DieRollInteger.java:15-31}: the roll count is rounded
-     * ({@code Math.round(getAsFloat(0))}), both bounds are truncated ({@code getAsInt}), and each roll is
-     * {@code min + nextInt(range)} over {@code [min, max-1]} - the upper bound is <b>exclusive</b>. The
-     * projectile axis used to answer {@code (max - min + 1)}, i.e. {@code [min, max]}, one value wider, and
-     * its call site truncated the count before the body could round it.
-     *
-     * <p>
-     * The source is the active entity's random generator, matching upstream's
-     * {@code owner.getAnimationProcessor().randomSource()}. A degenerate span ({@code min == max}) answers {@code min}
-     * instead of upstream's
-     * {@code nextInt(0)} exception, and {@link #MAX_ROLLS} caps the loop.
-     * </p>
-     */
+    /** Upstream RandomBuiltins.java:108-117, shared with the keyframe parser. */
     static double dieRollInteger(double count, double min, double max) {
-        int rolls = Math.min((int) Math.round(count), MAX_ROLLS);
-        int low = (int) min;
-        int high = (int) max;
-        if (low > high) {
-            int swap = low;
-            low = high;
-            high = swap;
-        }
-        int span = high - low;
-        double total = 0.0d;
-        for (int i = 0; i < rolls; i++) {
-            total += span <= 0 ? low
-                : low + MolangRandom.source()
-                    .nextInt(span);
-        }
-        return total;
+        return MolangRandom.dieRollInteger(count, min, max);
     }
 
     /**

@@ -1,4 +1,4 @@
-"""Generate three controlled real-model fixtures for HandLoopCheck and the separate client capture."""
+"""Generate controlled real-model fixtures for HandLoopCheck and the separate client capture."""
 from pathlib import Path
 import json
 
@@ -9,7 +9,8 @@ geo = json.loads((boy / "models/main.json").read_text(encoding="utf-8-sig"))
 arm = next(b["name"] for b in geo["minecraft:geometry"][0]["bones"] if "rightarm" in b["name"].lower())
 for name, origin in [("review_hand_old", "2.4.2-snapshot-21"),
                      ("review_hand_new", "2.4.2-snapshot-32"),
-                     ("review_hand_fallback", "2.4.2-snapshot-21")]:
+                     ("review_hand_fallback", "2.4.2-snapshot-21"),
+                     ("review_hand_unversioned", None)]:
     dest = root / name
     dest.mkdir(exist_ok=True)
     for target, source in [("main.json", "models/main.json"), ("arm.json", "models/arm.json"), ("skin.png", "textures/blue.png")]:
@@ -24,4 +25,6 @@ for name, origin in [("review_hand_old", "2.4.2-snapshot-21"),
     manifest = {"spec": 2, "metadata": {"name": name}, "properties": {"originVer": origin, "default_texture": "skin"},
                 "files": {"player": {"model": {"main": "main.json", "arm": "arm.json"},
                                      "animation": {"arm": "hand.animation.json"}, "texture": ["skin.png"]}}}
+    if origin is None:
+        del manifest["properties"]["originVer"]
     (dest / "ysm.json").write_text(json.dumps(manifest), encoding="utf-8")

@@ -29,9 +29,15 @@ import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.compat.AngelicaPbrCompat;
+import com.fox.ysmu.client.compat.PbrInvalidation;
+import com.fox.ysmu.diagnostics.ResourceTrace;
+import com.fox.ysmu.diagnostics.TextureTrace;
+import com.fox.ysmu.diagnostics.TraceCategory;
 import com.fox.ysmu.nativebridge.NativeFaces;
 import com.fox.ysmu.nativebridge.NativeImages;
 import com.fox.ysmu.nativebridge.NativeLoader;
+import com.fox.ysmu.util.ResourceDiagnostics;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.geo.material.BakedFace;
@@ -39,7 +45,7 @@ import software.bernie.geckolib3.geo.material.MaterialBake;
 import software.bernie.geckolib3.geo.material.MaterialSource;
 import software.bernie.geckolib3.geo.render.built.GeoCube;
 
-public class OuterFileTexture extends AbstractTexture implements MaterialSource {
+public class OuterFileTexture extends ResourceTexture implements MaterialSource {
 
     private final Map<Integer, BufferedImage> componentImages = new LinkedHashMap<>();
     private final Map<Integer, byte[]> componentData = new LinkedHashMap<>();
@@ -94,9 +100,19 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
         try {
             for (int role = 1; role <= 2; role++) {
                 BufferedImage pixels = componentImages.get(role);
-                if (pixels == null && componentData.containsKey(role)) pixels = decode(componentData.get(role));
+                if (pixels == null && !componentData.containsKey(role)) continue;
+                var componentIdentity = new ComponentIdentity(identity, role);
+                if (pixels == null) {
+                    try {
+                        pixels = decode(componentData.get(role));
+                        TextureTrace.RELOAD_DECODE.report(trace, componentIdentity);
+                    } catch (IOException | RuntimeException | Error failure) {
+                        TextureTrace.decodeFailed(trace, componentIdentity, failure);
+                        throw failure;
+                    }
+                }
                 if (pixels != null) {
-                    PbrComponentTexture component = new PbrComponentTexture(pixels, this);
+                    PbrComponentTexture component = new PbrComponentTexture(pixels, this, componentIdentity);
                     result.put(role, component);
                     component.loadTexture(manager);
                 }
@@ -106,6 +122,23 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
             for (PbrComponentTexture component : result.values()) component.close();
             throw new IOException("Could not prepare PBR components", failure);
         }
+    }
+
+    private record ComponentIdentity(Object base, int role) {
+
+        @Override
+        public String toString() {
+            return base + (role == 1 ? " / normal" : " / specular");
+        }
+    }
+
+    /** IrisCompat.java:153-165. Reading the existing name avoids a lazy upload or an LRU touch. */
+    public void trackPbr(int role, PbrComponentTexture component) {
+        component.report(TextureTrace.REGISTERED);
+        ResourceDiagnostics.track(
+            ResourceDiagnostics.Kind.TEXTURE,
+            component,
+            (role == 1 ? "pbr normal parent=" : "pbr specular parent=") + glTextureId);
     }
 
     void componentBytesChanged(long delta) {
@@ -137,10 +170,7 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
             nativeMaterial.close();
             nativeMaterial = null;
         }
-        com.fox.ysmu.client.compat.PbrInvalidation.delete(
-            this.glTextureId,
-            com.fox.ysmu.client.compat.AngelicaPbrCompat::invalidate,
-            this::deleteBaseGlTexture);
+        PbrInvalidation.delete(this.glTextureId, AngelicaPbrCompat::invalidate, this::deleteBaseGlTexture);
         this.uploaded = false;
         if (this.gpuBytes != 0) {
             accounting.base(0);
@@ -234,7 +264,8 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
         // 解码失败仍然抛 IOException（本仓原行为）：TextureManager.loadTexture 会捕获它、把该 id 指向全局
         // missing texture，于是表现为可见的缺失贴图。不要在这里吞掉异常改用「留空纹理」，那样绑定的是一张
         // 不完整纹理（全黑），比缺失贴图更难诊断。
-        BufferedImage bufferedImage = this.image != null ? this.image : decode(this.data);
+        BufferedImage bufferedImage = this.image != null ? this.image
+            : decodeImage(this.data, TextureTrace.COLD_DECODE);
         uploadImage(bufferedImage);
     }
 
@@ -300,7 +331,7 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
         // 正是上游的表现；在 REPEAT 下 u=1.0 绕回第 0 列，实测 (0,0) 是 A255 的不透明灰 (57,51,67) →
         // 整片 60×60 被铺成一块不透明的灰色方片，盖住法阵并与它 z-fighting 出噪点。
         boolean clamp = true; // 是否使用边缘拉伸
-        uploadPreparedImage(super.getGlTextureId(), toUpload, blur, clamp);
+        uploadPixels(toUpload, blur, clamp);
         this.uploaded = true;
         this.failed = false;
         // Only textures this registry owns are accounted for. The budget's own javadoc scopes it to "YSM model
@@ -419,7 +450,8 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
             return;
         }
         try {
-            BufferedImage source = this.image != null ? this.image : decode(this.data);
+            BufferedImage source = this.image != null ? this.image : decodeImage(this.data, TextureTrace.RELOAD_DECODE);
+            if (this.image != null) report(TextureTrace.PIXELS_REUSED);
             if (source != null) {
                 uploadImage(source);
                 return;
@@ -583,6 +615,27 @@ public class OuterFileTexture extends AbstractTexture implements MaterialSource 
     /** VRAM footprint (bytes) of the uploaded copy; 0 while it is not uploaded. */
     public long getGpuBytes() {
         return accounting.total();
+    }
+
+    /** PreparedTextureSet.java:102-111. Keep the CPU decode on the existing model worker. */
+    public static BufferedImage decodePrepared(ResourceLocation model, String name, int component, byte[] data)
+        throws IOException {
+        var trace = ResourceTrace.client();
+        try {
+            var pixels = decode(data);
+            if (trace.enabled(TraceCategory.RESOURCE))
+                TextureTrace.COLD_DECODE.report(trace, preparedIdentity(model, name, component));
+            return pixels;
+        } catch (IOException | RuntimeException | Error failure) {
+            if (trace.enabled(TraceCategory.RESOURCE))
+                TextureTrace.decodeFailed(trace, preparedIdentity(model, name, component), failure);
+            throw failure;
+        }
+    }
+
+    private static Object preparedIdentity(ResourceLocation model, String name, int component) {
+        String base = model + " / " + name;
+        return component == 0 ? base : new ComponentIdentity(base, component);
     }
 
     /**

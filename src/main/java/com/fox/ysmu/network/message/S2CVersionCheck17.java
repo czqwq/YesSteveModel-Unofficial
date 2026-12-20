@@ -1,8 +1,10 @@
 package com.fox.ysmu.network.message;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
 import com.fox.ysmu.network.NetworkHandler;
+import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
@@ -48,8 +50,14 @@ public class S2CVersionCheck17 implements IMessage {
         @Override
         public IMessage onMessage(S2CVersionCheck17 message, MessageContext ctx) {
             if (ctx.side == Side.CLIENT && Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
-                OpenYsmModelSyncClient.resetConnectionState();
-                NetworkHandler.CHANNEL.sendToServer(new C2SVersionCheck17(NetworkHandler.PROTOCOL_VERSION));
+                var connection = ctx.getClientHandler()
+                    .getNetworkManager();
+                // Serialize this response with grants and the legacy index refresh on the same connection.
+                DeferredWork.client(() -> {
+                    if (!ServerSwitchState.acceptsCatalog(connection)) return;
+                    OpenYsmModelSyncClient.resetConnectionState();
+                    NetworkHandler.CHANNEL.sendToServer(new C2SVersionCheck17(NetworkHandler.PROTOCOL_VERSION));
+                });
             }
             return null;
         }

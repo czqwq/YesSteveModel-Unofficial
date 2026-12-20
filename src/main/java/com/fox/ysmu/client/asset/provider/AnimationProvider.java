@@ -79,6 +79,11 @@ public final class AnimationProvider implements AssetProvider<ResourceLocation, 
             // 动画没有「只丢 GPU 那一半」的说法：堆对象就是全部。
             return;
         }
+        releaseInstalled(mainId);
+    }
+
+    /** Also used by catalog targets whose animation payload is not in the optional legacy cache. */
+    public static void releaseInstalled(ResourceLocation mainId) {
         ResourceLocation baseId = ModelIdUtil.getParentModelId(mainId);
         // 释放这一模型自己的动画存储（两个 domain + 它的 projectile/vehicle 子模型），内置 default 的 pinned store 不动
         // ——上游在目标被清理时关闭它的 store、从不释放 default（ModelRenderTarget.java:136-143）。

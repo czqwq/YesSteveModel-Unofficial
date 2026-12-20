@@ -2,13 +2,16 @@ package com.fox.ysmu.client.gui.button;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BiConsumer;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.GuiButton;
+import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.util.ChatComponentTranslation;
+import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.IChatComponent;
 import net.minecraft.util.ResourceLocation;
 
@@ -17,18 +20,25 @@ import org.jetbrains.annotations.Nullable;
 import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.Config;
-import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
+import com.fox.ysmu.client.ClientSelectionAccess;
 import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
+import com.fox.ysmu.client.gui.CatalogModelTooltipFormatter;
+import com.fox.ysmu.client.gui.ModelBrowserState;
 import com.fox.ysmu.client.gui.ModelSelectionTarget;
 import com.fox.ysmu.client.model.CustomPlayerModel;
+import com.fox.ysmu.client.preview.PreviewCard;
 import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
+import com.fox.ysmu.model.catalog.CatalogRoot;
+import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.BuiltinModelIndex;
 import com.fox.ysmu.util.FboCache;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.RenderUtil;
 import com.fox.ysmu.ysmu;
+
+import software.bernie.geckolib3.resource.GeckoLibCache;
 
 public class ModelButton extends GuiButton {
 
@@ -47,6 +57,7 @@ public class ModelButton extends GuiButton {
     // 不存在),所以这里只有 FBO 与刷新状态这几项。
     /** Off-screen framebuffer cache for this preview tile — bakes at the policy's rate, blits in between. */
     private final FboCache fboCache = new FboCache();
+    private final PreviewCard image = new PreviewCard();
     /** 需要一次重烘焙(构造后第一次、FBO 被作废、模型重新发布后)。 */
     private boolean modelCacheDirty = true;
     /** 非自动模式的帧计数(1-4 = 每 N 帧);自动模式不用它。 */
@@ -81,35 +92,26 @@ public class ModelButton extends GuiButton {
         super(id, pX, pY, 52, 90, "");
         this.modelInfo = modelInfo;
         this.target = target;
-        this.displayString = ModelIdUtil.getModelFileName(modelInfo.getLeft());
+        this.displayString = ModelBrowserState.modelTitle(ModelBrowserState.displayPath(modelInfo.getLeft()));
 
         Minecraft mc = Minecraft.getMinecraft();
         this.guiScale = mc == null ? 1 : new ScaledResolution(mc, mc.displayWidth, mc.displayHeight).getScaleFactor();
     }
 
-    /**
-     * Whether this tile is locked: the model is restricted on the server and this client holds no grant for it.
-     * <p>
-     * Upstream computes that fact when it builds the card
-     * ({@code client/gui/PlayerModelScreen.java:255-257} ->
-     * {@code client/gui/button/CatalogModelButton.java:42,48-56}),
-     * which uses it in four places: the fill colour ({@code CatalogModelButton.java:100}), refusing the press
-     * ({@code :80-85}), refusing the hit test ({@code :141-144}) and, in {@code renderState}, dropping the hover frame
-     * and adding the dark overlay ({@code :194-206}).
-     * <p>
-     * Upstream re-evaluates it while the screen is open: {@code tick()} notices that the session published a new
-     * catalog ({@code PlayerModelScreen.java:377-390}) and calls {@code init()}, which rebuilds the cards from the live
-     * {@code authoritativeGrants()} ({@code :235,280}). This port has no catalog snapshot to compare against and
-     * rebuilds its tiles only when the model count or the pack manifests change
-     * ({@code PlayerModelScreen#updateScreen}), so a value snapshotted at build time would keep a locked tile unlocked
-     * after {@code /ysm auth <player> clear} until the user left the page. Asking the holder at the moment the fact is
-     * used is that same refresh with nothing to compare and nothing to invalidate.
-     * <p>
-     * {@code needsAuth} is false while the client has received no authorization information at all, which is what
-     * keeps a not-yet-synced or vanilla server from locking every tile.
-     */
+    public boolean containsPoint(int mouseX, int mouseY) {
+        return visible && mouseX >= xPosition
+            && mouseY >= yPosition
+            && mouseX < xPosition + width
+            && mouseY < yPosition + height;
+    }
+
+    public ResourceLocation modelId() {
+        return modelInfo.getLeft();
+    }
+
+    /** PlayerModelScreen.java:351-371 reads the current grant for both hit testing and visual feedback. */
     private boolean needAuth() {
-        return ClientModelAccess.needsAuth(this.modelInfo.getLeft());
+        return ClientSelectionAccess.needsAuth(this.modelInfo.getLeft());
     }
 
     /**
@@ -130,51 +132,52 @@ public class ModelButton extends GuiButton {
             .resolveTexture(modelId, textures, null, ClientModelManager.DECLARED_DEFAULT_TEXTURES.get(modelId));
     }
 
-    /**
-     * The hover tooltip for this tile: where the model comes from, then the lines its geometry declares.
-     * <p>
-     * Upstream renders a source row for every card
-     * ({@code client/gui/button/CatalogModelTooltipFormatter.java:26-88}, whose source enum includes
-     * {@code BUILTIN("builtin")}), so this list is never empty any more - only its source row is always present.
-     * <p>
-     * Resolved on demand rather than captured when the button is constructed, because the extra info it shows comes
-     * from the model's geometry and geometry is parsed on demand: when this screen builds its buttons nothing has
-     * been drawn yet, so the value would otherwise be {@code null} for the whole life of the screen. Null is a
-     * normal answer and means "this model has no extra info".
-     */
+    /** CatalogModelButton.java:146-159 uses the current locale, Shift state and published resource. */
     public List<IChatComponent> tooltips() {
         List<IChatComponent> lines = new ArrayList<>();
-        lines.add(new ChatComponentTranslation(sourceKeyFor(this.modelInfo.getLeft())));
-        List<IChatComponent> declared = ClientModelManager.EXTRA_INFO
-            .get(ModelIdUtil.getMainId(this.modelInfo.getLeft()));
-        if (declared != null) {
-            lines.addAll(declared);
+        var id = modelId();
+        lines.add(new ChatComponentTranslation(sourceKeyFor(id)));
+        CatalogModelTooltipFormatter.metadata(
+            lines,
+            ClientModelMetadataRegistry.get(id),
+            ClientModelMetadataRegistry.currentLocale(),
+            GuiScreen.isShiftKeyDown(),
+            ModelBrowserState.displayPath(id),
+            ModelIdentities.identity(id));
+        if (ClientModelManager.isGeometryFailed(id)) {
+            // PublicFailure.java:10-23. The 1.7.10 publication records rejection without retaining a host exception.
+            var error = new ChatComponentTranslation(
+                "gui.yes_steve_model.catalog.tooltip.error",
+                "Content validation failed");
+            error.getChatStyle()
+                .setColor(EnumChatFormatting.RED);
+            lines.add(error);
+        } else {
+            this.image.tooltip(lines);
         }
+        var main = ClientModelManager.isModelPublished(id) ? GeckoLibCache.getInstance()
+            .getGeoModels()
+            .get(ModelIdUtil.getMainId(id)) : null;
+        var textures = ClientModelManager.MODELS.get(id);
+        CatalogModelTooltipFormatter.stats(lines, main, textures == null ? 0 : textures.size());
         return lines;
     }
 
-    /**
-     * Which translation key names where this model comes from.
-     * <p>
-     * A model the server published as restricted answers the auth row first: upstream's tooltip has one source row per
-     * entry and an entry whose origin is {@code AUTH} maps to {@code Source.AUTH}
-     * ({@code client/gui/button/CatalogModelTooltipFormatter.java:173-180}), whose row is
-     * {@code gui.yes_steve_model.catalog.tooltip.source.auth} ("Authorized") and whose key here is
-     * {@code gui.yes_steve_model.model.source.auth}. {@code requiresAuth} is false when no authorization information
-     * has arrived, so a vanilla server keeps answering built-in/server exactly as before.
-     * <p>
-     * A model the shipped contract declares is built-in ({@code BuiltinModelIndex.declaredInternalIds()}, the same
-     * identity the server uses for its source priority). Every other model on a client arrived from the server: this
-     * port keeps no per-model local/server registry, and the only thing the client ever reads off its own disk is the
-     * built-in tree, which is exactly the built-in case. There is deliberately no third value.
-     */
+    /** Keep this port's source row, including the restricted source documented in AGENTS.md. */
     static String sourceKeyFor(@Nullable ResourceLocation modelId) {
-        if (ClientModelAccess.requiresAuth(modelId)) {
+        if (ClientSelectionAccess.requiresAuth(modelId)) {
             return "gui.yes_steve_model.model.source.auth";
         }
-        boolean builtin = modelId != null && BuiltinModelIndex.declaredInternalIds()
-            .contains(modelId.getResourcePath());
-        return builtin ? "gui.yes_steve_model.model.source.builtin" : "gui.yes_steve_model.model.source.server";
+        var location = ModelIdentities.location(modelId);
+        if (location != null) {
+            if (location.root() == CatalogRoot.BUILTIN) return "gui.yes_steve_model.model.source.builtin";
+            if (!ClientModelManager.isModelRegisteredByConnection(modelId))
+                return "gui.yes_steve_model.model.source.custom";
+        } else if (modelId != null && BuiltinModelIndex.declaredInternalIds()
+            .contains(modelId.getResourcePath())) {
+                return "gui.yes_steve_model.model.source.builtin";
+            }
+        return "gui.yes_steve_model.model.source.server";
     }
 
     /**
@@ -189,6 +192,10 @@ public class ModelButton extends GuiButton {
     }
 
     public void doPress() {
+        doPress(target::apply);
+    }
+
+    public void doPress(BiConsumer<ResourceLocation, ResourceLocation> selectModel) {
         // Upstream CatalogModelButton.onPress (:80-85) ignores the press outright while the tile is locked.
         if (needAuth()) {
             return;
@@ -198,7 +205,7 @@ public class ModelButton extends GuiButton {
             // CU-08: 没有任何贴图的模型无法应用，直接忽略点击（不再越界崩溃）。
             return;
         }
-        target.apply(modelInfo.getLeft(), texture);
+        selectModel.accept(modelInfo.getLeft(), texture);
     }
 
     /**
@@ -223,18 +230,24 @@ public class ModelButton extends GuiButton {
      * has no such images (see the GUI_ENHANCEMENTS finding), so only the FBO and the stagger state are reset.
      */
     public void dispose() {
+        this.image.close();
         this.fboCache.delete();
         this.previewRefresh.reset();
         this.modelCacheDirty = true;
         // The tile's own animatable goes with it: an AnimationFactory that outlives its button keeps an FML ticker
         // registered for a screen that no longer exists (CustomGuiPlayerEntity#close).
+        releasePreview();
+    }
+
+    /** CatalogModelCardState.java:223-247 revokes the active entity when the card returns to its image. */
+    private void releasePreview() {
         if (this.preview != null) {
             this.preview.close();
             this.preview = null;
         }
     }
 
-    /** This tile's preview animatable; see the field. Never {@code null} after the first call. */
+    /** The current 3D preview, recreated when a static card becomes active again. */
     private CustomGuiPlayerEntity previewEntity() {
         if (this.preview == null) {
             this.preview = new CustomGuiPlayerEntity();
@@ -270,8 +283,16 @@ public class ModelButton extends GuiButton {
         // and textures are really there - and for a model whose build failed, or whose geometry is left over from a
         // previous connection, those two differ. Binding this model's texture before it is uploaded would make
         // TextureManager fall back to a lookup that cannot succeed; see CustomPlayerModel#getTextureLocation.
-        boolean published = ClientModelManager.isModelPublished(this.modelInfo.getLeft());
-        ClientModelManager.ensureGeometry(this.modelInfo.getLeft());
+        // CatalogModelButton.java:124-144 renders a static preview separately from a live model's decorations.
+        boolean showImage = this.image.usePreview(modelId(), this.field_146123_n);
+        boolean published = !showImage && ClientModelManager.isModelPublished(modelId());
+        if (showImage) {
+            releasePreview();
+            this.modelCacheDirty = true;
+            this.image.draw(mc, this.xPosition, this.yPosition, this.width, this.height);
+        } else {
+            ClientModelManager.ensureGeometry(modelId());
+        }
         // The pack's own GUI background goes between that solid fill and the model preview, and its foreground over the
         // preview - upstream's order in CatalogModelButton.renderWidget (:101-106): fillGradient -> background ->
         // entity -> foreground, all three inside its "the render target is there" branch (:102-106). Both images cover
@@ -287,7 +308,7 @@ public class ModelButton extends GuiButton {
         if (texture != null && published) {
             // 行 43: 预览的实体渲染改成"按策略烘焙到离屏 FBO,其余帧只 blit"(参考 :263-366)。
             this.bakePreviewIfDue(mc, texture);
-        } else {
+        } else if (!showImage) {
             // 几何不在(还没构建完 / 被重新同步搬走)时缓存里的画面不再可信:标脏而不是继续拿它当初次烘焙的
             // 结果 —— 本仓的 isModelPublished 是渲染前的就绪查询(参考分支没有这个查询,它用 SYNC_IN_PROGRESS
             // 加 GeckoLibCache 直查),所以这里得自己记住"这次发布可能换了画面"。没有新增状态:复用的就是
@@ -462,6 +483,9 @@ public class ModelButton extends GuiButton {
      */
     private void bakePreviewIfDue(Minecraft mc, ResourceLocation texture) {
         boolean hovered = this.func_146115_a();
+        // CatalogModelCardState.java:201-205 permits sounds only for an interactive card.
+        this.previewEntity()
+            .setSoundInteraction(hovered && !needAuth());
         boolean focused = this.modelInfo.getLeft()
             .equals(this.target.getModelId());
         // 刷新策略:-1 = 自动(整页共享预算,见 PreviewRefreshPolicy);0 = 静态(仅交互时重烘焙);

@@ -339,7 +339,22 @@ public final class EncryptTools {
     @Nullable
     public static ModelData decryptModel(byte[] uuid, byte[] password, byte[] modelRawData) {
         try {
-            byte[] rawPassword = decryptPassword(uuid, password);
+            return readModelPayload(decryptPassword(uuid, password), modelRawData);
+        } catch (Exception e) {
+            ysmu.LOG.warn("Failed to open the server model password", e);
+            return null;
+        }
+    }
+
+    /** Reads the process's own ModelCacheWriter output without borrowing a remote connection's password. */
+    @Nullable
+    public static ModelData readLocalModel(byte[] modelRawData) throws IOException {
+        return readModelPayload(writePassword(), modelRawData);
+    }
+
+    @Nullable
+    private static ModelData readModelPayload(byte[] rawPassword, byte[] modelRawData) {
+        try {
             if (rawPassword.length == 0) {
                 return null;
             }

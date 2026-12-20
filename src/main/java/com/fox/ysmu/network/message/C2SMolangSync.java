@@ -4,6 +4,8 @@ import net.minecraft.entity.player.EntityPlayerMP;
 
 import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
@@ -13,15 +15,7 @@ import cpw.mods.fml.common.network.simpleimpl.IMessageHandler;
 import cpw.mods.fml.common.network.simpleimpl.MessageContext;
 import io.netty.buffer.ByteBuf;
 
-/**
- * A-16: a pack script's {@code ysm.sync(...)} call, on its way to the server.
- * <p>
- * Upstream registers {@code sync} as a function ({@code client/animation/molang/YSMBinding.java:190}) whose body sends
- * the call's arguments to the server ({@code client/animation/molang/functions/Sync.java:29}); the server echoes them
- * back to everyone who can see that entity and each client runs the model's {@code @sync} script with them
- * ({@code network/forge/ControlHandler.java:144-172} then {@code CustomPlayerEntity.java:132-136}). The wire values
- * are plain doubles, which is what a script reads back as {@code args[i]}.
- */
+/** PlayerStateHandler.java:120-147. Only the committed selection can forward a sync event. */
 public class C2SMolangSync implements IMessage {
 
     /**
@@ -58,12 +52,12 @@ public class C2SMolangSync implements IMessage {
         try {
             long intent = buf.readLong();
             int count = buf.readInt();
-            if (intent < 0 || count < 0 || count > MAX_VALUES || buf.readableBytes() != count * 8) {
+            if (intent <= 0 || count < 0 || count > MAX_VALUES || buf.readableBytes() != count * 8) {
                 return;
             }
             double[] decoded = new double[count];
             for (int i = 0; i < count; i++) {
-                decoded[i] = buf.readDouble();
+                decoded[i] = (float) buf.readDouble();
                 if (!Double.isFinite(decoded[i])) {
                     return;
                 }
@@ -107,6 +101,7 @@ public class C2SMolangSync implements IMessage {
                     .clone();
                 long intent = message.intentId;
                 DeferredWork.server(() -> {
+                    if (!ModelSession.active(sender) || !ServerModelManager.isCurrentConnection(sender)) return;
                     ExtendedModelInfo selection = ExtendedModelInfo.get(sender);
                     if (selection != null && selection.getSelectionIntent() == intent) {
                         echo(sender, values);
@@ -124,11 +119,7 @@ public class C2SMolangSync implements IMessage {
                 if (sender.isDead || sender.worldObj == null) {
                     return;
                 }
-                // Every player in the sender's world. Upstream echoes to the entity's tracking players plus itself
-                // (network/forge/ControlHandler.java:160-172); a client that does not know the entity ignores the
-                // packet when it handles it, so sending to the whole world is the cheap correct form here - and it
-                // keeps the echo on the same channel helper the rest of this mod uses
-                // (NetworkHandler#sendToClientPlayer) instead of a raw vanilla Packet.
+                // ServerModelService.java:342-346 includes the subject. Only remote owners replay the packet.
                 ExtendedModelInfo selection = ExtendedModelInfo.get(sender);
                 if (selection == null) {
                     return;
@@ -138,7 +129,7 @@ public class C2SMolangSync implements IMessage {
                     selection.getSelectionIntent(),
                     selection.getModelId(),
                     values);
-                NetworkHandler.sendToTrackingPlayers(echo, sender, 128.0D);
+                NetworkHandler.sendTrackedState(echo, sender, true);
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to echo a YSM molang-sync call", e);
             }

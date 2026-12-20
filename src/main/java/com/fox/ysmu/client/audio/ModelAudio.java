@@ -10,6 +10,8 @@ import java.net.URLStreamHandler;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 
+import com.fox.ysmu.diagnostics.ResourceTrace;
+import com.fox.ysmu.diagnostics.TraceContext;
 import com.fox.ysmu.model.resource.SupportedAudioProbe;
 
 import paulscode.sound.SoundSystemConfig;
@@ -30,9 +32,9 @@ public final class ModelAudio {
                 .playable();
     }
 
-    private static String filename(byte[] data) throws IOException {
+    private static String filename(byte[] data, ModelSoundAsset asset) throws IOException {
         if (data.length > MAX_ENCODED_BYTES) throw new IOException("Encoded audio exceeds model budget");
-        var inspection = SupportedAudioProbe.inspect(ByteBuffer.wrap(data));
+        var inspection = asset == null ? SupportedAudioProbe.inspect(ByteBuffer.wrap(data)) : asset.inspect();
         if (!inspection.playable()) throw new IOException("Unsupported model audio: " + inspection.diagnostic());
         if (inspection.media()
             .encoding() == SupportedAudioProbe.Encoding.OGG_OPUS) {
@@ -47,40 +49,82 @@ public final class ModelAudio {
     }
 
     public static Source source(byte[] data) throws IOException {
-        String filename = filename(data);
+        return source(data, null);
+    }
+
+    static Source source(ModelSoundAsset asset) throws IOException {
+        return source(asset.bytes(), asset);
+    }
+
+    private static Source source(byte[] data, ModelSoundAsset asset) throws IOException {
+        String filename = filename(data, asset);
+        // Codec initialization runs on Paulscode's owner after the original request has returned.
+        TraceContext trace = asset == null ? null : ResourceTrace.client();
         URL url = new URL("file", "", -1, "/ysmu_sounds/" + filename, new URLStreamHandler() {
 
             @Override
             protected URLConnection openConnection(URL requested) {
-                return new URLConnection(requested) {
-
-                    @Override
-                    public void connect() {}
-
-                    @Override
-                    public int getContentLength() {
-                        return data.length;
-                    }
-
-                    @Override
-                    public InputStream getInputStream() {
-                        return new ByteArrayInputStream(data);
-                    }
-                };
+                return new AudioConnection(requested, data, asset, trace);
             }
         });
         return new Source(url, filename);
+    }
+
+    /**
+     * The URL is the only object flowing from a 1.7 SoundSystem source to its ICodec. Carry the exact
+     * model sound with that source (SoundSource.java:13-49), never in a filename-indexed global table.
+     */
+    private static final class AudioConnection extends URLConnection {
+
+        private final byte[] data;
+        private final ModelSoundAsset asset;
+
+        private final TraceContext trace;
+
+        AudioConnection(URL requested, byte[] data, ModelSoundAsset asset, TraceContext trace) {
+            super(requested);
+            this.trace = trace;
+            this.data = data;
+            this.asset = asset;
+        }
+
+        @Override
+        public void connect() {}
+
+        @Override
+        public int getContentLength() {
+            return data.length;
+        }
+
+        @Override
+        public InputStream getInputStream() {
+            return new ByteArrayInputStream(data);
+        }
+    }
+
+    record OpusInput(byte[] bytes, ModelSoundAsset asset, TraceContext trace) {}
+
+    static OpusInput openOpus(URL url) throws IOException {
+        URLConnection connection = url.openConnection();
+        if (connection instanceof AudioConnection audio && audio.asset != null)
+            return new OpusInput(audio.data, audio.asset, audio.trace);
+        return new OpusInput(readEncoded(connection), null, null);
     }
 
     public static Source source(Path path) throws IOException {
         // SoundSystem selects the codec from filename, independently of URL. No renamed asset copy is necessary.
         URL url = path.toUri()
             .toURL();
-        return new Source(url, filename(readEncoded(url)));
+        return new Source(url, filename(readEncoded(url), null));
     }
 
     static byte[] readEncoded(URL url) throws IOException {
-        try (InputStream input = url.openStream(); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+        return readEncoded(url.openConnection());
+    }
+
+    private static byte[] readEncoded(URLConnection connection) throws IOException {
+        try (InputStream input = connection.getInputStream();
+            ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8192];
             int count;
             while ((count = input.read(buffer)) != -1) {

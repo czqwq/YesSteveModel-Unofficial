@@ -18,8 +18,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.preview.PreviewKey;
+import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.ysmu;
 
@@ -125,7 +128,12 @@ public final class ModelCacheWriter {
     // keeps Gson's getBool for `mirror` (YSMFolderDeserializer.parseGeometry/parseCube). That makes the baked mirror
     // geometry byte-identical to 86c8923 again; the intermediate Jackson-valued bake existed only on this unmerged
     // branch, so a salt bump would force a full re-bake for no payload difference.
-    static final int OPEN_YSM_BAKE_VERSION = 16;
+    // 19 preserves repeated controller entries in folder and MXC conversions and rebuilds MAIN roaming declarations.
+    // 20 carries the canonical source identity for models without an explicit declaration.
+    // 20 -> 21: Vector3v.java:24-41 and Animation.java:153-178,194-202. Rebuild stale scalar channels,
+    // inferred durations and same-time sound lists, even if a development build used the same source hash.
+    // 22 carries the resolved default texture and source version for projectile and vehicle geometry.
+    static final int OPEN_YSM_BAKE_VERSION = 22;
 
     /**
      * M-19:传统缓存容器的最小长度 = 幻数/版本(8) + 载荷 MD5(16) + 至少一个 AES 分组(16)。
@@ -146,7 +154,7 @@ public final class ModelCacheWriter {
     static ServerModelInfo write(ModelData data) throws Exception {
         // Legacy cache identity is the COMPLETE freshly baked container, not the source model hash. The v2 -> v3
         // model header and dedicated GUI map therefore change its MD5 even when the source pack is unchanged:
-        // reload writes the new file, clients miss the new name, and pruneUnregisteredCaches removes the old file.
+        // reload writes the new file, clients miss the new name, and a qualified startup can reclaim the retired file.
         // PASSWORD stays v2 (same AES key/IV); no key rotation or OpenYSM bake-salt bump is needed for this container.
         byte[] dataBytes = EncryptTools.assembleEncryptModels(data);
         data.setMd5(
@@ -181,6 +189,11 @@ public final class ModelCacheWriter {
         String hashSource = hashSourceFor(raw, modelId);
         long[] hashes = YsmCrypt.calculateModelHashes(hashSource, OPEN_YSM_SERVER_KEY);
         String cacheFileName = String.format(Locale.US, "%016x%016x", hashes[0], hashes[1]);
+        if (raw.previewImage != null) {
+            var key = new PreviewKey(modelId, "o:" + Long.toHexString(hashes[0]) + ":" + Long.toHexString(hashes[1]));
+            PreviewStore.server()
+                .embedded(key, raw.previewImage);
+        }
         File target = CACHE_SERVER.resolve(cacheFileName)
             .toFile();
 
@@ -216,7 +229,9 @@ public final class ModelCacheWriter {
             return false;
         }
         try {
-            return ServerModelInfo.matchesCacheContent(target.getName(), Files.readAllBytes(target.toPath()));
+            return ServerModelInfo.matchesCacheContent(
+                target.getName(),
+                StorageFile.readAllBytes(target.toPath(), StorageFile.Target.CACHE));
         } catch (IOException e) {
             ysmu.LOG.warn("Failed to verify existing model cache {}", target, e);
             return false;
@@ -229,7 +244,8 @@ public final class ModelCacheWriter {
             return false;
         }
         try {
-            return YsmCrypt.verifyServerCache(Files.readAllBytes(target.toPath()), hash1, hash2);
+            return YsmCrypt
+                .verifyServerCache(StorageFile.readAllBytes(target.toPath(), StorageFile.Target.CACHE), hash1, hash2);
         } catch (IOException e) {
             ysmu.LOG.warn("Failed to verify existing OpenYSM cache {}", target, e);
             return false;
@@ -329,7 +345,7 @@ public final class ModelCacheWriter {
      * 本轮登记的有效缓存文件名（小写）。{@link #isRegisteredCacheFile(String, Map, Map)} 保留给单文件查询；
      * 清理整目录时先用这个集合，避免每个文件都全表扫一遍（评审 13）。
      */
-    private static Set<String> registeredCacheFileNames(Map<String, ServerModelInfo> legacy,
+    static Set<String> registeredCacheFileNames(Map<String, ServerModelInfo> legacy,
         Map<String, OpenYsmSyncInfo> openYsm) {
         Set<String> names = new HashSet<>();
         for (ServerModelInfo info : legacy.values()) {
@@ -347,50 +363,5 @@ public final class ModelCacheWriter {
             }
         }
         return names;
-    }
-
-    /**
-     * M-09:按本次 reload 的登记结果清理 {@code cache/server} 里的陈旧缓存,保留密码文件。
-     * 只删除"32 位十六进制"这一种缓存命名,以及本类自己产生的 {@code *.tmp} 写入产物;
-     * 其余文件可能是用户的其它数据,一律不动。
-     *
-     * @return 被删除的文件数
-     */
-    public static int pruneUnregisteredCaches(Map<String, ServerModelInfo> legacy,
-        Map<String, OpenYsmSyncInfo> openYsm) {
-        File[] files = CACHE_SERVER.toFile()
-            .listFiles();
-        if (files == null) {
-            return 0;
-        }
-        // 评审 13：旧路径对每个磁盘文件遍历全部登记（O(files × models)）。先把本轮有效文件名收成集合。
-        Set<String> registered = registeredCacheFileNames(legacy, openYsm);
-        int removed = 0;
-        for (File file : files) {
-            String name = file.getName();
-            if (!file.isFile()) {
-                continue;
-            }
-            boolean staleTempFile = name.endsWith(TEMP_FILE_SUFFIX);
-            if (!staleTempFile) {
-                if ("PASSWORD".equals(name) || !ServerModelInfo.hasWellFormedCacheFileName(name)) {
-                    continue;
-                }
-                if (registered.contains(name.toLowerCase(Locale.ROOT))) {
-                    continue;
-                }
-            }
-            try {
-                if (Files.deleteIfExists(file.toPath())) {
-                    removed++;
-                }
-            } catch (IOException e) {
-                ysmu.LOG.warn("Failed to delete stale model cache {}", file, e);
-            }
-        }
-        if (removed > 0) {
-            ysmu.LOG.info("Removed {} stale model cache file(s) from {}", removed, CACHE_SERVER);
-        }
-        return removed;
     }
 }

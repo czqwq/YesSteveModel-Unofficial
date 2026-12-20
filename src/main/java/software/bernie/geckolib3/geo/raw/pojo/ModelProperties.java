@@ -3,6 +3,7 @@ package software.bernie.geckolib3.geo.raw.pojo;
 import java.io.Serializable;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fox.ysmu.model.resource.ModelOriginVersion;
 
 public class ModelProperties implements Serializable {
 
@@ -21,6 +22,31 @@ public class ModelProperties implements Serializable {
     /** Exact source release; upstream ModelOriginVersion applies compatibility to this value. */
     @JsonProperty("ysm_origin_release")
     private String originRelease;
+
+    @JsonProperty("ysm_individual_extra_player_update")
+    private Boolean individualExtraPlayerUpdate;
+
+    @JsonProperty("ysm_individual_shadow_player_update")
+    private Boolean individualShadowPlayerUpdate;
+
+    public void setIndividualExtraPlayerUpdate(Boolean value) {
+        individualExtraPlayerUpdate = value;
+    }
+
+    public void setIndividualShadowPlayerUpdate(Boolean value) {
+        individualShadowPlayerUpdate = value;
+    }
+
+    // Upstream ModelInfoView.java:45-50 resolves each missing option against the receiving model.
+    public boolean individualExtraPlayerUpdate() {
+        return individualExtraPlayerUpdate != null ? individualExtraPlayerUpdate
+            : ModelOriginVersion.hasMajorVersionBelow3(originRelease);
+    }
+
+    public boolean individualShadowPlayerUpdate() {
+        return individualShadowPlayerUpdate != null ? individualShadowPlayerUpdate
+            : ModelOriginVersion.hasMajorVersionBelow3(originRelease);
+    }
 
     public String getOriginRelease() {
         return originRelease;

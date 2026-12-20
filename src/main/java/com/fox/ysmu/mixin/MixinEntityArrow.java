@@ -2,19 +2,19 @@ package com.fox.ysmu.mixin;
 
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
-import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.projectile.EntityArrow;
 import net.minecraft.item.ItemStack;
 import net.minecraft.world.World;
 
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import com.fox.ysmu.Config;
-import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.network.message.S2CVehicleModelState;
 import com.fox.ysmu.util.IProjectileModelArrow;
 import com.fox.ysmu.ysmu;
 
@@ -38,6 +38,26 @@ import cpw.mods.fml.common.registry.GameRegistry;
 @Mixin(value = EntityArrow.class, priority = 900)
 public abstract class MixinEntityArrow implements IProjectileModelArrow {
 
+    // AbstractArrowEntityMixin.java:22-36. EntityArrow.java:202-230,388,471-492 already
+    // maintains both inputs, including the time spent embedded while outside the frustum.
+    @Shadow
+    private boolean inGround;
+
+    @Shadow
+    private int ticksInGround;
+
+    @Override
+    @Unique
+    public boolean ysmu$isInGround() {
+        return inGround;
+    }
+
+    @Override
+    @Unique
+    public int ysmu$getInGroundTime() {
+        return ticksInGround;
+    }
+
     /** The first free datawatcher id after vanilla's own 16 and 17. */
     @Unique
     private static final int ysmu$DW_MODEL_ID = 18;
@@ -56,6 +76,15 @@ public abstract class MixinEntityArrow implements IProjectileModelArrow {
     @Unique
     private static final int ysmu$DW_OWNER = 20;
 
+    @Override
+    @Unique
+    public void ysmu$setProjectileModelId(String model) {
+        ((Entity) (Object) this).getDataWatcher()
+            .updateObject(ysmu$DW_MODEL_ID, model);
+        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_RENDER)
+            ysmu.LOG.info("[YSMU-ARROW] set model id {} on the arrow entity", model);
+    }
+
     @Inject(method = "entityInit", at = @At("TAIL"))
     private void ysmu$onEntityInit(CallbackInfo ci) {
         ((Entity) (Object) this).getDataWatcher()
@@ -72,36 +101,22 @@ public abstract class MixinEntityArrow implements IProjectileModelArrow {
      */
     @Inject(method = "<init>(Lnet/minecraft/world/World;Lnet/minecraft/entity/EntityLivingBase;F)V", at = @At("TAIL"))
     private void ysmu$onConstruct(World world, EntityLivingBase shooter, float velocity, CallbackInfo ci) {
-        if (world.isRemote) {
-            return;
-        }
-        if (shooter instanceof EntityPlayer player) {
-            ExtendedModelInfo eep = ExtendedModelInfo.get(player);
-            if (eep != null && eep.getModelId() != null) {
-                ((Entity) (Object) this).getDataWatcher()
-                    .updateObject(
-                        ysmu$DW_MODEL_ID,
-                        eep.getModelId()
-                            .toString());
-                if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_RENDER) {
-                    ysmu.LOG.info("[YSMU-ARROW] set model id {} on the arrow entity", eep.getModelId());
-                }
-            }
-        }
+        S2CVehicleModelState.onProjectileOwner((Entity) (Object) this, shooter);
         ysmu$captureShootItem(shooter);
         ysmu$captureOwner(shooter);
     }
 
     /**
      * The other construction path - {@code (World, EntityLivingBase shooter, EntityLivingBase target, float, float)} -
-     * which is what a skeleton aiming at an entity uses, and what a mod may use directly. Only the firing item is
-     * captured: an arrow from a mob carries no player model.
+     * which is what a skeleton aiming at an entity uses, and what a mod may use directly. An arrow from a mob carries
+     * only its firing item and owner. A player uses the same assignment as in the other constructor.
      */
     @Inject(
         method = "<init>(Lnet/minecraft/world/World;Lnet/minecraft/entity/EntityLivingBase;Lnet/minecraft/entity/EntityLivingBase;FF)V",
         at = @At("TAIL"))
     private void ysmu$onConstructTargeted(World world, EntityLivingBase shooter, EntityLivingBase target,
         float velocity, float inaccuracy, CallbackInfo ci) {
+        S2CVehicleModelState.onProjectileOwner((Entity) (Object) this, shooter);
         ysmu$captureShootItem(shooter);
         ysmu$captureOwner(shooter);
     }

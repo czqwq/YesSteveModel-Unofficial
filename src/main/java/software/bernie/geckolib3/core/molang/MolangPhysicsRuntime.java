@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
@@ -128,6 +129,11 @@ public final class MolangPhysicsRuntime {
     private MolangPhysicsRuntime() {}
 
     public static void begin(IMolangPhysicsScope animatable, double renderTicks, AnimationProcessor<?> processor) {
+        begin(animatable, renderTicks, processor, null);
+    }
+
+    public static void begin(IMolangPhysicsScope animatable, double renderTicks, AnimationProcessor<?> processor,
+        MolangPhysicsState physics) {
         if (animatable == null || processor == null) {
             end();
             return;
@@ -138,17 +144,24 @@ public final class MolangPhysicsRuntime {
         // Roll the write sets before this pass seeds the scope: the previous pass's writes are what a controller's
         // sync in this pass must copy (writes happen after the predicates, so they are always one pass old).
         state.rotateDirty();
-        state.physics.update(renderTicks);
+        if (physics == null) physics = state.physics;
+        physics.update((float) renderTicks);
         applyRemoteVariables(entity, state);
         applyScopeVariables(animatable, state);
         // Upstream AnimatedGeoBone.java:216-230 keeps appearance until rewritten or reinstalled.
         // GeoBone is shared in this port: restore this entity's appearance before sampling another entity.
-        restoreBoneRenderState(processor, state);
+        restoreBoneRenderState(processor.getBones(), state);
         FrameContext previous = CURRENT.get();
         boolean previousDivZeroFallback = Operation.usesDivZeroFallback();
         setDivisionPolicy(animatable.getMolangModelId());
-        CURRENT
-            .set(new FrameContext(animatable.getMolangModelId(), state, processor, previous, previousDivZeroFallback));
+        CURRENT.set(
+            new FrameContext(
+                animatable.getMolangModelId(),
+                state,
+                physics,
+                processor,
+                previous,
+                previousDivZeroFallback));
     }
 
     /** {@code v.roaming.} 命名空间；见 {@link #clearRoamingVariables} 与 {@link #snapshotVariables}。 */
@@ -191,7 +204,7 @@ public final class MolangPhysicsRuntime {
         FrameContext previous = CURRENT.get();
         boolean previousDivZeroFallback = Operation.usesDivZeroFallback();
         setDivisionPolicy(modelId);
-        FrameContext context = new FrameContext(modelId, state, null, previous, previousDivZeroFallback);
+        FrameContext context = new FrameContext(modelId, state, state.physics, null, previous, previousDivZeroFallback);
         Scope scope = new PushedScope(context, CURRENT.get());
         CURRENT.set(context);
         return scope;
@@ -205,6 +218,55 @@ public final class MolangPhysicsRuntime {
 
         @Override
         void close();
+    }
+
+    /**
+     * CustomProjectileEntity.java:49-87 and CustomVehicleEntity.java:46-93 each have their own expression
+     * runtime. In 1.7 an arrow or boat is not an EntityLivingBase, so its controller session owns the scope.
+     * The same activation covers state instructions, animation clocks, timelines and bone sampling.
+     */
+    public static final class SubEntityScope {
+
+        private final ScopeState state = new ScopeState();
+
+        private UUID owner;
+        private Map<String, Double> roaming = Collections.emptyMap();
+
+        public boolean hasRoamingOwner() {
+            return owner != null;
+        }
+
+        /** VehicleAnimatableCapability.java:33-70. ClientRoamingStore publishes immutable full snapshots on 1.7. */
+        public void adoptRoaming(UUID source, Map<String, Double> snapshot) {
+            if (!Objects.equals(owner, source)) {
+                state.variables.keySet()
+                    .removeIf(name -> name.startsWith(ROAMING_PREFIX));
+                roaming = Collections.emptyMap();
+                owner = source;
+            }
+            if (snapshot == roaming) return;
+            for (String key : roaming.keySet()) {
+                if (!snapshot.containsKey(key)) state.variables.remove(RemoteAnimationVariables.normalize(key));
+            }
+            for (var entry : snapshot.entrySet()) {
+                if (!entry.getValue()
+                    .equals(roaming.get(entry.getKey())))
+                    state.putVariable(RemoteAnimationVariables.normalize(entry.getKey()), entry.getValue());
+            }
+            roaming = snapshot;
+        }
+
+        public Scope open(ResourceLocation modelId, double renderTicks) {
+            state.rotateDirty();
+            state.physics.update((float) renderTicks);
+            if (projectileBones != null) restoreBoneRenderState(projectileBones.values(), state);
+            FrameContext previous = CURRENT.get();
+            boolean previousDivZeroFallback = Operation.usesDivZeroFallback();
+            setDivisionPolicy(modelId);
+            var active = new FrameContext(modelId, state, state.physics, null, previous, previousDivZeroFallback);
+            CURRENT.set(active);
+            return new PushedScope(active, previous);
+        }
     }
 
     /** 一次 {@link #pushScope} 的现场：打开前的上下文与本次打开的上下文。 */
@@ -283,6 +345,27 @@ public final class MolangPhysicsRuntime {
         }
         return state.variables.keySet()
             .removeIf(key -> key != null && key.startsWith(ROAMING_PREFIX));
+    }
+
+    /** Retire the target installation without disturbing a different applied model still being drawn. */
+    public static void retireScope(EntityLivingBase entity, ResourceLocation modelId) {
+        STATES.remove(ScopeKey.from(entity, modelId));
+    }
+
+    /**
+     * ClientRoamingSession.java:91-118,336-345 installs state once and applies patches to that same runtime.
+     * The port shares an interpreter, so target the matching (entity, model) scope even between draws.
+     * RemoteAnimationVariables is still the separate per-frame input for host-provided variables.
+     */
+    public static void applyRoaming(EntityLivingBase entity, ResourceLocation modelId, Map<String, Double> fullNames,
+        boolean full) {
+        if (full) clearRoamingVariables(entity, modelId);
+        if (fullNames.isEmpty()) return;
+        ScopeState state = STATES.computeIfAbsent(ScopeKey.from(entity, modelId), ignored -> new ScopeState());
+        for (var entry : fullNames.entrySet()) {
+            String name = MolangParser.canonicalVariableName(entry.getKey());
+            if (name.startsWith(ROAMING_PREFIX)) state.putVariable(name, entry.getValue());
+        }
     }
 
     /**
@@ -466,6 +549,10 @@ public final class MolangPhysicsRuntime {
     }
 
     public static double firstOrder(int nameId, double input, double response) {
+        return firstOrder(nameId, input, response, 1, 1);
+    }
+
+    public static double firstOrder(int nameId, double input, double response, double b, double c) {
         if (nameId == MolangStringPool.EMPTY_ID) {
             return 0.0D;
         }
@@ -473,7 +560,7 @@ public final class MolangPhysicsRuntime {
         if (context == null) {
             return input;
         }
-        return context.state.physics.firstOrder(nameId, input, response);
+        return context.physics.sample(nameId, (float) input, true, (float) response, (float) b, (float) c);
     }
 
     public static double secondOrder(int nameId, double input, double frequency, double coefficient, double response) {
@@ -484,7 +571,8 @@ public final class MolangPhysicsRuntime {
         if (context == null) {
             return input;
         }
-        return context.state.physics.secondOrder(nameId, input, frequency, coefficient, response);
+        return context.physics
+            .sample(nameId, (float) input, false, (float) frequency, (float) coefficient, (float) response);
     }
 
     /**
@@ -899,8 +987,8 @@ public final class MolangPhysicsRuntime {
         }
     }
 
-    private static void restoreBoneRenderState(AnimationProcessor<?> processor, ScopeState state) {
-        for (IBone value : processor.getBones()) {
+    private static void restoreBoneRenderState(Iterable<IBone> bones, ScopeState state) {
+        for (IBone value : bones) {
             if (!(value instanceof GeoBone bone)) continue;
             int[] appearance = state.appearance.get(bone);
             if (appearance == null) {
@@ -968,14 +1056,16 @@ public final class MolangPhysicsRuntime {
 
         private final ResourceLocation modelId;
         private final ScopeState state;
+        private final MolangPhysicsState physics;
         private final AnimationProcessor<?> processor;
         private final FrameContext previous;
         private final boolean previousDivZeroFallback;
 
-        private FrameContext(ResourceLocation modelId, ScopeState state, AnimationProcessor<?> processor,
-            FrameContext previous, boolean previousDivZeroFallback) {
+        private FrameContext(ResourceLocation modelId, ScopeState state, MolangPhysicsState physics,
+            AnimationProcessor<?> processor, FrameContext previous, boolean previousDivZeroFallback) {
             this.modelId = modelId;
             this.state = state;
+            this.physics = physics;
             this.processor = processor;
             this.previous = previous;
             this.previousDivZeroFallback = previousDivZeroFallback;

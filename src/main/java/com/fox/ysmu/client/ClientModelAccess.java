@@ -51,7 +51,7 @@ import com.fox.ysmu.util.ModelIdUtil;
  * {@code ServerModelManager.accessOf}/{@code hasModel} use.
  * <p>
  * No {@code @SideOnly(Side.CLIENT)}: like {@code ClientRoamingStore} and {@code ModelPreviewAnimationState}, this
- * class is a plain data structure so it can be covered by a unit test without a game. The fields are {@code volatile}
+ * class is a plain data structure so it can be covered by a unit test without a game. The view is {@code volatile}
  * because the two writers do not run on the same thread: {@link #update} is queued to the client thread by the packet
  * handler, while {@link #clear} runs wherever the connection ends - Netty for a multiplayer disconnect, the server
  * thread for an integrated-server logout ({@code ClientEventHandler#clearClientRuntimeState}'s javadoc records that
@@ -59,11 +59,16 @@ import com.fox.ysmu.util.ModelIdUtil;
  */
 public final class ClientModelAccess {
 
-    /** The restricted internal model ids, or {@code null} while no packet has been received. */
-    private static volatile Set<String> restrictedIds;
+    /** One publication, including the server's runtime content policy. The client config may differ. */
+    private record View(Set<String> restricted, Set<String> granted, boolean strict) {
 
-    /** The player's granted internal model ids, or {@code null} while no packet has been received. */
-    private static volatile Set<String> grantedIds;
+        private boolean needsAuth(ResourceLocation modelId) {
+            return contains(restricted, modelId) && !contains(granted, modelId);
+        }
+    }
+
+    @Nullable
+    private static volatile View view;
 
     private ClientModelAccess() {}
 
@@ -74,8 +79,18 @@ public final class ClientModelAccess {
      * too instead of leaving a tile unlocked that the server would refuse.
      */
     public static void update(Collection<String> restrictedIds, Collection<String> grantedIds) {
-        ClientModelAccess.restrictedIds = copy(restrictedIds);
-        ClientModelAccess.grantedIds = copy(grantedIds);
+        update(restrictedIds, grantedIds, false);
+    }
+
+    public static void update(Collection<String> restrictedIds, Collection<String> grantedIds, boolean strict) {
+        var publication = new View(copy(restrictedIds), copy(grantedIds), strict);
+        if (!publication.equals(view)) view = publication;
+    }
+
+    /** The model browser compares the exact publication it last displayed. */
+    @Nullable
+    public static Object snapshot() {
+        return view;
     }
 
     /**
@@ -84,8 +99,7 @@ public final class ClientModelAccess {
      * that just went away and the next connection publishes its own.
      */
     public static void clear() {
-        restrictedIds = null;
-        grantedIds = null;
+        view = null;
     }
 
     /**
@@ -94,7 +108,7 @@ public final class ClientModelAccess {
      * for every model while it is true, so an uninformed client locks nothing.
      */
     public static boolean isEmpty() {
-        return restrictedIds == null || grantedIds == null;
+        return view == null;
     }
 
     /**
@@ -102,12 +116,14 @@ public final class ClientModelAccess {
      * ({@code :43-45}). {@code false} while {@link #isEmpty()}, and {@code false} for an unknown or {@code null} id.
      */
     public static boolean requiresAuth(@Nullable ResourceLocation modelId) {
-        return contains(restrictedIds, modelId);
+        var current = view;
+        return current != null && contains(current.restricted, modelId);
     }
 
     /** Whether this player has been granted this model. {@code false} while {@link #isEmpty()}. */
     public static boolean isGranted(@Nullable ResourceLocation modelId) {
-        return contains(grantedIds, modelId);
+        var current = view;
+        return current != null && contains(current.granted, modelId);
     }
 
     /**
@@ -115,10 +131,19 @@ public final class ClientModelAccess {
      * {@link #isEmpty()} - see the class javadoc on why an unknown state is not a denial.
      */
     public static boolean needsAuth(@Nullable ResourceLocation modelId) {
-        if (isEmpty()) {
-            return false;
-        }
-        return requiresAuth(modelId) && !isGranted(modelId);
+        var current = view;
+        return current != null && current.needsAuth(modelId);
+    }
+
+    /** ClientCatalogSnapshot.java:40-54. A selection lock alone does not deny runtime content. */
+    public static boolean permitsRuntimeContent(@Nullable ResourceLocation modelOrSubId) {
+        var current = view;
+        if (current == null || !current.strict || modelOrSubId == null) return true;
+        // The runtime and S2CModelGrants both hold internal ids. Sub-targets share their owner's permission.
+        String path = modelOrSubId.getResourcePath();
+        int separator = path.indexOf('/');
+        String model = separator < 0 ? path : path.substring(0, separator);
+        return !current.restricted.contains(model) || current.granted.contains(model);
     }
 
     /**
@@ -151,6 +176,6 @@ public final class ClientModelAccess {
                 copied.add(id);
             }
         }
-        return copied;
+        return Set.copyOf(copied);
     }
 }

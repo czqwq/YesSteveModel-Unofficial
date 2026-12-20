@@ -21,12 +21,12 @@ public class FirstOrder extends Function {
         int nameId = (int) this.getArg(0);
         double input = this.getArg(1);
         double response = this.args.length >= 3 ? this.getArg(2) : 1.0D;
-        // 本拓扑下引擎直接调用才是活路径：MolangPhysicsRuntime 在引擎里，桥只服务于
-        // SOURCE 把引擎内嵌进 mod 时的布局（源侧由 AnimationRegister:249 接线）。
-        // 桥未接线时回落到直接调用，绝不短路成 0。
-        // 桥前置判断取自 SOURCE software/bernie/geckolib3/core/molang/functions/FirstOrder.java:22-23。
+        double b = this.args.length >= 4 ? this.getArg(3) : 1.0D;
+        double c = this.args.length >= 5 ? this.getArg(4) : 1.0D;
+        for (int i = 5; i < args.length; i++) getArg(i);
+        // ModelBuiltins.java:110-185 passes all three coefficients to a shared named filter.
         MolangPhysicsBridge.Physics physics = MolangPhysicsBridge.physics;
-        return physics == null ? MolangPhysicsRuntime.firstOrder(nameId, input, response)
+        return physics == null ? MolangPhysicsRuntime.firstOrder(nameId, input, response, b, c)
             : physics.firstOrder(nameId, input, response);
     }
 }

@@ -3,6 +3,7 @@ package com.fox.ysmu.client.renderer;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.api.rendering.event.RenderModelEvent;
 import com.fox.ysmu.client.ClientProxy;
 import com.fox.ysmu.data.NPCData;
 
@@ -12,7 +13,8 @@ import com.fox.ysmu.data.NPCData;
  * A companion or NPC mod that owns its own renderer should register the entity's model once, then call
  * {@link #render} from its render pass - the same coordinates it would pass to a vanilla renderer. YSMU sets
  * the shared animatable, posts {@code SpecialPlayerRenderEvent} so other listeners can still override the
- * texture, and draws the GeckoLib model.
+ * texture, and draws the GeckoLib model. Subscribe to {@link RenderModelEvent} on the Forge event bus
+ * to read or temporarily edit {@link RenderModelEvent#bones()} after animation and before body drawing.
  * <p>
  * {@link #render} returns whether a frame was drawn, so a caller can fall back to its own renderer when this
  * client has not loaded the model. {@link #isModelLoaded} answers the same question without drawing.

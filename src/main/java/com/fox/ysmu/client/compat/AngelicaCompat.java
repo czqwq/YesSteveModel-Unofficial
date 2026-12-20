@@ -18,6 +18,14 @@ public final class AngelicaCompat {
     private static boolean available;
     private static Object irisApi;
     private static Method isShaderPackInUse;
+    private static Method shadowPass;
+
+    // IrisCompat.java:84-85. The shadow query is independent of Angelica's hand renderer.
+    public static boolean isRenderingShadow() {
+        init();
+        return invokeBoolean(irisApi, shadowPass);
+    }
+
     private static Object handRenderer;
     private static Method isHandRendererActive;
     private static Method isRenderingSolid;
@@ -107,6 +115,11 @@ public final class AngelicaCompat {
             Class<?> irisApiClass = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
             irisApi = irisApiClass.getMethod("getInstance")
                 .invoke(null);
+            try {
+                shadowPass = irisApiClass.getMethod("isRenderingShadowPass");
+            } catch (NoSuchMethodException ignored) {
+                shadowPass = null;
+            }
             isShaderPackInUse = irisApiClass.getMethod("isShaderPackInUse");
 
             Class<?> handRendererClass = Class.forName("net.coderbot.iris.pipeline.HandRenderer");

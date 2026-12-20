@@ -220,23 +220,7 @@ public final class ModelTextureRegistry {
                 // release started, so it stays bindable for the session.
                 continue;
             }
-            TEXTURES.remove(entry.getKey());
-            TEXTURE_LAST_USED.remove(entry.getKey());
-            // Before the release starts, and for every entry including an already-replaced one: this drops the
-            // texture's VRAM contribution and its ownership marker, and the marker is what stops the platform's
-            // old-entry lookup from re-uploading a texture that is on its way out (see
-            // OuterFileTexture#forgetGpuAccounting).
-            forgetGpuAccounting(holderEntry.owner);
-            if (holderEntry.holder == null) {
-                // Already replaced before this clear: its registration has no strong holder left, so the reachability
-                // trigger will start its delayed release on the next collection. An explicit release here would name
-                // an id that now belongs to the newer registration - the identity-checked Host#release declines it, so
-                // it would only add a no-op slot.
-                continue;
-            }
-            holderEntry.holder = null;
-            CustomTextureManager.release(holderEntry.owner);
-            count++;
+            if (release(entry.getKey(), holderEntry)) count++;
         }
         // Defensive: the counter is rebuilt from the entries that survived, so nothing this registry no longer owns
         // can keep the footprint above the budget - the guarantee the old unconditional reset provided. Rebuilding
@@ -255,6 +239,33 @@ public final class ModelTextureRegistry {
         if (count > 0) {
             ysmu.LOG.info("YSM client released {} model texture(s) for a delayed free", count);
         }
+    }
+
+    /** Drop this target's holder. A later registration of the same id owns a separate texture. */
+    public static void releaseTexture(ResourceLocation id) {
+        if (ClientModelManager.isDefaultModelId(id)) return;
+        Holder holder = TEXTURES.get(id);
+        if (holder != null) release(id, holder);
+    }
+
+    private static boolean release(ResourceLocation id, Holder holderEntry) {
+        if (!TEXTURES.remove(id, holderEntry)) return false;
+        TEXTURE_LAST_USED.remove(id);
+        // Before the release starts, and for every entry including an already-replaced one: this drops the
+        // texture's VRAM contribution and its ownership marker, and the marker is what stops the platform's
+        // old-entry lookup from re-uploading a texture that is on its way out (see
+        // OuterFileTexture#forgetGpuAccounting).
+        forgetGpuAccounting(holderEntry.owner);
+        if (holderEntry.holder == null) {
+            // Already replaced before this release: its registration has no strong holder left, so the reachability
+            // trigger will start its delayed release on the next collection. An explicit release here would name
+            // an id that now belongs to the newer registration - the identity-checked Host#release declines it, so
+            // it would only add a no-op slot.
+            return false;
+        }
+        holderEntry.holder = null;
+        CustomTextureManager.release(holderEntry.owner);
+        return true;
     }
 
     /**

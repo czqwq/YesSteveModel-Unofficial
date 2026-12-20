@@ -7,19 +7,18 @@ package software.bernie.geckolib3.util.json;
 
 import java.util.AbstractMap;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import com.eliotlash.mclib.math.IValue;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Sets;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
 
 import software.bernie.geckolib3.core.builder.Animation;
 import software.bernie.geckolib3.core.builder.ILoopType;
@@ -52,11 +51,11 @@ public class JsonAnimationUtils {
                 .isJsonNull()) {
             // Some models put non-animation JSON (controllers, molang, etc.) in the
             // animation map. Defensively return an empty set instead of NPE.
-            return new java.util.LinkedHashSet<>();
+            return new LinkedHashSet<>();
         }
         JsonObject animations = json.getAsJsonObject("animations");
         if (animations == null) {
-            return new java.util.LinkedHashSet<>();
+            return new LinkedHashSet<>();
         }
         return getObjectListAsArray(animations);
     }
@@ -74,196 +73,54 @@ public class JsonAnimationUtils {
         return bones == null ? new ArrayList<>() : new ArrayList<>(getObjectListAsArray(bones));
     }
 
-    /**
-     * Gets rotation key frames.
-     *
-     * @param json The "bones" json object
-     * @return The set of map entries where the string is the keyframe time (not
-     *         sure why the format stores the times as a string) and the JsonElement
-     *         is the object, which has all the rotation keyframes.
-     */
     public static Set<Map.Entry<String, JsonElement>> getRotationKeyFrames(JsonObject json) {
-        JsonElement rotationObject = json.get("rotation");
-        if (rotationObject.isJsonArray()) {
-            return ImmutableSet.of(new AbstractMap.SimpleEntry("0", rotationObject.getAsJsonArray()));
-        }
-        if (rotationObject.isJsonPrimitive()) {
-            JsonPrimitive primitive = rotationObject.getAsJsonPrimitive();
-            Gson gson = new Gson();
-            JsonElement jsonElement = gson.toJsonTree(Arrays.asList(primitive, primitive, primitive));
-            return ImmutableSet.of(new AbstractMap.SimpleEntry("0", jsonElement));
-        }
-        Set<Map.Entry<String, JsonElement>> output = Sets.newLinkedHashSet();
-        if (rotationObject.isJsonObject()) {
-            JsonObject jsonObject = rotationObject.getAsJsonObject();
-            for (Map.Entry<String, JsonElement> entrySet : jsonObject.entrySet()) {
-                if (entrySet.getValue()
-                    .isJsonObject()) {
-                    JsonObject valueObject = entrySet.getValue()
-                        .getAsJsonObject();
-                    if (valueObject.has("pre")) {
-                        // Bedrock step keyframe (the value changes between `pre` and
-                        // `post`, i.e. the bone jumps at this time). Hand the raw
-                        // object to JsonKeyFrameUtils, which emits the two frames
-                        // GeckoLib needs to reproduce the jump. Wrapping it into a
-                        // single vector here used to drop `pre` entirely, which
-                        // turned every step into a linear ramp AND, worse, made the
-                        // interval *before* a channel's first keyframe use that
-                        // keyframe's `post` value instead of its `pre` value — so
-                        // one-shot effect bones (a lightning bone meant to flash for
-                        // one frame) stayed visible long before they should.
-                        output.add(new AbstractMap.SimpleEntry<>(entrySet.getKey(), entrySet.getValue()));
-                    } else if (valueObject.has("post")) {
-                        JsonElement postValue = valueObject.get("post");
-                        JsonObject wrapped = new JsonObject();
-                        if (postValue.isJsonPrimitive()) {
-                            JsonArray arr = new JsonArray();
-                            arr.add(postValue);
-                            arr.add(postValue);
-                            arr.add(postValue);
-                            wrapped.add("vector", arr);
-                        } else {
-                            wrapped.add("vector", postValue);
-                        }
-                        if (valueObject.has("lerp_mode")) {
-                            wrapped.add("lerp_mode", valueObject.get("lerp_mode"));
-                        }
-                        output.add(new AbstractMap.SimpleEntry<>(entrySet.getKey(), wrapped));
-                    }
-                } else {
-                    output.add(new AbstractMap.SimpleEntry<>(entrySet.getKey(), entrySet.getValue()));
-                }
-            }
-        }
-        return output;
+        return channel(json.get("rotation"));
     }
 
-    /**
-     * Gets position key frames.
-     *
-     * @param json The "bones" json object
-     * @return The set of map entries where the string is the keyframe time (not
-     *         sure why the format stores the times as a string) and the JsonElement
-     *         is the object, which has all the position keyframes.
-     */
     public static Set<Map.Entry<String, JsonElement>> getPositionKeyFrames(JsonObject json) {
-        JsonElement positionObject = json.get("position");
-        if (positionObject.isJsonArray()) {
-            return ImmutableSet.of(new AbstractMap.SimpleEntry("0", positionObject.getAsJsonArray()));
-        }
-        if (positionObject.isJsonPrimitive()) {
-            JsonPrimitive primitive = positionObject.getAsJsonPrimitive();
-            Gson gson = new Gson();
-            JsonElement jsonElement = gson.toJsonTree(Arrays.asList(primitive, primitive, primitive));
-            return ImmutableSet.of(new AbstractMap.SimpleEntry("0", jsonElement));
-        }
-        Set<Map.Entry<String, JsonElement>> output = Sets.newLinkedHashSet();
-        if (positionObject.isJsonObject()) {
-            JsonObject jsonObject = positionObject.getAsJsonObject();
-            for (Map.Entry<String, JsonElement> entrySet : jsonObject.entrySet()) {
-                if (entrySet.getValue()
-                    .isJsonObject()) {
-                    JsonObject valueObject = entrySet.getValue()
-                        .getAsJsonObject();
-                    if (valueObject.has("pre")) {
-                        // Bedrock step keyframe (the value changes between `pre` and
-                        // `post`, i.e. the bone jumps at this time). Hand the raw
-                        // object to JsonKeyFrameUtils, which emits the two frames
-                        // GeckoLib needs to reproduce the jump. Wrapping it into a
-                        // single vector here used to drop `pre` entirely, which
-                        // turned every step into a linear ramp AND, worse, made the
-                        // interval *before* a channel's first keyframe use that
-                        // keyframe's `post` value instead of its `pre` value — so
-                        // one-shot effect bones (a lightning bone meant to flash for
-                        // one frame) stayed visible long before they should.
-                        output.add(new AbstractMap.SimpleEntry<>(entrySet.getKey(), entrySet.getValue()));
-                    } else if (valueObject.has("post")) {
-                        JsonElement postValue = valueObject.get("post");
-                        JsonObject wrapped = new JsonObject();
-                        if (postValue.isJsonPrimitive()) {
-                            JsonArray arr = new JsonArray();
-                            arr.add(postValue);
-                            arr.add(postValue);
-                            arr.add(postValue);
-                            wrapped.add("vector", arr);
-                        } else {
-                            wrapped.add("vector", postValue);
-                        }
-                        if (valueObject.has("lerp_mode")) {
-                            wrapped.add("lerp_mode", valueObject.get("lerp_mode"));
-                        }
-                        output.add(new AbstractMap.SimpleEntry<>(entrySet.getKey(), wrapped));
-                    }
-                } else {
-                    output.add(new AbstractMap.SimpleEntry<>(entrySet.getKey(), entrySet.getValue()));
-                }
-            }
-        }
-        return output;
+        return channel(json.get("position"));
     }
 
-    /**
-     * Gets scale key frames.
-     *
-     * @param json The "bones" json object
-     * @return The set of map entries where the string is the keyframe time (not
-     *         sure why the format stores the times as a string) and the JsonElement
-     *         is the object, which has all the scale keyframes.
-     */
     public static Set<Map.Entry<String, JsonElement>> getScaleKeyFrames(JsonObject json) {
-        JsonElement scaleObject = json.get("scale");
-        if (scaleObject.isJsonArray()) {
-            return ImmutableSet.of(new AbstractMap.SimpleEntry("0", scaleObject.getAsJsonArray()));
-        }
-        if (scaleObject.isJsonPrimitive()) {
-            JsonPrimitive primitive = scaleObject.getAsJsonPrimitive();
-            Gson gson = new Gson();
-            JsonElement jsonElement = gson.toJsonTree(Arrays.asList(primitive, primitive, primitive));
-            return ImmutableSet.of(new AbstractMap.SimpleEntry("0", jsonElement));
-        }
-        Set<Map.Entry<String, JsonElement>> output = Sets.newLinkedHashSet();
-        if (scaleObject.isJsonObject()) {
-            JsonObject jsonObject = scaleObject.getAsJsonObject();
-            for (Map.Entry<String, JsonElement> entrySet : jsonObject.entrySet()) {
-                if (entrySet.getValue()
-                    .isJsonObject()) {
-                    JsonObject valueObject = entrySet.getValue()
-                        .getAsJsonObject();
-                    if (valueObject.has("pre")) {
-                        // Bedrock step keyframe (the value changes between `pre` and
-                        // `post`, i.e. the bone jumps at this time). Hand the raw
-                        // object to JsonKeyFrameUtils, which emits the two frames
-                        // GeckoLib needs to reproduce the jump. Wrapping it into a
-                        // single vector here used to drop `pre` entirely, which
-                        // turned every step into a linear ramp AND, worse, made the
-                        // interval *before* a channel's first keyframe use that
-                        // keyframe's `post` value instead of its `pre` value — so
-                        // one-shot effect bones (a lightning bone meant to flash for
-                        // one frame) stayed visible long before they should.
-                        output.add(new AbstractMap.SimpleEntry<>(entrySet.getKey(), entrySet.getValue()));
-                    } else if (valueObject.has("post")) {
-                        JsonElement postValue = valueObject.get("post");
-                        JsonObject wrapped = new JsonObject();
-                        if (postValue.isJsonPrimitive()) {
-                            JsonArray arr = new JsonArray();
-                            arr.add(postValue);
-                            arr.add(postValue);
-                            arr.add(postValue);
-                            wrapped.add("vector", arr);
-                        } else {
-                            wrapped.add("vector", postValue);
-                        }
-                        if (valueObject.has("lerp_mode")) {
-                            wrapped.add("lerp_mode", valueObject.get("lerp_mode"));
-                        }
-                        output.add(new AbstractMap.SimpleEntry<>(entrySet.getKey(), wrapped));
-                    }
-                } else {
-                    output.add(new AbstractMap.SimpleEntry<>(entrySet.getKey(), entrySet.getValue()));
+        return channel(json.get("scale"));
+    }
+
+    /** BoneKeyFrameList.java:28-94 uses the same three vector forms for every channel. */
+    private static Set<Map.Entry<String, JsonElement>> channel(JsonElement source) {
+        if (source == null || source.isJsonNull()) return ImmutableSet.of();
+        if (!source.isJsonObject()) return ImmutableSet.of(new AbstractMap.SimpleEntry<>("0", source));
+        var entries = new ArrayList<>(
+            source.getAsJsonObject()
+                .entrySet());
+        entries.sort(Comparator.comparingDouble(entry -> Double.parseDouble(entry.getKey())));
+        Set<Map.Entry<String, JsonElement>> result = new LinkedHashSet<>();
+        for (var entry : entries) {
+            JsonElement value = entry.getValue();
+            if (value.isJsonObject()) {
+                var point = value.getAsJsonObject();
+                if (point.has("vector") && !point.get("vector")
+                    .isJsonNull()) {
+                    result.add(entry);
+                    continue;
                 }
+                boolean pre = point.has("pre") && !point.get("pre")
+                    .isJsonNull();
+                boolean post = point.has("post") && !point.get("post")
+                    .isJsonNull();
+                if (pre && post) {
+                    // JsonKeyFrameUtils expands the two sides into separate Gecko keyframes.
+                    result.add(entry);
+                    continue;
+                }
+                if (!pre && !post) throw new IllegalArgumentException("Expected pre or post at " + entry.getKey());
+                var single = new JsonObject();
+                single.add("vector", point.get(pre ? "pre" : "post"));
+                if (point.has("lerp_mode")) single.add("lerp_mode", point.get("lerp_mode"));
+                value = single;
             }
+            result.add(new AbstractMap.SimpleEntry<>(entry.getKey(), value));
         }
-        return output;
+        return result;
     }
 
     /**
@@ -369,19 +226,17 @@ public class JsonAnimationUtils {
         animation.boneAnimations = new ArrayList();
         animation.loop = ILoopType.fromJson(animationJsonObject.get("loop"));
 
-        // Handle parsing sound effect keyframes
-        ArrayList<Map.Entry<String, JsonElement>> soundEffectFrames = getSoundEffectFrames(animationJsonObject);
-        if (soundEffectFrames != null) {
-            for (Map.Entry<String, JsonElement> keyFrame : soundEffectFrames) {
-                animation.soundKeyFrames.add(
-                    new EventKeyFrame(
-                        Double.parseDouble(keyFrame.getKey()) * 20,
-                        keyFrame.getValue()
-                            .getAsJsonObject()
-                            .get("effect")
-                            .getAsString()));
+        // Animation.java:153-178. Flatten array-valued frames before the stable timestamp sort.
+        for (var keyFrame : getSoundEffectFrames(animationJsonObject)) {
+            double tick = Double.parseDouble(keyFrame.getKey()) * 20;
+            var value = keyFrame.getValue();
+            if (value.isJsonArray()) {
+                for (var sound : value.getAsJsonArray()) addSound(animation, tick, sound);
+            } else {
+                addSound(animation, tick, value);
             }
         }
+        animation.soundKeyFrames.sort(Comparator.comparingDouble(EventKeyFrame::getStartTick));
 
         // Handle parsing particle effect keyframes
         ArrayList<Map.Entry<String, JsonElement>> particleKeyFrames = getParticleEffectFrames(animationJsonObject);
@@ -473,9 +328,18 @@ public class JsonAnimationUtils {
         // Upstream parses timeline instruction sources at bake time and stores the parsed programs on the animation
         // (AnimationProtoMapper.java:77-87); this port's equivalent is the same warm-up here, on the animation-build
         // path, so no render frame ever tokenises timeline text. See Animation#instructionKeyframes.
+        animation.customInstructionKeyframes.sort(Comparator.comparingDouble(EventKeyFrame::getStartTick));
         animation.instructionKeyframes(parser);
 
         return animation;
+    }
+
+    private static void addSound(Animation animation, double tick, JsonElement sound) {
+        var effect = sound.getAsJsonObject()
+            .get("effect");
+        if (effect == null || effect.isJsonNull()) return;
+        String name = effect.getAsString();
+        if (!name.isBlank()) animation.soundKeyFrames.add(new EventKeyFrame<>(tick, name));
     }
 
     private static String instructionString(JsonElement element) {

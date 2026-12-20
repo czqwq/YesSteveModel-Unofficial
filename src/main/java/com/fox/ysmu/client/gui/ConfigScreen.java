@@ -4,6 +4,8 @@ import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.resources.I18n;
 
+import org.lwjgl.input.Mouse;
+
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.gui.button.ConfigCheckBox;
 import com.fox.ysmu.client.gui.button.ConfigSlider;
@@ -28,6 +30,9 @@ public class ConfigScreen extends GuiScreen {
      * owner's request and GT5 power-goggles' HUD-position UX.
      */
     private static final int HUD_POSITION_BUTTON_ID = 21;
+    private static final int EAGER_LOADING_ID = 22;
+    private static final int DISABLE_LOADING_ID = 23;
+    private static final int LOADING_POSITION_ID = 24;
 
     private final PlayerModelScreen parent;
     private int page = 0;
@@ -49,6 +54,16 @@ public class ConfigScreen extends GuiScreen {
 
         if (page == 0) {
             int i = 0;
+            // ClientConfig.java:73-74 and ClientDemandCoordinator.java:418-427. Keep the existing HUD control
+            // and page layout by using the free space in the header.
+            this.buttonList.add(
+                ConfigCheckBox.forLabel(
+                    EAGER_LOADING_ID,
+                    x + 89,
+                    y,
+                    207,
+                    I18n.format("gui.yes_steve_model.config.model_screen_eager_loading"),
+                    Config.MODEL_SCREEN_EAGER_LOADING));
             // 模型音效音量（上游 ClientConfig.SoundVolume，其设置页第一项）：0-100%，步进 5。
             // 拖拽由 ConfigSlider 自己跟踪鼠标并在 onChange 里实时写回，落盘仍走 onGuiClosed 的 Config.save()；
             // 因为 actionPerformed 的 switch 没有 id 20，点击滑条本身不做动作（值由拖动改变）。
@@ -105,7 +120,25 @@ public class ConfigScreen extends GuiScreen {
                 y + 25 + i++ * 22,
                 "print_animation_roulette_msg",
                 Config.PRINT_ANIMATION_ROULETTE_MSG);
-            addCheckbox(13, x + 5, y + 25 + i++ * 22, "hide_offhand_defoliage_axe", Config.HIDE_OFFHAND_DEFOLIAGE_AXE);
+            this.buttonList.add(
+                ConfigCheckBox.forLabel(
+                    13,
+                    x + 89,
+                    y,
+                    207,
+                    I18n.format("gui.yes_steve_model.config.hide_offhand_defoliage_axe"),
+                    Config.HIDE_OFFHAND_DEFOLIAGE_AXE));
+            int loadingY = y + 25 + i++ * 22;
+            this.buttonList.add(
+                ConfigCheckBox.forLabel(
+                    DISABLE_LOADING_ID,
+                    x + 5,
+                    loadingY,
+                    178,
+                    I18n.format("gui.yes_steve_model.config.disable_loading_state_screen"),
+                    !Config.SHOW_LOADING_PROGRESS));
+            this.buttonList
+                .add(new FlatColorButton(LOADING_POSITION_ID, x + 187, loadingY, 218, 20, loadingPositionLabel()));
             // 渲染其他模组背部模型：开关紧邻其下的缩放滑条，便于对照调整
             addCheckbox(7, x + 5, y + 25 + i++ * 22, "render_wearable", Config.RENDER_WEARABLE);
             // 可穿戴模型缩放：连续值用滑条（比多次点击方便）；范围与 Config 一致（0.1-5.0）
@@ -158,6 +191,11 @@ public class ConfigScreen extends GuiScreen {
         }
     }
 
+    private static String loadingPositionLabel() {
+        return I18n.format("gui.yes_steve_model.config.loading_state_position") + " "
+            + Config.LOADING_STATE_POSITION.name();
+    }
+
     private void addCheckbox(int id, int x, int y, String langKey, boolean value) {
         this.buttonList.add(new ConfigCheckBox(id, x, y, langKey, value));
     }
@@ -166,14 +204,26 @@ public class ConfigScreen extends GuiScreen {
     protected void actionPerformed(GuiButton button) {
         switch (button.id) {
             case 0:
-                this.mc.displayGuiScreen(parent);
+                showSelectionPage(parent);
                 break;
             case 99:
                 page = (page + 1) % PAGE_COUNT;
                 this.initGui();
                 break;
+            case DISABLE_LOADING_ID:
+                Config.SHOW_LOADING_PROGRESS = !Config.SHOW_LOADING_PROGRESS;
+                ((ConfigCheckBox) button).setChecked(!Config.SHOW_LOADING_PROGRESS);
+                break;
+            case LOADING_POSITION_ID:
+                Config.LOADING_STATE_POSITION = Config.LOADING_STATE_POSITION.next();
+                button.displayString = loadingPositionLabel();
+                break;
+            case EAGER_LOADING_ID:
+                Config.MODEL_SCREEN_EAGER_LOADING = !Config.MODEL_SCREEN_EAGER_LOADING;
+                ((ConfigCheckBox) button).setChecked(Config.MODEL_SCREEN_EAGER_LOADING);
+                break;
             case HUD_POSITION_BUTTON_ID:
-                this.mc.displayGuiScreen(new ExtraPlayerConfigScreen(this));
+                showSelectionPage(new ExtraPlayerConfigScreen(this));
                 break;
             case 1:
             case 2:
@@ -320,7 +370,7 @@ public class ConfigScreen extends GuiScreen {
     /** 鼠标滚轮翻页（等同点击右上角页码按钮）；右键返回（等同左上角返回按钮）。 */
     @Override
     public void handleMouseInput() {
-        int dWheel = org.lwjgl.input.Mouse.getDWheel();
+        int dWheel = Mouse.getDWheel();
         if (dWheel != 0) {
             page = (page + 1) % PAGE_COUNT;
             this.initGui();
@@ -333,14 +383,24 @@ public class ConfigScreen extends GuiScreen {
     protected void mouseClicked(int pMouseX, int pMouseY, int pButton) {
         // 右键：返回模型预览页（等同左上角返回按钮 id 0）
         if (pButton == 1) {
-            this.mc.displayGuiScreen(parent);
+            showSelectionPage(parent);
             return;
         }
         super.mouseClicked(pMouseX, pMouseY, pButton);
     }
 
+    void showSelectionPage(GuiScreen next) {
+        if (parent == null) mc.displayGuiScreen(next);
+        else parent.showSelectionPage(next);
+    }
+
+    void releaseSelectionGrant() {
+        if (parent != null) parent.releaseSelectionGrant();
+    }
+
     @Override
     public void onGuiClosed() {
+        releaseSelectionGrant();
         Config.save();
     }
 }

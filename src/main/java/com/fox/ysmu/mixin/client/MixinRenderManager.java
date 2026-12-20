@@ -1,14 +1,22 @@
 package com.fox.ysmu.mixin.client;
 
+import java.nio.FloatBuffer;
+
 import net.minecraft.client.renderer.entity.Render;
 import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.entity.Entity;
 
+import org.joml.Matrix4f;
+import org.lwjgl.BufferUtils;
+import org.lwjgl.opengl.GL11;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
+import com.fox.ysmu.client.renderer.ArrowProjectileRenderer;
 import com.fox.ysmu.client.renderer.VehicleRenderer;
+import com.fox.ysmu.data.VehicleModelStates;
 
 /**
  * The vehicle replacement point, in the render dispatcher - the port's counterpart of upstream's
@@ -49,17 +57,38 @@ import com.fox.ysmu.client.renderer.VehicleRenderer;
 @Mixin(RenderManager.class)
 public abstract class MixinRenderManager {
 
+    // glMultMatrix copies synchronously before any nested renderer can enter this redirect.
+    @Unique
+    private static final FloatBuffer ysmu$seatMatrix = BufferUtils.createFloatBuffer(16);
+
     @Redirect(
         method = "func_147939_a(Lnet/minecraft/entity/Entity;DDDFFZ)Z",
         at = @At(
             value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/entity/Render;doRender(Lnet/minecraft/entity/Entity;DDDFF)V"))
-    private void ysmu$replaceVehicle(Render render, Entity entity, double x, double y, double z, float yaw,
+    private void ysmu$replaceEntity(Render render, Entity entity, double x, double y, double z, float yaw,
         float partialTicks) {
-        if (VehicleRenderer.render(entity, x, y, z, yaw, partialTicks, render)) {
-            // The pack's vehicle model is on screen; the vanilla renderer is deliberately not called.
+        // EntityRenderDispatcherMixin.java:32-41 handles projectiles before passenger offsets.
+        if (VehicleModelStates.isProjectile(entity)) {
+            if (!ArrowProjectileRenderer.renderAssigned(entity, x, y, z, yaw, partialTicks))
+                render.doRender(entity, x, y, z, yaw, partialTicks);
             return;
         }
-        render.doRender(entity, x, y, z, yaw, partialTicks);
+        // YSM EntityRenderDispatcherMixin.java:43-44. 1.7 renderers translate by x/y/z
+        // themselves, so conjugate around that origin and leave shadows/fire outside this scope.
+        Matrix4f seat = VehicleRenderer.passengerPose(entity, partialTicks);
+        if (seat != null) GL11.glPushMatrix();
+        try {
+            if (seat != null) {
+                GL11.glTranslated(x, y - entity.yOffset, z);
+                GL11.glMultMatrix(seat.get(ysmu$seatMatrix));
+                GL11.glTranslated(-x, entity.yOffset - y, -z);
+            }
+            if (!VehicleRenderer.render(entity, x, y, z, yaw, partialTicks, render)) {
+                render.doRender(entity, x, y, z, yaw, partialTicks);
+            }
+        } finally {
+            if (seat != null) GL11.glPopMatrix();
+        }
     }
 }

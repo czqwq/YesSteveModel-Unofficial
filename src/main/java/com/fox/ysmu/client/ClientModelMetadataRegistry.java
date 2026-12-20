@@ -24,6 +24,7 @@ import com.fox.ysmu.client.texture.OuterFileTexture;
 import com.fox.ysmu.client.texture.TextureHolder;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Maps;
 
@@ -105,6 +106,32 @@ public final class ClientModelMetadataRegistry {
         public String localized(String key, String locale) {
             String value = localizedIn(key, locale);
             return value != null ? value : localizedIn(key, "en_us");
+        }
+
+        // ModelInfoView.java:96-108. translateOr picks the English table only when the locale is absent,
+        // whereas config controls using translateWithEnglishFallback may fall back on individual keys.
+        public String localizedOr(String key, String locale, String fallback) {
+            var table = languageFiles.get(locale);
+            if (table == null) table = languageFiles.get("en_us");
+            String translated = table == null ? null : table.get(key);
+            return translated == null ? fallback : translated;
+        }
+
+        /** CatalogBrowserState.java:110-150. The caller has already normalized the query. */
+        public boolean matchesSearch(String locale, String query) {
+            boolean authorOnly = query.startsWith("@");
+            if (!authorOnly && (localizedOr("metadata.name", locale, name).toLowerCase(Locale.ENGLISH)
+                .contains(query)
+                || localizedOr("metadata.tips", locale, tips).toLowerCase(Locale.ENGLISH)
+                    .contains(query)))
+                return true;
+            String needle = authorOnly ? query.substring(1) : query;
+            for (int index = 0; index < authors.size(); index++) {
+                String author = localizedOr("metadata.authors." + index + ".name", locale, authors.get(index).name);
+                if (author.toLowerCase(Locale.ENGLISH)
+                    .contains(needle)) return true;
+            }
+            return false;
         }
 
         @Nullable
@@ -294,10 +321,8 @@ public final class ClientModelMetadataRegistry {
      * The name to draw for a model: the pack's own localized {@code metadata.name} for the running locale, else the
      * name the model's geometry declares, else the caller's leaf name.
      * <p>
-     * That is upstream's fallback chain: {@code ModelInfoView.translateOr:91-93} returns the caller's default when
-     * neither the requested locale nor {@code en_us} declares the key, and the port's default for the name is the
-     * geometry's {@code extra_info} name followed by the leaf name - the order the three name-drawing sites already
-     * used before they consulted a language table at all.
+     * ModelInfoView.java:96-108 resolves the model's declared name when the selected table lacks the key.
+     * PlayerModelScreen.java:448-455 substitutes the path leaf if that result is blank.
      *
      * @param locale   the running locale, as produced by {@link #currentLocale()}. It is passed in rather than read
      *                 here so the resolution rule is testable without a Minecraft instance.
@@ -306,15 +331,18 @@ public final class ClientModelMetadataRegistry {
     public static String displayName(ResourceLocation modelId, String locale, String leafName) {
         Metadata metadata = get(modelId);
         if (metadata != null) {
-            String localized = metadata.localized("metadata.name", locale);
-            if (isNotBlank(localized)) {
-                return localized;
-            }
-            if (isNotBlank(metadata.name)) {
-                return metadata.name;
-            }
+            String name = metadata.localizedOr("metadata.name", locale, metadata.name);
+            if (isNotBlank(name)) return name;
         }
         return leafName == null ? "" : leafName;
+    }
+
+    /** RawModelAssembler.java:287-298,719-735 uses the basename without the port's image extension. */
+    public static String textureName(ResourceLocation texture) {
+        String name = ModelIdUtil.getSubNameFromId(texture);
+        if (name == null || name.isEmpty()) name = texture.getResourcePath();
+        int extension = name.lastIndexOf('.');
+        return extension >= 0 ? name.substring(0, extension) : name;
     }
 
     /** Bumped on every change, so an open GUI can refresh instead of polling. */

@@ -19,6 +19,9 @@ import net.minecraft.command.ICommandSender;
 import net.minecraft.command.WrongUsageException;
 import net.minecraft.util.IChatComponent;
 
+import com.fox.ysmu.Config;
+import com.fox.ysmu.Config.LoadingStatePosition;
+import com.fox.ysmu.client.gui.overlay.LoadingStateScreen;
 import com.fox.ysmu.command.YsmCommand;
 import com.fox.ysmu.compat.ServerUtilitiesCompat;
 import com.fox.ysmu.model.ReloadProgress.Mode;
@@ -35,6 +38,7 @@ public final class ReloadModesCheck {
     private static int passed;
 
     public static void main(String[] args) throws Exception {
+        loadingStateChecks();
         commandAndPacketChecks();
         workChecks();
         Path first = ServerModelManager.CUSTOM.resolve("reload_fixture_a");
@@ -87,6 +91,29 @@ public final class ReloadModesCheck {
             "failed status retains published catalog");
         statusCheck();
         System.out.println("RELOAD_MODES_RESULT pass=" + passed + " fail=0 models=" + size);
+    }
+
+    private static void loadingStateChecks() {
+        check(Config.SHOW_LOADING_PROGRESS && Config.LOADING_STATE_POSITION == LoadingStatePosition.TOP_CENTER,
+            "loading overlay initially enabled at top center");
+        check(!Config.PRINT_ANIMATION_ROULETTE_MSG, "roulette messages are opt-in");
+        int[] textX = { 10, 219, 428, 428, 219, 10 };
+        int[] barX = { 10, 195, 380, 380, 195, 10 };
+        int[] textY = { 10, 10, 10, 300, 245, 300 };
+        LoadingStatePosition position = LoadingStatePosition.TOP_LEFT;
+        for (int i = 0; i < 6; i++) {
+            check(position.x(540, 102) == textX[i] && position.x(540, 150) == barX[i]
+                && position.y(330) == textY[i], "clockwise text and bar anchors " + i);
+            position = position.next();
+        }
+        check(position == LoadingStatePosition.TOP_LEFT, "position wraps to top left");
+        for (Phase phase : Phase.values()) {
+            for (int total : new int[] { -1, 0, 10 }) {
+                ReloadProgress state = new ReloadProgress(Mode.FAST, phase, 0, total, 0, 0, 1);
+                int expected = phase == Phase.PROCESSING && total == 10 ? 10 : 0;
+                check(LoadingStateScreen.barTotal(state) == expected, "bar visibility " + phase + " / " + total);
+            }
+        }
     }
 
     private static ReloadProgress run(Mode mode) throws Exception {
@@ -172,7 +199,8 @@ public final class ReloadModesCheck {
     private static void createSource(Path dir) throws Exception {
         Files.createDirectories(dir);
         String geometry = "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":[{\"description\":{\"identifier\":\"geometry.reload\",\"texture_width\":16,\"texture_height\":16},\"bones\":[{\"name\":\"body\",\"pivot\":[0,0,0],\"cubes\":[{\"origin\":[-4,0,-2],\"size\":[8,12,4],\"uv\":[0,0]}]}]}]}";
-        Files.writeString(dir.resolve("main.json"), geometry);
+        // The sources must represent different models even before the hash-probe.txt edits.
+        Files.writeString(dir.resolve("main.json"), geometry.replace("geometry.reload", "geometry." + dir.getFileName()));
         Files.writeString(dir.resolve("arm.json"), geometry);
         Files.writeString(dir.resolve("hash-probe.txt"), "A");
         ImageIO.write(new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB), "png", dir.resolve("skin.png").toFile());

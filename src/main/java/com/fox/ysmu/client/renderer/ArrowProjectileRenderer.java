@@ -7,11 +7,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.entity.Entity;
-import net.minecraft.entity.projectile.EntityArrow;
+import net.minecraft.entity.projectile.EntityFishHook;
 import net.minecraft.util.ResourceLocation;
 
 import org.lwjgl.opengl.GL11;
@@ -19,19 +19,25 @@ import org.lwjgl.opengl.GL11;
 import com.eliotlash.mclib.math.IValue;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.animation.EntityQueryBindings;
+import com.fox.ysmu.client.animation.FrameRenderQueries;
 import com.fox.ysmu.client.animation.controller.ProjectileControllerRuntime;
 import com.fox.ysmu.client.animation.controller.ProjectileControllerRuntime.ActiveAnimation;
+import com.fox.ysmu.client.animation.controller.ProjectileControllerRuntime.Frame;
 import com.fox.ysmu.client.animation.controller.ProjectileControllerRuntime.ProjectileState;
-import com.fox.ysmu.client.animation.controller.ProjectileTimelineRuntime;
 import com.fox.ysmu.client.animation.molang.MolangFrameContext;
+import com.fox.ysmu.client.animation.molang.ProjectileQueries;
 import com.fox.ysmu.client.animation.store.AnimationStore;
+import com.fox.ysmu.client.compat.AngelicaCompat;
+import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 import com.fox.ysmu.client.render.ModelFailureNotifier;
+import com.fox.ysmu.data.VehicleModelStates;
 import com.fox.ysmu.util.IProjectileModelArrow;
 import com.fox.ysmu.util.ModelIdUtil;
-import com.fox.ysmu.util.ProjectileGroundTracker;
-import com.fox.ysmu.util.ProjectileShootItemIds;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.core.builder.Animation;
@@ -41,26 +47,24 @@ import software.bernie.geckolib3.core.easing.EasingType;
 import software.bernie.geckolib3.core.keyframe.BoneAnimation;
 import software.bernie.geckolib3.core.keyframe.KeyFrame;
 import software.bernie.geckolib3.core.keyframe.VectorKeyFrameList;
-import software.bernie.geckolib3.core.molang.LazyVariable;
-import software.bernie.geckolib3.core.molang.MolangParser;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
-import software.bernie.geckolib3.core.molang.MolangStringPool;
 import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 import software.bernie.geckolib3.core.util.MathUtil;
+import software.bernie.geckolib3.geo.GeoReplacedEntityRenderer;
 import software.bernie.geckolib3.geo.IGeoRenderer;
+import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
 /**
  * Draws a pack's projectile sub-entity (the {@code files.projectiles} entry, e.g. {@code #arrow}) in place of a
- * vanilla entity. Called from {@code MixinRenderArrow} when the arrow carries a model id in its datawatcher.
+ * vanilla entity. The dispatcher selects the projectile role before applying any vehicle seat transform.
  *
  * <p>
- * The engine has no equivalent of upstream's {@code GeoProjectilesRenderer}: a projectile is not an
- * {@code IAnimatable} and never reaches an {@code AnimationProcessor}, so its keyframes are sampled here by hand
- * ({@link #applyActiveAnimations}) and its bones are drawn through the player renderer's cube walker.
+ * The controller frame applies the projectile pose before the shared geometry walker draws it. The
+ * projectile owns its texture and render type even when the walker belongs to the player renderer.
  * </p>
  *
  * <h3>Why the lighting is turned off while drawing</h3>
@@ -76,9 +80,6 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * </p>
  */
 public final class ArrowProjectileRenderer {
-
-    /** {@code ysm.on_ground_time} per arrow: vanilla keeps {@code ticksInGround} private and NBT-only. */
-    private static final ProjectileGroundTracker GROUND_TRACKER = new ProjectileGroundTracker();
 
     /** Rate limit for the per-arrow diagnostics: at most one line per arrow per 20 ticks. */
     private static final Map<Integer, Integer> LAST_DEBUG_DUMP_TICK = new HashMap<>();
@@ -101,15 +102,6 @@ public final class ArrowProjectileRenderer {
         DUMPED_TREES.clear();
         LOGGED_RENDER_WARNS.clear();
         LAST_DEBUG_DUMP_TICK.clear();
-    }
-
-    /**
-     * Drops the {@code ysm.on_ground_time} timers keyed by entity id. Called from
-     * {@code CommonEventHandler#onWorldUnload}: 1.7.10 reuses entity ids in the next world, so a leftover timer
-     * would be read by an unrelated arrow.
-     */
-    public static void clearGroundTracker() {
-        GROUND_TRACKER.clear();
     }
 
     /**
@@ -159,36 +151,51 @@ public final class ArrowProjectileRenderer {
     }
 
     /**
+     * EntityRenderDispatcherMixin.java:32-41 and ProjectileRendererReplace.java:9-16.
+     * An arrow's watcher and the initial model message can straddle frames during a catalog move.
+     */
+    public static boolean renderAssigned(Entity entity, double x, double y, double z, float yaw, float partialTicks) {
+        var assigned = VehicleModelStates.get(entity);
+        if (assigned == null) return false;
+        if (entity instanceof IProjectileModelArrow arrow && !assigned.snapshot()
+            .model()
+            .equals(arrow.ysmu$getProjectileModelId())) return false;
+        var modelId = ServerSwitchState.resolveServerModel(
+            assigned.getModelId(),
+            assigned.snapshot()
+                .stableId(),
+            assigned.use());
+        if (modelId == null) {
+            ProjectileControllerRuntime.cleanupEntity(entity.getEntityId());
+            return false;
+        }
+        var renderer = GeoReplacedEntityRenderer.getRenderer(CustomPlayerEntity.class);
+        if (renderer == null || !render(entity, x, y, z, yaw, partialTicks, modelId, renderer)) return false;
+        if (entity instanceof EntityFishHook hook && hook.field_146042_b != null) {
+            try {
+                FishingLineRenderer.render(hook, x, y, z, partialTicks);
+            } catch (RuntimeException failure) {
+                warnOnce("fishing-line", "Could not render the fishing line for %s: %s", modelId, failure);
+            }
+        }
+        return true;
+    }
+
+    /**
      * Tries to draw a custom projectile model for {@code entity}.
      *
      * @return {@code true} when a custom model was drawn, so the caller must skip vanilla rendering; {@code false}
      *         when there is nothing to draw, so vanilla should proceed
      */
-    @SuppressWarnings("unchecked")
     public static boolean render(Entity entity, double x, double y, double z, float yaw, float partialTicks,
         ResourceLocation modelId, IGeoRenderer<?> geoRenderer) {
         if (modelId == null || entity == null) {
             return false;
         }
-        // Upstream's own bypass: EntityRenderDispatcherMixin.java:37 wraps the vanilla renderer call in
-        // `entity instanceof Projectile && !ClientConfig.DISABLE_PROJECTILE_MODEL.get()`, i.e. with the switch on the
-        // projectile replacement never runs and the vanilla renderer draws. Its second read, the animation ticker
-        // (client/animation/AnimationParallelTicker.java:60-63), has no counterpart here because this port samples the
-        // projectile's keyframes inside this same entry (applyProjectileAnimations), so returning before them is the
-        // whole of the upstream behaviour. Upstream's switch is consulted at the dispatcher, which for this port is
-        // this entry - a broad predicate at MixinRenderArrow would have to know about every other replacement as well.
-        if (Config.DISABLE_PROJECTILE_MODEL) {
-            return false;
-        }
-        // Upstream's own guard, first statement of its projectile renderer: an entity invisible to the local player is
-        // not drawn at all (CustomProjectileRenderer.java:22). The wrapper has already suppressed the vanilla renderer
-        // by then, so the answer is "claimed, nothing drawn" rather than "let vanilla draw". A 1.7.10 arrow is never
-        // invisible in vanilla; a mod can still mark one, and this is the renderer's rule rather than a property of the
-        // platform.
+        // CustomProjectileEntity.java:54-57 and GeoProjectilesRenderer.java:29-46.
+        if (Config.DISABLE_PROJECTILE_MODEL) return false;
         Minecraft mc = Minecraft.getMinecraft();
-        if (mc.thePlayer == null || entity.isInvisibleToPlayer(mc.thePlayer)) {
-            return true;
-        }
+        if (mc.thePlayer == null) return false;
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_RENDER) {
             ysmu.LOG.info("[YSMU-ARROW] render start: modelId={}, entityId={}", modelId, entity.getEntityId());
         }
@@ -199,25 +206,21 @@ public final class ArrowProjectileRenderer {
             return false;
         }
 
-        // This renderer only handles arrows, so pick the entry that names one. Both "minecraft:arrow" and the pack's
-        // "#arrow" spelling contain it.
-        String arrowType = null;
+        String entityType = ProjectileQueries.entityType(entity);
+        String match = null;
         for (String type : projectileTypes) {
-            if (type.contains("arrow")) {
-                arrowType = type;
+            if (ProjectileQueries.matches(type, entityType)) {
+                match = type;
                 break;
             }
         }
-        if (arrowType == null) {
-            warnOnce("no-arrow-type", "no arrow entry among {} for {}", projectileTypes, modelId);
-            return false;
-        }
-
-        ResourceLocation projectileGeoId = ModelIdUtil.getSubModelId(modelId, "projectile_" + arrowType);
+        if (match == null) return false;
+        ResourceLocation projectileGeoId = ModelIdUtil.getSubModelId(modelId, "projectile_" + match);
         // A projectile can be drawn before its owner's model has ever been: it may belong to another player, or the
         // shooter may have left. This client parks geometry and animations until something asks for them, so ask here.
         // A build takes a frame or two, during which this returns false and the arrow is drawn vanilla - which is the
         // correct fallback rather than an invisible arrow.
+        ModelTargetRetention.request(entity, modelId);
         ClientModelManager.ensureGeometry(modelId);
         ClientModelManager.ensureAnimations(ModelIdUtil.getMainId(modelId));
         GeoModel projectileModel = GeckoLibCache.getInstance()
@@ -229,22 +232,14 @@ public final class ArrowProjectileRenderer {
             return false;
         }
 
-        List<ResourceLocation> projectileTextures = ClientModelManager.PROJECTILE_TEXTURE_IDS.get(modelId);
-        ResourceLocation projectileTextureId = null;
-        if (projectileTextures != null) {
-            String prefix = "projectile_" + arrowType + "_";
-            for (ResourceLocation textureId : projectileTextures) {
-                if (textureId.getResourcePath()
-                    .contains(prefix)) {
-                    projectileTextureId = textureId;
-                    break;
-                }
-            }
-        }
+        ResourceLocation projectileTextureId = SubEntityMaterials
+            .texture(projectileGeoId, projectileModel, ClientModelManager.PROJECTILE_TEXTURE_IDS.get(modelId));
         if (projectileTextureId == null) {
             warnOnce("no-texture", "no projectile texture is registered for {}", modelId);
             return false;
         }
+
+        if (entity.isInvisibleToPlayer(mc.thePlayer)) return true;
 
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_RENDER && DUMPED_TREES.add(projectileGeoId)) {
             ysmu.LOG.info("[YSMU-ARROW] bone tree of {}:", projectileGeoId);
@@ -252,63 +247,26 @@ public final class ArrowProjectileRenderer {
         }
 
         boolean lightingDisabled = false;
+        boolean drawn = false;
         GL11.glPushMatrix();
         try {
             GL11.glTranslated(x, y, z);
 
-            // Vanilla's arrow orientation: yaw - 90 about Y, then pitch about Z.
+            // GeoProjectilesRenderer.java:49-51 and CustomProjectileEntity.java:26-29.
             float interpYaw = entity.prevRotationYaw + (entity.rotationYaw - entity.prevRotationYaw) * partialTicks;
-            float interpPitch = entity.prevRotationPitch
-                + (entity.rotationPitch - entity.prevRotationPitch) * partialTicks;
+            float interpPitch = entity instanceof EntityFishHook ? 0F
+                : entity.prevRotationPitch + (entity.rotationPitch - entity.prevRotationPitch) * partialTicks;
             GL11.glRotatef(interpYaw - 90.0F, 0.0F, 1.0F, 0.0F);
             GL11.glRotatef(interpPitch, 0.0F, 0.0F, 1.0F);
             GL11.glScalef(0.7f, 0.7f, 0.7f);
 
-            net.geckominecraft.client.renderer.GlStateManager.disableCull();
-            GL11.glEnable(GL11.GL_TEXTURE_2D);
             Minecraft.getMinecraft().renderEngine.bindTexture(projectileTextureId);
 
-            if (entity instanceof EntityArrow arrow) {
-                // The x/y/z vanilla passes in are camera-relative (world - renderPos) and only usable for
-                // glTranslated. A timeline's ysm.particle(...) needs world coordinates, so the interpolated world
-                // position is computed separately - passing the relative one puts particles thousands of blocks away.
-                double worldX = arrow.lastTickPosX + (arrow.posX - arrow.lastTickPosX) * partialTicks;
-                double worldY = arrow.lastTickPosY + (arrow.posY - arrow.lastTickPosY) * partialTicks;
-                double worldZ = arrow.lastTickPosZ + (arrow.posZ - arrow.lastTickPosZ) * partialTicks;
-                applyProjectileAnimations(
-                    projectileModel,
-                    arrow,
-                    partialTicks,
-                    projectileGeoId,
-                    modelId,
-                    arrowType,
-                    worldX,
-                    worldY,
-                    worldZ,
-                    interpYaw,
-                    interpPitch);
-            }
-
-            // A translucent skin needs blending: this model's two outer cards are only 1-23% opaque in the texture,
-            // and drawing them through renderRecursively bypasses the blend state that IGeoRenderer#render would have
-            // set, so the transparent pixels come out opaque - "the inner blue art solid, the white frame a filled
-            // quad" instead of nearly invisible. (The dark underside is not transparency: alpha test already drops
-            // those texels. It is the 0.4 directional light described in the class javadoc.)
-            net.geckominecraft.client.renderer.GlStateManager.disableCull();
-            GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
-            net.geckominecraft.client.renderer.GlStateManager.enableBlend();
-            GL11.glEnable(GL11.GL_TEXTURE_2D);
+            applyProjectileAnimations(projectileModel, entity, partialTicks, projectileGeoId, modelId);
 
             lightingDisabled = beginFlatProjectileLighting();
-
-            // renderRecursively applies the bone pivots/rotations and walks the children.
-            Tessellator tessellator = Tessellator.instance;
-            tessellator.startDrawing(GL11.GL_QUADS);
-            for (GeoBone bone : projectileModel.topLevelBones) {
-                ((IGeoRenderer<Entity>) geoRenderer)
-                    .renderRecursively(tessellator, entity, bone, 1.0F, 1.0F, 1.0F, 1.0F);
-            }
-            tessellator.draw();
+            SubEntityMaterials.draw(geoRenderer, entity, projectileModel, projectileTextureId);
+            drawn = true;
         } catch (Throwable failure) {
             // A per-frame path: even an Error has to be caught, or vanilla builds a CrashReport per frame. Dedup by
             // content so one broken model cannot flood the log.
@@ -320,22 +278,22 @@ public final class ArrowProjectileRenderer {
         } finally {
             // In a finally block: an exception mid-draw must not leave the light off for the rest of the frame.
             endFlatProjectileLighting(lightingDisabled);
-            net.geckominecraft.client.renderer.GlStateManager.disableBlend();
-            net.geckominecraft.client.renderer.GlStateManager.enableCull();
             GL11.glPopMatrix();
         }
+        if (!drawn) {
+            // Upstream ProjectileRendererReplace.java:9-15 returns control to the host renderer when replacement fails.
+            reportReplacementRevoked(modelId);
+            return false;
+        }
+        var assigned = VehicleModelStates.get(entity);
+        if (assigned != null) assigned.use()
+            .installed();
         return true;
     }
 
-    /**
-     * Samples the active projectile animations onto {@code model}'s bones before the draw.
-     *
-     * @param renderX the entity's interpolated <b>world</b> position, which is the model's origin, for the timeline's
-     *                {@code ysm.particle(...)} calls - the vanilla {@code doRender} coordinates are camera-relative
-     */
-    private static void applyProjectileAnimations(GeoModel model, EntityArrow arrow, float partialTicks,
-        ResourceLocation projectileGeoId, ResourceLocation modelId, String arrowType, double renderX, double renderY,
-        double renderZ, float interpYaw, float interpPitch) {
+    /** Samples the active projectile animations onto the target bones before the draw. */
+    private static void applyProjectileAnimations(GeoModel model, Entity projectile, float partialTicks,
+        ResourceLocation projectileGeoId, ResourceLocation modelId) {
         // The projectile's own animation store: one store per projectile sub-model id, holding only that set's clips
         // (ClientModelManager#installSubModelAnimationStores). It is the store replacement for the whole-file read this
         // used to do; a missing store is the missing file it used to be - the set is not installed yet, so there is
@@ -345,164 +303,69 @@ public final class ArrowProjectileRenderer {
             return;
         }
 
-        double ageInTicks = arrow.ticksExisted + partialTicks;
+        double ageInTicks = projectile.ticksExisted + partialTicks;
 
         // Publish the frame's subject and its entity-derived query values, exactly as the world path does
         // (AnimationRegister#setParserValue:478-496). One table for both kinds: without this a projectile animation
         // asking query.is_in_water answered with the local player's state, because these are live suppliers in a
         // shared table rather than a per-draw snapshot.
-        MolangFrameContext.begin(arrow, ModelIdUtil.getMainId(modelId));
-        EntityQueryBindings.apply(GeckoLibCache.getInstance().parser, arrow, partialTicks);
+        MolangFrameContext.begin(
+            projectile,
+            ModelIdUtil.getMainId(modelId),
+            AngelicaCompat.isRenderingShadow() ? RenderContext.SHADOW : RenderContext.NONE);
+        try {
+            EntityQueryBindings.apply(GeckoLibCache.getInstance().parser, projectile, partialTicks);
+            FrameRenderQueries.bind(GeckoLibCache.getInstance().parser, projectile, null);
 
-        // In-ground detection reads the position delta rather than the motion vector: 1.7.10's EntityArrow leaves
-        // motionX/Y/Z non-zero on a stuck arrow (onCollide does not always clear them), while prevPos vs pos is
-        // reliable.
-        double deltaX = arrow.posX - arrow.prevPosX;
-        double deltaY = arrow.posY - arrow.prevPosY;
-        double deltaZ = arrow.posZ - arrow.prevPosZ;
-        double deltaLength = Math.sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ);
-        boolean isInGround = !arrow.isDead && (deltaLength < 0.0001 || arrow.onGround);
-
-        boolean debugThisTick = Config.DEBUG_ANIMATION && allowArrowDebug(arrow.getEntityId(), arrow.ticksExisted);
-
-        setMolangVariable("ysm.in_ground", isInGround ? 1.0 : 0.0);
-        // ysm.delta_movement_length is no longer published here: it is one of the names the shared
-        // EntityQueryBindings table defines for whichever entity the frame belongs to (same definition, no x20).
-
-        // ysm.shoot_item_id: "the item that fired this arrow". 1.7.10 never syncs the firing weapon to the client
-        // (shootingEntity is server-side only), so MixinEntityArrow captured the shooter's held item into a
-        // datawatcher slot at construction and it is translated here into the modern id a pack writes - GTNH's
-        // crossbow is TConstruct:Crossbow, not minecraft:crossbow. Must be a POOLED STRING id: writing 1 here would
-        // collide with whatever string the pool put at id 1.
-        String shootItemId = arrow instanceof IProjectileModelArrow projectileArrow
-            ? projectileArrow.ysmu$getShootItemId()
-            : null;
-        setMolangVariable("ysm.shoot_item_id", MolangStringPool.intern(ProjectileShootItemIds.toModernId(shootItemId)));
-
-        // Upstream's `projectile_owner` is a **context** — `projectileVar("projectile_owner", ctx ->
-        // ctx.createChild(ctx.entity().getOwner()))` (client/animation/molang/YSMBinding.java:193) — and a pack reads
-        // it
-        // through the arrow operator (`ysm.projectile_owner->ysm.equipped_enchantment_level('Mainhand',
-        // 'minecraft:flame')`, tmp/wiki/molang_misc.md:148). 1.7.10 never syncs `EntityArrow.shootingEntity`, so
-        // MixinEntityArrow carries the shooter's **entity id** in a third datawatcher slot and this is where it becomes
-        // a context: `World#getEntityByID` back to the entity, then registered as a handle for the arrow operator's
-        // left
-        // side (see MolangStructContextAccess). A shooter the client has not loaded (a mob that is out of range, an
-        // arrow whose id slot was never written) resolves to null, and null publishes 0 — upstream's "no context",
-        // which reads as false and makes `??` take its right side. Fabricating a context there would hand a pack
-        // another entity's values, so the flat "0/1 = has a player owner" answer this used to publish is gone.
-        int ownerEntityId = arrow instanceof IProjectileModelArrow ownerArrow ? ownerArrow.ysmu$getProjectileOwnerId()
-            : 0;
-        net.minecraft.entity.Entity owner = ownerEntityId > 0 ? arrow.worldObj.getEntityByID(ownerEntityId) : null;
-        setMolangVariable(
-            "ysm.projectile_owner",
-            com.fox.ysmu.client.animation.molang.MolangContextHandles.publish(owner));
-
-        if (arrow.isDead) {
-            GROUND_TRACKER.forget(arrow.getEntityId());
-            ProjectileTimelineRuntime.forget(arrow.getEntityId(), projectileGeoId);
-            ProjectileControllerRuntime.cleanupEntity(arrow.getEntityId());
-        }
-        setMolangVariable(
-            "ysm.on_ground_time",
-            GROUND_TRACKER.update(arrow.getEntityId(), isInGround, arrow.ticksExisted));
-
-        // Reset to the bind pose before sampling, and remember it the first time this geometry is drawn.
-        saveInitialSnapshots(model.topLevelBones);
-        resetBonesToSnapshot(model.topLevelBones);
-
-        List<ActiveAnimation> activeEntries = ProjectileControllerRuntime.getActiveAnimationEntries(
-            arrow.getEntityId(),
-            projectileGeoId,
-            ageInTicks,
-            ProjectileState.of(isInGround, arrow.isInWater(), arrow.isBurning()));
-        List<String> activeAnimations = new java.util.ArrayList<>(activeEntries.size());
-        // Each animation's clock origin: a state animation counts from the tick its state was entered, everything
-        // else from the entity's birth (origin 0).
-        Map<String, Double> clockOrigins = new HashMap<>();
-        for (ActiveAnimation entry : activeEntries) {
-            activeAnimations.add(entry.name);
-            if (entry.startTick != 0.0d) {
-                clockOrigins.put(entry.name, entry.startTick);
+            if (projectile.isDead) {
+                ProjectileControllerRuntime.cleanupEntity(projectile.getEntityId());
+                return;
             }
-        }
-        if (debugThisTick) {
-            ysmu.LOG.info(
-                "[YSMU-ARROW] entity={} inGround={} inWater={} burning={} active={}",
-                arrow.getEntityId(),
-                isInGround,
-                arrow.isInWater(),
-                arrow.isBurning(),
-                activeAnimations);
-        }
-        if (activeAnimations.isEmpty()) {
-            // No animation is active, so the bind pose is what should be drawn.
+            boolean isInGround = ProjectileQueries.inGround(projectile);
+            boolean debugThisTick = Config.DEBUG_ANIMATION
+                && allowArrowDebug(projectile.getEntityId(), projectile.ticksExisted);
+
+            // Reset to the bind pose before sampling, and remember it the first time this geometry is drawn.
+            saveInitialSnapshots(model.topLevelBones);
+            resetBonesToSnapshot(model.topLevelBones);
+
+            DebugAnimationScreen.before(projectile, animationStore, GeckoLibCache.getInstance().parser);
+            try {
+                var state = ProjectileState.of(isInGround, projectile.isInWater(), projectile.isBurning());
+                runSubEntity(projectile, projectileGeoId, animationStore, ageInTicks, model, frame -> {
+                    var assigned = VehicleModelStates.get(projectile);
+                    if (assigned != null) frame.adoptRoaming(null, assigned.roaming());
+                    return frame.projectile(state);
+                }, debugThisTick);
+            } finally {
+                DebugAnimationScreen.after(projectile, GeckoLibCache.getInstance().parser, null);
+            }
+        } finally {
             MolangFrameContext.end();
-            return;
         }
-
-        applyActiveAnimations(model, animationStore, activeAnimations, clockOrigins, ageInTicks, debugThisTick);
-
-        // The timeline has to run after the bones are written: a model's instruction may read this frame's pose
-        // through ysm.bone_pivot_abs(...).
-        dispatchProjectileTimelines(
-            arrow,
-            projectileGeoId,
-            animationStore,
-            activeAnimations,
-            ageInTicks,
-            model,
-            renderX,
-            renderY,
-            renderZ,
-            interpYaw,
-            interpPitch);
-        // Paired with the begin above: a sub-entity must not stay the frame's subject for whatever is drawn after it.
-        MolangFrameContext.end();
     }
 
     /**
-     * Dispatches the projectile's timeline instructions - the flight trail and impact splashes a pack writes as
-     * {@code ysm.particle(...)}.
-     *
-     * <p>
-     * Four things are set up for the dispatch, mirroring {@code ArrowProjectileRenderer.java:443-459} in the
-     * reference branch:
-     * </p>
-     * <ol>
-     * <li>the particle function's subject is this arrow ({@code ParticleEffectUtil.setCurrentEntity});</li>
-     * <li>the particle offset base and rotation are the arrow's render transform, so a model-space offset written as
-     * {@code bone_pivot_abs(...)/16*0.7} lands in the world where the model actually is
-     * ({@code beginProjectileTransform});</li>
-     * <li>the bone table behind {@code ysm.bone_pivot_abs(...)} is this projectile's own geometry
-     * ({@code MolangPhysicsRuntime.beginProjectileBones}): a projectile never registers with a player
-     * {@code AnimationProcessor}, so without this table the function answers 0 and a model-space offset evaluates to
-     * the entity origin instead of the named bone;</li>
-     * <li>all of them are restored in a {@code finally}, so the player render path is unaffected.</li>
-     * </ol>
+     * The same subject and bones must be available to state instructions and timeline events.
+     * Each controller advances in collection order before the pose queues are sampled (AnimationPlayer.java:252-278).
      */
-    private static void dispatchProjectileTimelines(EntityArrow arrow, ResourceLocation projectileGeoId,
-        AnimationStore animationStore, List<String> activeAnimations, double ageInTicks, GeoModel model, double renderX,
-        double renderY, double renderZ, float interpYaw, float interpPitch) {
-        Entity previousEntity = ParticleEffectUtil.getCurrentEntity();
-        ParticleEffectUtil.setCurrentEntity(arrow);
-        ParticleEffectUtil.beginProjectileTransform(renderX, renderY, renderZ, interpYaw, interpPitch);
+    static void runSubEntity(Entity entity, ResourceLocation geoId, AnimationStore store, double age, GeoModel model,
+        Function<Frame, List<ActiveAnimation>> select, boolean debug) {
+        Entity previous = ParticleEffectUtil.getCurrentEntity();
+        ParticleEffectUtil.setCurrentEntity(entity);
         Map<String, IBone> previousBones = MolangPhysicsRuntime.beginProjectileBones(model.topLevelBones);
-        try {
-            ProjectileTimelineRuntime
-                .dispatch(arrow.getEntityId(), projectileGeoId, animationStore, activeAnimations, ageInTicks);
-        } catch (Throwable failure) {
-            // Per-frame path: dedup by content, because a model's expression may reference a function this
-            // environment does not have and would otherwise print every frame.
-            String key = "timeline|" + failure.getClass()
-                .getName() + '|' + failure.getMessage();
-            if (LOGGED_RENDER_WARNS.add(key)) {
-                ysmu.LOG.warn("[YSMU-ARROW] projectile timeline dispatch failed", failure);
-            }
+        try (Frame frame = ProjectileControllerRuntime.begin(entity.getEntityId(), geoId, store, age)) {
+            var entries = select.apply(frame);
+            if (debug) ysmu.LOG.info("[YSMU-ARROW] entity={} active={}", entity.getEntityId(), entries);
+            frame.applyPose(model);
+        } catch (RuntimeException failure) {
+            String key = "replacement|" + failure.getClass()
+                .getName() + "|" + failure.getMessage();
+            if (LOGGED_RENDER_WARNS.add(key))
+                ysmu.LOG.warn("[YSMU] replacement controller update failed for {}", geoId, failure);
         } finally {
             MolangPhysicsRuntime.endProjectileBones(previousBones);
-            ParticleEffectUtil.endProjectileTransform();
-            ParticleEffectUtil.setCurrentEntity(previousEntity);
+            ParticleEffectUtil.setCurrentEntity(previous);
         }
     }
 
@@ -516,8 +379,7 @@ public final class ArrowProjectileRenderer {
      * </p>
      *
      * <p>
-     * This overload samples every animation against the entity's age (origin 0); the render path uses the
-     * clock-origin overload below so a controller state animation is timed from its state entry.
+     * This compatibility overload samples the entity age. The runtime keeps independent slot clocks in ReplacementPose.
      * </p>
      */
     static void applyActiveAnimations(GeoModel model, AnimationStore animationStore, List<String> activeAnimations,
@@ -566,37 +428,48 @@ public final class ArrowProjectileRenderer {
                 animationTick = animationAge;
             }
 
-            for (BoneAnimation boneAnimation : animation.boneAnimations) {
-                GeoBone bone = findBone(model.topLevelBones, boneAnimation.boneName);
-                if (bone == null) {
-                    continue;
-                }
-                BoneSnapshot snapshot = bone.getInitialSnapshot();
-
-                applyKeyFrameListRotation(
-                    bone,
-                    boneAnimation.rotationKeyFrames,
-                    animationTick,
-                    snapshot.rotationValueX,
-                    snapshot.rotationValueY,
-                    snapshot.rotationValueZ);
-                applyKeyFrameListPosition(
-                    bone,
-                    boneAnimation.positionKeyFrames,
-                    animationTick,
-                    snapshot.positionOffsetX,
-                    snapshot.positionOffsetY,
-                    snapshot.positionOffsetZ);
-                applyKeyFrameListScale(
-                    bone,
-                    boneAnimation.scaleKeyFrames,
-                    animationTick,
-                    snapshot.scaleValueX,
-                    snapshot.scaleValueY,
-                    snapshot.scaleValueZ,
-                    debugThisTick);
-            }
+            applyClip(model, animation, animationTick, 1, false, null, debugThisTick);
         }
+    }
+
+    private static void applyClip(GeoModel model, Animation animation, double tick, float weight, boolean addRotation,
+        Map<GeoBone, Integer> channels, boolean debug) {
+        for (BoneAnimation track : animation.boneAnimations) {
+            GeoBone bone = findBone(model.topLevelBones, track.boneName);
+            if (bone == null) continue;
+            BoneSnapshot base = bone.getInitialSnapshot();
+            int mask = channels == null ? 0 : channels.getOrDefault(bone, 0);
+            if (hasAllAxes(track.rotationKeyFrames)) {
+                boolean add = addRotation || (mask & 1) != 0;
+                var value = evaluateKeyFrameList(track.rotationKeyFrames, tick);
+                bone.setRotationX((float) ((add ? bone.getRotationX() : base.rotationValueX) + weight * value[0]));
+                bone.setRotationY((float) ((add ? bone.getRotationY() : base.rotationValueY) + weight * value[1]));
+                bone.setRotationZ((float) ((add ? bone.getRotationZ() : base.rotationValueZ) + weight * value[2]));
+                mask |= 1;
+            }
+            if (hasAllAxes(track.positionKeyFrames)) {
+                boolean add = (mask & 2) != 0;
+                var value = evaluateKeyFrameList(track.positionKeyFrames, tick);
+                bone.setPositionX((float) ((add ? bone.getPositionX() : base.positionOffsetX) + weight * value[0]));
+                bone.setPositionY((float) ((add ? bone.getPositionY() : base.positionOffsetY) + weight * value[1]));
+                bone.setPositionZ((float) ((add ? bone.getPositionZ() : base.positionOffsetZ) + weight * value[2]));
+                mask |= 2;
+            }
+            if (hasAllAxes(track.scaleKeyFrames)) {
+                boolean add = (mask & 4) != 0;
+                var value = evaluateKeyFrameList(track.scaleKeyFrames, tick);
+                bone.setScaleX((float) ((add ? bone.getScaleX() : base.scaleValueX) * weightedScale(value[0], weight)));
+                bone.setScaleY((float) ((add ? bone.getScaleY() : base.scaleValueY) * weightedScale(value[1], weight)));
+                bone.setScaleZ((float) ((add ? bone.getScaleZ() : base.scaleValueZ) * weightedScale(value[2], weight)));
+                mask |= 4;
+            }
+            if (channels != null) channels.put(bone, mask);
+        }
+    }
+
+    // MathUtil.java:88-95.
+    private static float weightedScale(float scale, float weight) {
+        return 1f + (scale - 1f) * weight;
     }
 
     /**
@@ -659,46 +532,6 @@ public final class ArrowProjectileRenderer {
         return null;
     }
 
-    private static void applyKeyFrameListRotation(GeoBone bone, VectorKeyFrameList<KeyFrame<IValue>> frames,
-        double tick, double snapshotX, double snapshotY, double snapshotZ) {
-        if (!hasAllAxes(frames)) {
-            return;
-        }
-        float[] result = evaluateKeyFrameList(frames, tick);
-        if (result != null) {
-            // Rotation and position are ADDED to the bind pose (the engine's convention); scale is multiplied.
-            bone.setRotationX((float) (result[0] + snapshotX));
-            bone.setRotationY((float) (result[1] + snapshotY));
-            bone.setRotationZ((float) (result[2] + snapshotZ));
-        }
-    }
-
-    private static void applyKeyFrameListPosition(GeoBone bone, VectorKeyFrameList<KeyFrame<IValue>> frames,
-        double tick, double snapshotX, double snapshotY, double snapshotZ) {
-        if (!hasAllAxes(frames)) {
-            return;
-        }
-        float[] result = evaluateKeyFrameList(frames, tick);
-        if (result != null) {
-            bone.setPositionX((float) (result[0] + snapshotX));
-            bone.setPositionY((float) (result[1] + snapshotY));
-            bone.setPositionZ((float) (result[2] + snapshotZ));
-        }
-    }
-
-    private static void applyKeyFrameListScale(GeoBone bone, VectorKeyFrameList<KeyFrame<IValue>> frames, double tick,
-        double snapshotX, double snapshotY, double snapshotZ, boolean debug) {
-        if (!hasAllAxes(frames)) {
-            return;
-        }
-        float[] result = evaluateKeyFrameList(frames, tick);
-        if (result != null) {
-            bone.setScaleX((float) (result[0] * snapshotX));
-            bone.setScaleY((float) (result[1] * snapshotY));
-            bone.setScaleZ((float) (result[2] * snapshotZ));
-        }
-    }
-
     /**
      * Whether a bone channel carries data on all three axes.
      *
@@ -711,7 +544,7 @@ public final class ArrowProjectileRenderer {
      * once it landed. The engine's own player path writes a channel only when all of its points are non-empty.
      * </p>
      */
-    private static boolean hasAllAxes(VectorKeyFrameList<KeyFrame<IValue>> frames) {
+    static boolean hasAllAxes(VectorKeyFrameList<KeyFrame<IValue>> frames) {
         return frames != null && frames.xKeyFrames != null
             && !frames.xKeyFrames.isEmpty()
             && frames.yKeyFrames != null
@@ -721,7 +554,7 @@ public final class ArrowProjectileRenderer {
     }
 
     /** Evaluates a three-axis channel at {@code tick}, returning {@code [x, y, z]}. */
-    private static float[] evaluateKeyFrameList(VectorKeyFrameList<KeyFrame<IValue>> frames, double tick) {
+    static float[] evaluateKeyFrameList(VectorKeyFrameList<KeyFrame<IValue>> frames, double tick) {
         if (frames == null) {
             return null;
         }
@@ -757,25 +590,6 @@ public final class ArrowProjectileRenderer {
         }
         return (float) keyFrames.get(keyFrames.size() - 1)
             .getEndValueDouble();
-    }
-
-    /**
-     * Writes one sub-entity Molang variable into the shared parser table, registering it if absent.
-     * <p>
-     * Package-visible since the vehicle path shares it: a sub-entity is sampled by hand rather than by an
-     * {@code AnimationProcessor}, so the values its keyframes and controller conditions read have to be published
-     * here for the duration of its draw.
-     * <p>
-     * The name goes through {@link MolangParser#canonicalVariableName} - the same single rule
-     * {@code ProjectileControllerRuntime#resolveVariable} reads by - so the two ends of this axis cannot key the same
-     * variable differently. The four names published here are already lower-case and every other writer of the table
-     * canonicalises, so this is a no-op for them today; it is the invariant that keeps a condition spelled with the
-     * pack's own capitalisation from missing the entry this method created.
-     */
-    static void setMolangVariable(String name, double value) {
-        String canonical = MolangParser.canonicalVariableName(name);
-        MolangParser.VARIABLES.computeIfAbsent(canonical, key -> new LazyVariable(key, () -> 0.0D))
-            .set(value);
     }
 
     /**

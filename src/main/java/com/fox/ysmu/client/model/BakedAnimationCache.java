@@ -57,7 +57,9 @@ public final class BakedAnimationCache {
 
     private static final String MAGIC = "YSMANIM1";
     /** Bump when a cached animation's meaning changes without the mod version changing (engine-side edits). */
-    public static final int BAKE_FORMAT = 1;
+    // 2 retains scalar keyframes and all same-time sounds (BakedAnimationMapper.java:63-65,132-141).
+    // 3 preserves typed string literals for overloaded Molang calls (MolangSourceParser.java:255-269).
+    public static final int BAKE_FORMAT = 3;
     private static final String EXTENSION = ".anim";
     /** Infix of the half-written file {@link #store} moves into place; see {@link #pruneTemporaryFiles}. */
     private static final String TEMPORARY_MARKER = ".tmp-";

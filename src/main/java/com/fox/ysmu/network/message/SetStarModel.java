@@ -4,6 +4,8 @@ import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.eep.ExtendedStarModels;
+import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
@@ -72,6 +74,7 @@ public class SetStarModel implements IMessage {
         }
 
         private void handleEEP(SetStarModel message, EntityPlayerMP sender) {
+            if (!ModelSession.active(sender) || !ServerModelManager.isCurrentConnection(sender)) return;
             ExtendedStarModels eep = ExtendedStarModels.get(sender);
             if (eep == null || message.modelId == null || message.modelId.isEmpty()) {
                 // A null/empty id is not a model; storing null would poison the save data (saveNBTData calls

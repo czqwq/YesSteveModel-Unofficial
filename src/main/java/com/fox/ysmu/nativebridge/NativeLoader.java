@@ -7,7 +7,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -61,7 +60,7 @@ public final class NativeLoader {
     private static final Object LOCK = new Object();
     private static final Set<String> DISABLED_MODULES = ConcurrentHashMap.newKeySet();
 
-    private static boolean attempted;
+    private static volatile boolean attempted;
     private static boolean available;
     private static String status = "not initialised";
 
@@ -76,13 +75,15 @@ public final class NativeLoader {
             if (attempted) {
                 return;
             }
-            attempted = true;
             try {
                 load();
             } catch (Throwable failure) {
                 available = false;
                 status = "unexpected failure: " + failure;
                 ysmu.LOG.warn("[YSMU-NATIVE] {} - continuing with the Java implementations", status);
+            } finally {
+                // Publish the ABI result after loading. Concurrent callers wait on LOCK until then.
+                attempted = true;
             }
         }
     }
@@ -145,33 +146,15 @@ public final class NativeLoader {
             ysmu.LOG.info("[YSMU-NATIVE] {} - using the Java implementations", status);
             return;
         }
-        String platform = platformTag();
-        String libraryName = libraryFileName();
+        NativePlatform platform = NativePlatform.current();
         if (platform == null) {
             status = "unsupported platform " + System.getProperty("os.name") + "/" + System.getProperty("os.arch");
             ysmu.LOG.info("[YSMU-NATIVE] {} - using the Java implementations", status);
             return;
         }
-        String resource = RESOURCE_ROOT + platform + "/" + libraryName;
-        try (InputStream artifact = NativeLoader.class.getResourceAsStream(resource)) {
-            if (artifact == null) {
-                status = "this build carries no native artifact for " + platform;
-                ysmu.LOG.info("[YSMU-NATIVE] {} - using the Java implementations", status);
-                return;
-            }
-            Path directory = ServerModelManager.FOLDER.resolve(NATIVE_DIRECTORY)
-                .resolve(platform + "-abi" + ABI_VERSION + "-" + sanitize(Tags.VERSION));
-            Files.createDirectories(directory);
-            Path target = directory.resolve(libraryName);
-            // Upstream NativeLibUtil.java:348-360 compares embedded and extracted bytes, including
-            // same-version builds. Keep the atomic replacement needed by this port's shared cache.
-            byte[] packaged = artifact.readAllBytes();
-            if (!Files.isRegularFile(target) || !Arrays.equals(packaged, Files.readAllBytes(target))) {
-                extract(packaged, target);
-            }
-            System.load(
-                target.toAbsolutePath()
-                    .toString());
+        String libraryName = platform.library("ysmu_native");
+        try {
+            loadLibrary(platform, libraryName, "abi" + ABI_VERSION);
             int version = nVersion();
             if (version != ABI_VERSION) {
                 status = "abi mismatch: library " + version + ", jar " + ABI_VERSION;
@@ -179,10 +162,10 @@ public final class NativeLoader {
                 return;
             }
             available = true;
-            status = "loaded " + platform + " " + libraryName + " (abi " + ABI_VERSION + ")";
+            status = "loaded " + platform.tag() + " " + libraryName + " (abi " + ABI_VERSION + ")";
             ysmu.LOG.info("[YSMU-NATIVE] {}", status);
         } catch (Throwable failure) {
-            status = "cannot load for " + platform + ": " + failure;
+            status = "cannot load for " + platform.tag() + ": " + failure;
             ysmu.LOG.warn("[YSMU-NATIVE] {} - using the Java implementations", status);
         }
     }
@@ -205,47 +188,31 @@ public final class NativeLoader {
         }
     }
 
-    private static String platformTag() {
-        String os = System.getProperty("os.name", "")
-            .toLowerCase(Locale.ROOT);
-        String arch = architectureTag();
-        if (arch == null) {
-            return null;
-        }
-        if (os.contains("win")) {
-            return "windows-" + arch;
-        }
-        if (os.contains("mac") || os.contains("darwin")) {
-            return "macos-" + arch;
-        }
-        if (os.contains("linux") || os.contains("freebsd") || os.contains("unix")) {
-            return "linux-" + arch;
-        }
-        return null;
+    static void loadPhysics() throws IOException {
+        NativePlatform platform = NativePlatform.current();
+        if (platform == null) throw new IOException("Unsupported visual physics platform");
+        loadLibrary(platform, platform.library("ysmu_physics"), "physics");
     }
 
-    private static String architectureTag() {
-        String arch = System.getProperty("os.arch", "")
-            .toLowerCase(Locale.ROOT);
-        if (arch.equals("amd64") || arch.equals("x86_64") || arch.equals("x86-64") || arch.equals("x64")) {
-            return "x86_64";
+    private static void loadLibrary(NativePlatform platform, String library, String module) throws IOException {
+        String resource = RESOURCE_ROOT + platform.tag() + "/" + library;
+        try (InputStream file = NativeLoader.class.getResourceAsStream(resource)) {
+            if (file == null) throw new IOException("This build carries no " + library + " for " + platform.tag());
+            Path root = platform.androidRoot() == null ? ServerModelManager.FOLDER.resolve(NATIVE_DIRECTORY)
+                : platform.androidRoot();
+            Path directory = root.resolve(platform.tag() + "-" + module + "-" + sanitize(Tags.VERSION));
+            Files.createDirectories(directory);
+            Path target = directory.resolve(library);
+            // NativeLibUtil.java:367-380 compares embedded and extracted bytes, including same-version builds.
+            byte[] packaged = file.readAllBytes();
+            if (!Files.isRegularFile(target) || !Arrays.equals(packaged, Files.readAllBytes(target))) {
+                extract(packaged, target);
+            }
+            System.load(
+                target.toAbsolutePath()
+                    .normalize()
+                    .toString());
         }
-        if (arch.equals("aarch64") || arch.equals("arm64")) {
-            return "aarch64";
-        }
-        return null;
-    }
-
-    private static String libraryFileName() {
-        String os = System.getProperty("os.name", "")
-            .toLowerCase(Locale.ROOT);
-        if (os.contains("win")) {
-            return "ysmu_native.dll";
-        }
-        if (os.contains("mac") || os.contains("darwin")) {
-            return "libysmu_native.dylib";
-        }
-        return "libysmu_native.so";
     }
 
     private static String sanitize(String value) {

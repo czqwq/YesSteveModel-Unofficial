@@ -1,16 +1,27 @@
 package com.fox.ysmu;
 
 import java.io.File;
+import java.io.IOException;
+import java.util.List;
 import java.util.Locale;
+
+import javax.annotation.Nullable;
 
 import net.minecraftforge.common.config.Configuration;
 import net.minecraftforge.common.config.Property;
 
+import com.fox.ysmu.model.catalog.RestrictedModelPolicy;
+import com.fox.ysmu.nativebridge.DeviceQuality;
 import com.fox.ysmu.util.ControllerUtils;
 
 public class Config {
 
     private static Configuration configuration;
+    private static File configFile;
+    private static ModelAccess acceptedAccess;
+
+    /** One candidate for both authorization settings. The scan publishes them with its catalog. */
+    public record ModelAccess(RestrictedModelPolicy policy, boolean restrictedAuth) {}
 
     /** Upstream config/ClientConfig.java: network SessionMode AUTO/LOCAL (81509d78). */
     public enum SessionMode {
@@ -22,7 +33,7 @@ public class Config {
 
     // General Config
     public static boolean DISCLAIMER_SHOW = true;
-    public static boolean PRINT_ANIMATION_ROULETTE_MSG = true;
+    public static boolean PRINT_ANIMATION_ROULETTE_MSG = false;
     /**
      * 模型动画音效的音量百分比（0-100，默认 100）。上游 {@code ClientConfig.SOUND_VOLUME}
      * （{@code config/ClientConfig.java:16,61}，默认 100）在 {@code MinecraftSoundInstance.java:25} 把它乘进每条
@@ -41,21 +52,8 @@ public class Config {
      */
     public static boolean SHOW_MODEL_ID_FIRST = false;
     /**
-     * Stops this client from drawing a pack's projectile sub-entity, so an arrow keeps its vanilla renderer.
-     *
-     * <p>
-     * Upstream's switch is {@code ClientConfig.DISABLE_PROJECTILE_MODEL}
-     * ({@code tmp/YesSteveModel-dev-1.20/.../config/ClientConfig.java:12,48-49}, config key
-     * {@code DisableProjectileModel}),
-     * and its <b>only</b> consumer is the render-dispatcher wrap that decides whether to replace the vanilla renderer:
-     * {@code mixin/client/EntityRenderDispatcherMixin.java:37} - {@code entity instanceof Projectile &&
-     * !DISABLE_PROJECTILE_MODEL.get()} - which otherwise hands the entity to {@code ProjectileRendererReplace}. This
-     * port has no dispatcher mixin for it: its arrow replacement is entered directly from {@code MixinRenderArrow}, so
-     * the equivalent bypass point is that renderer's own entry, {@link
-     * com.fox.ysmu.client.renderer.ArrowProjectileRenderer#render}. Upstream's second consumer, the animation ticker
-     * ({@code client/animation/AnimationParallelTicker.java:60-63}), has no separate counterpart here because this
-     * port samples a projectile's keyframes inside that same render entry.
-     * </p>
+     * ClientConfig.DISABLE_PROJECTILE_MODEL. CustomProjectileEntity.java:54-57 controls presentation.
+     * MixinRenderManager leaves the host renderer in charge when the replacement is disabled.
      */
     public static boolean DISABLE_PROJECTILE_MODEL = false;
     /**
@@ -80,8 +78,8 @@ public class Config {
      * {@code network/dispatch/ServerAssetTransfers:234,299}.
      *
      * <p>
-     * <b>This is the asset gate, not the selection gate.</b> Selection is always restricted for a model that lives
-     * in {@code config/ysmu/auth} ({@code api/ModelAuthorization.canSelect}); whether an unauthorized player may
+     * Selection always requires a grant for models matching RestrictedModelList and for models in
+     * {@code config/ysmu/auth} ({@code api/ModelAuthorization.canSelect}); whether an unauthorized player may
      * still <em>receive</em> that model's bytes is a separate product decision, and the default is "yes", because the
      * normal way to see another player wearing a model is to have its assets (upstream's product decision
      * {@code docs/product-decisions/decisions/model-authorization.md}, "无权 | 关闭（默认）| ... | 按需允许，可用于呈现
@@ -89,36 +87,35 @@ public class Config {
      * intrinsic default (or to vanilla rendering for arrows and vehicles).
      * </p>
      */
-    public static boolean RESTRICTED_AUTH = false;
+    public static volatile boolean RESTRICTED_AUTH = false;
     /**
      * Whether players may switch their own model - the port of upstream's {@code ServerConfig.CAN_SWITCH_MODEL}
      * ({@code config/ServerConfig.java:15,35-36}, config key {@code CanSwitchModel}, default {@code true}).
      *
      * <p>
-     * <b>Three consumers, exactly upstream's three.</b> The server refuses a model-selection request
+     * The server refuses a model-selection request
      * ({@code network/forge/SessionProtocolHandler.java:563-565}: a null selection or a disabled switch answers
      * {@code INVALID_REQUEST} instead of reaching {@code session.select}, so the current selection is left alone), and
-     * the two client key handlers read the same value: the model screen key opens the settings screen instead of the
-     * model screen when a remote YSM channel is present and switching is off
-     * ({@code client/input/PlayerModelScreenKey.java:41-44}), and the animation roulette is allowed when there is no
-     * remote channel or switching is allowed ({@code client/input/AnimationRouletteKey.java:45-46}). The port's
-     * counterparts are {@code network/message/SetModelAndTexture.handleEEP}, {@code client/input/PlayerModelScreenKey}
-     * and {@code client/input/AnimationRouletteKey}.
+     * Client key handlers read the connection-scoped copy in {@code ServerSwitchState}, so a remote server's answer
+     * cannot overwrite this configuration value. The port's authoritative request check is
+     * {@code network/message/SetModelAndTexture.handleEEP}.
      * </p>
      *
      * <p>
      * <b>Why the client has this value at all.</b> Upstream registers this spec as
      * {@code ModConfig.Type.SERVER} ({@code YesSteveModel.java:54}), and Forge ships the server config file to the
      * client on login, which is what makes {@code ServerConfig.CAN_SWITCH_MODEL.get()} answer the <em>server's</em>
-     * value in those two client consumers. 1.7.10's {@code Configuration} has no such exchange, so the port carries
+     * value in the client session. 1.7.10's {@code Configuration} has no such exchange, so the port carries
      * the one flag a client needs over its own login-time packet
-     * ({@code network/message/S2CServerConfig}, sent in answer to {@code HandshakeMessage}) and stores it back into
-     * this field - the same place the synced file would have written it. The server-side read
-     * ({@code SetModelAndTexture}) is the authoritative gate; the client copy only decides which screen the key
-     * opens.
+     * ({@code network/message/S2CServerConfig}, sent in answer to {@code HandshakeMessage}). The client stores that
+     * value in {@code ServerSwitchState}, scoped to the active connection. This field stays the local server's
+     * authoritative setting, including when an integrated server shares the client JVM.
      * </p>
      */
     public static boolean CAN_SWITCH_MODEL = true;
+
+    // ServerConfig.java:48-50. Exact published paths, independent of the authorization rules.
+    public static String[] CLIENT_NOT_DISPLAY_MODEL_PATHS = new String[0];
     public static String DEFAULT_MODEL_ID = "default";
     public static String DEFAULT_MODEL_TEXTURE = "default.png";
 
@@ -161,7 +158,50 @@ public class Config {
      * 行为。
      */
     public static boolean GUI_ENHANCEMENTS = true;
+    // ClientConfig.java:38-43,73-78. Resolve the device rating at config load, outside static initialization.
+    public static boolean MODEL_SCREEN_EAGER_LOADING = false;
+    public static int MODEL_RETENTION_COUNT = 10;
     public static boolean SHOW_LOADING_PROGRESS = true;
+    public static LoadingStatePosition LOADING_STATE_POSITION = LoadingStatePosition.TOP_CENTER;
+
+    // LoadingStateScreenConfig.java:15-23 and PositionButton.java:33-43.
+    public enum LoadingStatePosition {
+
+        TOP_LEFT,
+        TOP_CENTER,
+        TOP_RIGHT,
+        BOTTOM_LEFT,
+        BOTTOM_CENTER,
+        BOTTOM_RIGHT;
+
+        public LoadingStatePosition next() {
+            return switch (this) {
+                case TOP_LEFT -> TOP_CENTER;
+                case TOP_CENTER -> TOP_RIGHT;
+                case TOP_RIGHT -> BOTTOM_RIGHT;
+                case BOTTOM_RIGHT -> BOTTOM_CENTER;
+                case BOTTOM_CENTER -> BOTTOM_LEFT;
+                case BOTTOM_LEFT -> TOP_LEFT;
+            };
+        }
+
+        public int x(int screenWidth, int width) {
+            return switch (this) {
+                case TOP_LEFT, BOTTOM_LEFT -> 10;
+                case TOP_CENTER, BOTTOM_CENTER -> (screenWidth - width) / 2;
+                case TOP_RIGHT, BOTTOM_RIGHT -> screenWidth - 10 - width;
+            };
+        }
+
+        public int y(int screenHeight) {
+            return switch (this) {
+                case TOP_LEFT, TOP_CENTER, TOP_RIGHT -> 10;
+                case BOTTOM_LEFT, BOTTOM_RIGHT -> screenHeight - 30;
+                case BOTTOM_CENTER -> screenHeight - 85;
+            };
+        }
+    }
+
     /**
      * Preview grid FBO refresh mode. -1 = auto (whole-page shared budget, see
      * {@link com.fox.ysmu.client.renderer.PreviewRefreshPolicy}); 0 = static (only on interaction);
@@ -415,6 +455,11 @@ public class Config {
      * Java 侧决定（原生层只做 CPU 计算，不碰 GL，也不改协议）。
      */
     public static boolean ENABLE_RUST_NATIVE = true;
+    public static boolean PHYSICS_ENABLED = true;
+    public static double PHYSICS_MAX_DISTANCE = 32;
+    public static double PHYSICS_REDUCED_RATE_DISTANCE = 16;
+    public static int PHYSICS_MAX_ACTIVE_PLAYERS = 16;
+    public static int PHYSICS_OFFSCREEN_GRACE_TICKS = 30;
 
     // Model sync config
     /**
@@ -426,27 +471,17 @@ public class Config {
      * 本身不会让"本来能动的模型"不动。用于 A/B 对比模型表现。
      */
     public static boolean MOLANG_CONTROL_SCRIPTS = true;
-    /**
-     * 具名并行槽位（{@code player.pre_parallel_<非数字后缀>} / {@code player.parallel_<...>}）
-     * 备用池大小（每族）。每个实体注册 {@code 2 × 此值} 个额外控制器，所以有上限
-     * （{@link ControllerUtils#MAX_NAMED_PARALLEL_EXTRA_SLOTS}），不是越多越好。
-     * 默认值覆盖绝大多数模型；只有当模型声明的具名槽位超过默认值时才有必要提高。
-     * 0 = 关闭具名并行槽位（池不注册，具名槽位不播放）。
-     */
+    /** 每个并行族预留的控制器数。按当前模型增减超出预留的部分，0 仍表示禁用具名并行槽位。 */
     public static int NAMED_PARALLEL_EXTRA_SLOTS = ControllerUtils.DEFAULT_NAMED_PARALLEL_EXTRA_SLOTS;
-    /**
-     * 槽位后缀控制器（{@code player.<slot>_<后缀>}，slot ∈ {@link ControllerUtils#OPENYSM_SLOTS}）
-     * 备用池大小。官方把同一槽位下所有名字都当成独立控制器加载并按名字母序叠加，所以一个槽位
-     * 可以同时挂 {@code @player_ctrl_<slot>.molang} 控制脚本和若干 JSON 控制器；YSMU 的
-     * GeckoLib 控制器是按名字固定的（一个槽位一个），只能用一个跨槽位共享的池承载后缀控制器。
-     * 池是每个实体注册的控制器，所以有上限（{@link ControllerUtils#MAX_SLOT_EXTRA_CONTROLLERS}）；
-     * 0 = 关闭（后缀控制器不播放）。
-     */
+    /** 八个动作族共享的预留控制器数。按当前模型增减超出预留的部分，0 仍表示禁用后缀槽。 */
     public static int SLOT_EXTRA_CONTROLLERS = ControllerUtils.DEFAULT_SLOT_EXTRA_CONTROLLERS;
     /** Maximum requested worker count for local model catalog scanning; CPU and heap limits still apply. */
     public static int MODEL_SCAN_WORKERS = 6;
     public static int THREAD_COUNT = 4;
-    public static int BANDWIDTH_LIMIT = 0;
+    /** Runtime byte rate. New server_scheduler configurations express the limit in decimal Mbps. */
+    public static int BANDWIDTH_LIMIT = 5 * 125_000;
+    public static int DISPATCH_SOFT_LIMIT = 24;
+    public static int DISPATCH_HARD_LIMIT = 48;
     public static int PLAYER_SYNC_TIMEOUT = 60;
     public static boolean LOW_BANDWIDTH_USAGE = false;
     public static boolean ACCEPT_SOUND_FX = true;
@@ -503,18 +538,98 @@ public class Config {
      *
      * @param configFile a suggested configuration file from the FMLPreInitializationEvent.
      */
-    public static void init(File configFile) {
-        if (configuration == null) {
-            configuration = new Configuration(configFile);
-            sync(true); // true 表示执行加载操作
+    public static synchronized void init(File file) {
+        if (configFile != null) return;
+        configFile = file;
+        if (reloadModelAccess() != null) sync(true);
+    }
+
+    /**
+     * 9f11443 config/ServerConfigSpec.java:47-71 and model/service/ServerModelService.java:121-135.
+     * Forge 1.7 has no server config watcher. A model reload reads a fresh candidate on the scan worker.
+     * Keep the last accepted rules on failure, or publish only builtins until the first valid configuration.
+     */
+    @Nullable
+    public static synchronized ModelAccess reloadModelAccess() {
+        if (configFile == null) return new ModelAccess(RestrictedModelPolicy.parse(List.of()), RESTRICTED_AUTH);
+        if (configuration != null && configuration.isChild) return acceptedAccess;
+        try {
+            var candidate = new ModelPolicyConfiguration(configFile);
+            var access = candidate.validateAccess();
+            configuration = candidate;
+            loadDispatchSettings();
+            acceptedAccess = access;
+        } catch (IOException | RuntimeException invalid) {
+            configuration = null;
+            ysmu.LOG.error(
+                "Rejected YSM model configuration. {}",
+                acceptedAccess == null ? "Only built-in models will be published." : "Previous policy remains active.",
+                invalid);
         }
+        return acceptedAccess;
+    }
+
+    /**
+     * ServerConfig.java:55-67, ServerModelService.java:733-737. The old 1.7 key is in bytes/second.
+     * Keep reading its original units until the owner sets an explicit server_scheduler value.
+     * Reload publishes the pair together, under the same lock used by the dispatcher snapshot.
+     */
+    private static void loadDispatchSettings() {
+        String group = "server_scheduler";
+        int soft = syncInt(
+            "DispatchSoftLimit",
+            group,
+            24,
+            "Per-player queue size that enables one-fragment round-robin visits",
+            1,
+            255,
+            true);
+        int hard = syncInt(
+            "DispatchHardLimit",
+            group,
+            48,
+            "Atomic per-player logical-packet admission cap, greater than DispatchSoftLimit",
+            2,
+            256,
+            true);
+        boolean legacy = configuration.hasKey("ysm_sync", "BandwidthLimit")
+            && !configuration.hasKey(group, "BandwidthLimit");
+        int rate = legacy
+            ? syncInt(
+                "BandwidthLimit",
+                "ysm_sync",
+                0,
+                "Legacy byte/s limit. Use server_scheduler.BandwidthLimit for Mbps",
+                0,
+                Integer.MAX_VALUE,
+                true)
+            : syncInt(
+                "BandwidthLimit",
+                group,
+                5,
+                "Global model distribution limit in Mbps. 0 means unlimited",
+                0,
+                999,
+                true) * 125_000;
+        if (soft >= hard || (rate > 0 && rate < 32 * 1024)) {
+            ysmu.LOG.warn(
+                "Rejected YSM dispatch settings (soft={}, hard={}, byte/s={}), keeping previous limits",
+                soft,
+                hard,
+                rate);
+            return;
+        }
+        DISPATCH_SOFT_LIMIT = soft;
+        DISPATCH_HARD_LIMIT = hard;
+        BANDWIDTH_LIMIT = rate;
     }
 
     /**
      * 在需要保存配置时（如关闭GUI）调用。
      */
-    public static void save() {
-        sync(false); // false 表示执行保存操作
+    public static synchronized void save() {
+        // A GUI save must not overwrite an invalid server policy while its owner is repairing the file.
+        if (configuration != null) sync(false);
     }
 
     /**
@@ -523,10 +638,6 @@ public class Config {
      * @param load 如果为 true，则从配置文件加载到静态变量；如果为 false，则从静态变量保存到配置文件。
      */
     private static void sync(boolean load) {
-        if (load) {
-            configuration.load();
-        }
-
         // General config values
         DISCLAIMER_SHOW = syncBoolean(
             "DisclaimerShow",
@@ -587,15 +698,21 @@ public class Config {
             "RestrictedAuth",
             "ysm_sync",
             RESTRICTED_AUTH,
-            "Withhold a restrictive (config/ysmu/auth) model's assets from players who are not authorized for it. Off by default: unauthorized players can still render other players wearing it, as upstream's default does. Selection of a restricted model always needs a grant regardless of this switch.",
+            "Withhold restricted models' assets from players without a grant. Off by default. Selection of a restricted model always needs a grant.",
             load);
-        // Upstream ServerConfig.CanSwitchModel (config/ServerConfig.java:35-36), same name and same default. Sent to
-        // each client at login (S2CServerConfig) because two client key handlers read it; see the field javadoc.
+        // Upstream ServerConfig.CanSwitchModel (config/ServerConfig.java:35-36), same name and same default. The
+        // server sends its value at login (S2CServerConfig), while client policy remains connection-scoped.
         CAN_SWITCH_MODEL = syncBoolean(
             "CanSwitchModel",
             "ysm_sync",
             CAN_SWITCH_MODEL,
             "Whether players are allowed to switch their own model. Off means the server refuses every model-selection request and the client's model-screen key opens the settings screen instead (upstream's ServerConfig.CanSwitchModel, default true).",
+            load);
+        CLIENT_NOT_DISPLAY_MODEL_PATHS = syncStringList(
+            "ClientNotDisplayModelPaths",
+            "ysm_sync",
+            CLIENT_NOT_DISPLAY_MODEL_PATHS,
+            "Full model paths to hide in the model picker. Copy a path with Ctrl + right-click, e.g. wine_fox/01_taisho_maid. This does not restrict access.",
             load);
         String sessionMode = syncString(
             "SessionMode",
@@ -667,7 +784,26 @@ public class Config {
             HUD_FOLLOW_YSM_SMOOTH,
             load);
 
+        boolean highEnd = load
+            && (!configuration.hasKey("gui", "ModelScreenEagerLoading")
+                || !configuration.hasKey(Configuration.CATEGORY_GENERAL, "ModelRetentionCount"))
+            && DeviceQuality.highEnd();
+        MODEL_RETENTION_COUNT = syncInt(
+            "ModelRetentionCount",
+            Configuration.CATEGORY_GENERAL,
+            load ? (highEnd ? 30 : 10) : MODEL_RETENTION_COUNT,
+            "Maximum number of unused model render targets retained in memory. Zero disables retention.",
+            0,
+            Integer.MAX_VALUE,
+            load);
+
         // GUI config values
+        MODEL_SCREEN_EAGER_LOADING = syncBoolean(
+            "ModelScreenEagerLoading",
+            "gui",
+            load ? highEnd : MODEL_SCREEN_EAGER_LOADING,
+            "Automatically prepare locally available models for the model selection screen.",
+            load);
         GUI_ENHANCEMENTS = syncBoolean(
             "GuiEnhancements",
             "gui",
@@ -686,6 +822,17 @@ public class Config {
             SHOW_LOADING_PROGRESS,
             "Show model sync progress bar overlay",
             load);
+        String loadingPosition = syncString(
+            "LoadingStatePosition",
+            "gui",
+            LOADING_STATE_POSITION.name(),
+            "TOP_LEFT, TOP_CENTER, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_CENTER or BOTTOM_RIGHT",
+            load);
+        try {
+            LOADING_STATE_POSITION = LoadingStatePosition.valueOf(loadingPosition.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException invalid) {
+            LOADING_STATE_POSITION = LoadingStatePosition.TOP_CENTER;
+        }
         GUI_MODEL_PREVIEW_REFRESH = syncInt(
             "GuiModelPreviewRefresh",
             "gui",
@@ -874,7 +1021,7 @@ public class Config {
             "NamedParallelExtraSlots",
             "animation",
             NAMED_PARALLEL_EXTRA_SLOTS,
-            "Extra pool controllers registered per parallel family (pre_parallel/parallel) to carry model-named parallel slots (player.pre_parallel_<name>). Each entity registers 2x this many extra controllers, so it is bounded; raise only if a model declares more named slots than the default. 0 disables named parallel slots.",
+            "Preallocate this many named controllers per parallel family. Each model can use more. Set 0 to disable named parallel slots.",
             0,
             ControllerUtils.MAX_NAMED_PARALLEL_EXTRA_SLOTS,
             load);
@@ -882,7 +1029,7 @@ public class Config {
             "SlotExtraControllers",
             "animation",
             SLOT_EXTRA_CONTROLLERS,
-            "Extra pool controllers, shared by all eight player.<slot> slots and routed per model, carrying suffix controllers such as player.pre_main_<suffix> or player.post_main_<suffix>. Upstream registers every name matching ^player\\.<slot>(_.+)?$ as its own controller, so one slot can host a control script plus several JSON controllers; each entity registers this many extra controllers, so it is bounded. Raise only if a model declares more suffixed controllers than the default. 0 disables suffix slot controllers.",
+            "Preallocate this many suffix controllers across the eight player action families. Each model can use more. Set 0 to disable suffix slots.",
             0,
             ControllerUtils.MAX_SLOT_EXTRA_CONTROLLERS,
             load);
@@ -901,14 +1048,6 @@ public class Config {
             "Target worker count for YSM model sync tasks",
             1,
             32,
-            load);
-        BANDWIDTH_LIMIT = syncInt(
-            "BandwidthLimit",
-            "ysm_sync",
-            BANDWIDTH_LIMIT,
-            "model sync bandwidth limit in bytes per second. 0 means unlimited",
-            0,
-            Integer.MAX_VALUE,
             load);
         PLAYER_SYNC_TIMEOUT = syncInt(
             "PlayerSyncTimeout",
@@ -985,6 +1124,44 @@ public class Config {
             "model_cache",
             ENABLE_BAKED_ANIMATION_CACHE,
             "Reuse parsed animation sets from the content-addressed disk cache instead of rebuilding them. DEFAULT OFF: measured slower than rebuilding in this port (build 6-57 ms vs cache read 30-79 ms), so it only pays off for a future, more expensive bake.",
+            load);
+        PHYSICS_ENABLED = syncBoolean(
+            "Enabled",
+            "physics",
+            PHYSICS_ENABLED,
+            "Enable visual physics for player models.",
+            load);
+        PHYSICS_MAX_DISTANCE = syncDouble(
+            "MaxDistance",
+            "physics",
+            PHYSICS_MAX_DISTANCE,
+            "Maximum simulation distance for other players in blocks.",
+            0,
+            256,
+            load);
+        PHYSICS_REDUCED_RATE_DISTANCE = syncDouble(
+            "ReducedRateDistance",
+            "physics",
+            PHYSICS_REDUCED_RATE_DISTANCE,
+            "Other players beyond this distance step at half frame rate.",
+            0,
+            256,
+            load);
+        PHYSICS_MAX_ACTIVE_PLAYERS = syncInt(
+            "MaxActivePlayers",
+            "physics",
+            PHYSICS_MAX_ACTIVE_PLAYERS,
+            "Maximum number of simulated remote players, closest first.",
+            0,
+            256,
+            load);
+        PHYSICS_OFFSCREEN_GRACE_TICKS = syncInt(
+            "OffscreenGraceTicks",
+            "physics",
+            PHYSICS_OFFSCREEN_GRACE_TICKS,
+            "Ticks before suspending players behind the camera.",
+            0,
+            200,
             load);
         ENABLE_RUST_NATIVE = syncBoolean(
             "EnableRustNative",

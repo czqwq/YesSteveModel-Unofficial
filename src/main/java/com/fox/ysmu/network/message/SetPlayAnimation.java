@@ -3,6 +3,8 @@ package com.fox.ysmu.network.message;
 import net.minecraft.entity.player.EntityPlayerMP;
 
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
@@ -141,6 +143,7 @@ public class SetPlayAnimation implements IMessage {
         /** Server thread: record the request in the sender's EEP; the render path skips a name the model lacks. */
         private static void apply(EntityPlayerMP sender, String name) {
             try {
+                if (!ModelSession.active(sender) || !ServerModelManager.isCurrentConnection(sender)) return;
                 if (sender.isDead || sender.worldObj == null) {
                     return;
                 }

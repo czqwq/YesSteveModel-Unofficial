@@ -3,6 +3,7 @@ package com.fox.ysmu.network.message;
 import java.nio.charset.StandardCharsets;
 
 import com.fox.ysmu.client.animation.molang.RemoteMolangExecution;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
@@ -162,7 +163,13 @@ public class S2CExecuteMolang implements IMessage {
                 // they live in client/animation/molang/RemoteMolangExecution; this handler only hands over the
                 // payload on the client thread. The lambda body is the only reference to that client class, so
                 // instantiating this handler on a dedicated server never loads it.
-                DeferredWork.client(() -> RemoteMolangExecution.execute(expression, targets));
+                var connection = ctx.getClientHandler()
+                    .getNetworkManager();
+                DeferredWork.client(
+                    () -> {
+                        if (ServerSwitchState.acceptsCatalog(connection))
+                            RemoteMolangExecution.execute(expression, targets);
+                    });
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to handle YSM molang packet", e);
             }

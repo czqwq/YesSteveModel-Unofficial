@@ -241,7 +241,8 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
         if (keyCode == Keyboard.KEY_ESCAPE && this.parent != null) {
             // Opened from the YSM settings screen: Esc goes back there instead of straight to the game. The switch
             // runs this screen's onGuiClosed first, so the values are still persisted.
-            this.mc.displayGuiScreen(this.parent);
+            if (parent instanceof ConfigScreen config) config.showSelectionPage(parent);
+            else this.mc.displayGuiScreen(this.parent);
             return;
         }
         boolean isAltDown = Keyboard.isKeyDown(Keyboard.KEY_LMENU) || Keyboard.isKeyDown(Keyboard.KEY_RMENU);
@@ -284,6 +285,7 @@ public class ExtraPlayerConfigScreen extends GuiScreen {
 
     @Override
     public void onGuiClosed() {
+        if (parent instanceof ConfigScreen config) config.releaseSelectionGrant();
         // CU-09: 关闭时再钳制一次，保证写回 Config 的值始终合法（Config.sync* 也会钳制）。
         syncConfig();
         Config.save();

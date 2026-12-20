@@ -26,9 +26,13 @@ import com.fox.ysmu.client.animation.molang.PackUserFunctions;
 import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.data.WheelDeclarations;
+import com.fox.ysmu.diagnostics.ResourceTrace;
+import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 import com.google.gson.stream.JsonReader;
@@ -57,7 +61,8 @@ final class CatalogSidecar {
      * Bump whenever the encoded fields or their meaning change. The reuse check trusts this value, so a shape change
      * without a bump would keep serving the previous build's sidecar.
      */
-    private static final int VERSION = 2;
+    // v3 carries the full MAIN roaming inventory even while the animation payload is still parked.
+    private static final int VERSION = 4;
     private static final String DIRECTORY = "catalog";
     /** Plaintext prefix long enough for the leading JSON fields, including a reordered {@code version} key. */
     private static final int HEADER_BYTES = 128;
@@ -99,12 +104,14 @@ final class CatalogSidecar {
                     .keySet());
             stored.projectileMatchIds = subEntityMatchIds(data, ModelData.PROJECTILE_KEY_PREFIX);
             stored.vehicleMatchIds = subEntityMatchIds(data, ModelData.VEHICLE_KEY_PREFIX);
+            stored.declaredDefaultTexture = data.getInfo()
+                .getDeclaredDefaultTexture();
             stored.previewAnimation = data.getPreviewAnimation();
             stored.disablePreviewRotation = data.isDisablePreviewRotation();
             stored.links = new LinkedHashMap<>(data.getLinks());
             stored.languageFiles = new LinkedHashMap<>(data.getLanguageFiles());
             stored.guiImages = new LinkedHashMap<>(data.getGuiImages());
-            stored.wheelDeclarations = data.getWheelDeclarations()
+            stored.wheelDeclarations = ModelIdentities.catalogDeclarations(data)
                 .encode();
             stored.authors = new ArrayList<>(authors);
             stored.soundNames = new LinkedHashMap<>(soundNames);
@@ -150,11 +157,11 @@ final class CatalogSidecar {
      * </p>
      */
     private static boolean hasCurrentSidecar(Path target, byte[] key) {
-        try {
+        try (var binding = StorageTrace.batch(ResourceTrace.client())) {
             if (!Files.isRegularFile(target)) {
                 return false;
             }
-            byte[] packet = Files.readAllBytes(target);
+            byte[] packet = StorageFile.readAllBytes(target, StorageFile.Target.INDEX);
             int payloadLength = packet.length - 8;
             if (payloadLength <= HEADER_BYTES) {
                 return false;
@@ -214,8 +221,8 @@ final class CatalogSidecar {
         if (!Files.isRegularFile(target)) {
             return null;
         }
-        try {
-            byte[] clear = YsmCrypt.decrypt(Files.readAllBytes(target), key);
+        try (var binding = StorageTrace.batch(ResourceTrace.client())) {
+            byte[] clear = YsmCrypt.decrypt(StorageFile.readAllBytes(target, StorageFile.Target.INDEX), key);
             if (clear == null) {
                 REFRESH_REQUIRED.add(target);
                 return null;
@@ -332,6 +339,7 @@ final class CatalogSidecar {
         /** 子实体 match id；目录阶段没有几何键，必须单独带过来才能恢复箭头/载具的替换索引。 */
         List<String> projectileMatchIds;
         List<String> vehicleMatchIds;
+        String declaredDefaultTexture;
         String previewAnimation;
         boolean disablePreviewRotation;
         Map<String, String> links;
@@ -366,7 +374,8 @@ final class CatalogSidecar {
                 links,
                 previewAnimation,
                 disablePreviewRotation,
-                languageFiles);
+                languageFiles,
+                declaredDefaultTexture == null ? "" : declaredDefaultTexture);
         }
 
         /**
@@ -410,7 +419,7 @@ final class CatalogSidecar {
                     String body = MolangScriptRegistry.decode(file.data);
                     if (body != null && !body.trim()
                         .isEmpty()) {
-                        scriptControls.put(controlSlot, body);
+                        scriptControls.putIfAbsent(controlSlot, body);
                     }
                     continue;
                 }

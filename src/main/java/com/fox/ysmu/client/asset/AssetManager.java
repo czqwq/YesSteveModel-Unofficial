@@ -200,8 +200,8 @@ public final class AssetManager {
         // 不存在几何那种「只 touch main 会漏掉 arm」的问题）。
         // （参考 AssetManager.java:81-82；本仓用 ModelIdUtil.getParentModelId 表达同一个
         // 「去掉最后一个路径段」的判定，见 ClientModelManager#isDefaultModelId。）
-        GEO.touchIf(ClientModelManager::isDefaultModelId, now);
-        ANIM.touchIf(ClientModelManager::isDefaultModelId, now);
+        GEO.touchIf(ClientModelManager::keepAssetResident, now);
+        ANIM.touchIf(ClientModelManager::keepAssetResident, now);
 
         // Suppress all resource eviction while the preview GUI is open or within
         // the post-close grace period.
@@ -260,6 +260,16 @@ public final class AssetManager {
         }
         GEO.release(key);
         ANIM.release(key);
+    }
+
+    /** Count-based target retirement also drops entries adopted before a legacy cache setting change. */
+    public static void releaseCatalogGeometry(ResourceLocation id) {
+        GEO.release(id);
+    }
+
+    public static void releaseCatalogAnimations(ResourceLocation mainId) {
+        ANIM.release(mainId);
+        ADOPTED_ANIMATIONS.remove(mainId);
     }
 
     /** 当前登记的几何条目数（诊断用 / 测试用）。 */

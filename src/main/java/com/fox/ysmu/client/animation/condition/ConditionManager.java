@@ -5,6 +5,8 @@ import java.util.Map;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.animation.AnimationDomain;
+import com.fox.ysmu.client.animation.store.AnimationStore;
+import com.fox.ysmu.ysmu;
 import com.google.common.collect.Maps;
 
 public class ConditionManager {
@@ -30,51 +32,64 @@ public class ConditionManager {
     public static Map<ResourceLocation, ConditionTAC> TAC = Maps.newHashMap();
 
     /**
-     * Registers one animation name of the model proper with every classifier that may later ask for it.
-     *
-     * @param declaredByModel {@code false} when the name reached the model through the default-animation fallback
-     *                        rather than from one of the model's own files; it is still registered (a default clip is
-     *                        selectable for every model), but it is not reported against this model - the built-in
-     *                        default model's own registration reports it once. See
-     *                        {@link ConditionNameDiagnostics#needsWarning}.
+     * ModelRenderTargetAssembler.java:47-54 constructs a fresh table for each installed domain.
+     * The 1.7 registry uses animation-file ids, which can survive a reload of that same model.
      */
+    public static void install(ResourceLocation id, AnimationStore store) {
+        release(id);
+        if (store == null || store.isClosed()) return;
+        boolean arm = AnimationDomain.isFirstPersonId(id);
+        var declared = store.localNames();
+        for (String name : store.names()) {
+            try {
+                if (arm) FPArmConditionManager.addTest(id, name, declared.contains(name));
+                else addTest(id, name, declared.contains(name));
+            } catch (RuntimeException failure) {
+                ysmu.LOG.warn("Failed to register animation condition {} for model {}", name, id, failure);
+            }
+        }
+    }
+
+    /** Retire the exact domain only, leaving the other hand/body store and other models untouched. */
+    public static void release(ResourceLocation id) {
+        if (AnimationDomain.isFirstPersonId(id)) {
+            FPArmConditionManager.release(id);
+            return;
+        }
+        SWING.remove(id);
+        SWING_OFFHAND.remove(id);
+        USE_MAINHAND.remove(id);
+        USE_OFFHAND.remove(id);
+        HOLD_MAINHAND.remove(id);
+        HOLD_OFFHAND.remove(id);
+        ARMOR.remove(id);
+        VEHICLE.remove(id);
+        PASSENGER.remove(id);
+        TAC.remove(id);
+    }
+
+    /** ConditionManager.java:6-27 gives each classifier every name, including inherited defaults. */
     public static void addTest(ResourceLocation id, String name, boolean declaredByModel) {
-        SWING.putIfAbsent(id, new ConditionalSwing(true));
-        SWING_OFFHAND.putIfAbsent(id, new ConditionalSwing(false));
-        USE_MAINHAND.putIfAbsent(id, new ConditionalUse(true)); // true表示主手
-        USE_OFFHAND.putIfAbsent(id, new ConditionalUse(false)); // false表示副手
-        HOLD_MAINHAND.putIfAbsent(id, new ConditionalHold(true));
-        HOLD_OFFHAND.putIfAbsent(id, new ConditionalHold(false));
-        ARMOR.putIfAbsent(id, new ConditionArmor());
-        VEHICLE.putIfAbsent(id, new ConditionalVehicle());
-        PASSENGER.putIfAbsent(id, new ConditionalPassenger());
-        TAC.putIfAbsent(id, new ConditionTAC());
-
-        ConditionalSwing conditionalSwing = SWING.get(id);
-        ConditionalSwing conditionalSwingOffhand = SWING_OFFHAND.get(id);
-        ConditionalUse conditionalUseMainhand = USE_MAINHAND.get(id);
-        ConditionalUse conditionalUseOffhand = USE_OFFHAND.get(id);
-        ConditionalHold conditionalHoldMainhand = HOLD_MAINHAND.get(id);
-        ConditionalHold conditionalHoldOffhand = HOLD_OFFHAND.get(id);
-        ConditionArmor conditionArmor = ARMOR.get(id);
-        ConditionalVehicle conditionalVehicle = VEHICLE.get(id);
-        ConditionalPassenger conditionalPassenger = PASSENGER.get(id);
-        ConditionTAC conditionTAC = TAC.get(id);
-
-        conditionalSwing.addTest(name);
-        conditionalSwingOffhand.addTest(name);
-        conditionalUseMainhand.addTest(name);
-        conditionalUseOffhand.addTest(name);
-        conditionalHoldMainhand.addTest(name);
-        conditionalHoldOffhand.addTest(name);
-        conditionArmor.addTest(name);
-        conditionalVehicle.addTest(name);
-        conditionalPassenger.addTest(name);
-        conditionTAC.addTest(name);
-
-        // A-07: a name that is a condition name but has no route through any of the classifiers above would be
-        // dropped silently; report each (model, name) once, with the reason. A name the model merely inherited from
-        // the built-in default is not this model's to report - see the parameter's javadoc.
+        SWING.computeIfAbsent(id, ignored -> new ConditionalSwing(true))
+            .addTest(name);
+        SWING_OFFHAND.computeIfAbsent(id, ignored -> new ConditionalSwing(false))
+            .addTest(name);
+        USE_MAINHAND.computeIfAbsent(id, ignored -> new ConditionalUse(true))
+            .addTest(name);
+        USE_OFFHAND.computeIfAbsent(id, ignored -> new ConditionalUse(false))
+            .addTest(name);
+        HOLD_MAINHAND.computeIfAbsent(id, ignored -> new ConditionalHold(true))
+            .addTest(name);
+        HOLD_OFFHAND.computeIfAbsent(id, ignored -> new ConditionalHold(false))
+            .addTest(name);
+        ARMOR.computeIfAbsent(id, ignored -> new ConditionArmor())
+            .addTest(name);
+        VEHICLE.computeIfAbsent(id, ignored -> new ConditionalVehicle())
+            .addTest(name);
+        PASSENGER.computeIfAbsent(id, ignored -> new ConditionalPassenger())
+            .addTest(name);
+        TAC.computeIfAbsent(id, ignored -> new ConditionTAC())
+            .addTest(name);
         ConditionNameDiagnostics.warnIfUnclassifiable(id, name, declaredByModel);
     }
 

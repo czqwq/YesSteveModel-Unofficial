@@ -20,6 +20,9 @@ import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.client.ClientPerfTimeline.DrawReport;
 import com.fox.ysmu.client.ClientPerfTimeline.DrawnKind;
+import com.fox.ysmu.client.ModelTargetRetention;
+import com.fox.ysmu.client.compat.AngelicaCompat;
+import com.fox.ysmu.client.debug.ModelDebugCapture;
 import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.client.model.CustomPlayerModel;
@@ -32,14 +35,16 @@ import com.fox.ysmu.data.EntityModelData;
 import com.fox.ysmu.data.NPCData;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.event.api.SpecialPlayerRenderEvent;
+import com.fox.ysmu.util.AnimatableCacheUtil;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
+import software.bernie.geckolib3.core.controller.PlaybackCapture;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
+import software.bernie.geckolib3.core.manager.AnimationData.PlayerSession;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.geo.GeoReplacedEntityRenderer;
 import software.bernie.geckolib3.geo.RenderContext;
-import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
@@ -48,10 +53,11 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
     private GeoModel geoModel;
     private final Set<ResourceLocation> warnedMissingModels = ConcurrentHashMap.newKeySet();
     /**
-     * Body draw calls that returned normally. {@link GeoReplacedEntityRenderer#doRender} can return without drawing
+     * Completed body outputs. {@link GeoReplacedEntityRenderer#doRender} can return without drawing
      * the model at all (an invisible entity has no render type) and catches exceptions thrown by the body render, so
      * the timeline cannot use that call alone as proof that this frame drew the body. The counter advances only after
-     * the engine's body render returned, and {@link #doRenderModel} compares it across one super call.
+     * the body render returns or a listener claims the output. {@link #doRenderModel} compares it across one super
+     * call.
      */
     private int completedBodyDraws;
 
@@ -100,17 +106,15 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         addLayer(new EtFuturumElytraLayer<>(this));
     }
 
-    /**
-     * The engine calls this only after its body-visible gate selected a render type, and only for the body itself.
-     * Advancing the counter after the default implementation returns makes "body draw returned" observable without
-     * changing any GL state or render decision. A body exception propagates to the parent's catch, so it leaves the
-     * counter untouched.
-     */
     @Override
-    public void render(GeoModel model, Object animatable, YsmRenderType type, float partialTicks, float red,
-        float green, float blue, float alpha) {
-        super.render(model, animatable, type, partialTicks, red, green, blue, alpha);
+    protected void onModelOutput() {
         completedBodyDraws++;
+        // IGeoRenderer.java:45-48. Only an actual output contributes to the animation owner's rate.
+        var player = animatable.getPlayer();
+        if (player != null) {
+            var session = installedSession(player, animatable.getMainModel());
+            if (session != null) session.poses.countRender(player);
+        }
     }
 
     @Override
@@ -225,6 +229,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
     @Nullable
     private DrawnModel resolveDrawnModel(EntityLivingBase entityObj, @Nullable ResourceLocation requested,
         boolean fallBackToDefault) {
+        ModelTargetRetention.requestMain(entityObj, requested);
         if (requested == null) {
             if (!fallBackToDefault) {
                 // No override at all, so there is no YSM model for an external renderer to claim.
@@ -255,6 +260,76 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
             default:
                 warnMissingModel(requested, entityObj);
                 return null;
+        }
+    }
+
+    /**
+     * WorldEntityUpdates.java:248-278. Keep the existing ready selection while a replacement is pending.
+     * A player outside the frustum may never reach doRender, including the first-person camera owner.
+     */
+    @Nullable
+    public GeoModel worldModel(EntityPlayer player) {
+        var requested = requestedModel(player);
+        ModelTargetRetention.requestMain(player, requested);
+        if (requested == null) return null;
+        if (!ClientModelManager.isModelReady(requested) && ClientModelManager.isModelAvailable(requested)) {
+            if (ClientModelManager.ensureGeometry(requested)) ClientModelManager.ensureAnimations(requested);
+        }
+        var applied = AppliedModelRegistry.applied(player);
+        var location = switch (selectDrawn(requested, applied, false)) {
+            case REQUESTED -> requested;
+            case APPLIED -> applied.mainModelId();
+            default -> null;
+        };
+        if (location == null) return null;
+        return GeckoLibCache.getInstance()
+            .getGeoModels()
+            .get(location);
+    }
+
+    /**
+     * AnimationParallelTicker.java:189-223 and EntityAnimation.java:184-197. Evaluate the world pose through
+     * the same event and model as a draw. PlayerPoses then serves the visible pass, including its original head
+     * angles. No render events, layers, texture binds or draw counters belong to this preparation.
+     */
+    public void sampleWorldPose(EntityPlayer player, float partialTicks) {
+        var previousEntity = animatable.getEntity();
+        var previousModel = animatable.getRequestedMainModel();
+        var previousTexture = animatable.getTexture();
+        float previousHead = CustomPlayerModel.FIRST_PERSON_HEAD_POS;
+        var provider = (CustomPlayerModel) modelProvider;
+        try {
+            var drawn = resolveDrawnModel(player, applyEntityModel(player), false);
+            if (drawn == null) return;
+            GeoModel model = provider.getModel(drawn.location());
+            if (model == null) return;
+            var texture = animatable.resolvedTexture();
+            AppliedModelRegistry.install(player, drawn.location(), texture);
+            var session = installedSession(player, animatable.getMainModel());
+            if (session != null && !session.poses.needsWorldSample(player, model, texture, partialTicks)) return;
+            VehicleRenderer.worldPassengerPose(player, partialTicks);
+            var original = ModelPoseSnapshot.capture(model);
+            try {
+                MolangPhysicsRuntime.setBoneTracking(
+                    true,
+                    getWidthScale(animatable),
+                    getHeightScale(animatable),
+                    getWidthScale(animatable),
+                    animatable.getMainModel());
+                provider.setLivingAnimations(
+                    animatable,
+                    getUniqueID(player),
+                    buildAnimationEvent(player, partialTicks, animatable));
+            } finally {
+                MolangPhysicsRuntime.setBoneTracking(false, 1.0F, 1.0F, 1.0F, null);
+                provider.clearHeadPoseOffsets();
+                original.restore();
+            }
+        } finally {
+            CustomPlayerModel.FIRST_PERSON_HEAD_POS = previousHead;
+            animatable.setEntity(previousEntity);
+            animatable.setMainModel(previousModel);
+            animatable.setTexture(previousTexture);
         }
     }
 
@@ -320,7 +395,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
             super.doRender(entityObj, x, y, z, entityYaw, partialTicks);
             // The parent returns normally for an invisible entity (it has no render type, so the body is skipped) and
             // catches a body exception, so its return value alone is not proof of a drawn frame. Compare the body
-            // render counter across this call: only a body render that returned normally advances it. The world view
+            // render counter across this call: a completed body or listener-owned output advances it. The world view
             // only measures the local player; the HUD paper doll and the GUI previews are inside preview brackets
             // and are ignored by the timeline. A requested built-in default is reported like any other request and
             // the timeline treats it as a waiting frame, so it can never start the post-target window.
@@ -352,11 +427,12 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
             // which is every entity this port previews.
         } finally {
             MolangPhysicsRuntime.setBoneTracking(false, 1.0F, 1.0F, 1.0F, null);
+            ((CustomPlayerModel) modelProvider).clearHeadPoseOffsets();
             if (pose != null) {
                 pose.restore();
             }
         }
-        return true;
+        return completedBodyDraws != bodyDrawsBefore;
     }
 
     /**
@@ -412,6 +488,11 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         CustomPlayerEntity eventAnimatable) {
         AnimationEvent<CustomPlayerEntity> event = super.buildAnimationEvent(entity, partialTicks, eventAnimatable);
         event.setRenderContext(renderContextFor(eventAnimatable));
+        // PhysicsCapture.java:40-48,61-72. Borrow a new recorder for this local world advance only.
+        if (ModelDebugCapture.capturingPlayback() && entity == Minecraft.getMinecraft().thePlayer
+            && event.getRenderContext() == RenderContext.NONE) {
+            event.setPlaybackCapture(new PlaybackCapture());
+        }
         return event;
     }
 
@@ -428,7 +509,8 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
             return RenderContext.firstPersonPass();
         }
         RenderContext preview = currentPreviewContext();
-        return preview == null ? RenderContext.NONE : preview;
+        if (preview != null) return preview;
+        return AngelicaCompat.isRenderingShadow() ? RenderContext.SHADOW : RenderContext.NONE;
     }
 
     /**
@@ -638,6 +720,10 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
     }
 
     private void warnMissingModel(ResourceLocation location, EntityLivingBase entityObj) {
+        if (ClientModelManager.isDefaultModelId(location) && (ClientModelManager.isFallbackInitializing()
+            || ClientModelManager.isFallbackAvailable() && hasGeometry(location))) {
+            return;
+        }
         if (warnedMissingModels.add(location)) {
             ysmu.LOG.warn(
                 "YSM model {} is not loaded on this client; entity {} keeps its own renderer",
@@ -757,6 +843,21 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         if (this.geoModel == released) {
             this.geoModel = null;
         }
+    }
+
+    @Nullable
+    public PlayerSession installedSession(EntityPlayer player, ResourceLocation mainId) {
+        var data = animatable.getFactory()
+            .existing(getUniqueID(player));
+        return data == null ? null : data.playerSession(mainId);
+    }
+
+    public void retirePlayerAnimation(EntityPlayer player, ResourceLocation model) {
+        animatable.getFactory()
+            .dispose(getUniqueID(player));
+        var arm = AnimatableCacheUtil.ANIMATABLE_CACHE.getIfPresent(ModelIdUtil.getArmId(model));
+        if (arm instanceof CustomFirstPersonArmEntity hand) hand.getFactory()
+            .dispose(hand.hashCode());
     }
 
     /**

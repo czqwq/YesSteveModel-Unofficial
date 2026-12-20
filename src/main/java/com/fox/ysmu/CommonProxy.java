@@ -3,6 +3,7 @@ package com.fox.ysmu;
 import com.fox.ysmu.command.YsmCommand;
 import com.fox.ysmu.compat.ServerUtilitiesCompat;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.storage.CacheMaintenance;
 import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.SyncPlayerMotionState;
@@ -10,7 +11,9 @@ import com.fox.ysmu.network.message.SyncStarModels;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Loader;
+import cpw.mods.fml.common.discovery.ASMDataTable;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
+import cpw.mods.fml.common.event.FMLLoadCompleteEvent;
 import cpw.mods.fml.common.event.FMLPostInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
 import cpw.mods.fml.common.event.FMLServerStartingEvent;
@@ -24,6 +27,14 @@ public class CommonProxy {
         // 评审 13：目录由 NativeLoader.load 自己创建，所以它可以在扫描前加载。先加载再派发扫描，
         // 避免工作线程在扫描途中触发惰性加载和 attempted/available 的可见性竞态。
         NativeLoader.ensureLoaded();
+        ServerModelManager.initializeModelRoots(
+            event.getModConfigurationDirectory()
+                .toPath()
+                .toAbsolutePath()
+                .normalize()
+                .getParent(),
+            System.getenv());
+        CacheMaintenance.initialize();
         if (FMLCommonHandler.instance()
             .getSide()
             .isServer()) {
@@ -47,6 +58,8 @@ public class CommonProxy {
 
     // postInit "Handle interaction with other mods, complete your setup based on this." (Remove if not needed)
     public void postInit(FMLPostInitializationEvent event) {}
+
+    public void loadComplete(FMLLoadCompleteEvent event, ASMDataTable scan) {}
 
     /**
      * 注册服务端命令，并在同一事件里把 {@code /ysm} 的各子命令权限节点登记给 ServerUtilities（若已安装）。

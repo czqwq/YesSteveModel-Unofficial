@@ -48,8 +48,8 @@ public final class OpusDebugProbe {
                     remote.setPosition(mc.thePlayer.posX + 5, mc.thePlayer.posY, mc.thePlayer.posZ);
                     // This isolated sound holder must not be rendered as a different default model: that would
                     // legitimately replace its resource context and stop its sounds before the playback check.
-                    MolangSoundPlayback.bindOwner(mc.thePlayer, model, a);
-                    MolangSoundPlayback.bindOwner(remote, model, b);
+                    MolangSoundPlayback.bindOwner(mc.thePlayer, model);
+                    MolangSoundPlayback.bindOwner(remote, model);
                     check(play(a, false, 4), "start local looping Opus");
                     check(play(b, false, 4), "start remote looping Opus with same id");
                     check(play(ui, true, 4), "start GUI looping Opus");
@@ -102,12 +102,20 @@ public final class OpusDebugProbe {
                 }
                 case 2 -> {
                     if (!elapsed(2500)) return false;
+                    boolean rewound = looped(aSource) && looped(bSource) && looped(uiSource);
+                    boolean retired = !YSMSoundManager.activeSoundNamesOf(YSMSoundManager.ownerKey(mc.thePlayer))
+                        .contains("probe") && sources().keySet()
+                            .stream()
+                            .noneMatch(name -> name.startsWith("ysm_") && !name.startsWith("ysm_molang_"));
+                    boolean reused = CodecOpus.retainedPcmBytes() >= 54576 * 2 && CodecOpus.modelCapacity()
+                        .decodedBytes() >= 54576 * 2;
+                    if ((!rewound || !retired || !reused) && !elapsed(5000)) return false;
                     diagnose(aSource);
                     diagnose(bSource);
                     diagnose(uiSource);
-                    check(
-                        looped(aSource) && looped(bSource) && looped(uiSource),
-                        "three loop sources decode at least three complete passes and stay active");
+                    check(rewound, "three loop sources play at least three complete passes and stay active");
+                    check(retired, "legacy one-shot retires both its registry entry and SoundSystem source");
+                    check(reused, "current loop borrows retained model PCM");
                     check(!play(b, false, 4), "busy id rejected without replacement");
                     check(MolangSoundPlayback.stop(a, -71), "selective stop accepts local id");
                     check(play(b, false, 5), "replacement creates a new Opus instance");
@@ -152,21 +160,62 @@ public final class OpusDebugProbe {
                             .stream()
                             .noneMatch(s -> s.startsWith("ysm_molang_")),
                         "one-shot reaches EOF and source is removed");
-                    check(play(a, false, 4), "start loop before global clear");
+                    check(play(a, false, 4), "start loop for host controls");
                     next();
                 }
                 case 6 -> {
+                    aSource = sources().values()
+                        .stream()
+                        .filter(s -> s.sourcename.startsWith("ysm_molang_") && s.playing())
+                        .map(s -> s.sourcename)
+                        .findFirst()
+                        .orElse(null);
+                    if (aSource == null && !elapsed(5000)) return false;
+                    check(aSource != null, "model source is playing before host pause");
+                    mc.getSoundHandler()
+                        .pauseSounds();
+                    next();
+                }
+                case 7 -> {
+                    Source source = sources().get(aSource);
+                    boolean paused = source != null && source.paused();
+                    if (!paused && !elapsed(5000)) return false;
+                    check(paused, "host pause reaches the direct model stream");
+                    mc.getSoundHandler()
+                        .resumeSounds();
+                    next();
+                }
+                case 8 -> {
+                    if (!live(aSource) && !elapsed(5000)) return false;
+                    check(live(aSource), "host resume continues the same model source");
+                    mc.getSoundHandler()
+                        .stopSounds();
+                    next();
+                }
+                case 9 -> {
+                    boolean removed = !sources().containsKey(aSource);
+                    if (!removed && !elapsed(5000)) return false;
+                    check(removed, "host stop removes the direct model source");
+                    check(play(a, false, 4), "start loop before global clear");
+                    next();
+                }
+                case 10 -> {
                     if (!elapsed(400)) return false;
                     MolangSoundPlayback.clear();
                     next();
                 }
-                case 7 -> {
+                case 11 -> {
                     if (!elapsed(400)) return false;
-                    check(
-                        sources().keySet()
-                            .stream()
-                            .noneMatch(s -> s.startsWith("ysm_molang_")),
-                        "reload/disconnect clear releases Opus sources");
+                    boolean removed = sources().keySet()
+                        .stream()
+                        .noneMatch(s -> s.startsWith("ysm_molang_"));
+                    var usage = CodecOpus.modelCapacity();
+                    boolean idle = usage.active() == 0 && usage.preparing() == 0
+                        && usage.encodedBytes() == 0
+                        && usage.decodedBytes() == 0;
+                    if ((!removed || !idle) && !elapsed(5000)) return false;
+                    check(removed, "reload/disconnect clear releases Opus sources");
+                    check(idle, "all live model audio reservations released after clear " + usage);
                     cleanup();
                     done = true;
                     ysmu.LOG.info("[YSMU-DEBUG][OPUS] RESULT pass={} fail=0", passed);
@@ -212,7 +261,7 @@ public final class OpusDebugProbe {
         }
         Field field = Source.class.getDeclaredField("codec");
         field.setAccessible(true);
-        CodecOpus codec = (CodecOpus) field.get(source);
+        if (!(field.get(source) instanceof CodecOpus codec)) return;
         ysmu.LOG.info(
             "[YSMU-DEBUG][OPUS] loop source={} active={} playing={} stopped={} paused={} preload={} loop={} initializes={} frames={} eof={}",
             name,
@@ -232,7 +281,7 @@ public final class OpusDebugProbe {
         if (source == null || !source.toLoop || !source.active() || source.stopped()) return false;
         Field field = Source.class.getDeclaredField("codec");
         field.setAccessible(true);
-        CodecOpus codec = (CodecOpus) field.get(source);
+        if (!(field.get(source) instanceof CodecOpus codec)) return false;
         return codec.initializations() >= 3 && codec.framesRead() >= 3 * 54576;
     }
 
@@ -253,6 +302,8 @@ public final class OpusDebugProbe {
     }
 
     private void cleanup() {
+        if (phase == 7) mc.getSoundHandler()
+            .resumeSounds();
         MolangSoundPlayback.stopAll(a);
         MolangSoundPlayback.stopAll(b);
         MolangSoundPlayback.stopAll(ui);

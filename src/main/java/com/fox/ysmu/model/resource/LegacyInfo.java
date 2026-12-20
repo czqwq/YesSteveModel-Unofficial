@@ -106,6 +106,7 @@ public final class LegacyInfo {
             metadata = new RawYsmModel.RawMetadata();
             model.metadata = metadata;
         }
+        metadata.declared = true;
         String name = text(info, "name");
         if (isBlank(metadata.name) && !isBlank(name)) {
             metadata.name = name;
@@ -114,9 +115,10 @@ public final class LegacyInfo {
         if (isBlank(metadata.tips) && !isBlank(tips)) {
             metadata.tips = tips;
         }
-        String license = text(info, "license");
-        if (isBlank(metadata.licenseType) && !isBlank(license)) {
-            metadata.licenseType = license;
+        // LegacyManifestBuilder.java:84-91 and ExtraInfo.java:15 preserve an explicit empty license.
+        if (isBlank(metadata.licenseType)) {
+            String license = text(info, "license");
+            metadata.licenseType = license == null ? "All Rights Reserved" : license;
         }
         if (metadata.authors.isEmpty()) {
             JsonArray authors = array(info, "authors");

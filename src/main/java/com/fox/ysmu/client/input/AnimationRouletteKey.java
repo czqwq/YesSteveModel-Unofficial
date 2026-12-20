@@ -5,8 +5,8 @@ import net.minecraft.client.settings.KeyBinding;
 
 import org.lwjgl.input.Keyboard;
 
-import com.fox.ysmu.Config;
 import com.fox.ysmu.client.gui.AnimationRouletteScreen;
+import com.fox.ysmu.client.gui.debug.DebugOverlay;
 import com.gtnewhorizon.gtnhlib.eventbus.EventBusSubscriber;
 
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -55,6 +55,9 @@ public class AnimationRouletteKey {
         // LOCK_EXTRA_ANIMATION 取反，**不判断界面**（轮盘开着时按锁定键，按钮上的文案要立刻跟着变）。
         // 这里同样先消费 pressTime（CU-04 的那条一次性信号），再取反。
         boolean lockPressed = LOCK_ROULETTE_KEY.isPressed();
+        if (DebugOverlay.isSearching()) {
+            return;
+        }
         if (lockPressed) {
             WheelAnimationLock.switchLock();
         }
@@ -66,7 +69,7 @@ public class AnimationRouletteKey {
         // block there (closing an open roulette included), so it is checked here, before the toggle. The lock key
         // above is deliberately not gated: upstream toggles LOCK_EXTRA_ANIMATION unconditionally
         // (PlayerMoveEvent.java:28-29).
-        if (ServerSwitchState.isRemoteChannelPresent() && !Config.CAN_SWITCH_MODEL) {
+        if (ServerSwitchState.isServerModelSwitchBlocked()) {
             return;
         }
         // 轮盘键是**开关**，上游如此：它的 keyPressed 命中 ANIMATION_ROULETTE_KEY 就 onClose

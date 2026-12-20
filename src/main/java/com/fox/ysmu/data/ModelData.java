@@ -10,6 +10,7 @@ import javax.annotation.Nullable;
 
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.resource.mxc.PlayerPhysics;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 
 import software.bernie.geckolib3.geo.raw.pojo.RawGeoModel;
@@ -216,6 +217,28 @@ public final class ModelData {
         Map<String, Map<Integer, byte[]>> components, @Nullable Map<String, String> links,
         @Nullable String previewAnimation, boolean disablePreviewRotation,
         @Nullable Map<String, Map<String, String>> languageFiles) {
+        this(
+            modelId,
+            type,
+            geo,
+            texture,
+            animation,
+            guiImages,
+            wheelDeclarations,
+            components,
+            links,
+            previewAnimation,
+            disablePreviewRotation,
+            languageFiles,
+            "");
+    }
+
+    /** The server needs the same player texture key as the geometry, even when it only writes a legacy cache. */
+    public ModelData(String modelId, Type type, Map<String, byte[]> geo, Map<String, byte[]> texture,
+        Map<String, byte[]> animation, @Nullable Map<String, byte[]> guiImages, WheelDeclarations wheelDeclarations,
+        Map<String, Map<Integer, byte[]>> components, @Nullable Map<String, String> links,
+        @Nullable String previewAnimation, boolean disablePreviewRotation,
+        @Nullable Map<String, Map<String, String>> languageFiles, String declaredDefaultTexture) {
         Map<String, Map<Integer, byte[]>> copied = new LinkedHashMap<>();
         for (Map.Entry<String, Map<Integer, byte[]>> base : components.entrySet()) {
             if (!texture.containsKey(base.getKey())) throw new IllegalArgumentException("PBR base is not a texture");
@@ -254,7 +277,7 @@ public final class ModelData {
         this.animation = animation;
         this.guiImages = guiImages == null || guiImages.isEmpty() ? Collections.emptyMap()
             : Collections.unmodifiableMap(new LinkedHashMap<>(guiImages));
-        this.info = new ServerModelInfo(playerTextureNames(), type);
+        this.info = new ServerModelInfo(playerTextureNames(), type, declaredDefaultTexture);
     }
 
     /**
@@ -298,7 +321,8 @@ public final class ModelData {
             links,
             previewAnimation,
             disablePreviewRotation,
-            languageFiles);
+            languageFiles,
+            info.getDeclaredDefaultTexture());
     }
 
     public Map<String, byte[]> getModel() {
@@ -423,6 +447,16 @@ public final class ModelData {
 
     public void setBakeIdentity(String bakeIdentity) {
         this.bakeIdentity = bakeIdentity;
+    }
+
+    private transient PlayerPhysics playerPhysics;
+
+    public PlayerPhysics getPlayerPhysics() {
+        return playerPhysics;
+    }
+
+    public void setPlayerPhysics(PlayerPhysics physics) {
+        playerPhysics = physics;
     }
 
     /**

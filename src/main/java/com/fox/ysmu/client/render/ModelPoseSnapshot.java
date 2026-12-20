@@ -32,21 +32,17 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * open (one capture per tile bake, and the tile rate is the whole point of {@code PreviewRefreshPolicy}), so the
  * previous implementation - one {@code BonePose} object per bone plus the list holding them - was pure garbage at
  * exactly the rate the screen was tuned to: 344 bones of {@code wine_fox/05_magical} meant ~19 KB of short-lived
- * objects per bake. The values are nine floats per bone, so they are stored in one growable {@code float[]} here and
- * the instance itself comes from a small pool; a steady-state capture allocates nothing. The pool is a render-thread
- * structure (every caller is a draw path, and {@code capture}/{@code restore} bracket a single draw), so it needs no
- * locking.
- * <p>
- * The bones are held only for the duration of the bracket: {@link #restore()} writes the values back, drops every
- * bone reference and only then returns the snapshot to the pool, so a pooled snapshot cannot keep geometry alive after
- * the resource framework releases it.
+ * objects per bake. Transform, pivot, material and visibility use sixteen floats per bone in one growable array.
+ * Draw brackets call {@link #restore()} to restore the pose and return the storage to the render-thread pool.
+ * PlayerPoses retains the unmodified pose in the installed session for skipped animation frames. It calls
+ * {@link #release()} on replacement, geometry release or world exit. Pooled snapshots hold no bone references.
  */
 public final class ModelPoseSnapshot {
 
     /**
      * position X/Y/Z, rotation X/Y/Z, scale X/Y/Z - {@link software.bernie.geckolib3.core.processor.IBone}'s transform.
      */
-    private static final int STRIDE = 9;
+    private static final int STRIDE = 16;
 
     /** Maximum number of nested open snapshots kept for reuse; a preview inside a draw is the deepest nesting. */
     private static final int MAX_POOLED = 4;
@@ -106,6 +102,14 @@ public final class ModelPoseSnapshot {
         this.pose[value + 6] = bone.getScaleX();
         this.pose[value + 7] = bone.getScaleY();
         this.pose[value + 8] = bone.getScaleZ();
+        this.pose[value + 9] = bone.getPivotX();
+        this.pose[value + 10] = bone.getPivotY();
+        this.pose[value + 11] = bone.getPivotZ();
+        this.pose[value + 12] = bone.getRenderColor();
+        this.pose[value + 13] = bone.getRenderTransparency();
+        this.pose[value + 14] = bone.getRenderGlow();
+        this.pose[value + 15] = (bone.isHidden() ? 1 : 0) | (bone.childBonesAreHiddenToo() ? 2 : 0)
+            | (bone.cubesAreHidden() ? 4 : 0);
         index++;
         for (GeoBone child : bone.childBones) {
             index = collect(child, index);
@@ -120,11 +124,16 @@ public final class ModelPoseSnapshot {
      * putting the same instance into the pool twice.
      */
     public void restore() {
+        apply();
+        release();
+    }
+
+    /** Replay a published pose after another draw has used the same geometry. */
+    public void apply() {
         int n = this.count;
         if (n == 0) {
             return;
         }
-        this.count = 0;
         GeoBone[] bones = this.bones;
         float[] pose = this.pose;
         int value = 0;
@@ -139,7 +148,23 @@ public final class ModelPoseSnapshot {
             bone.setScaleX(pose[value++]);
             bone.setScaleY(pose[value++]);
             bone.setScaleZ(pose[value++]);
+            bone.setPivotX(pose[value++]);
+            bone.setPivotY(pose[value++]);
+            bone.setPivotZ(pose[value++]);
+            int color = (int) pose[value++];
+            bone.setRenderColor(color, color >> 8, color >> 16);
+            bone.setRenderTransparency((int) pose[value++]);
+            bone.setRenderGlow((int) pose[value++]);
+            int flags = (int) pose[value++];
+            bone.setHidden((flags & 1) != 0, (flags & 2) != 0);
+            bone.setCubesHidden((flags & 4) != 0);
         }
+    }
+
+    public void release() {
+        int n = count;
+        if (n == 0) return;
+        count = 0;
         // The pooled instance must not pin the geometry it was taken from.
         Arrays.fill(bones, 0, n, null);
         if (POOL.size() < MAX_POOLED) {

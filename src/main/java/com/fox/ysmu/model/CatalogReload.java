@@ -18,7 +18,12 @@ public final class CatalogReload<T> {
 
     private static final class Job {
 
+        final Consumer<Runnable> owner;
         volatile Runnable completion;
+
+        Job(Consumer<Runnable> owner) {
+            this.owner = owner;
+        }
     }
 
     public CatalogReload(Executor worker, Consumer<Runnable> ownerQueue) {
@@ -31,7 +36,13 @@ public final class CatalogReload<T> {
     }
 
     public boolean start(Runnable admitted, Supplier<T> prepare, Consumer<T> publish, Consumer<Throwable> failed) {
-        Job job = new Job();
+        return start(admitted, prepare, publish, failed, ownerQueue);
+    }
+
+    /** The integrated server and the local scanner share one catalog and its busy gate, but drain different queues. */
+    boolean start(Runnable admitted, Supplier<T> prepare, Consumer<T> publish, Consumer<Throwable> failed,
+        Consumer<Runnable> owner) {
+        Job job = new Job(owner);
         if (!active.compareAndSet(null, job)) {
             return false;
         }
@@ -62,7 +73,7 @@ public final class CatalogReload<T> {
             job.completion = null;
             return;
         }
-        ownerQueue.accept(() -> {
+        job.owner.accept(() -> {
             Runnable action = job.completion;
             job.completion = null;
             if (active.get() != job || action == null) {

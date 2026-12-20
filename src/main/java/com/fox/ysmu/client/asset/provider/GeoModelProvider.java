@@ -3,8 +3,10 @@ package com.fox.ysmu.client.asset.provider;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ModelResourceDiagnostics;
 import com.fox.ysmu.client.asset.AssetProvider;
 import com.fox.ysmu.client.asset.ReleaseMode;
+import com.fox.ysmu.client.model.CustomPlayerModel;
 
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
@@ -33,22 +35,26 @@ public final class GeoModelProvider implements AssetProvider<ResourceLocation, G
 
     @Override
     public void apply(ResourceLocation geoId, GeoModel geo) {
+        ClientModelManager.bindLocators(geoId, geo);
         GeckoLibCache.getInstance()
             .getGeoModels()
             .put(geoId, geo);
+        ModelResourceDiagnostics.published(geoId, geo);
     }
 
     @Override
     public void release(ResourceLocation geoId, GeoModel geo, ReleaseMode mode) {
         if (mode != ReleaseMode.GPU_ONLY) {
+            // ModelRenderTargetCache.java:430-461 only unlinks the retiring publication, never its replacement.
             GeckoLibCache.getInstance()
                 .getGeoModels()
-                .remove(geoId);
+                .remove(geoId, geo);
             // 参考 GeoModelProvider.java:37 调 CustomPlayerModel.clearInjectedCache(geoId)：
             // 本仓无虚拟骨骼注入，没有标记可清（见类 javadoc）。
             // 还要让模型实例松开对这份几何的强引用（currentModel / 骨骼登记）——
             // 只从 GeckoLibCache 里移除的话，堆内存释放不掉，见 onGeoModelReleased 的说明。
-            com.fox.ysmu.client.model.CustomPlayerModel.onGeoModelReleased(geo);
+            ModelResourceDiagnostics.released(geo);
+            CustomPlayerModel.onGeoModelReleased(geo);
         }
     }
 

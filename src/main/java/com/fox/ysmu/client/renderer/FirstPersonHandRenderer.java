@@ -21,7 +21,9 @@ import org.lwjgl.opengl.GL12;
 import org.lwjgl.util.glu.Project;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientProxy;
+import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.animation.AnimationDomain;
 import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
@@ -470,7 +472,8 @@ public final class FirstPersonHandRenderer {
         }
 
         ExtendedModelInfo eep = ExtendedModelInfo.get(player);
-        if (eep == null) {
+        // CustomFirstPersonArmEntity.java:55-60 requires the paired body to allow presentation.
+        if (eep == null || eep.isDisabled()) {
             return null;
         }
         ResourceLocation requested = eep.getModelId();
@@ -480,7 +483,8 @@ public final class FirstPersonHandRenderer {
         // The arm model is built together with the rest of the model, on demand. Ask for it here so a player who is
         // holding nothing but looking at their own hand still gets the model built; the lookup below stays null-safe
         // for the few frames before that finishes.
-        com.fox.ysmu.client.ClientModelManager.ensureGeometry(requested);
+        ModelTargetRetention.request(player, requested);
+        ClientModelManager.ensureGeometry(requested);
         // ...but the arm geometry outlives a connection in the engine's cache while this connection's textures do
         // not, and this path binds the model's texture directly (see renderCustomEmptyMainHand). A stale arm from the
         // previous server would therefore bind a texture that has not been uploaded, so the custom hand waits for
@@ -494,10 +498,10 @@ public final class FirstPersonHandRenderer {
         // upstream's arm target simply not being loaded.
         ResourceLocation modelId = requested;
         ResourceLocation textureId = eep.getSelectTexture();
-        if (!com.fox.ysmu.client.ClientModelManager.isModelReady(requested)) {
+        if (!ClientModelManager.isModelReady(requested)) {
             AppliedModelRegistry.Applied applied = AppliedModelRegistry.applied(player);
-            if (!com.fox.ysmu.client.ClientModelManager.hasModelContent(requested) || applied == null
-                || !com.fox.ysmu.client.ClientModelManager.isModelReady(applied.mainModelId())) {
+            if (!ClientModelManager.hasModelContent(requested) || applied == null
+                || !ClientModelManager.isModelReady(applied.mainModelId())) {
                 return null;
             }
             // Applied records store the engine /main key; arm lookup and model metadata need its root.

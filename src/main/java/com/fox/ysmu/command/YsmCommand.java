@@ -27,6 +27,7 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.event.ClickEvent;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.IChatComponent;
 import net.minecraft.util.ResourceLocation;
@@ -37,19 +38,27 @@ import org.apache.commons.io.filefilter.FileFileFilter;
 import org.apache.commons.lang3.StringUtils;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.Tags;
 import com.fox.ysmu.api.ModelAuthorization;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.compat.ServerUtilitiesCompat;
+import com.fox.ysmu.diagnostics.RuntimeTrace;
 import com.fox.ysmu.eep.ExtendedAuthModels;
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.ModelExportService;
 import com.fox.ysmu.model.ReloadProgress;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.ServerPreviews;
+import com.fox.ysmu.model.catalog.ModelId;
+import com.fox.ysmu.model.catalog.ModelSelector;
+import com.fox.ysmu.model.catalog.ServerModelSelectors;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.manage.ServerModelManage;
 import com.fox.ysmu.model.upload.ModelUploadTarget;
 import com.fox.ysmu.model.upload.ServerModelUploadManager;
 import com.fox.ysmu.network.ModelGrantSync;
 import com.fox.ysmu.network.NetworkHandler;
+import com.fox.ysmu.network.message.HandshakeMessage;
 import com.fox.ysmu.network.message.PacketEvalMolang;
 import com.fox.ysmu.network.message.PacketQueryMolangVar;
 import com.fox.ysmu.network.message.PacketResetMolang;
@@ -99,7 +108,8 @@ public class YsmCommand extends CommandBase {
      * after {@code play} because that is where {@code command/RootCommand.java:21-22} registers it.
      */
     private static final String[] HELP_TOPICS = { "reload", "reload_status", "play", "molang", "playsound", "buffer",
-        "setgamepath", "welcome", "sync", "reset", "auth", "model", "upload", "manage", "debug", "ysmclient" };
+        "setgamepath", "welcome", "sync", "ping", "reset", "auth", "model", "export", "export-all", "cache", "upload",
+        "manage", "debug", "ysmclient" };
 
     /**
      * The literal word upstream's play command treats as "stop instead of play"
@@ -121,15 +131,8 @@ public class YsmCommand extends CommandBase {
      */
     private static final String[] AUTH_ACTIONS = { "add", "remove", "all", "clear" };
 
-    /**
-     * The action words of {@code /ysm model <action>} that this port dispatches - upstream's literal {@code set}
-     * ({@code command/sub/ModelCommand.java:41}). Upstream's other three model literals are deliberately not ported:
-     * {@code reload} ({@code :36}, the same rebuild as this port's {@code /ysm reload}), {@code errors} ({@code :37},
-     * a scan-error list this port keeps as log lines) and {@code disable} ({@code :38-40}, which sets a
-     * {@code ModelInfoCapability.disabled} flag this port does not carry - nothing would read it, so dispatching it
-     * would be dead state).
-     */
-    private static final String[] MODEL_ACTIONS = { "set" };
+    /** Upstream command/sub/ModelCommand.java:38-51. */
+    private static final String[] MODEL_ACTIONS = { "set", "disable", "reload", "errors", "gen-preview" };
 
     /**
      * The subcommands exempt from the level-2 re-check inside {@link #processCommand}: every one of them either runs
@@ -152,7 +155,7 @@ public class YsmCommand extends CommandBase {
         // The reference's own usage line (YsmCommand:38), now that every subcommand it lists exists here. The list is
         // the reference's, not an inventory: /ysm auth and /ysm model are upstream's two authorization subcommands and
         // are documented by /ysm help (HELP_TOPICS) rather than by rewriting this string.
-        return "/ysm <reload|reload_status|play|playsound|setgamepath|buffer|welcome|debug|reset|sync|help> [args] (type /ysm help for details)";
+        return "/ysm <reload|reload_status|play|playsound|setgamepath|buffer|welcome|debug|reset|sync|ping|export|export-all|cache|help> [args] (type /ysm help for details)";
     }
 
     @Override
@@ -207,6 +210,7 @@ public class YsmCommand extends CommandBase {
                 args,
                 "reload",
                 "reload_status",
+                "trace",
                 "play",
                 "molang",
                 "playsound",
@@ -216,12 +220,22 @@ public class YsmCommand extends CommandBase {
                 "debug",
                 "reset",
                 "sync",
+                "ping",
+                "cache",
+                "export",
+                "export-all",
                 "auth",
                 "model",
                 "upload",
                 "manage",
                 "help");
         }
+        if (args.length > 1 && "cache".equalsIgnoreCase(args[0]))
+            return getListOfStringsMatchingLastWord(args, CacheCommand.suggestions(args));
+        if (args.length == 2 && "export".equalsIgnoreCase(args[0]) && sender.canCommandSenderUseCommand(2, "ysm"))
+            return getListOfStringsFromIterableMatchingLastWord(args, authModelSuggestions());
+        if (args.length > 1 && "trace".equalsIgnoreCase(args[0]))
+            return getListOfStringsMatchingLastWord(args, TraceCommand.suggestions(false, args.length));
         if (args.length == 2) {
             if ("reload".equalsIgnoreCase(args[0])) {
                 return getListOfStringsMatchingLastWord(args, "fast", "full");
@@ -243,7 +257,9 @@ public class YsmCommand extends CommandBase {
                 return getListOfStringsMatchingLastWord(args, MOLANG_ACTIONS);
             }
             if ("model".equalsIgnoreCase(args[0])) {
-                return getListOfStringsMatchingLastWord(args, MODEL_ACTIONS);
+                return sender.canCommandSenderUseCommand(2, "ysm")
+                    ? getListOfStringsMatchingLastWord(args, MODEL_ACTIONS)
+                    : getListOfStringsMatchingLastWord(args, "set", "disable", "reload", "errors");
             }
             if ("upload".equalsIgnoreCase(args[0])) {
                 // phase55: /ysm upload <auth|custom> <path>; the two roots are the only target words the command and
@@ -282,9 +298,13 @@ public class YsmCommand extends CommandBase {
             }
             // /ysm model set <targets> ...: upstream's targets argument is EntityArgument.players()
             // (command/sub/ModelCommand.java:42), the same selector-or-name slot /ysm auth completes.
-            if ("model".equalsIgnoreCase(args[0]) && "set".equalsIgnoreCase(args[1])) {
+            if ("model".equalsIgnoreCase(args[0])
+                && ("set".equalsIgnoreCase(args[1]) || "disable".equalsIgnoreCase(args[1]))) {
                 return playerNameSuggestions(args);
             }
+        }
+        if (args.length == 4 && "model".equalsIgnoreCase(args[0]) && "disable".equalsIgnoreCase(args[1])) {
+            return getListOfStringsMatchingLastWord(args, "true", "false");
         }
         // /ysm auth <targets> add|remove <model>: the same model names the command accepts (upstream suggests its
         // catalog's model paths here, command/sub/AuthCommand.java:31,34). /ysm model set's model slot is the same
@@ -297,21 +317,27 @@ public class YsmCommand extends CommandBase {
         // /ysm model set <targets> <model> <texture>: the chosen model's own texture names (upstream suggests its
         // whole texture registry here, ModelCommand.java:46, CommandRegistry.ALL_TEXTURES; this server keeps textures
         // per model, see textureNamesOf).
-        if (args.length == 5 && "model".equalsIgnoreCase(args[0]) && "set".equalsIgnoreCase(args[1])) {
-            ResourceLocation modelId = ModelAuthorization.resolveModelArgument(stripOneQuotePair(args[3]));
-            Set<String> names = modelId == null ? null : textureNamesOf(modelId);
-            return names == null ? null : getListOfStringsFromIterableMatchingLastWord(args, textureSuggestions(names));
+        if (args.length >= 5 && "model".equalsIgnoreCase(args[0]) && "set".equalsIgnoreCase(args[1])) {
+            try {
+                var parsed = ModelSelectorArgument.parse(args, 3);
+                if (parsed.next() != args.length - 1) return null;
+                ResourceLocation modelId = ModelAuthorization.resolveModelArgument(parsed.value());
+                Set<String> names = modelId == null ? null : textureNamesOf(modelId);
+                if (names == null) return null;
+                return getListOfStringsFromIterableMatchingLastWord(
+                    args,
+                    textureSuggestions(names).stream()
+                        .map(ModelSelectorArgument::quote)
+                        .toList());
+            } catch (IllegalArgumentException unfinished) {
+                return null;
+            }
         }
         // /ysm molang execute <targets> <expression>: upstream's last argument is
         // StringArgumentType.greedyString() (MolangCommand.java:30), i.e. free text the server cannot suggest; the
         // placeholder follows the same convention /ysm upload and /ysm setgamepath use for their free-text slots.
         if (args.length >= 4 && "molang".equalsIgnoreCase(args[0])) {
             return getListOfStringsMatchingLastWord(args, "<expression>");
-        }
-        // /ysm model set <targets> <model> <texture> [ignore_auth]: upstream's BoolArgumentType.bool() slot
-        // (ModelCommand.java:48).
-        if (args.length == 6 && "model".equalsIgnoreCase(args[0]) && "set".equalsIgnoreCase(args[1])) {
-            return getListOfStringsMatchingLastWord(args, "true", "false");
         }
         return null;
     }
@@ -338,7 +364,8 @@ public class YsmCommand extends CommandBase {
     }
 
     /**
-     * {@code /ysm <reload|play|playsound|setgamepath|buffer|welcome|debug|reset|sync|help>}: the whole command surface
+     * {@code /ysm <reload|play|playsound|setgamepath|buffer|welcome|debug|reset|sync|ping|export|export-all|cache|help>}:
+     * the whole command surface
      * of the reference branch's {@code YsmCommand} ({@code
      * tmp/YesSteveModel-Unofficial-perf-previewUI/src/main/java/com/fox/ysmu/command/YsmCommand.java}), which this
      * method now dispatches in the reference's own branch order.
@@ -368,6 +395,12 @@ public class YsmCommand extends CommandBase {
         if (args.length < 1) {
             throw new WrongUsageException(getCommandUsage(sender));
         }
+        // Preserve the port's explicit server rank denial when the new alias invokes the same reload.
+        boolean modelReload = args.length >= 2 && "model".equalsIgnoreCase(args[0])
+            && "reload".equalsIgnoreCase(args[1]);
+        if (modelReload
+            && rankVerdict(sender, ServerUtilitiesCompat.subcommand("reload")) == ServerUtilitiesCompat.PERMISSION_DENY)
+            throw new CommandException("commands.generic.permission");
         ServerUtilitiesCompat.Subcommand permissionNode = ServerUtilitiesCompat.subcommand(args[0]);
         int permissionVerdict = rankVerdict(sender, permissionNode);
         if (permissionVerdict == ServerUtilitiesCompat.PERMISSION_DENY) {
@@ -386,7 +419,9 @@ public class YsmCommand extends CommandBase {
             && !super.canCommandSenderUseCommand(sender)) {
             throw new CommandException("commands.generic.permission");
         }
-        if ("reload".equalsIgnoreCase(args[0])) {
+        if ("trace".equalsIgnoreCase(args[0])) {
+            TraceCommand.run(sender, args, RuntimeTrace.server(), null);
+        } else if ("reload".equalsIgnoreCase(args[0])) {
             processReload(sender, reloadMode(args));
         } else if ("reload_status".equalsIgnoreCase(args[0])) {
             if (args.length != 1) throw new WrongUsageException("commands.yes_steve_model.reload_status.usage");
@@ -403,6 +438,13 @@ public class YsmCommand extends CommandBase {
             processBuffer(sender);
         } else if ("sync".equalsIgnoreCase(args[0])) {
             processSync(sender);
+        } else if ("ping".equalsIgnoreCase(args[0])) {
+            // PingCommand.java:17-27. A version query never starts a catalog transfer.
+            if (args.length != 1) throw new WrongUsageException("commands.yes_steve_model.help.detail.ping.usage");
+            EntityPlayerMP player = getCommandSenderAsPlayer(sender);
+            player.addChatMessage(
+                new ChatComponentTranslation("message.yes_steve_model.client.ping_result", Tags.VERSION));
+            HandshakeMessage.sendServerHello(player);
         } else if ("welcome".equalsIgnoreCase(args[0])) {
             processWelcome(sender, args);
         } else if ("debug".equalsIgnoreCase(args[0])) {
@@ -413,6 +455,13 @@ public class YsmCommand extends CommandBase {
             processAuth(sender, args);
         } else if ("model".equalsIgnoreCase(args[0])) {
             processModel(sender, args);
+        } else if ("export".equalsIgnoreCase(args[0]) || "export-all".equalsIgnoreCase(args[0])) {
+            processExport(sender, args);
+        } else if ("cache".equalsIgnoreCase(args[0])) {
+            CacheCommand.SERVER.execute(
+                sender,
+                args,
+                () -> !(sender instanceof EntityPlayerMP player) || ServerModelManager.isCurrentConnection(player));
         } else if ("upload".equalsIgnoreCase(args[0])) {
             processUpload(sender, args);
         } else if ("manage".equalsIgnoreCase(args[0])) {
@@ -420,6 +469,32 @@ public class YsmCommand extends CommandBase {
         } else {
             throw new WrongUsageException(getCommandUsage(sender));
         }
+    }
+
+    /** ExportCommand.java:23-99. The optional extra is greedy, the glob accepts exactly one quoted or bare word. */
+    private static void processExport(ICommandSender sender, String[] args) {
+        boolean batch = "export-all".equalsIgnoreCase(args[0]);
+        try {
+            if (batch) {
+                ModelExportService.exportAll(sender, ModelSelectorArgument.exportPattern(args));
+            } else {
+                var argument = ModelSelectorArgument.parse(args, 1);
+                String extra = argument.next() < args.length ? joinCommandArguments(args, argument.next()) : null;
+                ModelExportService.export(sender, argument.value(), extra);
+            }
+        } catch (IllegalArgumentException invalid) {
+            throw new WrongUsageException(
+                "commands.yes_steve_model.help.detail." + (batch ? "export-all" : "export") + ".usage");
+        }
+    }
+
+    private static boolean reportSelectorFailure(ICommandSender sender, String selector) {
+        var result = ServerModelManager.selectors()
+            .resolve(selector);
+        if (result.status() != ModelSelector.Status.AMBIGUOUS && result.status() != ModelSelector.Status.INVALID)
+            return false;
+        sender.addChatMessage(new ChatComponentText(result.message()));
+        return true;
     }
 
     /**
@@ -1067,7 +1142,7 @@ public class YsmCommand extends CommandBase {
             sender.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.auth.usage"));
             return;
         }
-        if (("add".equals(action) || "remove".equals(action)) && args.length < 4) {
+        if (("add".equals(action) || "remove".equals(action)) ? args.length < 4 : args.length != 3) {
             sender.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.auth.usage"));
             return;
         }
@@ -1077,7 +1152,8 @@ public class YsmCommand extends CommandBase {
         if ("add".equals(action) || "remove".equals(action)) {
             String modelArgument = parseAuthModelArgument(args);
             ResourceLocation modelId = ModelAuthorization.resolveModelArgument(modelArgument);
-            if (modelId == null) {
+            if (modelId == null || "default".equals(modelArgument) || ServerModelSelectors.identity(modelId) == null) {
+                if (reportSelectorFailure(sender, modelArgument)) return;
                 // Upstream's own wording for a path the catalog cannot resolve (:49), kept because it is the text an
                 // operator will look up.
                 sender.addChatMessage(
@@ -1130,7 +1206,13 @@ public class YsmCommand extends CommandBase {
      * dispatcher hands quotes through instead of consuming them.
      */
     static String parseAuthModelArgument(String[] args) {
-        return stripOneQuotePair(joinCommandArguments(args, 3).trim());
+        try {
+            var parsed = ModelSelectorArgument.parse(args, 3);
+            if (parsed.next() != args.length) throw new IllegalArgumentException("Unexpected arguments");
+            return parsed.value();
+        } catch (IllegalArgumentException invalid) {
+            throw new WrongUsageException("commands.yes_steve_model.auth.usage");
+        }
     }
 
     /**
@@ -1148,7 +1230,11 @@ public class YsmCommand extends CommandBase {
      * {@code CommandRegistry.ALL_MODELS}); the port's catalog is this map.
      */
     static List<String> authModelSuggestions() {
-        return authModelSuggestions(CACHE_NAME_INFO.keySet());
+        return ServerModelManager.selectors()
+            .suggestions()
+            .stream()
+            .map(ModelSelectorArgument::quote)
+            .toList();
     }
 
     /** The registry half of {@link #authModelSuggestions()}, split out so it is testable without a server. */
@@ -1210,167 +1296,69 @@ public class YsmCommand extends CommandBase {
         ModelGrantSync.send(target);
     }
 
-    /**
-     * Revokes one model, then resets the target when the removed id <em>is</em> their current selection
-     * ({@code AuthCommand.java:58} removes, {@code :60-64} is the test {@code hash.equals(selection.getModelId())
-     * && !selection.ignoresGrantsFor(hash)}, {@code :66} refreshes).
-     * <p>
-     * Note what that test does <b>not</b> consult: the removed model's access policy. Revoking a model that needed no
-     * grant still moves a player who is wearing exactly it back to the default - upstream's observable behaviour, not
-     * a typo, so it is copied ({@link #removeResetsSelection}). The old port collapsed it onto the {@code clear} test,
-     * which silently made revoking a public model a no-op.
-     */
+    /** AuthCommand.java:60-69,96-108. Revoking a grant cannot unset a public model. */
     private static void removeAuthModel(EntityPlayerMP target, ResourceLocation modelId) {
         ExtendedAuthModels auth = ExtendedAuthModels.get(target);
         if (auth == null) {
             warnMissingAuthTable(target);
             return;
         }
+        var id = ServerModelSelectors.identity(modelId);
+        if (id == null || !auth.containModel(modelId)) return;
         auth.removeModel(modelId);
-        ExtendedModelInfo info = ExtendedModelInfo.get(target);
-        if (info != null && removeResetsSelection(info.getModelId(), modelId, info.ignoresGrantsFor(modelId))) {
-            resetToIntrinsicDefault(target, info.getModelId());
-        }
-        ModelGrantSync.send(target);
+        refreshAfterRevocation(target, Set.of(id));
     }
 
-    /**
-     * Grants every registered model ({@code AuthCommand.java:73-78} over {@code catalog.models().keySet()}) and
-     * publishes the new set ({@code :78}).
-     */
     private static void grantAllModels(EntityPlayerMP target) {
         ExtendedAuthModels auth = ExtendedAuthModels.get(target);
         if (auth == null) {
             warnMissingAuthTable(target);
             return;
         }
-        auth.setAuthModels(ModelAuthorization.allRegisteredModelIds());
+        // AuthCommand.java:73-80 keeps historical grants outside the current catalog.
+        for (ResourceLocation modelId : ModelAuthorization.allRegisteredModelIds()) {
+            auth.addModel(modelId);
+        }
         ModelGrantSync.send(target);
     }
 
-    /**
-     * Empties the table ({@code AuthCommand.java:87}), then resets the target only when their current model's root
-     * kind is {@code SESSION_AUTHORIZED} and the selection does not ignore grants ({@code :88-97}, the
-     * {@code accessPolicy() == SESSION_AUTHORIZED} test at {@code :90-93}), and publishes the (now empty) set
-     * ({@code :98}). Clearing a table therefore never resets a player who wears a public model.
-     */
     private static void clearAuthModels(EntityPlayerMP target) {
         ExtendedAuthModels auth = ExtendedAuthModels.get(target);
         if (auth == null) {
             warnMissingAuthTable(target);
             return;
         }
+        var removed = auth.grantedIdentities();
         auth.clear();
-        ExtendedModelInfo info = ExtendedModelInfo.get(target);
-        if (info != null) {
-            ResourceLocation current = info.getModelId();
-            if (clearResetsSelection(
-                current,
-                ModelAuthorization.requiresAuth(current),
-                info.ignoresGrantsFor(current))) {
-                resetToIntrinsicDefault(target, current);
-            }
-        }
+        refreshAfterRevocation(target, removed);
+    }
+
+    private static void refreshAfterRevocation(EntityPlayerMP target, Set<ModelId> removed) {
         ModelGrantSync.send(target);
-    }
-
-    /**
-     * Upstream's {@code auth remove} reset test ({@code command/sub/AuthCommand.java:60-64}):
-     * {@code hash.equals(selection.getModelId()) && !selection.ignoresGrantsFor(hash)}. There is deliberately no
-     * access test in it - see {@link #removeAuthModel} - and no texture test.
-     */
-    static boolean removeResetsSelection(@Nullable ResourceLocation current, @Nullable ResourceLocation removed,
-        boolean ignoresGrants) {
-        return removed != null && removed.equals(current) && !ignoresGrants;
-    }
-
-    /**
-     * Upstream's {@code auth clear} reset test ({@code AuthCommand.java:90-94}): the current selection's catalog root
-     * kind must be {@code SESSION_AUTHORIZED} ({@code :91-93}) and the selection must not ignore grants
-     * ({@code :94}). The port's root kind half is {@link ModelAuthorization#requiresAuth(ResourceLocation)} - the
-     * effective source is {@code config/ysmu/auth}.
-     */
-    static boolean clearResetsSelection(@Nullable ResourceLocation current, boolean restricted, boolean ignoresGrants) {
-        return current != null && restricted && !ignoresGrants;
-    }
-
-    /**
-     * The third revoke shape: {@code ServerModelSession.setGrants} ({@code
-     * tmp/YesSteveModel-dev-1.20/.../model/session/server/ServerModelSession.java:137-142}) drops the current
-     * selection to the intrinsic default when a re-published grant set no longer allows it and the selection does not
-     * ignore grants. It is reached from {@code SessionProtocolHandler.refreshGrants:374-386} - i.e. from <em>any</em>
-     * grant re-evaluation, not only the two {@code /ysm auth} actions - and {@code commitCatalog} ->
-     * {@code buildAuthority:305-311} applies the same rule when the catalog is committed. This port's counterpart is
-     * {@link #resetSelectionIfUnauthorized}, called for every online player by {@link #processReload}.
-     */
-    static boolean grantReevaluationResetsSelection(@Nullable ResourceLocation current, boolean selectable,
-        boolean ignoresGrants) {
-        return current != null && !selectable && !ignoresGrants;
-    }
-
-    /**
-     * Re-evaluates one player's selection against the live authorization state and resets it when it is no longer
-     * eligible ({@link #grantReevaluationResetsSelection}). Wired from {@link #processReload}: a reload is what
-     * commits the catalog here ({@code ServerModelManager.reloadPacks()}), so it is the moment a model can become
-     * restricted - an operator moved it into {@code config/ysmu/auth} - or lose its winning source.
-     * <p>
-     * Two clauses of upstream's commit-time rule are recorded rather than ported. {@code buildAuthority:305-309}
-     * also resets when the committed catalog no longer <em>has</em> the model ({@code record == null}), which this
-     * port cannot ask: an unknown id answers {@code CatalogAccess.PUBLIC} on purpose so a client-local model
-     * registered by {@code /ysmclient load} stays selectable ({@code api/ModelAuthorization:52-59}), so a model
-     * deleted from disk leaves its wearer on it until they choose another one. The texture clause
-     * ({@code :308} {@code !hasTexture}) <em>is</em> checkable here ({@link #textureNamesOf}), but it is not ported
-     * for the reason batch 2 already recorded for the packet path: the client's own texture ladder falls back when a
-     * selection names a texture the model no longer has ({@code api/ModelAuthorization:60-63}), so a stale texture is
-     * not an authorization failure and resetting a player for it would be a new rule. A model that becomes restricted
-     * does reset, which is what this path exists for.
-     */
-    private static void resetSelectionIfUnauthorized(EntityPlayerMP target) {
         ExtendedModelInfo info = ExtendedModelInfo.get(target);
-        if (info == null) {
-            return;
-        }
-        ResourceLocation current = info.getModelId();
-        if (!grantReevaluationResetsSelection(
-            current,
-            ModelAuthorization.maySelect(target, current),
-            info.ignoresGrantsFor(current))) {
-            return;
-        }
-        resetToIntrinsicDefault(target, current);
+        if (info == null) return;
+        var current = revokedSelection(info.getSelectionIdentity(), removed);
+        if (current != null) resetToIntrinsicDefault(target, current);
     }
 
-    /**
-     * Moves {@code current}'s wearer back to the intrinsic default and tells them. The callers' <em>tests</em> are
-     * upstream's three shapes ({@link #removeResetsSelection}, {@link #clearResetsSelection},
-     * {@link #grantReevaluationResetsSelection}); the reset itself is upstream's single
-     * {@code ModelSelectionService.selectDefault} ({@code capability/ModelSelectionService.java:15-31}), which the two
-     * {@code AuthCommand} branches ({@code :62}, {@code :95}) and {@code setGrants} all funnel into.
-     */
+    /** AuthCommand.java:84-107. A just-published catalog can have a different model at the saved path. */
+    @Nullable
+    static ResourceLocation revokedSelection(@Nullable ModelId current, Set<ModelId> removed) {
+        if (current == null || !removed.contains(current)) return null;
+        var model = ServerModelManager.selectors()
+            .resolveModel("id:" + current);
+        return model != null && ModelAuthorization.requiresAuth(model) ? model : null;
+    }
+
     private static void resetToIntrinsicDefault(EntityPlayerMP target, ResourceLocation current) {
-        ResourceLocation defaultModel = ExtendedModelInfo.defaultModelId();
+        ResourceLocation defaultModel = ExtendedModelInfo.intrinsicDefaultModelId();
         SetModelAndTexture.applySelection(target, defaultModel, ExtendedModelInfo.defaultTextureId(defaultModel));
-        // Upstream clears the forced-selection exception whenever it resets to the intrinsic default: the session's
-        // selectIntrinsicDefault writes ignoreGrants false (ServerModelSession.java:338-341) and its authority refuses
-        // to hold an intrinsic default that ignores grants (:388-391). The EEP's own keep-rule would drop it here
-        // anyway because the model id changes, but the reset must not depend on that coincidence.
-        ExtendedModelInfo info = ExtendedModelInfo.get(target);
-        if (info != null) {
-            info.clearIgnoreGrants();
-        }
-        // Port addition, like the command receipts above: upstream's player learns about the reset only from the
-        // changed model. The message is what makes "my model changed by itself" explainable.
         target.addChatMessage(
             new ChatComponentTranslation(
                 "message.yes_steve_model.auth.reset",
                 ModelIdUtil.getModelDisplayName(current)));
     }
 
-    /**
-     * The table is attached at {@code EntityEvent.EntityConstructing}; a missing one means this build did not attach
-     * it. Refusing to act (and saying so) is right for a command: the alternative - treating it as an empty table -
-     * would make {@code auth clear} look like it worked while the player's saved grants are still on disk.
-     */
     private static void warnMissingAuthTable(EntityPlayerMP target) {
         ysmu.LOG.warn(
             "No authentication table on {}; is ExtendedAuthModels registered from EntityEvent.EntityConstructing?",
@@ -1381,52 +1369,52 @@ public class YsmCommand extends CommandBase {
     // /ysm model set
     // ---------------------------------------------------------------------------------------------------------------
 
-    /**
-     * {@code /ysm model set <targets> <model> <texture> [ignore_auth]} - the port of upstream's
-     * {@code command/sub/ModelCommand.set}: the grammar is {@code command/sub/ModelCommand.java:41-50} (permission 2
-     * at {@code :35}), the body is {@code :55-98}.
-     * <p>
-     * <b>Scope.</b> Upstream's {@code /ysm model} command has four literals; only {@code set} is ported, and the other
-     * three are recorded rather than stubbed (see {@link #MODEL_ACTIONS}).
-     * <p>
-     * <b>A restricted target is skipped, not fatal</b> - upstream's check at {@code :82-88} ends in {@code return}
-     * inside the {@code ifPresent} lambda, so it reports the ungranted player and continues with the rest of the
-     * selector; only a bad model path aborts the command ({@code :60-63}). {@code ignore_auth} is what skips that
-     * refusal, and it is also the value {@link ExtendedModelInfo#setCommandSelection} stores as the forced-selection
-     * exception.
-     * <p>
-     * <b>Feedback is a port addition</b> (upstream {@code sendFailure}s literal English text at {@code :61,72,86} and
-     * answers nothing on success), like the {@code /ysm auth} receipts, and it is only sent when
-     * {@link #reportsModelSetReceipt} is true - i.e. when at least one target actually got the model; the refusal
-     * <em>wording</em> is upstream's. Every key here is {@code %s}-only, because {@code ChatComponentTranslation}
-     * refuses other conversions on 1.7.10.
-     * <p>
-     * <b>One argument the port cannot honour.</b> Upstream's {@code texture} accepts {@code "-"} for the model's own
-     * declared {@code settings.default_texture} ({@code :66-70}). That value is parsed on the client in this port
-     * ({@code ClientModelManager.DECLARED_DEFAULT_TEXTURES}, filled from the payload's {@code ysm_default_texture});
-     * the server keeps only the texture-<em>name</em> set ({@link ServerModelInfo#getTextures()}), so {@code "-"} is
-     * refused with an explanation instead of being guessed at.
-     */
+    /** Upstream command/sub/ModelCommand.java:38-106,187-193. Administrative assignments require a grant. */
     private void processModel(ICommandSender sender, String[] args) {
         if (args.length < 2 || !isKnownModelAction(args[1])) {
             sender.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.model.usage"));
             return;
         }
-        // /ysm model set <targets> <model> <texture> [ignore_auth]: upstream's command graph has exactly these nodes,
-        // so a shorter or longer argument list - or a fifth word that is not a boolean - cannot be parsed there either
-        // (brigadier fails to build the tree; BoolArgumentType at :48 only reads true/false). The usage line is this
-        // port's equivalent of "the tree did not match".
-        if (args.length < 5 || args.length > 6 || args.length == 6 && !isBooleanWord(args[5])) {
-            sender.addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.model.usage"));
+        // ModelCommand.java:45-46,187-193. Keep the selection, its producer and the animation state intact.
+        if ("disable".equalsIgnoreCase(args[1])) {
+            if (args.length != 4 || !isBooleanWord(args[3]))
+                throw new WrongUsageException("commands.yes_steve_model.model.usage");
+            boolean disabled = Boolean.parseBoolean(args[3]);
+            for (EntityPlayerMP target : resolveAuthTargets(sender, args[2])) {
+                var info = ExtendedModelInfo.get(target);
+                if (info != null) info.setDisabled(disabled);
+            }
             return;
         }
-        boolean ignoreAuth = args.length == 6 && Boolean.parseBoolean(args[5]);
-        String modelArgument = stripOneQuotePair(args[3]);
-        String textureArgument = stripOneQuotePair(args[4]);
+        if (!"set".equalsIgnoreCase(args[1])) {
+            if (args.length != 2) throw new WrongUsageException("commands.yes_steve_model.model.usage");
+            if ("gen-preview".equalsIgnoreCase(args[1])) {
+                // ModelCommand.java:39-44,56-64 also requires vanilla level 2 for the online executor.
+                if (!(sender instanceof EntityPlayerMP player) || !ServerPreviews.start(player))
+                    throw new CommandException("message.yes_steve_model.gen_preview.no_client");
+            } else if ("errors".equalsIgnoreCase(args[1])) {
+                ModelScanFeedback.errors(false, ServerModelManager.lastReport(), sender::addChatMessage);
+            } else {
+                processReload(sender, ReloadProgress.Mode.FULL);
+            }
+            return;
+        }
+        final String modelArgument;
+        String textureArgument;
+        try {
+            var model = ModelSelectorArgument.parse(args, 3);
+            var texture = ModelSelectorArgument.parse(args, model.next());
+            if (texture.next() != args.length) throw new IllegalArgumentException("Unexpected arguments");
+            modelArgument = model.value();
+            textureArgument = texture.value();
+        } catch (IllegalArgumentException invalid) {
+            throw new WrongUsageException("commands.yes_steve_model.model.usage");
+        }
 
         ResourceLocation modelId = ModelAuthorization.resolveModelArgument(modelArgument);
-        Set<String> textureNames = modelId == null ? null : textureNamesOf(modelId);
-        if (modelId == null || textureNames == null) {
+        ServerModelInfo modelInfo = modelId == null ? null : CACHE_NAME_INFO.get(modelId.getResourcePath());
+        if (modelInfo == null) {
+            if (reportSelectorFailure(sender, modelArgument)) return;
             // Upstream's own wording for a path the catalog cannot resolve (ModelCommand.java:61), which is the same
             // sentence AuthCommand.java:49 uses for the same failure. The registry half is a reload race: the id was
             // just resolved against CACHE_NAME_INFO's key set.
@@ -1434,15 +1422,8 @@ public class YsmCommand extends CommandBase {
                 new ChatComponentTranslation("commands.yes_steve_model.model.set.unknown_model", modelArgument));
             return;
         }
-        if (isDeclaredDefaultTextureArgument(textureArgument)) {
-            // Upstream ModelCommand.java:66-70; see the method note for why this port cannot resolve it.
-            sender.addChatMessage(
-                new ChatComponentTranslation(
-                    "commands.yes_steve_model.model.set.texture_dash_unavailable",
-                    modelArgument));
-            return;
-        }
-        if (!isKnownTexture(textureArgument, textureNames)) {
+        textureArgument = resolveTextureArgument(textureArgument, modelInfo);
+        if (!isKnownTexture(textureArgument, modelInfo.getTextures())) {
             // Upstream ModelCommand.java:71-74. The names are the model's own texture list, i.e. the same set the
             // client registers its texture ids from, so a name accepted here is one the client can bind.
             sender.addChatMessage(
@@ -1458,13 +1439,9 @@ public class YsmCommand extends CommandBase {
         // (the same order /ysm auth uses; the argument checks above run first on purpose, because a usage error must
         // not need a player to be resolvable).
         EntityPlayerMP[] targets = resolveAuthTargets(sender, args[2]);
-        // The access half is per model (upstream :82-83: rootKind().accessPolicy() == SESSION_AUTHORIZED), the grant
-        // half is per target (upstream :84: !auth.containModel(hash)).
-        boolean restricted = ModelAuthorization.requiresAuth(modelId);
         int applied = 0;
         for (EntityPlayerMP target : targets) {
-            if (targetRefusesModelSet(ignoreAuth, restricted, ModelAuthorization.maySelect(target, modelId))) {
-                // Upstream :85-87: reported to the command source, and the loop continues with the next target.
+            if (!ModelAuthorization.maySelect(target, modelId)) {
                 sender.addChatMessage(
                     new ChatComponentTranslation(
                         "commands.yes_steve_model.model.set.not_authorized",
@@ -1472,7 +1449,7 @@ public class YsmCommand extends CommandBase {
                         modelArgument));
                 continue;
             }
-            if (applyCommandSelection(target, modelId, textureId, ignoreAuth)) {
+            if (applyCommandSelection(target, modelId, textureId, "default".equals(modelArgument))) {
                 applied++;
             }
         }
@@ -1499,75 +1476,16 @@ public class YsmCommand extends CommandBase {
         return appliedTargets > 0;
     }
 
-    /**
-     * Writes one operator-forced selection and publishes it - the port of upstream's
-     * {@code SessionProtocolHandler.applyCommandSelection} ({@code
-     * tmp/YesSteveModel-dev-1.20/.../network/forge/SessionProtocolHandler.java:423-442}), which stores the selection
-     * with {@code persistence.setCommandSelection(modelId, textureId, ignoreGrants && !intrinsicDefault)}
-     * ({@code :438-441}) and then stops a pending animation request <b>only when the model id actually changed</b>
-     * ({@code :438-442}: the previous id is read before the write, then
-     * {@code if (!Objects.equals(previousModelId, persistence.getModelId())) persistence.stopAnimation(player)}).
-     * <p>
-     * The port's write/publish funnel for a selection is {@link SetModelAndTexture#applySelection} - it also drops a
-     * stale NPC override and rewrites the vehicle this player owns, which upstream does from its own model-update path
-     * ({@code event/CapabilityEvent.java:198-211}); the forced flag is then the one
-     * {@link ExtendedModelInfo#setCommandSelection} call, so {@code ignoresGrantsFor} reads exactly what the operator
-     * asked for. That funnel carries upstream's conditional stop itself (see its javadoc), which is why this path must
-     * not stop the animation on its own: an unconditional stop here would also kill a playing emote for a texture-only
-     * change, which upstream leaves running. The trailing grant publication is this port's split channel (upstream
-     * publishes the accepted selection over its session, {@code ControlHandler.applyAcceptedModelSelection}); the
-     * packet is the only way the target's client learns its restricted/granted sets here.
-     *
-     * @return whether the target had a model table to write to; a target without one is skipped, not fatal, the same
-     *         way upstream's {@code ifPresent} chain ({@code ModelCommand.java:80-95}) does nothing at all for it
-     */
     private static boolean applyCommandSelection(EntityPlayerMP target, ResourceLocation modelId,
-        ResourceLocation textureId, boolean ignoreGrants) {
-        ExtendedModelInfo info = ExtendedModelInfo.get(target);
-        if (info == null) {
+        ResourceLocation textureId, boolean intrinsic) {
+        if (ExtendedModelInfo.get(target) == null) {
             warnMissingModelInfo(target);
             return false;
         }
-        SetModelAndTexture.applySelection(target, modelId, textureId);
-        // Upstream :438-441: {@code ignoreGrants && !intrinsicDefault}. The intrinsic default can never ignore grants
-        // (ServerModelSession.java:388-391 refuses to hold such an authority), and every reset path writes the flag
-        // false for it, so a forced selection of the default model must not leave the exception behind either.
-        info.setCommandSelection(
-            modelId,
-            textureId,
-            ignoreGrants && !modelId.equals(ExtendedModelInfo.defaultModelId()));
-        // No stopAnimation here: the funnel above carries upstream's conditional stop (:438-442), which fires for a
-        // model-id change and leaves a texture-only change playing - see the javadoc.
-        ModelGrantSync.send(target);
+        SetModelAndTexture.applyCommandSelection(target, modelId, textureId, intrinsic);
         return true;
     }
 
-    /**
-     * Whether one target of {@code /ysm model set} is refused before anything is written - upstream's
-     * {@code ModelCommand.java:82-85}: {@code !ignoreAuth && rootKind().accessPolicy() == SESSION_AUTHORIZED
-     * && !auth.containModel(hash)}. The refusal is reported at {@code :85-87} and only that target is skipped
-     * ({@code return} inside the {@code ifPresent} lambda), so a selector with one ungranted player still applies the
-     * model to the others.
-     *
-     * @param restricted whether the model's access policy is {@code SESSION_AUTHORIZED}
-     *                   ({@link ModelAuthorization#requiresAuth(ResourceLocation)})
-     * @param selectable whether this target may select it ({@link ModelAuthorization#maySelect(EntityPlayer,
-     *                   ResourceLocation)}: public, or granted). An <em>absent</em> grant table answers {@code true} -
-     *                   the
-     *                   documented "this build did not attach the EEP" rule of
-     *                   {@code api/ModelAuthorization.canSelect}, which
-     *                   upstream does not have a counterpart for: its {@code ifPresent} chain would do nothing at all
-     *                   for such a
-     *                   target instead of applying the model.
-     */
-    static boolean targetRefusesModelSet(boolean ignoreAuth, boolean restricted, boolean selectable) {
-        return !ignoreAuth && restricted && !selectable;
-    }
-
-    /**
-     * Whether an action word is one of {@link #MODEL_ACTIONS}. Upstream's literal set is a four-way command tree
-     * ({@code ModelCommand.java:36-51}); the port dispatches only {@code set} and answers the usage line for the rest.
-     */
     static boolean isKnownModelAction(String action) {
         for (String known : MODEL_ACTIONS) {
             if (known.equalsIgnoreCase(action)) {
@@ -1577,10 +1495,23 @@ public class YsmCommand extends CommandBase {
         return false;
     }
 
-    /**
-     * Upstream's {@code "-"} texture spelling ({@code ModelCommand.java:66}: "the model's declared default"), which
-     * this port refuses because the declared default is client-side state; see {@link #processModel}.
-     */
+    /** ModelCommand.java:76-82 selects a valid default, then the first logical player texture in name order. */
+    static String resolveTextureArgument(String argument, ServerModelInfo info) {
+        if (!isDeclaredDefaultTextureArgument(argument)) return argument;
+        String declared = info.getDeclaredDefaultTexture();
+        if (isKnownTexture(declared, info.getTextures())) return declared;
+        return info.getTextures()
+            .stream()
+            .min((a, b) -> logicalTextureName(a).compareTo(logicalTextureName(b)))
+            .orElse("");
+    }
+
+    // RawModelAssembler.java:719-735 sorts the names without the payload's image extension.
+    private static String logicalTextureName(String fileName) {
+        int dot = fileName.lastIndexOf('.');
+        return dot < 0 ? fileName : fileName.substring(0, dot);
+    }
+
     static boolean isDeclaredDefaultTextureArgument(String textureArgument) {
         return "-".equals(textureArgument);
     }
@@ -1609,9 +1540,7 @@ public class YsmCommand extends CommandBase {
      * its selectable skin ids from ({@code ClientModelManager#indexTextures}). That is upstream's own answer: its
      * validation reads {@code getPlayer().getTextureNames()}, the player render target's textures
      * ({@code ModelCommand.java:68,71}), which never contains a sub-entity's texture (a projectile/vehicle target
-     * carries its own, {@code format/parser/RawModelAssembler.java:274-280}). Upstream reads the same list off the
-     * loaded model ({@code ModelCommand.java:68,71}); what this port does <em>not</em> have server-side is the model's
-     * declared <em>default</em> texture, hence the {@code "-"} refusal.
+     * carries its own, {@code format/parser/RawModelAssembler.java:331-365}).
      */
     @Nullable
     private static Set<String> textureNamesOf(ResourceLocation modelId) {
@@ -1629,6 +1558,7 @@ public class YsmCommand extends CommandBase {
     static List<String> textureSuggestions(Set<String> textureNames) {
         List<String> names = new ArrayList<>(textureNames);
         Collections.sort(names);
+        names.add(0, "-"); // CommandRegistry.java:60-71
         return names;
     }
 
@@ -1803,7 +1733,7 @@ public class YsmCommand extends CommandBase {
             return;
         }
         for (EntityPlayerMP target : server.getConfigurationManager().playerEntityList) {
-            resetSelectionIfUnauthorized(target);
+            SetModelAndTexture.restoreSelection(target, false);
         }
         ModelGrantSync.sendAll();
     }
@@ -1894,6 +1824,11 @@ public class YsmCommand extends CommandBase {
             new ChatComponentTranslation(
                 "message.yes_steve_model.model.reload.info",
                 String.format(Locale.ROOT, "%.2f", (double) elapsedMillis)));
+        ModelScanFeedback.reload(
+            false,
+            ServerModelManager.CACHE_NAME_INFO.size(),
+            ServerModelManager.lastReport(),
+            message -> sendReloadFeedback(sender, message));
     }
 
     private void checkModelFiles(List<IChatComponent> warnings, Path rootPath) {
@@ -1902,6 +1837,8 @@ public class YsmCommand extends CommandBase {
         }
         Collection<File> dirs = FileUtils.listFiles(rootPath.toFile(), DirectoryFileFilter.INSTANCE, null);
         for (File dir : dirs) {
+            // The legacy loose-file preflight has no knowledge of modern manifests or nested pack roots.
+            if (new File(dir, "ysm.json").isFile() || ServerModelManager.isPackRoot(dir.toPath())) continue;
             String dirName = dir.getName();
             boolean noMainModelFile = true;
             boolean noArmModelFile = true;

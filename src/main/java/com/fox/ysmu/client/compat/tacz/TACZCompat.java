@@ -27,8 +27,7 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
  *
  * <p>
  * Everything is gated on {@link #isInstalled()}: with TacZ absent this class is inert, the {@code ctrl.tac_*} names
- * keep their registered defaults, and the animation controllers that reference them stay skipped
- * ({@code ModDependencyRegistry}).
+ * keep their registered defaults and each transition evaluates independently.
  *
  * <p>
  * Port-specific pieces, each with its 1.7.10 reason:

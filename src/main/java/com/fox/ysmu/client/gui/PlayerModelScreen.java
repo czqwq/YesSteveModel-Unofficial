@@ -1,8 +1,13 @@
 package com.fox.ysmu.client.gui;
 
+import java.awt.Desktop;
+import java.io.IOException;
+import java.lang.ref.WeakReference;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import net.minecraft.client.Minecraft;
@@ -15,22 +20,28 @@ import net.minecraft.client.gui.inventory.GuiInventory;
 import net.minecraft.client.resources.I18n;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.IChatComponent;
 import net.minecraft.util.ResourceLocation;
+import net.minecraft.world.World;
 
 import org.apache.commons.lang3.tuple.Pair;
+import org.lwjgl.input.Keyboard;
 import org.lwjgl.input.Mouse;
 import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.Tags;
+import com.fox.ysmu.client.ClientFailedCatalogEntry;
 import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
 import com.fox.ysmu.client.ClientPackInfo;
 import com.fox.ysmu.client.ClientPackRegistry;
+import com.fox.ysmu.client.ClientSelectionAccess;
 import com.fox.ysmu.client.gui.button.ConfigCheckBox;
+import com.fox.ysmu.client.gui.button.FailedCatalogModelButton;
 import com.fox.ysmu.client.gui.button.FlatColorButton;
 import com.fox.ysmu.client.gui.button.FlatIconButton;
 import com.fox.ysmu.client.gui.button.FolderButton;
@@ -38,11 +49,16 @@ import com.fox.ysmu.client.gui.button.ModelButton;
 import com.fox.ysmu.client.gui.button.StarButton;
 import com.fox.ysmu.client.gui.button.TextureButton;
 import com.fox.ysmu.client.gui.button.TextureCountButton;
+import com.fox.ysmu.client.input.PlayerModelScreenKey;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
+import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.RevokeModelGuiGrant;
-import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.AnimatableCacheUtil;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Maps;
 
@@ -74,8 +90,10 @@ public class PlayerModelScreen extends GuiScreen {
     private static final int AUTH_CATEGORY_BUTTON_ID = 52;
 
     private final ModelSelectionTarget target;
+    private final WeakReference<World> world = new WeakReference<>(Minecraft.getMinecraft().theWorld);
     /** Which folder is open and which page each folder is on; static state inside, like upstream. */
     private final ModelBrowserState browser = new ModelBrowserState();
+    private boolean switchingSelectionPage;
     /**
      * Decoded display path to model id for every model the client has, not only the visible category: the browser
      * returns paths, and a star-category listing must still resolve to the ids it filtered.
@@ -85,6 +103,11 @@ public class PlayerModelScreen extends GuiScreen {
     private int x;
     private int y;
     private int lastClientModelCount = -1;
+    private long catalogGeneration = -1;
+    private List<ClientFailedCatalogEntry> failedCatalog = List.of();
+    private int metadataVersion = -1;
+    private Set<String> hiddenPaths = Set.of();
+    private Object accessSnapshot;
     /** {@link ClientPackRegistry#version()} the tiles were built from, so late pack manifests refresh them. */
     private int lastPackVersion = -1;
     private boolean requestedModelSync;
@@ -121,32 +144,36 @@ public class PlayerModelScreen extends GuiScreen {
     private void calculateModelList() {
         this.modelIdByPath.clear();
         for (ResourceLocation modelId : ClientModelManager.MODELS.keySet()) {
-            // Two ids can only share a display path if two roots hold the same relative path; the first one wins so
-            // the grid stays stable across calls.
-            this.modelIdByPath.putIfAbsent(ModelIdUtil.getModelDisplayName(modelId), modelId);
+            this.modelIdByPath.putIfAbsent(ModelBrowserState.displayPath(modelId), modelId);
         }
         // The server's pack manifests give folders their real name/description and cover; folders without one are
         // derived from the model paths alone.
-        this.browser
-            .rebuild(this.modelIdByPath.keySet(), ClientPackRegistry.names(), ClientPackRegistry.descriptions());
-        this.browser.filter(this.textField == null ? "" : this.textField.getText(), this::needsAuth, this::isStarred);
+        failedCatalog = OpenYsmModelSyncClient.activationFailures();
+        this.browser.rebuild(
+            this.modelIdByPath.keySet(),
+            ClientPackRegistry.names(),
+            ClientPackRegistry.descriptions(),
+            failedCatalog.stream()
+                .filter(entry -> !modelIdByPath.containsKey(entry.displayPath()))
+                .toList());
+        hiddenPaths = ServerSwitchState.hiddenModelPaths();
+        accessSnapshot = ClientModelAccess.snapshot();
+        String locale = ClientModelMetadataRegistry.currentLocale();
+        this.browser.filter(
+            this.textField == null ? "" : this.textField.getText(),
+            this::needsAuth,
+            this::isStarred,
+            (path, query) -> {
+                var metadata = ClientModelMetadataRegistry.get(modelIdByPath.get(path));
+                return metadata != null && metadata.matchesSearch(locale, query);
+            },
+            hiddenPaths);
     }
 
-    /**
-     * Whether the tile for this display path is locked, which is the one thing the auth category hides and the tile
-     * darkens for. {@link ClientModelAccess#needsAuth(net.minecraft.util.ResourceLocation)} folds upstream's two
-     * facts - {@code entry.authorizationRequired()} and {@code !authorized.test(hash)}
-     * ({@code client/gui/CatalogBrowserState.java:108-109}) - into the single predicate {@link ModelBrowserState}
-     * accepts, because that class holds display paths and must stay free of Minecraft-side lookups.
-     * <p>
-     * Like {@link #isStarred(String)} beside it, this predicate is evaluated when the screen rebuilds its list
-     * ({@code initGui} / {@code calculateModelList}), so the auth <em>listing</em> follows the same refresh cadence as
-     * the star listing. The tile's own lock state is read live instead ({@code ModelButton#needAuth}), so a grant
-     * revoked while the screen is open turns the tile dark at once even though it stays listed until the next rebuild.
-     */
+    /** CatalogBrowserState.java:92-108 uses the same grants as the tile and texture navigation. */
     private boolean needsAuth(String displayPath) {
         ResourceLocation modelId = this.modelIdByPath.get(displayPath);
-        return modelId != null && ClientModelAccess.needsAuth(modelId);
+        return ClientSelectionAccess.needsAuth(modelId);
     }
 
     private boolean isStarred(String displayPath) {
@@ -187,6 +214,13 @@ public class PlayerModelScreen extends GuiScreen {
     }
 
     @Override
+    public void setWorldAndResolution(Minecraft mc, int width, int height) {
+        // GuiScreen.java:285-295 discards the old buttons before invoking initGui during a resize.
+        disposePreviewButtons();
+        super.setWorldAndResolution(mc, width, height);
+    }
+
+    @Override
     public void initGui() {
         // Suppress idle asset eviction while this preview is open (reference PlayerModelScreen.java:117).
         // Only the AssetManager subsystem reads this flag, and that subsystem no-ops while
@@ -204,17 +238,22 @@ public class PlayerModelScreen extends GuiScreen {
         // CustomGuiPlayerEntity instances (upstream PlayerModelScreen.java:56) its only remaining reader is the
         // first-person arm (FirstPersonHandRenderer:593), and dropping that on every page flip would reset the arm's
         // animation clock and leave its FML ticker registered with nothing to unregister it.
-        com.fox.ysmu.client.gui.ModelPreviewAnimationState.resetAll();
-        com.fox.ysmu.util.AnimatableCacheUtil.TEXTURE_GUI_CACHE.invalidateAll();
+        ModelPreviewAnimationState.resetAll();
+        AnimatableCacheUtil.TEXTURE_GUI_CACHE.invalidateAll();
         // 最后一道兜底：列表为空说明两条通道都没把模型送到（例如玩家在服务端 reload 之前就打开了界面）。
         // 这里无条件再向服务端要一次 legacy 同步 —— 它按客户端自报的 md5 求差集，代价只是真正缺的那几个文件，
         // 不是整批重传；用 17 协议开关把它关掉，只会让这个界面在模型丢失时永远空着。
-        if (ClientModelManager.MODELS.isEmpty() && !this.requestedModelSync) {
+        if (!ClientSelectionOwner.isLocal() && ClientModelManager.MODELS.isEmpty()
+            && OpenYsmModelSyncClient.activationFailures()
+                .isEmpty()
+            && !this.requestedModelSync) {
             this.requestedModelSync = true;
             ClientModelManager.sendSyncModelMessage();
         }
         this.calculateModelList();
         this.lastClientModelCount = ClientModelManager.MODELS.size();
+        catalogGeneration = ClientModelManager.currentGeneration();
+        metadataVersion = ClientModelMetadataRegistry.version();
         this.lastPackVersion = ClientPackRegistry.version();
 
         this.x = (width - 420) / 2;
@@ -315,6 +354,7 @@ public class PlayerModelScreen extends GuiScreen {
             if (slotIndex < packs.size()) {
                 String hierarchy = packs.get(slotIndex);
                 ClientPackInfo pack = ClientPackRegistry.get(hierarchy);
+                if (pack == null) pack = ClientPackRegistry.get(ModelBrowserState.manifestKey(hierarchy));
                 this.buttonList.add(
                     new FolderButton(
                         buttonId++,
@@ -338,28 +378,90 @@ public class PlayerModelScreen extends GuiScreen {
                             Pair.of(id, ClientModelManager.MODELS.get(id)),
                             target));
                 }
+                continue;
+            }
+            int failureIndex = modelIndex - models.size();
+            if (failureIndex >= 0 && failureIndex < browser.failed()
+                .size()) {
+                buttonList.add(
+                    new FailedCatalogModelButton(
+                        buttonId++,
+                        xStart,
+                        yStart,
+                        browser.failed()
+                            .get(failureIndex)));
             }
         }
     }
 
+    // Minecraft.displayGuiScreen calls the old onGuiClosed before assigning the next screen (1.7.10:843-857).
+    // Only transfers within this picker retain a companion mod's existing entity selection grant.
+    void showSelectionPage(GuiScreen next) {
+        if (!hasCurrentWorld()) return;
+        boolean previous = switchingSelectionPage;
+        switchingSelectionPage = true;
+        try {
+            mc.displayGuiScreen(next);
+        } finally {
+            switchingSelectionPage = previous;
+        }
+    }
+
+    private boolean editingSelf() {
+        return mc.thePlayer != null && target.getPreviewEntity() == mc.thePlayer;
+    }
+
+    // ModelScreen.java:34-54,87-98. An old local player must not become a non-player selection target on respawn.
+    boolean hasCurrentWorld() {
+        return mc.theWorld != null && world.get() == mc.theWorld
+            && mc.thePlayer != null
+            && (!(target instanceof PlayerModelTarget) || target.getGrantId() != -1 || editingSelf());
+    }
+
+    // PlayerModelScreen.java:114-124,138-163. Companion targets have their own server-granted selection route.
+    boolean permitsTextureModel(ResourceLocation model) {
+        return model != null && hasCurrentWorld()
+            && !ClientSelectionAccess.needsAuth(model)
+            && ClientModelManager.MODELS.containsKey(model)
+            && (!editingSelf() || ClientSelectionOwner.isLocal() || ServerSwitchState.canSwitchModel());
+    }
+
+    boolean selectTexture(ResourceLocation model, ResourceLocation texture) {
+        if (!permitsTextureModel(model)) return false;
+        var textures = ClientModelManager.MODELS.get(model);
+        if (textures == null || !textures.contains(texture)) return false;
+        // PlayerModelScreen.java:93-107 uses select for an explicit texture, even on a different model.
+        // selectCard would let a remembered skin override the one just clicked.
+        if (target instanceof PlayerModelTarget && editingSelf()) return ClientSelectionOwner.get()
+            .select(model, texture);
+        target.apply(model, texture);
+        return true;
+    }
+
+    private boolean openTextures(ResourceLocation model) {
+        if (!permitsTextureModel(model) || editingSelf() && ClientSelectionOwner.get()
+            .isWaitingForSelectionOrInstall()) return false;
+        // CatalogModelButton.java:101-105 handles the click even while the FULL resource is pending.
+        // PreviewCard.usePreview requests it on hover. PlayerModelScreen.java:143-160 opens only on Ready.
+        if (!ClientModelManager.isModelPublished(model)) return true;
+        var textures = ClientModelManager.MODELS.get(model);
+        if (textures != null) showSelectionPage(new PlayerTextureScreen(this, model, textures));
+        return true;
+    }
+
     @Override
     protected void actionPerformed(GuiButton button) {
+        if (!hasCurrentWorld()) return;
         switch (button.id) {
             case 0:
                 break;
             case 1:
-                ResourceLocation currentModel = this.target.getModelId();
-                if (currentModel != null) {
-                    List<ResourceLocation> textures = ClientModelManager.MODELS.get(currentModel);
-                    if (textures != null) {
-                        // setScreen -> displayGuiScreen
-                        this.mc.displayGuiScreen(new PlayerTextureScreen(this, currentModel, textures));
-                    }
-                }
+                openTextures(this.target.getModelId());
                 break;
             case 2:
                 if (button instanceof StarButton) {
                     ((StarButton) button).doPress();
+                    if (browser.category() == ModelBrowserState.Category.STAR) initGui();
                 }
                 break;
             case 3:
@@ -387,7 +489,7 @@ public class PlayerModelScreen extends GuiScreen {
                 }
                 break;
             case 6:
-                this.mc.displayGuiScreen(new ConfigScreen(this));
+                showSelectionPage(new ConfigScreen(this));
                 break;
             case 7:
                 // Model information: authors (with avatars), tips and license of the model applied to this target.
@@ -396,11 +498,11 @@ public class PlayerModelScreen extends GuiScreen {
                     // ModelInfoScreen re-reads in drawScreen, so the page fills in by itself if it is opened before
                     // that has happened.
                     ClientModelManager.ensureGeometry(this.target.getModelId());
-                    this.mc.displayGuiScreen(new ModelInfoScreen(this, this.target.getModelId()));
+                    showSelectionPage(new ModelInfoScreen(this, this.target.getModelId()));
                 }
                 break;
             case 8:
-                this.mc.displayGuiScreen(new OpenModelFolderScreen(this));
+                showSelectionPage(new OpenModelFolderScreen(this));
                 break;
             case 9:
                 if (this.browser.page() > 0) {
@@ -432,8 +534,14 @@ public class PlayerModelScreen extends GuiScreen {
                 if (button instanceof FolderButton folder) {
                     this.browser.enterPack(folder.getHierarchy());
                     this.initGui();
-                } else if (button instanceof ModelButton) {
-                    ((ModelButton) button).doPress();
+                } else if (button instanceof ModelButton card) {
+                    // CatalogModelButton.java:87-90 and PlayerModelScreen.java:93-107 keep card selection
+                    // (including repeated clicks on this model) distinct from choosing a specific texture.
+                    if (target instanceof PlayerModelTarget && editingSelf()) {
+                        card.doPress(ClientSelectionOwner.get()::selectCard);
+                    } else {
+                        card.doPress();
+                    }
                 }
                 break;
         }
@@ -477,14 +585,15 @@ public class PlayerModelScreen extends GuiScreen {
 
         ResourceLocation selectedModel = this.target.getModelId();
         if (selectedModel != null) {
-            // Upstream PlayerModelScreen.java:363-374: the preview name is the author-declared name with the leaf
-            // name as the fallback, and it does not follow the Show Model ID First switch. The pack's own language
-            // table for the running locale is consulted before that declared name, exactly as upstream translates at
-            // display time (ModelInfoView.translateOr:91-93).
-            String modelName = ClientModelMetadataRegistry.displayName(
-                selectedModel,
-                ClientModelMetadataRegistry.currentLocale(),
-                ModelIdUtil.getModelFileName(selectedModel));
+            // PlayerModelScreen.java:448-460 resolves the preview label independently of the card.
+            String leaf = ModelBrowserState.modelTitle(ModelBrowserState.displayPath(selectedModel));
+            String modelName = Config.SHOW_MODEL_ID_FIRST ? leaf
+                : ClientModelMetadataRegistry
+                    .displayName(selectedModel, ClientModelMetadataRegistry.currentLocale(), leaf);
+            if (editingSelf() && ClientSelectionOwner.get()
+                .isWaitingForSelectionOrInstall()) {
+                modelName = ".".repeat(1 + (int) (Minecraft.getSystemTime() / 250L % 3L));
+            }
             // font -> fontRendererObj
             List<String> modelNameSplit = fontRendererObj.listFormattedStringToWidth(modelName, 125);
             int lineY = y + 205;
@@ -498,7 +607,12 @@ public class PlayerModelScreen extends GuiScreen {
         // Breadcrumb of the open folder, drawn above the grid like upstream's "currentPack" line.
         if (!this.browser.currentPack()
             .isEmpty()) {
-            this.drawString(fontRendererObj, this.browser.currentPack(), x + 142, y - 12, 0xAAAAAA);
+            this.drawString(
+                fontRendererObj,
+                ModelBrowserState.entry(this.browser.currentPack()),
+                x + 142,
+                y - 12,
+                0xAAAAAA);
         }
 
         if (textField.getText()
@@ -514,6 +628,8 @@ public class PlayerModelScreen extends GuiScreen {
         // CU-18: 空模型列表时给出空态提示（此前只显示"1/1"，属误导性 UI）。
         if (this.browser.models()
             .isEmpty()
+            && this.browser.failed()
+                .isEmpty()
             && this.browser.packs()
                 .isEmpty()) {
             String emptyText = I18n.format("gui.yes_steve_model.empty_models");
@@ -547,11 +663,14 @@ public class PlayerModelScreen extends GuiScreen {
                     this.func_146283_a(f.tooltips, mouseX, mouseY);
                 }
             }
-            if (button instanceof ModelButton m) {
+            if (button instanceof FailedCatalogModelButton failed && failed.containsPoint(mouseX, mouseY)) {
+                this.func_146283_a(failed.tooltips(), mouseX, mouseY);
+            }
+            if (button instanceof ModelButton m && m.func_146115_a()) {
                 // Read at the moment it is shown: the extra info comes from the model's geometry, which is parsed on
                 // demand, so at construction time - when the screen has drawn nothing yet - it is usually not there.
                 List<IChatComponent> tooltips = m.tooltips();
-                if (m.func_146115_a() && tooltips != null && !tooltips.isEmpty()) {
+                if (!tooltips.isEmpty()) {
                     List<String> tooltipStrings = tooltips.stream()
                         .map(IChatComponent::getFormattedText)
                         .collect(Collectors.toList());
@@ -569,21 +688,50 @@ public class PlayerModelScreen extends GuiScreen {
     // tick -> updateScreen
     @Override
     public void updateScreen() {
+        if (!hasCurrentWorld()) {
+            if (mc.currentScreen == this) mc.displayGuiScreen(null);
+            return;
+        }
         this.textField.updateCursorCounter();
         int currentModelCount = ClientModelManager.MODELS.size();
         // Pack manifests arrive in the same sync round as the models; when they land after the last model was
         // registered there is no count change to notice, so the pack version is watched as well.
         int currentPackVersion = ClientPackRegistry.version();
-        if (currentModelCount != this.lastClientModelCount || currentPackVersion != this.lastPackVersion) {
+        if (currentModelCount != this.lastClientModelCount || currentPackVersion != this.lastPackVersion
+            || catalogGeneration != ClientModelManager.currentGeneration()
+            || !failedCatalog.equals(OpenYsmModelSyncClient.activationFailures())
+            || accessSnapshot != ClientModelAccess.snapshot()
+            || !hiddenPaths.equals(ServerSwitchState.hiddenModelPaths())
+            || !textField.getText()
+                .isBlank() && metadataVersion != ClientModelMetadataRegistry.version()) {
             this.initGui();
         }
     }
 
     @Override
     protected void mouseClicked(int mouseX, int mouseY, int button) {
-        super.mouseClicked(mouseX, mouseY, button);
+        if (!hasCurrentWorld()) return;
         this.textField.mouseClicked(mouseX, mouseY, button);
-        // 1.7.10 GuiScreen only dispatches left clicks, so a right click is always "go up one folder".
+        // CatalogModelButton.java:94-106 and PlayerModelScreen.java:480-497. Right-clicking a card
+        // opens its textures without first selecting it. Only an unhandled click goes up a folder.
+        if (button == 1 || button == 0 && isCtrlKeyDown()) {
+            for (Object widget : buttonList) {
+                if (isCtrlKeyDown() && widget instanceof FailedCatalogModelButton failed
+                    && failed.containsPoint(mouseX, mouseY)) {
+                    if (button == 1) setClipboardString(failed.displayPath());
+                    return;
+                }
+                if (!(widget instanceof ModelButton card) || !card.containsPoint(mouseX, mouseY)) continue;
+                if (isCtrlKeyDown()) {
+                    if (button == 1) setClipboardString(ModelBrowserState.displayPath(card.modelId()));
+                    else if (mc.isSingleplayer()) openSourceDirectory(card.modelId());
+                    return;
+                }
+                if (openTextures(card.modelId())) return;
+                break;
+            }
+        }
+        super.mouseClicked(mouseX, mouseY, button);
         if (button == 1 && !this.browser.currentPack()
             .isEmpty()) {
             this.mc.getSoundHandler()
@@ -593,29 +741,56 @@ public class PlayerModelScreen extends GuiScreen {
         }
     }
 
+    // CatalogCardActions.java:12-24 and CatalogModelButton.java:109-121. Local sources only.
+    private void openSourceDirectory(ResourceLocation model) {
+        var path = ServerModelManager.registeredModelSource(model);
+        if (path == null) return;
+        try {
+            var directory = Files.isDirectory(path) ? path : path.getParent();
+            if (directory == null || !Files.isDirectory(directory)) throw new IOException("Missing model directory");
+            Desktop.getDesktop()
+                .open(directory.toFile());
+        } catch (IOException | RuntimeException error) {
+            ysmu.LOG.error("Failed to open the model directory for {}", model, error);
+            if (mc.thePlayer != null) {
+                mc.thePlayer.addChatMessage(new ChatComponentTranslation("gui.yes_steve_model.model.open_failed"));
+            }
+        }
+    }
+
     // charTyped and keyPressed -> keyTyped
     @Override
     protected void keyTyped(char typedChar, int keyCode) {
+        // PlayerModelScreen.java:513-530 checks the binding itself when closing. Alt is only needed to open it.
+        if (!textField.isFocused() && keyCode > Keyboard.KEY_NONE
+            && keyCode == PlayerModelScreenKey.PLAYER_MODEL_KEY.getKeyCode()) {
+            mc.displayGuiScreen(null);
+            return;
+        }
         String perText = this.textField.getText();
         if (this.textField.textboxKeyTyped(typedChar, keyCode)) {
             if (!Objects.equals(perText, this.textField.getText())) {
-                this.browser.resetPage();
-                this.initGui();
+                searchChanged();
             }
         } else {
-            if (this.textField.isFocused() && keyCode != 1) {
+            if (this.textField.isFocused() && keyCode != Keyboard.KEY_ESCAPE) {
                 return; // 阻止其他按键（如E键）关闭GUI
             }
             super.keyTyped(typedChar, keyCode);
         }
     }
 
+    void searchChanged() {
+        this.browser.resetPage();
+        this.initGui();
+    }
+
     // mouseScrolled -> handleMouseInput
     @Override
     public void handleMouseInput() {
         super.handleMouseInput();
-        int dWheel = Mouse.getDWheel();
-        if (dWheel != 0) {
+        int dWheel = Mouse.getEventDWheel();
+        if (dWheel != 0 && mc.currentScreen == this) {
             int mouseX = Mouse.getEventX() * this.width / this.mc.displayWidth;
             int mouseY = this.height - Mouse.getEventY() * this.height / this.mc.displayHeight - 1;
             if (inRange(mouseX, mouseY)) {
@@ -668,6 +843,11 @@ public class PlayerModelScreen extends GuiScreen {
         // (reference PlayerModelScreen.java:464).
         ClientModelManager.setGuiOpen(false);
         this.disposePreviewButtons();
+        releaseSelectionGrant();
+    }
+
+    void releaseSelectionGrant() {
+        if (switchingSelectionPage || !hasCurrentWorld()) return;
         int grantId = this.target.getGrantId();
         if (grantId != -1) {
             ysmu.LOG.debug("Model selection GUI closed, revoking grant for entity {}", grantId);

@@ -5,6 +5,7 @@ import java.util.Set;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Sets;
 
@@ -67,7 +68,10 @@ public class SyncStarModels implements IMessage {
             if (ctx.side == Side.CLIENT && message.starModels != null) {
                 // N-10: never let a handler body escape into FML's catch(Throwable) -> rejectHandshake.
                 try {
-                    ysmu.proxy.handleStarModels(message);
+                    if (ServerSwitchState.acceptsCatalog(
+                        ctx.getClientHandler()
+                            .getNetworkManager()))
+                        ysmu.proxy.handleStarModels(message);
                 } catch (Exception e) {
                     ysmu.LOG.warn("Failed to apply synced YSM star models", e);
                 }

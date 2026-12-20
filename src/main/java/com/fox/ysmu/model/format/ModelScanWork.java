@@ -13,6 +13,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletionService;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,6 +27,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.ysmu;
 
@@ -74,6 +76,7 @@ public final class ModelScanWork {
         }
         ScanTree previous = work.scanTree;
         work.scanTree = ScanTree.capture(root);
+        ModelIndexCache.observe(work.scanTree);
         try {
             action.run();
         } finally {
@@ -228,6 +231,7 @@ public final class ModelScanWork {
             });
             long started = System.nanoTime();
             CompletionService<Task> completion = new ExecutorCompletionService<>(executor);
+            var origin = StorageTrace.capture();
             try {
                 for (int begin = 0; begin < work.tasks.size();) {
                     Task first = work.tasks.get(begin);
@@ -246,7 +250,7 @@ public final class ModelScanWork {
                             child.discovering = false;
                             child.currentSource = task.source();
                             CURRENT.set(child);
-                            try {
+                            try (var binding = StorageTrace.bind(origin)) {
                                 run(task);
                             } finally {
                                 CURRENT.remove();
@@ -313,6 +317,14 @@ public final class ModelScanWork {
         }
 
         public static ScanTree capture(Path root) {
+            // ModelSourceDiscovery.java:43-51. An optional root removed after startup is a
+            // complete empty inventory. Inaccessible roots still cannot authorize a prune.
+            if (ServerModelManager.isGlobalRoot(root) && Files.notExists(root, LinkOption.NOFOLLOW_LINKS))
+                return new ScanTree(
+                    root.toAbsolutePath()
+                        .normalize(),
+                    null,
+                    Map.of());
             if (root == null || !Files.isDirectory(root)) {
                 return null;
             }
@@ -339,9 +351,69 @@ public final class ModelScanWork {
             return root;
         }
 
+        /**
+         * CatalogReconciler.java:188-201 and SourceStamp.java:18-84,110-120. Recheck the discovery snapshot
+         * before replacing an index scope. The 1.7 scanners also discover flat packs, so verify their shared
+         * tree, including additions, and ignore directory mtimes as on Windows upstream.
+         */
+        boolean stillCurrent() {
+            try {
+                if (rootNode == null) return Files.notExists(root, LinkOption.NOFOLLOW_LINKS);
+                var visitor = new SimpleFileVisitor<Path>() {
+
+                    int count;
+
+                    @Override
+                    public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes)
+                        throws IOException {
+                        return check(directory, attributes);
+                    }
+
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                        return check(file, attributes);
+                    }
+
+                    private FileVisitResult check(Path path, BasicFileAttributes current) throws IOException {
+                        Node original = nodeOf(path);
+                        var old = original == null ? null : original.attributes;
+                        // Windows directory enumeration can omit an otherwise available file key.
+                        if (old != null && old.fileKey() != null && current.fileKey() == null)
+                            current = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                        if (Thread.currentThread()
+                            .isInterrupted() || old == null
+                            || !original.path.getFileName()
+                                .toString()
+                                .equals(
+                                    path.getFileName()
+                                        .toString())
+                            || current.isSymbolicLink()
+                            || current.isOther()
+                            || old.isDirectory() != current.isDirectory()
+                            || old.isRegularFile() != current.isRegularFile()
+                            || !Objects.equals(old.fileKey(), current.fileKey())
+                            || current.isRegularFile() && (old.size() != current.size() || old.lastModifiedTime()
+                                .toMillis()
+                                != current.lastModifiedTime()
+                                    .toMillis())) {
+                            count = -1;
+                            return FileVisitResult.TERMINATE;
+                        }
+                        count++;
+                        return FileVisitResult.CONTINUE;
+                    }
+                };
+                Files.walkFileTree(root, visitor);
+                return visitor.count == index.size();
+            } catch (IOException | SecurityException inaccessible) {
+                ysmu.LOG.warn("Cannot confirm model inventory for {}", root, inaccessible);
+                return false;
+            }
+        }
+
         /** 回放一次遍历；语义与 {@link Files#walkFileTree} 的 CONTINUE/SKIP_SUBTREE 相同。 */
         public void walk(SimpleFileVisitor<Path> visitor) throws IOException {
-            walkNode(rootNode, visitor);
+            if (rootNode != null) walkNode(rootNode, visitor);
         }
 
         /** 该路径在快照里的属性；不在快照里返回 {@code null}。链接节点返回的是链接<b>自身</b>的属性。 */
@@ -496,6 +568,7 @@ public final class ModelScanWork {
                 }
                 return new Node(path, attributes, children);
             } catch (IOException | RuntimeException unreadable) {
+                ServerModelManager.scanFailure(path, unreadable);
                 ysmu.LOG.warn("Failed to snapshot scan entry {}; skipping it", path, unreadable);
                 return null;
             }
@@ -553,6 +626,7 @@ public final class ModelScanWork {
             task.action()
                 .run();
         } catch (Exception | LinkageError failure) {
+            ServerModelManager.scanFailure(task.source(), failure);
             ysmu.LOG.warn("Failed to process model source {}; continuing scan", task.source(), failure);
         } finally {
             long millis = (System.nanoTime() - started) / 1_000_000L;

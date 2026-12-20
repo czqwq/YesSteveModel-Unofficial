@@ -102,6 +102,14 @@ public final class MolangFrontend {
         return observed(source, mode, location, encode(parsed, sourceBytes, location));
     }
 
+    /** Use the same statement recovery and symbol normalization as imported programs without encoding them again. */
+    public static List<ReferencedSymbol> modelReferences(String source, SourceMode mode)
+        throws MolangFrontendException {
+        var segments = new MolangSourceSegments(List.of(source), true, TaskContext.NONE);
+        return new MolangSourceParser(segments, new SourceLocation("roaming"), TaskContext.NONE, true).parse(mode)
+            .references();
+    }
+
     private Result compileModelSources(List<String> sources, SourceMode mode, SourceLocation location,
         Consumer<SourceFailure> diagnostics) throws MolangFrontendException {
         var segments = new MolangSourceSegments(sources, true, TaskContext.NONE);

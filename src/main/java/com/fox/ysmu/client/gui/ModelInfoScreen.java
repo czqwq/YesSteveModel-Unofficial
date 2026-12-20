@@ -16,6 +16,7 @@ import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
+import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.gui.button.AuthorButton;
 import com.fox.ysmu.client.gui.button.FlatColorButton;
 import com.fox.ysmu.util.ModelIdUtil;
@@ -55,6 +56,7 @@ public class ModelInfoScreen extends GuiScreen {
 
     private final PlayerModelScreen parent;
     private final ResourceLocation modelId;
+    private final ModelTargetRetention.Binding binding = new ModelTargetRetention.Binding();
     /** The URLs of the link buttons currently on screen, in button order; parallel to {@link #linkButtons}. */
     private final List<String> linkUrls = new ArrayList<>();
     private final List<FlatColorButton> linkButtons = new ArrayList<>();
@@ -69,6 +71,7 @@ public class ModelInfoScreen extends GuiScreen {
 
     @Override
     public void initGui() {
+        binding.bind(modelId);
         this.buttonList.clear();
         this.x = (width - 420) / 2;
         this.y = (height - 235) / 2;
@@ -182,7 +185,7 @@ public class ModelInfoScreen extends GuiScreen {
                 }
                 break;
             case 2:
-                this.mc.displayGuiScreen(this.parent);
+                parent.showSelectionPage(parent);
                 break;
             default:
                 if (button instanceof AuthorButton) {
@@ -315,5 +318,11 @@ public class ModelInfoScreen extends GuiScreen {
     @Override
     public boolean doesGuiPauseGame() {
         return false;
+    }
+
+    @Override
+    public void onGuiClosed() {
+        binding.close();
+        parent.releaseSelectionGrant();
     }
 }

@@ -4,16 +4,19 @@ import net.minecraft.entity.Entity;
 import net.minecraft.util.ResourceLocation;
 
 import com.eliotlash.mclib.math.IValue;
+import com.eliotlash.mclib.math.Variable;
 import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.audio.MolangSoundContext;
 import com.fox.ysmu.client.audio.MolangSoundPlayback;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
+import com.fox.ysmu.expression.host.ExtensionPrograms;
+import com.fox.ysmu.expression.host.ModelSoundId;
 import com.fox.ysmu.ysmu;
 
+import dev.semaweave.BuiltinType;
 import software.bernie.geckolib3.core.molang.MolangActionPermission;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
-import software.bernie.geckolib3.core.molang.MolangStringPool;
 
 /**
  * {@code ysm.play_sound / ysm.stop_sound / ysm.stop_all_sounds} 的 mclib 实现
@@ -33,13 +36,13 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
  * {@code id} 是本次播放的逻辑标识；{@code sound_name} 写法与声音关键帧一致
  * （模型音效名 / {@code namespace:path} / 本地高版本资产路径）。{@code flags}
  * 位标志（1=强制替换、2=当前 animatable 的全局 manager、4=循环）按上游执行。
- * bit 2 不是无衰减，只有 GUI 上下文使用 UI 音效。数字 id 使用负数命名空间，0 匿名；
+ * bit 2 不是无衰减，只有 GUI 上下文使用 UI 音效。数字 id 和字符串 id 独立，数字 0 匿名；
  * {@code volume}/{@code pitch} 缺省 1.0，显式值限制 0.001~1000。
  * 依据当前上游 {@code SoundFunction.java:70-123} 与 {@code MolangContext.java:220-235}。
  * </p>
  *
  * <p>
- * 字符串参数经 {@link MolangStringPool} 池化为整数 id，求值时刻还原；
+ * 声音 ID 按表达式类型区分字符串和数值，旧版数值查询仍可返回字符串池句柄；
  * 实体上下文由 {@link ParticleEffectUtil#setCurrentEntity} 每帧写入，
  * 当前模型 id 由 {@link MolangPhysicsRuntime#getCurrentModelId} 提供。
  * </p>
@@ -112,12 +115,57 @@ public abstract class YsmSoundFunction extends Function {
         }
     }
 
-    /** Legacy double values encode strings with the existing pool; numeric ids occupy the negative namespace. */
-    static Integer soundId(double value) {
-        int raw = (int) value;
-        if (MolangStringPool.get(raw) != null) return raw;
-        int numeric = -raw;
-        return numeric > 0 ? null : numeric;
+    // EffectBuiltins.java:54-81. Only numeric zero is anonymous. Untyped null selects the first overload.
+    ModelSoundId soundId() {
+        var expression = ExtensionPrograms.selected(args[0]);
+        if (expression instanceof Variable variable && "null".equals(variable.getName()))
+            return stop ? ModelSoundId.string("") : ModelSoundId.numeric(0);
+        var value = ExtensionPrograms.argument(expression);
+        Object carrier = value.carrier();
+        if (value.type() == BuiltinType.STRING && carrier instanceof String text) return ModelSoundId.string(text);
+        if (!(carrier instanceof Float number)) return null;
+        return Float.isFinite(number) ? ModelSoundId.numeric(number) : null;
+    }
+
+    // EffectBuiltins.java:54-87,117-151. Both controller expressions and animation programs resolve the exact
+    // manager from the current invocation. A global sound is global to this animatable, never to the whole client.
+    public static boolean play(Entity subject, ModelSoundId id, String name, int mode, double volume, double pitch) {
+        if (!MolangActionPermission.isAllowed() || id == null
+            || !id.playable()
+            || name == null
+            || name.isBlank()
+            || mode < 0
+            || mode > 7) return false;
+        var context = MolangSoundContext.current();
+        if (context != null && !context.allowsEmitting()) return false;
+        var manager = context == null ? subject : context.manager((mode & 2) != 0);
+        ResourceLocation model = context == null ? MolangFrameContext.getMainModelId() : context.model();
+        if (model == null) model = MolangPhysicsRuntime.getCurrentModelId();
+        return MolangSoundPlayback.play(
+            manager,
+            context == null ? subject : context.entity(),
+            context != null && context.isUI(),
+            id,
+            name,
+            model,
+            mode,
+            configuredValue(volume),
+            configuredValue(pitch));
+    }
+
+    public static boolean stop(Entity subject, ModelSoundId id, boolean global) {
+        if (!MolangActionPermission.isAllowed() || id == null || !id.playable()) return false;
+        var context = MolangSoundContext.current();
+        return MolangSoundPlayback.stop(context == null ? subject : context.manager(global), id);
+    }
+
+    public static boolean stopAll(Entity subject, boolean global) {
+        if (!MolangActionPermission.isAllowed()) return false;
+        var context = MolangSoundContext.current();
+        var manager = context == null ? subject : context.manager(global);
+        if (manager == null) return false;
+        MolangSoundPlayback.stopAll(manager);
+        return true;
     }
 
     static float configuredValue(double value) {
@@ -131,37 +179,18 @@ public abstract class YsmSoundFunction extends Function {
         if (!MolangActionPermission.isAllowed()) return 0.0D;
         try {
             if (args.length > (stopAll ? 1 : stop ? 2 : 5)) return 0;
-            MolangSoundContext context = MolangSoundContext.current();
-            if (context != null && !context.allowsEmitting()) return 0;
-            Entity entity = context == null ? MolangFrameContext.getFrameEntity() : context.entity();
-            if (entity == null && context == null) entity = ParticleEffectUtil.getCurrentEntity();
-            Object owner = context == null ? entity : context.owner();
-            if (owner == null) return 0;
-            if (stopAll) {
-                boolean global = args.length > 0 && getArg(0) != 0;
-                MolangSoundPlayback.stopAll(context == null ? owner : context.manager(global));
-                return 1;
-            }
-            Integer id = soundId(getArg(0));
-            if (id == null) return 0;
-            if (stop) {
-                boolean global = args.length == 2 && getArg(1) != 0;
-                return MolangSoundPlayback.stop(context == null ? owner : context.manager(global), id) ? 1 : 0;
-            }
-            String soundName = MolangStringPool.get((int) getArg(1));
-            if (soundName == null || soundName.trim()
-                .isEmpty()) return 0;
-            int mode = args.length >= 3 ? (int) getArg(2) : 0;
-            if (mode < 0 || mode > 7) return 0;
-            float volume = args.length >= 4 ? configuredValue(getArg(3)) : 1f;
-            float pitch = args.length >= 5 ? configuredValue(getArg(4)) : 1f;
-            ResourceLocation modelId = context == null ? MolangFrameContext.getMainModelId() : context.model();
-            if (modelId == null) modelId = MolangPhysicsRuntime.getCurrentModelId();
-            Object manager = context == null ? owner : context.manager((mode & 2) != 0);
-            return MolangSoundPlayback
-                .play(manager, entity, context != null && context.isUI(), id, soundName, modelId, mode, volume, pitch)
-                    ? 1
-                    : 0;
+            Entity entity = MolangFrameContext.getFrameEntity();
+            if (entity == null) entity = ParticleEffectUtil.getCurrentEntity();
+            if (stopAll) return stopAll(entity, args.length > 0 && getArg(0) != 0) ? 1 : 0;
+            ModelSoundId id = soundId();
+            if (stop) return stop(entity, id, args.length == 2 && getArg(1) != 0) ? 1 : 0;
+            return play(
+                entity,
+                id,
+                getStringArg(1),
+                args.length >= 3 ? (int) getArg(2) : 0,
+                args.length >= 4 ? getArg(3) : 1,
+                args.length >= 5 ? getArg(4) : 1) ? 1 : 0;
         } catch (Exception e) {
             if (Config.DEBUG_SOUND) {
                 ysmu.LOG.warn("[YSMU-SOUND] molang sound function error: {}", e.toString());

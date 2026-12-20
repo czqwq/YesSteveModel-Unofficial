@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -17,12 +18,17 @@ import net.minecraft.entity.player.EntityPlayerMP;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.ServerPreviews;
+import com.fox.ysmu.model.catalog.CatalogLocation;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.format.ServerPackData;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.C2SCompleteFeedback17;
+import com.fox.ysmu.network.message.CatalogAddressCodec;
 import com.fox.ysmu.network.message.S2CModelSyncPayload17;
 import com.fox.ysmu.network.message.SyncModelFiles;
+import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Fragment;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
@@ -34,6 +40,8 @@ import rip.ysm.security.YsmCrypt;
 
 public final class OpenYsmModelSyncServer {
 
+    /** ServerAssetTransfers.java:78,1315-1332. Packet 04 requests model payloads, not metadata. */
+    public static final int MAX_ACTION_MEMBERS = 256;
     private static final SecureRandom RANDOM = new SecureRandom();
     /**
      * One bounded packet per write. The 1.9 MB payload ceiling matches the legacy direct-send limit and leaves room
@@ -79,7 +87,7 @@ public final class OpenYsmModelSyncServer {
      *         or dies midway never costs the player his models.
      */
     public static boolean startSync(EntityPlayerMP player) {
-        if (player == null || !Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
+        if (player == null || !ModelSession.active(player) || !Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
             return false;
         }
         byte[] serverKey = ServerModelManager.OPEN_YSM_SERVER_KEY;
@@ -106,6 +114,8 @@ public final class OpenYsmModelSyncServer {
         return true;
     }
 
+    private record PublishedModel(OpenYsmSyncInfo info, CatalogLocation location) {}
+
     /**
      * Snapshot of the model index this player may be offered. {@code OPEN_YSM_SYNC_INFO} is a plain HashMap that
      * {@code /ysm reload} clears and rebuilds, and an exception thrown while iterating it would reach FML's packet
@@ -124,12 +134,12 @@ public final class OpenYsmModelSyncServer {
      * {@code .agent/phase53-model-authorization.md}). With the switch off (the default) nothing is filtered.
      * </p>
      */
-    private static List<OpenYsmSyncInfo> snapshotAllowedModels(EntityPlayerMP player) {
+    private static List<PublishedModel> snapshotAllowedModels(EntityPlayerMP player) {
         try {
-            List<OpenYsmSyncInfo> allowed = new ArrayList<>();
+            List<PublishedModel> allowed = new ArrayList<>();
             for (OpenYsmSyncInfo info : ServerModelManager.OPEN_YSM_SYNC_INFO.values()) {
                 if (SyncModelFiles.mayTransferAssets(player, info.getModelId())) {
-                    allowed.add(info);
+                    allowed.add(new PublishedModel(info, ServerModelManager.registeredLocation(info.getModelId())));
                 }
             }
             return allowed;
@@ -170,6 +180,7 @@ public final class OpenYsmModelSyncServer {
             return;
         }
         if (status == C2SCompleteFeedback17.STATUS_SUCCESS) {
+            if (sessionId == state.sessionId && state.step >= 2) state.published.run();
             ysmu.LOG.info(
                 "OpenYSM model sync completed for {}: loaded={}, downloaded={}, cacheHits={}, session={}",
                 state.playerName,
@@ -287,7 +298,7 @@ public final class OpenYsmModelSyncServer {
         if (isTimedOut(state)) {
             // The round died on the server side; drop it so a late payload cannot revive it. Delivery does not
             // depend on this round: the legacy channel runs independently and already carries the model set.
-            clear(playerId);
+            SYNC_STATES.remove(playerId, state);
             return;
         }
         if (sessionId != 0 && sessionId != state.sessionId) {
@@ -310,7 +321,7 @@ public final class OpenYsmModelSyncServer {
                     .interrupt();
             }
             // This round can no longer finish; drop it. The legacy channel is unaffected.
-            clear(playerId);
+            SYNC_STATES.remove(playerId, state);
             ysmu.LOG.warn("OpenYSM server sync error for " + state.playerName, e);
         }
     }
@@ -348,15 +359,17 @@ public final class OpenYsmModelSyncServer {
                 .readByte() != 0x04) {
                 return;
             }
-            int requestCount = buf.readVarInt();
-            for (int i = 0; i < requestCount; i++) {
-                OpenYsmSyncInfo info = findAllowedModel(state, buf.readVarLong(), buf.readVarLong());
+            var hashes = readModelRequest(buf);
+            if (hashes.isEmpty()) return;
+            for (UUID hash : hashes) {
+                OpenYsmSyncInfo info = state.allowedByHash.get(hash);
                 if (info != null) {
                     requested.add(info);
                 }
             }
         }
 
+        if (requested.isEmpty()) return;
         state.step = 3;
         sendPacket05(playerId, state, requested);
     }
@@ -376,7 +389,7 @@ public final class OpenYsmModelSyncServer {
             }
         } catch (Exception e) {
             // The very first packet never made it, so this 17 round cannot start; drop it.
-            clear(playerId);
+            SYNC_STATES.remove(playerId, state);
             ysmu.LOG.warn("Failed to send OpenYSM packet 01 to " + state.playerName, e);
         }
     }
@@ -397,12 +410,14 @@ public final class OpenYsmModelSyncServer {
                     .writeBytes(state.clientCacheKey);
 
                 out.writeVarInt(state.allowedModels.size());
-                for (OpenYsmSyncInfo model : state.allowedModels) {
+                for (var entry : state.allowedModels) {
+                    var model = entry.info();
                     out.writeVarLong(model.getHash1());
                     out.writeVarLong(model.getHash2());
                     out.writeString(model.getModelId());
                     out.writeVarInt(model.isCustomSkinModel() ? 1 : 0);
                     out.writeVarInt(model.getFormat());
+                    CatalogAddressCodec.write(out.getRawBuf(), entry.location());
                 }
 
                 writePackData(out);
@@ -414,7 +429,7 @@ public final class OpenYsmModelSyncServer {
             }
         } catch (Exception e) {
             // The model index never reached the client; this 17 round is dead, so drop it.
-            clear(playerId);
+            SYNC_STATES.remove(playerId, state);
             ysmu.LOG.warn("Failed to send OpenYSM packet 03 to " + state.playerName, e);
         }
     }
@@ -482,17 +497,22 @@ public final class OpenYsmModelSyncServer {
         // reads, encryption, and every outgoing chunk remain on the dispatcher without per-fragment tick waits.
         DeferredWork.server(() -> {
             if (!isActive(playerId, state)) return;
+            var sender = ServerModelManager.currentPlayerFor(state.player.playerNetServerHandler);
+            if (sender == null || !ModelSession.active(sender)) return;
             Set<String> currentlyAllowed = new HashSet<>();
             for (OpenYsmSyncInfo model : requested) {
-                if (SyncModelFiles.mayTransferAssets(state.player, model.getModelId())) {
+                if (SyncModelFiles.mayTransferAssets(sender, model.getModelId())) {
                     currentlyAllowed.add(model.getModelId());
                 }
             }
             try {
-                ServerModelTransferExecutor
-                    .execute(state.player, new OpenYsmTransfer(playerId, state, requested, currentlyAllowed));
-            } catch (Exception failure) {
-                clear(playerId);
+                var transfer = new OpenYsmTransfer(playerId, state, requested, currentlyAllowed);
+                if (!ServerModelTransferExecutor.enqueue(state.player, List.of(transfer))) {
+                    SYNC_STATES.remove(playerId, state);
+                    ysmu.LOG.debug("OpenYSM chunk request was not admitted for {}", state.playerName);
+                }
+            } catch (RuntimeException failure) {
+                SYNC_STATES.remove(playerId, state);
                 ysmu.LOG.warn("Failed to queue OpenYSM model chunks for " + state.playerName, failure);
             }
         });
@@ -523,70 +543,50 @@ public final class OpenYsmModelSyncServer {
             return !isActive(playerId, state);
         }
 
-        @Override
-        public ServerModelTransferExecutor.StepResult sendNextFragment(int writablePayloadBytes) throws Exception {
-            while (modelIndex < requested.size()) {
-                if (isCancelled()) {
-                    return ServerModelTransferExecutor.StepResult.complete();
-                }
-                OpenYsmSyncInfo model = requested.get(modelIndex);
-                // The request-time permission result was captured on the server thread; never read the player's EEP or
-                // grant set from this dispatcher.
-                if (!currentlyAllowed.contains(model.getModelId())) {
-                    ysmu.LOG.info(
-                        "Withholding restricted model {} from {} (RestrictedAuth)",
-                        model.getModelId(),
-                        state.playerName);
-                    return sendSkipped(model, null);
-                }
-                if (input == null) {
-                    try {
-                        if (!openModel(model)) {
-                            return sendSkipped(model, null);
-                        }
-                    } catch (IOException readFailure) {
-                        return sendSkipped(model, readFailure);
-                    }
-                }
+        // FML discriminator, session and payload length, garbage prefix, type, two variable-length
+        // hashes, total/offset/length and the trailing packet signature. See createPacket05 below.
+        private static final int MAX_HEADER = 9 + 65 + 1 + 20 + 15 + 8;
 
-                int chunkSize = Math.min(getChunkSize(), writablePayloadBytes);
-                if (chunkSize <= 0) {
-                    return ServerModelTransferExecutor.StepResult.yield();
-                }
-                int length = (int) Math.min(chunkSize, fileLength - offset);
-                final byte[] packet;
-                try {
-                    byte[] buffer = new byte[length];
-                    input.seek(offset);
-                    input.readFully(buffer);
-                    packet = createPacket05(state, model, (int) fileLength, offset, buffer, length);
-                } catch (Exception modelFailure) {
-                    return sendSkipped(model, modelFailure);
-                }
-                sendPayload(playerId, state, packet);
-                offset += length;
-                if (offset >= fileLength) {
-                    advanceModel();
-                }
-                return ServerModelTransferExecutor.StepResult.sent(packet.length);
+        @Override
+        public Fragment buildFragment(int maxFrameBytes) throws Exception {
+            if (modelIndex >= requested.size()) return null;
+            var model = requested.get(modelIndex);
+            // Grants are server-thread-owned. Revoked requests receive the protocol's terminal skip marker.
+            if (!currentlyAllowed.contains(model.getModelId())) return skipped(model);
+            int capacity = Math.min(getChunkSize(), maxFrameBytes - MAX_HEADER);
+            if (capacity <= 0) throw new IllegalStateException("Channel cannot fit an OpenYSM fragment");
+            try {
+                if (input == null && !openModel(model)) return skipped(model);
+                int length = (int) Math.min(capacity, fileLength - offset);
+                byte[] buffer = new byte[length];
+                input.seek(offset);
+                input.readFully(buffer);
+                byte[] packet = createPacket05(state, model, (int) fileLength, offset, buffer, length);
+                return fragment(packet, length, offset + length == fileLength);
+            } catch (Exception failure) {
+                ysmu.LOG.warn("Cannot produce OpenYSM model {}, sending a skip marker", model.getModelId(), failure);
+                return skipped(model);
             }
-            ysmu.LOG
-                .info("OpenYSM server sent {} requested model cache files to {}", requested.size(), state.playerName);
-            return ServerModelTransferExecutor.StepResult.complete();
         }
 
-        private ServerModelTransferExecutor.StepResult sendSkipped(OpenYsmSyncInfo model, Exception failure)
-            throws Exception {
-            if (failure != null) {
-                ysmu.LOG.warn(
-                    "Failed to read or encode OpenYSM model {}; sending a skip marker",
-                    model.getModelId(),
-                    failure);
-            }
-            byte[] skipped = createPacket05Skipped(state, model);
-            sendPayload(playerId, state, skipped);
-            advanceModel();
-            return ServerModelTransferExecutor.StepResult.sent(skipped.length);
+        private Fragment skipped(OpenYsmSyncInfo model) throws Exception {
+            return fragment(createPacket05Skipped(state, model), 0, true);
+        }
+
+        private Fragment fragment(byte[] packet, int length, boolean endOfModel) {
+            boolean last = endOfModel && modelIndex + 1 == requested.size();
+            return new Fragment(packet.length + 9, last, () -> {
+                if (!isActive(playerId, state)) return false;
+                NetworkHandler.sendToClientPlayer(new S2CModelSyncPayload17(state.sessionId, packet), state.player);
+                state.touch();
+                offset += length;
+                if (endOfModel) advanceModel();
+                if (last) ysmu.LOG.info(
+                    "OpenYSM server sent {} requested model cache files to {}",
+                    requested.size(),
+                    state.playerName);
+                return true;
+            });
         }
 
         private boolean openModel(OpenYsmSyncInfo model) throws IOException {
@@ -680,9 +680,16 @@ public final class OpenYsmModelSyncServer {
         }
     }
 
-    private static OpenYsmSyncInfo findAllowedModel(PlayerSyncState state, long hash1, long hash2) {
-        // 评审 15：每个 chunk 请求都线性扫整份授权目录；改为启动同步时构建一次 hash 对索引。
-        return state.allowedByHash.get(new UUID(hash1, hash2));
+    // ServerAssetTransfers.java:1315-1332. Preserve Packet 04's selected-model priority while enforcing
+    // unique members before looking up permissions or scheduling any work from the batch.
+    private static Set<UUID> readModelRequest(YSMByteBuf buf) {
+        int count = buf.readVarInt();
+        if (count < 1 || count > MAX_ACTION_MEMBERS) return Set.of();
+        Set<UUID> hashes = new LinkedHashSet<>(count);
+        for (int i = 0; i < count; i++) {
+            if (!hashes.add(new UUID(buf.readVarLong(), buf.readVarLong()))) return Set.of();
+        }
+        return hashes;
     }
 
     private static byte[] randomGarbage() {
@@ -696,7 +703,8 @@ public final class OpenYsmModelSyncServer {
     }
 
     private static boolean isActive(UUID playerId, PlayerSyncState state) {
-        return SYNC_STATES.get(playerId) == state;
+        return SYNC_STATES.get(playerId) == state && state.catalog == ServerModelManager.catalogIdentity()
+            && ModelSession.active(state.player);
     }
 
     private static boolean isTimedOut(PlayerSyncState state) {
@@ -710,19 +718,22 @@ public final class OpenYsmModelSyncServer {
         private final String playerName;
         private final int sessionId;
         private final byte[] clientCacheKey;
-        private final List<OpenYsmSyncInfo> allowedModels = new ArrayList<>();
+        private final Object catalog = ServerModelManager.catalogIdentity();
+        private final Runnable published;
+        private final List<PublishedModel> allowedModels = new ArrayList<>();
         /** 评审 15：hash 对 → 已授权模型；chunk 请求只查表，不再线性扫描。 */
         private final Map<UUID, OpenYsmSyncInfo> allowedByHash = new HashMap<>();
         private byte[] key1;
         private byte[] clientNextKey;
-        private int step = 1;
-        private long lastTouched = System.currentTimeMillis();
+        private volatile int step = 1;
+        private volatile long lastTouched = System.currentTimeMillis();
 
         private PlayerSyncState(EntityPlayerMP player, int sessionId, byte[] clientCacheKey) {
             this.player = player;
             this.playerName = player.getCommandSenderName();
             this.sessionId = sessionId;
             this.clientCacheKey = clientCacheKey;
+            this.published = ServerPreviews.publication(player, true);
         }
 
         private void touch() {
@@ -731,10 +742,9 @@ public final class OpenYsmModelSyncServer {
 
         private void indexAllowedModels() {
             allowedByHash.clear();
-            for (OpenYsmSyncInfo info : allowedModels) {
-                if (info != null) {
-                    allowedByHash.put(new UUID(info.getHash1(), info.getHash2()), info);
-                }
+            for (var entry : allowedModels) {
+                var info = entry.info();
+                allowedByHash.put(new UUID(info.getHash1(), info.getHash2()), info);
             }
         }
     }

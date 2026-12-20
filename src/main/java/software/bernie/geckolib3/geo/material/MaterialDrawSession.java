@@ -11,6 +11,7 @@ import javax.vecmath.Matrix4f;
 
 import net.geckominecraft.client.renderer.GlStateManager;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.texture.ITextureObject;
 import net.minecraft.util.ResourceLocation;
@@ -23,6 +24,7 @@ import com.fox.ysmu.nativebridge.NativeFaces;
 import software.bernie.geckolib3.geo.IGeoRenderer;
 import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoCube;
+import software.bernie.geckolib3.geo.render.built.GeoModel;
 
 /**
  * One uninterrupted model draw segment. Never sorts across layers, callbacks or nested render invocations.
@@ -84,6 +86,8 @@ public final class MaterialDrawSession {
      */
     private boolean enabled;
     private boolean forceCulling;
+    private boolean forceCutoutMaterial;
+    private float opaqueAlpha;
     private YsmRenderType fallback;
 
     private final Matrix4f projection = new Matrix4f();
@@ -109,11 +113,27 @@ public final class MaterialDrawSession {
     private MaterialDrawSession() {}
 
     public static MaterialDrawSession begin(boolean forceCulling, YsmRenderType fallback) {
+        return begin(forceCulling, null, fallback, 1.0F);
+    }
+
+    public static MaterialDrawSession begin(GeoModel model, YsmRenderType fallback, float modelAlpha) {
+        if (model == null || model.properties == null) return begin(false, null, fallback, modelAlpha);
+        return begin(
+            Boolean.TRUE.equals(model.properties.getForceCulling()),
+            model.properties.getOriginVersion(),
+            fallback,
+            modelAlpha);
+    }
+
+    private static MaterialDrawSession begin(boolean forceCulling, Integer originVersion, YsmRenderType fallback,
+        float modelAlpha) {
         if (active != null) active.drain(Tessellator.instance);
         MaterialDrawSession session = POOL.poll();
         if (session == null) {
             session = new MaterialDrawSession();
         }
+        session.forceCutoutMaterial = MaterialPartition.forceCutoutMaterial(forceCulling, originVersion);
+        session.opaqueAlpha = modelAlpha;
         session.open(forceCulling, fallback);
         active = session;
         return session;
@@ -138,8 +158,8 @@ public final class MaterialDrawSession {
         // so only the two cases whose result the fixed-function state cannot express classify here.
         this.enabled = forceCulling || (fallback != null && fallback.isBlend());
         if (!enabled) {
-            // Nothing below is needed: skip two glGetFloat, two glGetInteger and a texture lookup per model per
-            // frame on the common path.
+            // Keep the source for the plain draw's alpha choice. No GL query or material bake is needed.
+            if (fallback != null) setTexture(fallback.getTexture());
             return;
         }
         this.baseBinding = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
@@ -166,14 +186,13 @@ public final class MaterialDrawSession {
     }
 
     public void setTexture(ResourceLocation id) {
-        if (!enabled) {
-            return;
-        }
         source = id == null ? null
             : Minecraft.getMinecraft()
                 .getTextureManager()
                 .getTexture(id);
-        texture = source == null ? GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D) : source.getGlTextureId();
+        if (enabled) {
+            texture = source == null ? GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D) : source.getGlTextureId();
+        }
     }
 
     public ITextureObject source() {
@@ -192,6 +211,15 @@ public final class MaterialDrawSession {
     /** Whether this segment classifies faces; false means {@link #collect} is a no-op and the plain path draws. */
     public boolean classified() {
         return enabled && source instanceof MaterialSource material && material.materialAvailable();
+    }
+
+    /** Plain opaque batches use the parent alpha. Mixed batches select the opaque value per face in collect. */
+    public float boneAlpha(float modelAlpha, int boneOpacity) {
+        if (!(source instanceof MaterialSource material) || !material.materialAvailable()) {
+            // External textures lack CPU pixels. Preserve the existing fixed-function fallback.
+            return modelAlpha * (boneOpacity / 255.0F);
+        }
+        return MaterialPartition.alpha(enabled && !forceCutoutMaterial, modelAlpha, boneOpacity);
     }
 
     /** Lighting state for faces collected from now on; maintained by the caller when it toggles emissive bones. */
@@ -220,14 +248,15 @@ public final class MaterialDrawSession {
             NativeFaces.Stream stream = NativeFaces
                 .transform(cube, model, normalMatrix, clip, coefficient, mirrored, pixels, forceCulling);
             for (int i = 0; i < stream.count(); i++) {
-                Face slot = obtain(stream.get(i, 24) != 0);
+                boolean translucentFace = !forceCutoutMaterial && stream.get(i, 24) != 0;
+                Face slot = obtain(translucentFace);
                 slot.texture = texture;
                 slot.index = collected++;
                 slot.r = r;
                 slot.g = g;
                 slot.b = b;
-                slot.a = a;
-                slot.lit = lit;
+                slot.a = translucentFace ? a : opaqueAlpha;
+                slot.captureLighting(lit);
                 slot.flat = flat;
                 slot.depth = stream.get(i, 23);
                 for (int v = 0; v < 12; v++) slot.position[v] = stream.get(i, v);
@@ -246,7 +275,7 @@ public final class MaterialDrawSession {
             // meaningless for a mirrored chain, where the native rule cannot say (see MaterialFacing#culled), so
             // the declared normal is kept there.
             boolean back = !mirrored && MaterialFacing.backFace(face, coefficient);
-            boolean translucentFace = face.partition.translucent;
+            boolean translucentFace = !forceCutoutMaterial && face.partition.translucent;
             Face slot = obtain(translucentFace);
             for (int v = 0; v < 4; v++) {
                 slot.uv[v * 2] = face.uv(v, 0);
@@ -257,8 +286,8 @@ public final class MaterialDrawSession {
             slot.r = r;
             slot.g = g;
             slot.b = b;
-            slot.a = a;
-            slot.lit = lit;
+            slot.a = translucentFace ? a : opaqueAlpha;
+            slot.captureLighting(lit);
             slot.flat = flat;
             if (translucentFace) {
                 slot.depth = MaterialFacing.depth(face, clip);
@@ -317,6 +346,8 @@ public final class MaterialDrawSession {
         IGeoRenderer.flushBatch(builder);
         int savedTexture = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         boolean savedLighting = GL11.glIsEnabled(GL11.GL_LIGHTING);
+        float savedX = OpenGlHelper.lastBrightnessX;
+        float savedY = OpenGlHelper.lastBrightnessY;
         // Every face was already culled on the CPU, including the mirrored draws this rule cannot answer for; the GL
         // culling state therefore stays off for the whole segment.
         GlStateManager.disableCull();
@@ -336,6 +367,7 @@ public final class MaterialDrawSession {
             translucentCount = 0;
             collected = 0;
             GlStateManager.bindTexture(savedTexture);
+            setLightmap(savedX, savedY);
             if (savedLighting) {
                 GlStateManager.enableLighting();
             } else {
@@ -373,6 +405,8 @@ public final class MaterialDrawSession {
             // The first face establishes every state, including false values, independently of the previous group.
             if (i == 0 || currentTexture != face.texture
                 || currentLit != face.lit
+                || OpenGlHelper.lastBrightnessX != face.lightX
+                || OpenGlHelper.lastBrightnessY != face.lightY
                 || currentFlat != face.flat
                 || currentTranslucent != translucentGroup) {
                 IGeoRenderer.flushBatch(builder);
@@ -390,6 +424,7 @@ public final class MaterialDrawSession {
                         GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
                     }
                 }
+                setLightmap(face.lightX, face.lightY);
                 if (i == 0 || currentLit != face.lit) {
                     if (face.lit) {
                         GlStateManager.enableLighting();
@@ -438,6 +473,8 @@ public final class MaterialDrawSession {
     private void disable() {
         enabled = false;
         forceCulling = false;
+        forceCutoutMaterial = false;
+        opaqueAlpha = 1.0F;
         fallback = null;
         source = null;
         texture = 0;
@@ -445,6 +482,12 @@ public final class MaterialDrawSession {
         opaqueCount = 0;
         translucentCount = 0;
         collected = 0;
+    }
+
+    private static void setLightmap(float x, float y) {
+        if (OpenGlHelper.lastBrightnessX != x || OpenGlHelper.lastBrightnessY != y) {
+            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, x, y);
+        }
     }
 
     private static final class Face {
@@ -461,5 +504,15 @@ public final class MaterialDrawSession {
         float a;
         boolean lit;
         boolean flat;
+        float lightX;
+        float lightY;
+
+        // The native vertex stream carries packed_light (render_impl.inc:50-53). This 1.7.10
+        // batch can be sorted long after the collecting bone restored its parent coordinates.
+        void captureLighting(boolean lit) {
+            this.lit = lit;
+            lightX = OpenGlHelper.lastBrightnessX;
+            lightY = OpenGlHelper.lastBrightnessY;
+        }
     }
 }

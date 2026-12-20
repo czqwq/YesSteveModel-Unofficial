@@ -11,13 +11,17 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.data.WheelDeclarations;
+import software.bernie.geckolib3.geo.raw.pojo.ExtraInfo;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.CatalogLocation;
+import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
@@ -60,19 +64,25 @@ public final class CatalogSidecarCheck {
         textures.put("skin.png", new byte[] { 1 });
         textures.put("projectile_arrow_arrow.png", new byte[] { 5 });
         textures.put("vehicle_boat_boat.png", new byte[] { 6 });
+        var declarations = new WheelDeclarations.Values();
+        declarations.catalogInfo = new ExtraInfo();
+        declarations.catalogInfo.setName("Sidecar title");
+        declarations.catalogInfo.setTips("Sidecar description");
         ModelData data = new ModelData(
             "sidecar_model",
             Type.FOLDER,
             geometry,
             textures,
-            Collections.emptyMap(),
+            Map.of("main", """
+                {"animations":{"idle":{"blend_weight":"R.Cold","timeline":{"0":"v.roaming.Warm = 1;"}}}}
+                """.getBytes(StandardCharsets.UTF_8)),
             Map.of("gui.png", new byte[] { 7 }),
-            WheelDeclarations.empty(),
+            WheelDeclarations.snapshot(declarations),
             Collections.emptyMap(),
             Map.of("home", "https://example.invalid"),
             "idle",
             true,
-            Map.of("zh_cn", Map.of("metadata.name", "侧车")));
+            Map.of("zh_cn", Map.of("metadata.name", "侧车")), "skin.png");
         List<RawYsmModel.RawMetadata.Author> authors = new ArrayList<>();
         RawYsmModel.RawMetadata.Author author = new RawYsmModel.RawMetadata.Author();
         author.name = "sidecar_author";
@@ -114,6 +124,45 @@ public final class CatalogSidecarCheck {
             "16 catalog keeps language files");
         check(catalog.getGuiImages().get("gui.png")[0] == 7, "16 catalog keeps GUI images");
         check(catalog.getWheelDeclarations() != null, "16 catalog keeps wheel declarations");
+        var text = catalog.getWheelDeclarations().values().catalogInfo;
+        check(text != null && "Sidecar title".equals(text.getName()) && "Sidecar description".equals(text.getTips()),
+            "catalog text survives a cold reopen without geometry");
+        check("skin.png".equals(catalog.getInfo().getDeclaredDefaultTexture()),
+            "catalog keeps the declared texture before preview activation");
+        ResourceLocation target = new ResourceLocation("ysmu", "sidecar_model");
+        var source = CatalogLocation.parse("local:Mixed Case/Model.MXC");
+        var moved = CatalogLocation.parse("global:Moved/Model.YsM");
+        ModelIdentities.accept(target, data.getWheelDeclarations().values(), data, source);
+        String fullIdentity = ModelIdentities.identity(target);
+        check(fullIdentity.equals(ModelIdentities.positions().get(source).toString()),
+            "published position retains the source path, container suffix and case");
+        check(target.equals(ModelIdentities.atLocation(source.value()))
+            && ModelIdentities.atLocation(target.toString()) == null, "resource id is not a catalog position");
+        ModelIdentities.clear();
+        ModelIdentities.accept(target, catalog.getWheelDeclarations().values(), catalog, moved);
+        check(fullIdentity.equals(ModelIdentities.identity(target)), "full and lightweight identity agree");
+        check(moved.equals(ModelIdentities.location(target)) && !ModelIdentities.positions().containsKey(source),
+            "a reused sidecar adopts the new publication address");
+        ModelIdentities.relocate(target, source);
+        check(target.equals(ModelIdentities.atLocation(source.value())) && ModelIdentities.atLocation(moved.value()) == null,
+            "identical content can move without republishing its payload");
+        var alias = new ResourceLocation("ysmu", "other_model");
+        ModelIdentities.accept(alias, catalog.getWheelDeclarations().values(), catalog, moved);
+        ModelIdentities.withdraw(Set.of(target));
+        check(alias.equals(ModelIdentities.resolve(fullIdentity)) && ModelIdentities.location(target) == null
+            && moved.equals(ModelIdentities.location(alias)), "retiring one alias preserves the other address");
+        check(List.copyOf(ModelIdentities.allowedFields(alias)).equals(List.of("cold", "warm")),
+            "full roaming declaration without animation resources");
+        ModelIdentities.clear();
+        var structuredFile = new RawYsmModel.RawAnimationFile();
+        var clip = new RawYsmModel.RawAnimation();
+        structuredFile.animations.put("walk", clip);
+        data.setPreParsedAnimations(Map.of("extra", structuredFile));
+        String before = ModelIdentities.catalogDeclarations(data).values().stableModelId;
+        clip.length = 1f;
+        String after = ModelIdentities.catalogDeclarations(data).values().stableModelId;
+        check(!before.equals(after), "mixed JSON and binary identity includes structured clip changes");
+        data.setPreParsedAnimations(Collections.emptyMap());
         check(catalog.getModel()
             .isEmpty() && catalog.getAnimation()
                 .isEmpty(), "16 catalog payload has no geometry/animation");

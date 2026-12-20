@@ -1,6 +1,7 @@
 package com.fox.ysmu.client.animation.store;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import javax.annotation.Nullable;
@@ -99,10 +100,14 @@ public final class DefaultAnimationStores {
      * @throws IllegalArgumentException for an unknown domain string
      */
     public void publish(String domain, @Nullable AnimationFile file) {
+        publish(domain, file, List.of());
+    }
+
+    public void publish(String domain, @Nullable AnimationFile file, List<AnimationStore.ExpressionWarning> warnings) {
         if (!this.pinned.containsKey(domain)) {
             throw new IllegalArgumentException("Unknown animation domain: " + domain);
         }
-        this.pinned.put(domain, AnimationStore.eager(file == null ? null : file.animations));
+        this.pinned.put(domain, AnimationStore.eager(file == null ? null : file.animations, warnings));
     }
 
     /** Whether one domain has clips - i.e. whether the built-in default has been published there yet. */

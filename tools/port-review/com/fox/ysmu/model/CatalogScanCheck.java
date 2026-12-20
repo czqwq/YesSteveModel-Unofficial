@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -17,10 +18,19 @@ import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import com.fox.ysmu.data.ConfigDeclarations;
+import com.fox.ysmu.model.catalog.CatalogLocation;
+import com.fox.ysmu.model.catalog.CatalogRootKind;
+import com.fox.ysmu.model.catalog.ModelScanReport;
+import com.fox.ysmu.model.catalog.ServerModelSelectors;
 import com.fox.ysmu.model.format.BuiltinModelIndex;
 import com.fox.ysmu.model.format.ModelIndexCache;
 import com.fox.ysmu.model.format.ModelScanWork;
+import com.fox.ysmu.model.format.ServerModelInfo;
+import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.nativebridge.AssetDirectoryCheck;
 import com.fox.ysmu.util.DeferredWork;
+import com.fox.ysmu.util.ModelIdUtil;
 
 /** Runs startup and asynchronous rescanning against the actual bundled model corpus in a dedicated test directory. */
 public final class CatalogScanCheck {
@@ -33,10 +43,30 @@ public final class CatalogScanCheck {
     private static final String FLAT_GEOMETRY = "{\"minecraft:geometry\":[]}";
 
     public static void main(String[] args) throws Exception {
+        Path sandbox = Files.createTempDirectory("ysmu-global-root-");
+        try {
+            Path game = Files.createDirectories(sandbox.resolve("game"));
+            AssetDirectoryCheck.run(game, sandbox);
+            Path home = sandbox.resolve("shared");
+            ServerModelManager.initializeModelRoots(game, Map.of("YSM_HOME", home.toString()));
+            Path global = home.resolve("model");
+            check(Files.isSameFile(ServerModelManager.defaultModelsRoot(), global), "global default source folder");
+            check(ServerModelManager.rootKindOf(global) == CatalogRootKind.GLOBAL, "global origin");
+            check(ModelIndexCache.Source.namespaceOf(global).equals("global"), "global sidecar scope");
+            writeFlatZip(global.resolve("zip_fixture.zip"), 2);
+            runScan(global.resolve("zip_fixture.zip"));
+        } finally {
+            deleteTree(sandbox);
+        }
+    }
+
+    private static void runScan(Path globalFixture) throws Exception {
         Thread owner = Thread.currentThread();
         // 评审 17 的两条来源夹具必须在本轮第一次扫描之前就位：ZIP 走暂存目录（不在扫描快照里，必须回退到
         // FileUtils.listFiles），符号链接 main.json 走 NOFOLLOW 节点的链接回退。
         boolean symlinked = prepareScanSourceFixtures();
+        Path index = ServerModelManager.CACHE_SERVER.resolve(ModelIndexCache.INDEX_FILE_NAME);
+        Files.deleteIfExists(index);
         ServerModelManager.reloadPacks();
         Set<String> original = Set.copyOf(ServerModelManager.CACHE_NAME_INFO.keySet());
         check(!original.isEmpty(), "real built-in corpus was discovered and baked");
@@ -44,6 +74,9 @@ public final class CatalogScanCheck {
             original.contains("zip_fixture"),
             "17 a .zip source still registers through the staging-directory fallback");
         if (symlinked) {
+            // SourceStamp.java:18-84,110-120. A linked file may be drawn by the legacy scanner,
+            // but an unverified inventory must not replace the index. Re-scan regular files below.
+            check(Files.notExists(index), "a linked source prevents publication of an unverified index");
             check(
                 original.contains("symlinked_model"),
                 "17 a symlinked main.json is still a flat model (the NOFOLLOW snapshot defers to the filesystem)");
@@ -53,13 +86,22 @@ public final class CatalogScanCheck {
         check(
             original.containsAll(BuiltinModelIndex.declaredInternalIds()),
             "17 the built-in contract's model ids are all still registered");
+        checkAddresses();
         checkScanAttribution();
         checkBuiltinContractReport();
+        checkReservedIdentities();
         byte[] password = Files.readAllBytes(ServerModelManager.PASSWORD_FILE);
         byte[] key = ServerModelManager.OPEN_YSM_SERVER_KEY.clone();
         var oldIteration = ServerModelManager.CACHE_NAME_INFO.entrySet();
         // Exercise parsing/baking on the worker too, rather than validating only the warm-index fast path.
-        Files.delete(ServerModelManager.CACHE_SERVER.resolve(ModelIndexCache.INDEX_FILE_NAME));
+        if (symlinked) {
+            Path link = ServerModelManager.CUSTOM.resolve("symlinked_model/main.json");
+            check(Files.isSymbolicLink(link), "linked source remains intact after discovery");
+            Files.delete(link);
+            Files.copy(ServerModelManager.CUSTOM.resolve("symlink_main_source.json"), link);
+        } else {
+            Files.delete(index);
+        }
         var retainedFile = ServerModelManager.CACHE_SERVER.resolve("00000000000000000000000000000000");
         Files.write(retainedFile, new byte[]{1, 2, 3});
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
@@ -90,11 +132,22 @@ public final class CatalogScanCheck {
         }
         if (error.get() != null) throw new AssertionError("real async scan failed", error.get());
         check(completed.get() && ownerTurns > 0, "owner continues processing while real corpus rescans");
+        check(Files.isRegularFile(index), "a complete inventory publishes its source index");
         check(ServerModelManager.CACHE_NAME_INFO.keySet().equals(original), "real rescan publishes the complete same model set");
+        checkAddresses();
         check(oldIteration.size() == original.size(), "old iteration survives real rescan");
         check(Arrays.equals(password, Files.readAllBytes(ServerModelManager.PASSWORD_FILE))
             && Arrays.equals(key, ServerModelManager.OPEN_YSM_SERVER_KEY), "live reload keeps both session encryption keys stable");
         check(Files.exists(retainedFile), "live reload retains old cache files for in-flight transfers");
+        String winner = ModelIdUtil.getInternalModelId("global:zip_fixture");
+        String identity = ServerModelManager.CONFIG_DECLARATIONS.get(winner).stableModelId;
+        Files.delete(globalFixture);
+        ServerModelManager.reloadPacks();
+        check(!ServerModelManager.CACHE_NAME_INFO.containsKey(winner)
+            && ServerModelManager.CACHE_NAME_INFO.containsKey("shadowed")
+            && identity.equals(ServerModelManager.CONFIG_DECLARATIONS.get("shadowed").stableModelId)
+            && ServerModelManager.modelConflictCount() == 0,
+            "removing the winning address promotes the identical local source");
         System.out.println("CATALOG_SCAN_RESULT pass=" + passed + " fail=0 models=" + original.size() + " ownerTurns=" + ownerTurns);
     }
 
@@ -180,7 +233,8 @@ public final class CatalogScanCheck {
     private static boolean prepareScanSourceFixtures() throws Exception {
         Path custom = ServerModelManager.CUSTOM;
         Files.createDirectories(custom);
-        writeFlatZip(custom.resolve("zip_fixture.zip"));
+        writeFlatZip(custom.resolve("zip_fixture.zip"), 3);
+        writeFlatZip(custom.resolve("shadowed.zip"), 2);
 
         Path source = custom.resolve("symlink_main_source.json");
         Files.write(source, FLAT_GEOMETRY.getBytes(StandardCharsets.UTF_8));
@@ -204,11 +258,51 @@ public final class CatalogScanCheck {
         }
     }
 
-    private static void writeFlatZip(Path archive) throws IOException {
+    private static void checkReservedIdentities() throws Exception {
+        var contract = BuiltinModelIndex.shipped();
+        var identities = contract.reservedIdentities();
+        check(identities.size() == contract.modelPaths().size() && !identities.isEmpty(), "all builtin identities reserved");
+        for (var pair : identities.entrySet()) {
+            String key = ModelIdUtil.getInternalModelId(pair.getValue());
+            check(pair.getKey().equals(ServerModelSelectors.identity(ServerModelManager.CONFIG_DECLARATIONS.get(key))),
+                "contract matches scanned identity " + pair.getValue());
+        }
+        var generated = BuiltinModelIndex.render(ServerModelManager.BUILT, contract.intentionallyAbsent());
+        check(identities.equals(BuiltinModelIndex.parse(generated.getBytes(StandardCharsets.UTF_8)).reservedIdentities()),
+            "regenerating the contract from the extracted tree preserves all identities");
+        var copy = new ConfigDeclarations();
+        copy.stableModelId = identities.keySet().iterator().next().toString();
+        var root = ServerModelManager.CUSTOM;
+        var missing = ServerModelManager.prepareCatalog(() -> ServerModelManager.registerModel("copy",
+            new ServerModelInfo(Set.of("skin.png"), Type.FOLDER), null, root.resolve("copy"), root, copy));
+        check(missing.models.isEmpty() && missing.modelSources.isEmpty() && missing.declarations.isEmpty()
+            && missing.report.errorCount() == 1 && missing.report.errors().get(0).diagnostic().kind() == ModelScanReport.Kind.DUPLICATE,
+            "a missing built-in cannot be impersonated by a custom registration");
+    }
+
+    private static void checkAddresses() {
+        String global = ModelIdUtil.getInternalModelId("global:zip_fixture");
+        check(ServerModelManager.CACHE_NAME_INFO.containsKey(global), "global and local same-name models coexist");
+        check(CatalogLocation.parse("global:zip_fixture.zip").equals(ServerModelManager.registeredLocation(global)),
+            "global source has the qualified address");
+        check(CatalogLocation.parse("local:zip_fixture.zip").equals(ServerModelManager.registeredLocation("zip_fixture")),
+            "local source keeps its original address");
+        check(!ServerModelManager.CACHE_NAME_INFO.containsKey("shadowed")
+            && !ServerModelManager.OPEN_YSM_SYNC_INFO.containsKey("shadowed")
+            && !ServerModelManager.CONFIG_DECLARATIONS.containsKey("shadowed")
+            && ServerModelManager.registeredLocation("shadowed") == null,
+            "the global address wins a duplicate stable identity before publication");
+        check(ServerModelManager.modelConflictCount() == 1 && ServerModelManager.lastReport().errors().stream()
+            .anyMatch(issue -> issue.root() == CatalogRootKind.CUSTOM && issue.entry().equals("shadowed.zip")
+                && issue.diagnostic().kind() == ModelScanReport.Kind.DUPLICATE),
+            "the discarded source is reported as a duplicate");
+    }
+
+    private static void writeFlatZip(Path archive, int skin) throws IOException {
         try (OutputStream out = Files.newOutputStream(archive); ZipOutputStream zip = new ZipOutputStream(out)) {
             writeEntry(zip, "main.json", FLAT_GEOMETRY.getBytes(StandardCharsets.UTF_8));
             writeEntry(zip, "arm.json", FLAT_GEOMETRY.getBytes(StandardCharsets.UTF_8));
-            writeEntry(zip, "skin.png", new byte[] { 1 });
+            writeEntry(zip, "skin.png", new byte[] { (byte) skin });
         }
     }
 

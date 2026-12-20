@@ -1,14 +1,17 @@
 package com.fox.ysmu.network.message;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.animation.molang.EntityQueryScope;
 import com.fox.ysmu.client.animation.molang.PackUserFunctions;
-import com.fox.ysmu.data.selection.ClientSelectionOwner;
+import com.fox.ysmu.client.animation.molang.YsmSyncFunction;
+import com.fox.ysmu.client.audio.MolangSoundContext;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.data.selection.PendingRemoteReplay;
-import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.diagnostics.TraceContext;
+import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
@@ -16,6 +19,8 @@ import cpw.mods.fml.common.network.simpleimpl.IMessage;
 import cpw.mods.fml.common.network.simpleimpl.IMessageHandler;
 import cpw.mods.fml.common.network.simpleimpl.MessageContext;
 import io.netty.buffer.ByteBuf;
+import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
+import software.bernie.geckolib3.resource.GeckoLibCache;
 
 /**
  * A-16: the server's echo of a {@code ysm.sync(...)} call, delivered to every client that can see the entity. Running
@@ -48,7 +53,7 @@ public class S2CMolangSync implements IMessage {
             intentId = buf.readLong();
             String model = ByteBufUtils.readUTF8String(buf);
             int count = buf.readInt();
-            if (entityId < 0 || intentId < 0
+            if (entityId < 0 || intentId <= 0
                 || model.isEmpty()
                 || model.length() > 1024
                 || count < 0
@@ -58,7 +63,7 @@ public class S2CMolangSync implements IMessage {
             }
             double[] decoded = new double[count];
             for (int i = 0; i < count; i++) {
-                decoded[i] = buf.readDouble();
+                decoded[i] = (float) buf.readDouble();
                 if (!Double.isFinite(decoded[i])) {
                     return;
                 }
@@ -92,63 +97,43 @@ public class S2CMolangSync implements IMessage {
                 if (!message.parsed) {
                     return null;
                 }
-                final Minecraft mc = Minecraft.getMinecraft();
-                // N-03: the entity lookup and everything reading model state must happen on the client thread.
-                mc.func_152344_a(
-                    () -> PendingRemoteReplay
-                        .enqueue(message.entityId, message.intentId, message.modelId, new Runnable() {
-
-                            @Override
-                            public void run() {
-                                try {
-                                    Entity entity = mc.theWorld == null ? null
-                                        : mc.theWorld.getEntityByID(message.entityId);
-                                    if (!(entity instanceof EntityPlayer)) {
-                                        return;
-                                    }
-                                    ExtendedModelInfo eep = ExtendedModelInfo.get((EntityPlayer) entity);
-                                    if (eep == null || eep.getSelectionIntent() != message.intentId
-                                        || !message.modelId.equals(eep.getModelId())
-                                        || entity == mc.thePlayer && ClientSelectionOwner.isLocal()) {
-                                        return;
-                                    }
-                                    // The renderer reuses one CustomPlayerEntity; the real entity is its stable
-                                    // upstream animatable-owner equivalent (CustomPlayerRenderer:253-273).
-                                    // A @sync script is evaluated outside any draw (this Runnable runs from the client
-                                    // tick's scheduled-task queue), while query.* / ysm.* in the shared table are
-                                    // suppliers
-                                    // closed over the entity of the last draw - a vehicle or an arrow, if one was drawn
-                                    // after this player. A reader with no entity of its own therefore publishes the
-                                    // entity
-                                    // its read is about for the duration of that read: this is the read point's
-                                    // counterpart
-                                    // of upstream's "every read carries IContext.entity()"
-                                    // (geckolib3/core/molang/context/IContext.java:23-24). See EntityQueryScope for the
-                                    // mechanism and for the frame-end half that keeps the table clean between frames.
-                                    try (
-                                        com.fox.ysmu.client.audio.MolangSoundContext sound = com.fox.ysmu.client.audio.MolangSoundContext
-                                            .push(
-                                                entity,
-                                                entity,
-                                                com.fox.ysmu.util.ModelIdUtil.getMainId(eep.getModelId()),
-                                                null,
-                                                false,
-                                                true);
-                                        com.fox.ysmu.client.animation.molang.EntityQueryScope.Publication queries = com.fox.ysmu.client.animation.molang.EntityQueryScope
-                                            .publishForRead(
-                                                software.bernie.geckolib3.resource.GeckoLibCache.getInstance().parser,
-                                                entity)) {
-                                        PackUserFunctions.fireHook("sync", eep.getModelId(), message.values);
-                                    }
-                                } catch (Throwable failure) {
-                                    ysmu.LOG.warn("YSM molang-sync script failed", failure);
-                                }
-                            }
-                        }));
+                var mc = Minecraft.getMinecraft();
+                var connection = ctx.getClientHandler();
+                mc.func_152344_a(() -> {
+                    if (connection != mc.getNetHandler()
+                        || !ServerSwitchState.acceptsCatalog(connection.getNetworkManager())
+                        || mc.theWorld == null
+                        || mc.thePlayer != null && message.entityId == mc.thePlayer.getEntityId()) return;
+                    PendingRemoteReplay.enqueue(
+                        message.entityId,
+                        message.intentId,
+                        message.modelId,
+                        (subject, trace) -> deliver(subject, trace, message));
+                });
             } catch (Exception e) {
                 ysmu.LOG.warn("Ignoring malformed YSM molang-sync broadcast", e);
             }
             return null;
+        }
+
+        private static void deliver(EntityPlayer subject, TraceContext trace, S2CMolangSync message) {
+            // ClientRoamingSession.java:235-306 dispatches each event with the selected player's own installation.
+            // Tick delivery has no renderer scope. Bind actor, functions and variables for the callback.
+            var main = ModelIdUtil.getMainId(message.modelId);
+            try (var functions = new PackUserFunctions.Scope(main);
+                var producer = YsmSyncFunction.withoutPlayer();
+                var scope = MolangPhysicsRuntime.pushScope(subject, main);
+                var sound = MolangSoundContext.push(subject, subject, main, null, false, true);
+                var queries = EntityQueryScope.publishForRead(GeckoLibCache.getInstance().parser, subject)) {
+                PackUserFunctions.dispatchSync(
+                    main,
+                    message.values,
+                    trace,
+                    subject.getUniqueID()
+                        .toString());
+            } catch (RuntimeException | LinkageError failure) {
+                ysmu.LOG.warn("YSM molang-sync script failed", failure);
+            }
         }
     }
 }

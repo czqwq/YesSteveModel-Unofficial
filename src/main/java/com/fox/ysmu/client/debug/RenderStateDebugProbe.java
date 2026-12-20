@@ -77,6 +77,8 @@ final class RenderStateDebugProbe {
     }
 
     private void check(String name, Checked action) {
+        float savedX = OpenGlHelper.lastBrightnessX;
+        float savedY = OpenGlHelper.lastBrightnessY;
         GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
         GL11.glPushMatrix();
         try {
@@ -90,6 +92,7 @@ final class RenderStateDebugProbe {
         } finally {
             GL11.glPopMatrix();
             GL11.glPopAttrib();
+            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, savedX, savedY);
         }
     }
 
@@ -147,17 +150,29 @@ final class RenderStateDebugProbe {
         ordinary.nativeBoneIndex = glow.nativeBoneIndex = 0;
         ordinary.childCubes.add(cube());
         glow.childCubes.add(cube());
-        glow.setRenderGlow(15);
+        glow.setModelRendererName("ysmGlowHalo");
+        OpenGlHelper.setActiveTexture(OpenGlHelper.lightmapTexUnit);
+        if (initiallyLit) GL11.glEnable(GL11.GL_TEXTURE_2D);
+        else GL11.glDisable(GL11.GL_TEXTURE_2D);
+        OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
+        OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, 192, 224);
         tess.startDrawing(GL11.GL_QUADS);
-        for (GeoBone bone : Arrays.asList(ordinary, glow, ordinary)) {
+        for (int level : new int[] { -1, 15, 3, 0, -1 }) {
+            GeoBone bone = level < 0 ? ordinary : glow;
+            if (level != 15) bone.setRenderGlow(level);
             if (nativeWalk) renderer.renderRecursivelyNative(tess, null, bone, 1, 1, 1, 1, 1L);
             else renderer.renderRecursively(tess, null, bone, 1, 1, 1, 1);
         }
         tess.draw();
         require(
-            tess.lighting.equals(Arrays.asList(initiallyLit, false, initiallyLit)),
+            tess.lighting.equals(Arrays.asList(initiallyLit, false, false, false, initiallyLit)),
             "submission lighting=" + tess.lighting);
+        require(tess.lightX.equals(Arrays.asList(192F, 240F, 48F, 0F, 192F)), "block light=" + tess.lightX);
+        require(tess.lightY.equals(Arrays.asList(224F, 240F, 48F, 0F, 224F)), "sky light=" + tess.lightY);
         require(GL11.glIsEnabled(GL11.GL_LIGHTING) == initiallyLit, "restore original lighting");
+        OpenGlHelper.setActiveTexture(OpenGlHelper.lightmapTexUnit);
+        require(GL11.glIsEnabled(GL11.GL_TEXTURE_2D) == initiallyLit, "preserve lightmap enablement");
+        OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
     }
 
     private void material() {
@@ -172,16 +187,26 @@ final class RenderStateDebugProbe {
             model.setIdentity();
             Matrix3f normal = new Matrix3f();
             normal.setIdentity();
+            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, 80, 80);
             require(session.collect(cube(), model, normal, 1, 1, 1, 1), "fixture must use classified path");
+            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, 160, 160);
+            require(session.collect(cube(), model, normal, 1, 1, 1, 1), "distinct classified light");
+            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, 144, 208);
             GL11.glEnable(GL11.GL_LIGHTING);
             GL11.glEnable(GL11.GL_BLEND);
             GL11.glDisable(GL11.GL_ALPHA_TEST);
             GL11.glEnable(GL11.GL_POLYGON_OFFSET_FILL);
             session.drain(tess);
-            require(tess.lighting.equals(Arrays.asList(false)), "first face unlit");
-            require(tess.blend.equals(Arrays.asList(false)), "first opaque group disables blending");
-            require(tess.alpha.equals(Arrays.asList(true)), "first opaque group enables alpha test");
-            require(tess.offset.equals(Arrays.asList(false)), "first non-flat face disables polygon offset");
+            require(tess.lighting.equals(Arrays.asList(false, false)), "both faces unlit");
+            require(
+                tess.lightX.equals(Arrays.asList(80F, 160F)) && tess.lightY.equals(Arrays.asList(80F, 160F)),
+                "deferred face retains lightmap");
+            require(
+                OpenGlHelper.lastBrightnessX == 144 && OpenGlHelper.lastBrightnessY == 208,
+                "drain restores parent lightmap");
+            require(tess.blend.equals(Arrays.asList(false, false)), "first opaque group disables blending");
+            require(tess.alpha.equals(Arrays.asList(true, true)), "first opaque group enables alpha test");
+            require(tess.offset.equals(Arrays.asList(false, false)), "first non-flat face disables polygon offset");
         } finally {
             session.close(tess);
             tess.draw();
@@ -315,6 +340,7 @@ final class RenderStateDebugProbe {
 
         final List<Boolean> lighting = new ArrayList<>(), blend = new ArrayList<>(), alpha = new ArrayList<>(),
             offset = new ArrayList<>();
+        final List<Float> lightX = new ArrayList<>(), lightY = new ArrayList<>();
 
         @Override
         public int draw() {
@@ -322,6 +348,8 @@ final class RenderStateDebugProbe {
                 int count = field(Tessellator.class, "vertexCount").getInt(this);
                 if (count > 0) {
                     lighting.add(GL11.glIsEnabled(GL11.GL_LIGHTING));
+                    lightX.add(OpenGlHelper.lastBrightnessX);
+                    lightY.add(OpenGlHelper.lastBrightnessY);
                     blend.add(GL11.glIsEnabled(GL11.GL_BLEND));
                     alpha.add(GL11.glIsEnabled(GL11.GL_ALPHA_TEST));
                     offset.add(GL11.glIsEnabled(GL11.GL_POLYGON_OFFSET_FILL));

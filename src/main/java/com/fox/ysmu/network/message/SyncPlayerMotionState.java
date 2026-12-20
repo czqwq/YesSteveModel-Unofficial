@@ -2,6 +2,7 @@ package com.fox.ysmu.network.message;
 
 import java.util.UUID;
 
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.simpleimpl.IMessage;
@@ -134,7 +135,10 @@ public class SyncPlayerMotionState implements IMessage {
             // N-10: never let a handler body escape into FML's catch(Throwable) -> rejectHandshake.
             try {
                 if (ctx.side == Side.CLIENT && message != null && message.isValid() && message.getPlayerId() != null) {
-                    ysmu.proxy.handlePlayerMotionState(message);
+                    if (ServerSwitchState.acceptsCatalog(
+                        ctx.getClientHandler()
+                            .getNetworkManager()))
+                        ysmu.proxy.handlePlayerMotionState(message);
                 }
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to apply synced YSM player motion state", e);

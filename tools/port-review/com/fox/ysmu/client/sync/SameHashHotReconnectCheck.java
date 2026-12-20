@@ -10,6 +10,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -18,9 +20,15 @@ import javax.imageio.ImageIO;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientPackRegistry;
 import com.fox.ysmu.client.ClientPerfTimeline;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.CatalogLocation;
+import com.fox.ysmu.model.catalog.ModelIdentities;
+import com.fox.ysmu.network.message.CatalogAddressCodec;
+import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
@@ -58,6 +66,7 @@ public final class SameHashHotReconnectCheck {
     private static byte[] clientKey;
 
     private static Method handlePacket03;
+    private static Method handlePacket05;
     private static Method processDownloadedModel;
     private static Method parseModel;
     private static Field key1Field;
@@ -94,6 +103,10 @@ public final class SameHashHotReconnectCheck {
         OpenYsmModelSyncClient.installTestTransportForTest(CLIENT_TASKS::add,
             payload -> PAYLOAD_REQUESTS.incrementAndGet());
 
+        requestBatches();
+        emptyAndStalePacks();
+        invalidFragments();
+        deliveredFragments();
         mainColdThenHotRound();
         grantSubsetRound();
         aliasSelectionPrioritization();
@@ -127,9 +140,13 @@ public final class SameHashHotReconnectCheck {
         check(OpenYsmModelSyncClient.sidecarHitsForTest() == 0, "B1 cold round reads no sidecar");
         check(CatalogSidecar.read(group.h1, group.h2) != null, "B1 cold round writes the v2 sidecar");
         assertIdsRegistered(group, "B1 cold");
+        var first = new ResourceLocation(ysmu.MODID, group.canonical());
+        var previous = ModelIdentities.location(first);
+        check(previous.value().equals("local:Mixed Case/model_a.MXC"), "cold address uses the remote local namespace");
 
         int hotCompletionsBefore = ClientPerfTimeline.syncCompletionCount();
         int hotRequestsBefore = PAYLOAD_REQUESTS.get();
+        moved = true;
         receiveIndex(group);
         drainOneRound(hotCompletionsBefore);
         OpenYsmModelSyncClient.CompletionFeedback hot = lastCompletion();
@@ -142,6 +159,10 @@ public final class SameHashHotReconnectCheck {
         check(OpenYsmModelSyncClient.sidecarHitsForTest() == 1,
             "B1 hot reconnect reads the sidecar once per content group");
         assertIdsRegistered(group, "B1 hot");
+        check(!ModelIdentities.positions().containsKey(previous)
+            && ModelIdentities.location(first).value().equals("global:Moved/model_a.YsM"),
+            "same-content hot reconnect replaces a moved public address");
+        moved = false;
     }
 
     /** Only the first ID is granted: the second must not appear anywhere. */
@@ -162,6 +183,7 @@ public final class SameHashHotReconnectCheck {
         ResourceLocation withheldId = new ResourceLocation(ysmu.MODID, "grant_b");
         check(ClientModelManager.hasModelContent(grantedId), "B1 subset keeps granted content");
         check(!ClientModelManager.hasModelContent(withheldId), "B1 subset never registers the withheld alias");
+        check(ModelIdentities.location(withheldId) == null, "B1 a withheld alias has no command address");
         check(!ClientModelManager.hasReloadableClientCache(withheldId),
             "B1 subset never records a cache relation for the withheld alias");
     }
@@ -238,6 +260,9 @@ public final class SameHashHotReconnectCheck {
             "B1 rejected canonical ID is not registered");
         check(!ClientModelManager.hasModelContent(new ResourceLocation(ysmu.MODID, "reject_b")),
             "B1 rejected alias ID is not registered");
+        check(OpenYsmModelSyncClient.activationFailures().size() == 2, "rejected alias and canonical both get cards");
+        OpenYsmModelSyncClient.clearConnectionState();
+        check(OpenYsmModelSyncClient.activationFailures().isEmpty(), "disconnect retires failed entries");
     }
 
     /** One ID throws inside its client-thread task: it settles alone, the sibling still publishes. */
@@ -260,7 +285,21 @@ public final class SameHashHotReconnectCheck {
         check(!ClientModelManager.hasModelContent(failedAlias), "B1 the failing alias is not registered");
         check(!ClientModelManager.hasReloadableClientCache(failedAlias),
             "B1 the failing alias records no cache relation");
+        var failures = OpenYsmModelSyncClient.activationFailures();
+        check(failures.size() == 1 && failures.get(0).modelId().equals(failedAlias)
+            && failures.get(0).error().equals("Content validation failed"), "only the failed alias gets a card");
+        try {
+            ClientModelAccess.update(Set.of("fail_b"), Set.of(), true);
+            check(OpenYsmModelSyncClient.activationFailures().isEmpty(), "strict revocation hides an existing failure");
+        } finally {
+            ClientModelAccess.clear();
+        }
         OpenYsmModelSyncClient.failRegistrationForTest(null);
+        completionsBefore = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(group);
+        drainOneRound(completionsBefore);
+        check(OpenYsmModelSyncClient.activationFailures().isEmpty() && ClientModelManager.hasModelContent(failedAlias),
+            "subsequent successful activation removes the failure card");
     }
 
     /** Work queued by round A must not register into round B after a disconnect/reconnect. */
@@ -450,6 +489,106 @@ public final class SameHashHotReconnectCheck {
         DELETED
     }
 
+    private static void requestBatches() throws Exception {
+        check(requestHashes(0, false).isEmpty(), "packet 04 rejects an empty batch");
+        check(requestHashes(257, false).isEmpty(), "packet 04 refuses batches above the action limit");
+        check(requestHashes(256, true).isEmpty(), "packet 04 rejects even a last-member duplicate atomically");
+        var full = requestHashes(256, false);
+        check(full.size() == 256 && full.iterator().next().equals(new UUID(256, 1)),
+            "packet 04 accepts the exact bound and preserves selection priority");
+    }
+
+    private static Set<?> requestHashes(int count, boolean duplicate) throws Exception {
+        Method read = OpenYsmModelSyncServer.class.getDeclaredMethod("readModelRequest", YSMByteBuf.class);
+        read.setAccessible(true);
+        try (YSMByteBuf out = new YSMByteBuf(Unpooled.buffer())) {
+            out.writeVarInt(count);
+            for (int i = 0; i < count; i++) {
+                out.writeVarLong(duplicate && i == count - 1 ? count : count - i);
+                out.writeVarLong(1);
+            }
+            return (Set<?>) invoke(read, null, out);
+        }
+    }
+
+    private static void emptyAndStalePacks() throws Exception {
+        int before = ClientPackRegistry.version();
+        int completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex();
+        OpenYsmModelSyncClient.clearConnectionState();
+        receiveIndex();
+        drainOneRound(completions);
+        check(ClientPackRegistry.version() == before + 1,
+            "only the replacement empty catalog publishes its packs before completion");
+    }
+
+    private static void invalidFragments() throws Exception {
+        invalidFragment(1100, 8, 2, new byte[] { 1, 3 }, "conflicting duplicate");
+        invalidFragment(1110, 8, 2, new byte[] { 1 }, "shortened duplicate");
+        invalidFragment(1120, 8, 1, new byte[] { 0, 1 }, "overlap from left");
+        invalidFragment(1130, 8, 3, new byte[] { 2, 3 }, "overlap from right");
+        invalidFragment(1140, 9, 4, new byte[] { 3, 4 }, "changed total length");
+        invalidFragment(1150, 8, 4, new byte[0], "empty fragment");
+        invalidFragment(1160, 8, 7, new byte[] { 3, 4 }, "out of range");
+        Group group = new Group(hash(1170), hash(1171), "record_bound");
+        int before = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(group);
+        byte[] first = { 1 };
+        for (int i = 0; i < 16_384; i++) fragment(group, 2, 0, first);
+        check(OpenYsmModelSyncClient.pendingModelsForTest() == 1, "identical retransmits do not fill a gap");
+        fragment(group, 2, 0, first);
+        check(OpenYsmModelSyncClient.pendingModelsForTest() == 0, "repeat traffic counts against the record bound");
+        drainOneRound(before);
+    }
+
+    private static void invalidFragment(int salt, int total, int offset, byte[] bytes, String label) throws Exception {
+        Group group = new Group(hash(salt), hash(salt + 1), "bad_a", "bad_b");
+        int before = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(group);
+        fragment(group, 8, 2, new byte[] { 1, 2 });
+        fragment(group, total, offset, bytes);
+        check(OpenYsmModelSyncClient.pendingModelsForTest() == 0, label + " retires both aliases");
+        drainOneRound(before);
+        var result = lastCompletion();
+        check(result.loaded == 0 && result.downloaded == 0, label + " is never published or counted as downloaded");
+    }
+
+    private static void deliveredFragments() throws Exception {
+        Group group = new Group(hash(1200), hash(1201), "fragment_a", "fragment_b");
+        byte[] bytes = YsmCrypt.encryptServerCache(clearPayload, serverKey, group.h1, group.h2);
+        int split = bytes.length / 2;
+        int before = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(group);
+        byte[] tail = new byte[bytes.length - split];
+        System.arraycopy(bytes, split, tail, 0, tail.length);
+        fragment(group, bytes.length, split, tail);
+        fragment(group, bytes.length, split, tail);
+        check(OpenYsmModelSyncClient.pendingModelsForTest() == 2, "duplicate tail leaves the gap outstanding");
+        byte[] head = new byte[split];
+        System.arraycopy(bytes, 0, head, 0, split);
+        fragment(group, bytes.length, 0, head);
+        fragment(group, 0, 0, null);
+        drainOneRound(before);
+        var result = lastCompletion();
+        check(result.loaded == 2 && result.downloaded == 2,
+            "out-of-order packet 05 completes both aliases once despite a late skip");
+        assertIdsRegistered(group, "packet 05");
+    }
+
+    private static void fragment(Group group, int total, int offset, byte[] bytes) throws Exception {
+        try (YSMByteBuf out = new YSMByteBuf(Unpooled.buffer())) {
+            out.writeGarbageHeader(4, new byte[4]);
+            out.writeVarInt(5);
+            out.writeVarLong(group.h1);
+            out.writeVarLong(group.h2);
+            out.writeVarInt(total);
+            out.writeVarInt(offset);
+            out.writeVarInt(bytes == null ? -1 : bytes.length);
+            if (bytes != null) out.getRawBuf().writeBytes(bytes);
+            invoke(handlePacket05, null, out);
+        }
+    }
+
     private static void receiveIndex(Group... groups) throws Exception {
         key1Field.set(null, key(41));
         OpenYsmModelSyncClient.preparePacket03ForTest();
@@ -502,6 +641,12 @@ public final class SameHashHotReconnectCheck {
         check(CatalogSidecar.read(group.h1, group.h2) != null, "B1 fixture sidecar is seeded");
     }
 
+    private static boolean moved;
+
+    private static CatalogLocation address(String modelId) {
+        return CatalogLocation.parse(moved ? "global:Moved/" + modelId + ".YsM" : "local:Mixed Case/" + modelId + ".MXC");
+    }
+
     private static byte[] buildPacket03(Group... groups) throws Exception {
         try (YSMByteBuf out = new YSMByteBuf(Unpooled.buffer())) {
             byte[] garbage = new byte[4];
@@ -524,6 +669,7 @@ public final class SameHashHotReconnectCheck {
                     out.writeString(modelId);
                     out.writeVarInt(0);
                     out.writeVarInt(FORMAT);
+                    CatalogAddressCodec.write(out.getRawBuf(), address(modelId));
                 }
             }
             out.writeVarInt(0);
@@ -569,6 +715,7 @@ public final class SameHashHotReconnectCheck {
         for (String modelId : group.declaredIds) {
             ResourceLocation id = new ResourceLocation(ysmu.MODID, modelId);
             check(ClientModelManager.hasModelContent(id), label + " registers " + modelId);
+            check(address(modelId).equals(ModelIdentities.location(id)), label + " preserves the address of " + modelId);
             check(ClientModelManager.isModelAvailable(id), label + " keeps " + modelId + " selectable");
             check(ClientModelManager.hasReloadableClientCache(id), label + " records the cache relation of " + modelId);
         }
@@ -616,6 +763,8 @@ public final class SameHashHotReconnectCheck {
         Class<?> client = OpenYsmModelSyncClient.class;
         handlePacket03 = client.getDeclaredMethod("handlePacket03", YSMByteBuf.class);
         handlePacket03.setAccessible(true);
+        handlePacket05 = client.getDeclaredMethod("handlePacket05", YSMByteBuf.class);
+        handlePacket05.setAccessible(true);
         contextType = Class.forName(client.getName() + "$ServerModelContext");
         contextConstructor = contextType
             .getDeclaredConstructor(long.class, long.class, String.class, int.class, int.class);

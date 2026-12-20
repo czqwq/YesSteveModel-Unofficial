@@ -1,0 +1,2 @@
+com.fox.ysmu.api.internal.processor.ExtensionCompatibilityProcessor
+com.fox.ysmu.api.internal.processor.UnifiedDeclarationProcessor

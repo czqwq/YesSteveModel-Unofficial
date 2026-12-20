@@ -3,6 +3,7 @@ package com.fox.ysmu.network.message;
 import java.util.UUID;
 
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.simpleimpl.IMessage;
@@ -57,7 +58,9 @@ public class SendModelPassword implements IMessage {
 
         @Override
         public IMessage onMessage(SendModelPassword message, MessageContext ctx) {
-            if (ctx.side == Side.CLIENT) {
+            if (ctx.side == Side.CLIENT && ServerSwitchState.acceptsCatalog(
+                ctx.getClientHandler()
+                    .getNetworkManager())) {
                 try {
                     if (message.playerId == null || message.password == null || message.password.length == 0) {
                         ysmu.LOG.warn("Ignoring YSM model password packet without a usable payload");

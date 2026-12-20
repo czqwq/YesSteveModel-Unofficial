@@ -1,6 +1,7 @@
 package com.fox.ysmu.network.message;
 
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.simpleimpl.IMessage;
@@ -27,7 +28,9 @@ public class RequestSyncModel implements IMessage {
             // (ClientModelManager and the server trigger); this only keeps a failure from disconnecting the client.
             try {
                 if (ctx.side == Side.CLIENT) {
-                    ClientModelManager.sendSyncModelMessage();
+                    var connection = ctx.getClientHandler()
+                        .getNetworkManager();
+                    DeferredWork.client(() -> ClientModelManager.sendSyncModelMessage(connection));
                 }
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to start YSM model sync", e);

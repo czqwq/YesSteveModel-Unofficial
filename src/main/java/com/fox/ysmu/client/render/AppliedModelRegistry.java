@@ -9,6 +9,8 @@ import javax.annotation.Nullable;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.ModelTargetRetention;
+
 /**
  * The model each rendered entity is currently <b>shown with</b>: the one whose geometry and texture are on screen
  * right now, plus the texture that was bound with it.
@@ -54,7 +56,9 @@ public final class AppliedModelRegistry {
     public record Applied(ResourceLocation mainModelId, ResourceLocation textureId) {}
 
     /** Applied records by tracked entity id, plus the timestamp of the last write (see {@link #retainAll}). */
-    private static final Map<Integer, Applied> APPLIED = new ConcurrentHashMap<>();
+    private record Installed(Applied applied, ModelTargetRetention.Binding binding) {}
+
+    private static final Map<Integer, Installed> APPLIED = new ConcurrentHashMap<>();
     private static final Map<Integer, Long> TOUCHED = new ConcurrentHashMap<>();
 
     private AppliedModelRegistry() {}
@@ -101,14 +105,17 @@ public final class AppliedModelRegistry {
         if (mainModelId == null || textureId == null) {
             return;
         }
-        Applied previous = APPLIED.get(entityId);
+        Installed installed = APPLIED.get(entityId);
+        Applied previous = installed == null ? null : installed.applied();
+        var binding = installed == null ? new ModelTargetRetention.Binding() : installed.binding();
+        binding.bindMain(mainModelId);
         // Compare fields before constructing the record: the steady state is "the same model and texture as last
         // frame", and it must not allocate at all.
         if (previous == null || !previous.mainModelId()
             .equals(mainModelId)
             || !previous.textureId()
                 .equals(textureId)) {
-            APPLIED.put(entityId, new Applied(mainModelId, textureId));
+            APPLIED.put(entityId, new Installed(new Applied(mainModelId, textureId), binding));
         }
         long now = System.currentTimeMillis();
         Long lastTouched = TOUCHED.get(entityId);
@@ -131,7 +138,8 @@ public final class AppliedModelRegistry {
     /** The model {@code entityId} is currently shown with, or {@code null} when nothing has been applied yet. */
     @Nullable
     public static Applied applied(int entityId) {
-        return APPLIED.get(entityId);
+        Installed installed = APPLIED.get(entityId);
+        return installed == null ? null : installed.applied();
     }
 
     @Nullable
@@ -141,13 +149,17 @@ public final class AppliedModelRegistry {
 
     /** Forget every record, because the model list they describe is being dropped. */
     public static void clear() {
+        for (Installed installed : APPLIED.values()) installed.binding()
+            .close();
         APPLIED.clear();
         TOUCHED.clear();
     }
 
     /** Forgets one entity's record; for tests and for a caller that knows the entity is gone. */
     public static void forget(int entityId) {
-        APPLIED.remove(entityId);
+        Installed removed = APPLIED.remove(entityId);
+        if (removed != null) removed.binding()
+            .close();
         TOUCHED.remove(entityId);
     }
 
@@ -176,8 +188,7 @@ public final class AppliedModelRegistry {
                 continue;
             }
             if (!alive.test(entityId)) {
-                APPLIED.remove(entityId);
-                TOUCHED.remove(entityId);
+                forget(entityId);
                 dropped++;
             }
         }

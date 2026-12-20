@@ -9,6 +9,7 @@ import java.util.Map;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
+import com.fox.ysmu.expression.host.ExtensionPrograms;
 
 import software.bernie.geckolib3.core.molang.LazyVariable;
 import software.bernie.geckolib3.core.molang.MolangParser;
@@ -59,6 +60,7 @@ final class ScriptMolangParser extends MolangParser {
 
     ScriptMolangParser(MolangScriptInterpreter.MolangScriptScope scope) {
         this.scope = scope;
+        setExtensionResolver(ExtensionPrograms.RESOLVER);
         this.localFrames.push(new HashMap<>());
     }
 
@@ -235,6 +237,7 @@ final class ScriptMolangParser extends MolangParser {
             // fn.<名字>(...)：回到解释器执行脚本函数体（参数由 mclib 先求值，与普通函数一致）。
             return new ScriptFunctionCall(first, parseArguments(args), this);
         }
+        if (ExtensionPrograms.contains(first)) return ExtensionPrograms.resolve(first, parseArguments(args));
         if (!this.functions.containsKey(first) && !first.startsWith("!") && !first.startsWith("-")) {
             return new ScopeFunction(first, parseArguments(args), this);
         }

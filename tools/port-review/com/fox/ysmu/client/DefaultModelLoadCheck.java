@@ -89,6 +89,7 @@ public final class DefaultModelLoadCheck {
         waitForIdle();
         check(ClientModelManager.defaultParseCount() == 1, "bad default attempts exactly one parse");
         check(!ClientModelManager.hasPendingDefaultModelForTest(), "bad default does not queue an install");
+        check(!ClientModelManager.isFallbackInitializing(), "failed preparation is terminal");
 
         deleteTree(customDefault);
         Files.move(backup, builtinDefault, StandardCopyOption.REPLACE_EXISTING);
@@ -112,6 +113,7 @@ public final class DefaultModelLoadCheck {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
         while (System.nanoTime() < deadline) {
             if (ClientModelManager.hasPendingDefaultModelForTest()) {
+                check(ClientModelManager.isFallbackInitializing(), "a prepared default waiting for tick is still initializing");
                 return ClientModelManager.takePendingDefaultModelForTest();
             }
             Thread.sleep(5L);

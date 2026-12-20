@@ -73,11 +73,15 @@ public final class StartupAsyncCheck {
         ServerModelManager.afterStartupReload(() -> deferredRan.set(true));
         check(beforeScan.await(10, TimeUnit.SECONDS) >= 0, "13 scan fence is reached");
         check(!deferredRan.get(), "13 login work waits before the catalog is published");
-        check(beforePublish.await(10, TimeUnit.SECONDS) >= 0, "13 pre-publish fence is reached");
+        // This barrier includes the complete cold bake. Only the return of startDedicatedReload is time-critical.
+        check(beforePublish.await(2, TimeUnit.MINUTES) >= 0, "13 pre-publish fence is reached");
         check(!deferredRan.get(), "13 login work still waits at the pre-publish fence");
         awaitStartup();
         check(deferredRan.get(), "13 deferred login work runs after publication");
         check(!ServerModelManager.CACHE_NAME_INFO.isEmpty(), "13 async reload publishes the model catalog");
+        check(ServerModelManager.CACHE_NAME_INFO.containsKey("default")
+            && !ServerModelManager.CACHE_NAME_INFO.containsKey("startup_model")
+            && ServerModelManager.modelConflictCount() == 1, "built-in wins the exact copy in custom");
         check(
             ModelCacheWriter.legacyWrites() + ModelCacheWriter.openYsmWrites() > 0,
             "13 async reload still performs the cold bake");
@@ -102,7 +106,9 @@ public final class StartupAsyncCheck {
             .reused();
         check(hotWrites == 0, "13 second dedicated startup reuses the source index/cache (" + hotWrites + ")");
         check(hotReused > 0, "13 second startup actually restores from the source index (" + hotReused + ")");
-        check(ServerModelManager.CACHE_NAME_INFO.size() == 27, "13 second startup keeps the catalog");
+        check(ServerModelManager.CACHE_NAME_INFO.size() == 26
+            && !ServerModelManager.CACHE_NAME_INFO.containsKey("startup_model")
+            && ServerModelManager.modelConflictCount() == 1, "13 index replay repeats the same identity decision");
 
         Path manifest = Path.of("config", "ysmu", "custom", "startup_model", "ysm.json");
         Files.writeString(manifest, Files.readString(manifest) + "\n");
@@ -111,7 +117,9 @@ public final class StartupAsyncCheck {
         long changedWrites = ModelCacheWriter.legacyWrites() + ModelCacheWriter.openYsmWrites();
         check(changedWrites > 0 && changedWrites <= 2,
             "13 changed source re-bakes only the affected model (" + changedWrites + ")");
-        check(ServerModelManager.CACHE_NAME_INFO.size() == 27, "13 changed startup keeps the catalog");
+        check(ServerModelManager.CACHE_NAME_INFO.size() == 27
+            && ServerModelManager.CACHE_NAME_INFO.containsKey("startup_model")
+            && ServerModelManager.modelConflictCount() == 0, "13 changed identity is published on the next scan");
         System.out.println(
             "[YSMU-PERF] startup async hotWrites=" + hotWrites
                 + " changedWrites=" + changedWrites
@@ -167,10 +175,14 @@ public final class StartupAsyncCheck {
             "ysmu:b".equals(
                 selectionOf(queue, connection).modelId),
             "13 tokenless selection keeps the last packet");
-        queue.queueSelection(connection, 5L, "ysmu:c", "ysmu:c/one");
+        queue.queueSelection(connection, 5L, "ysmu:c", "ysmu:c/one", Map.of("setting", 1.0));
         queue.queueSelection(connection, 4L, "ysmu:old", "ysmu:old/one");
         check(selectionOf(queue, connection).intentId == 5L, "13 stale intent cannot replace a newer pending intent");
-        queue.queueSelection(connection, 5L, "ysmu:c", "ysmu:c/two");
+        check(selectionOf(queue, connection).initialRoaming.equals(Map.of("setting", 1.0)),
+            "17 stale startup intent cannot erase the selected roaming snapshot");
+        queue.queueSelection(connection, 5L, "ysmu:c", "ysmu:c/two", Map.of("setting", 2.0));
+        check(selectionOf(queue, connection).initialRoaming.equals(Map.of("setting", 2.0)),
+            "17 coalesced startup texture carries its complete producer baseline");
         check(
             "ysmu:c/two".equals(
                 selectionOf(queue, connection).textureId),
@@ -298,15 +310,15 @@ public final class StartupAsyncCheck {
         check(replayed == 1, "13 only connections that still resolve are replayed");
         List<String> expected = List.of(
             "selection@online:ysmu:settled",
+            "GRANTS@online",
+            "NPC_DATA@online",
+            "SYNC_REQUEST@online",
             "JOIN_WORLD@online",
             "TRACKED_MODEL_INFO@online",
             "TRACKED_ENTITIES@online",
             "ROAMING_FULL@online",
-            "GRANTS@online",
-            "NPC_DATA@online",
-            "SYNC_REQUEST@online",
             "CLEAR_DIRTY@online");
-        check(log.equals(expected), "13 replay order is selection -> model info -> roaming -> grants -> sync (" + log + ")");
+        check(log.equals(expected), "grant and catalog precede self selection and roaming (" + log + ")");
 
         StartupPendingWork failing = new StartupPendingWork();
         Object first = new Object();
@@ -430,7 +442,8 @@ public final class StartupAsyncCheck {
         check(log.stream().noneMatch(entry -> entry.endsWith("@loggedOut")), "13 a logged-out connection is not replayed");
         checkPhaseOrder(log);
         check(countPrefix(log, "PREPARE@") == 3, "13 PREPARE runs once per resolved connection");
-        check(countPrefix(log, "SELF_STATE@") == 2, "13 SELF_STATE runs once per joined connection");
+        check(countPrefix(log, "SELF_STATE@") == 3, "admission also covers login without a queued join");
+        check(log.indexOf("AUTHORITY@a") < log.indexOf("SELF_STATE@a"), "owner state follows grants and catalog");
         check(countPrefix(log, "TRACKED_STATE@") == 2, "13 TRACKED_STATE runs once per tracking connection");
         check(countPrefix(log, "WORLD_STATE@") == 3, "13 WORLD_STATE covers roaming and tracked entities");
         check(countPrefix(log, "AUTHORITY@") == 3, "13 AUTHORITY covers every logged-in or sync-requested connection");
@@ -441,7 +454,7 @@ public final class StartupAsyncCheck {
             }
         }
         check(
-            cleanup.equals(Set.of("CLEANUP@a", "CLEANUP@b")),
+            cleanup.equals(Set.of("CLEANUP@a", "CLEANUP@b", "CLEANUP@c")),
             "13 CLEANUP only clears connections whose own state was published (" + cleanup + ")");
     }
 
@@ -474,8 +487,7 @@ public final class StartupAsyncCheck {
             });
         check(completed == 2, "13 a failed connection is not counted as completed");
         check(
-            log.stream()
-                .noneMatch(entry -> entry.equals("WORLD_STATE@first") || entry.equals("AUTHORITY@first")),
+            log.contains("AUTHORITY@first") && !log.contains("WORLD_STATE@first"),
             "13 a connection that fails in SELF_STATE skips its later phases");
         check(
             !log.contains("CLEANUP@first"),

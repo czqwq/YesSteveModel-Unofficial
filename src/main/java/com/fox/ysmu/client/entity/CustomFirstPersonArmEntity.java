@@ -2,6 +2,7 @@ package com.fox.ysmu.client.entity;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.client.animation.AnimationDomain;
 import com.fox.ysmu.client.animation.AnimationManager;
 import com.fox.ysmu.client.animation.condition.ConditionArmor;
@@ -50,6 +51,12 @@ public class CustomFirstPersonArmEntity extends CustomPlayerEntity {
         return AnimationDomain.animationFileId(ModelIdUtil.getParentModelId(mainId), AnimationDomain.FIRST_PERSON);
     }
 
+    /** The arm store already carries its own default fallback. Never borrow the body's default clips. */
+    @Override
+    public ResourceLocation getAnimation() {
+        return getAnimationFileId();
+    }
+
     /**
      * The arm's own controller set, upstream's {@code FPArmControllerCollection}
      * ({@code client/controller/collections/FPArmControllerCollection.java:22-32}): three families, and none of the
@@ -59,7 +66,7 @@ public class CustomFirstPersonArmEntity extends CustomPlayerEntity {
      * <p>
      * Every name here is upstream's spelling, because the two runtime lookups key off it: the pack-script binding
      * ({@code PackUserFunctions#scriptForController} turns {@code fp.arm.parallel_0} into
-     * {@code fp.arm_ctrl_parallel_0}, upstream's {@code scriptName}) and the model's own declared controller
+     * {@code fp_ctrl_arm_ctrl_parallel_0}, upstream's {@code scriptName}) and the model's own declared controller
      * definition ({@code OpenYsmPlayerControllerRuntime#tryApply} resolves the arm's animation id back to the model's
      * controller map through {@link AnimationDomain#controllerSetId}).
      *
@@ -74,13 +81,8 @@ public class CustomFirstPersonArmEntity extends CustomPlayerEntity {
      * {@code …, true)} for the parallel one).
      *
      * <p>
-     * One deliberate divergence, and it is the port's existing shape rather than a new invention: upstream decides
-     * which of these exist while it builds the model's resource set, so an animation with no bone channels
-     * ({@link software.bernie.geckolib3.core.builder.Animation#isEmpty}, the built-in default's empty
-     * {@code parallel0..7} stubs) gets no controller at all
-     * ({@code ParallelControllerDiscovery.java:64-71}). The port registers one fixed set per animatable and routes at
-     * runtime, which is what {@code CustomPlayerEntity#registerControllers} does for every other family too - and
-     * playing an empty clip leaves every bone at its bind pose, so the visible result is the same.
+     * Numeric slots still check for a non-empty clip or bound script at handover. Named slots are
+     * sized from the current model's inventory before evaluation (ParallelControllerDiscovery.java:37-79).
      */
     @Override
     public void registerControllers(AnimationData data) {
@@ -104,20 +106,24 @@ public class CustomFirstPersonArmEntity extends CustomPlayerEntity {
                         // FPArmControllerCollection.java:28-29 给 HybridAnimationController 传 blendRotation=true）。
                         .setAdditiveRotation(true));
         }
-        // Upstream iterates the armor slots and keys them by the slot's own name
-        // (ArmorControllerDiscovery.java:34-47), which is the same vocabulary ConditionArmor uses here.
-        for (int slotIndex = 1; slotIndex <= 4; slotIndex++) {
+        // FPArmControllerCollection.java:28-34,71-74 permits named JSON and script-only parallel slots.
+        for (int i = 0; i < Config.NAMED_PARALLEL_EXTRA_SLOTS; i++) {
+            data.addAnimationController(
+                new AnimationController<CustomPlayerEntity>(
+                    this,
+                    ControllerUtils.FP_ARM_PARALLEL_CONTROLLER_PREFIX + "extra_" + i + "_controller",
+                    0,
+                    manager.scripted(manager::predicateOpenYsmSlot)).setAdditiveRotation(true));
+        }
+        // ArmorControllerDiscovery.java:34-47, including explicitly declared hand slots.
+        for (int slotIndex : ConditionArmor.EQUIPMENT_SLOTS) {
             String slotName = ConditionArmor.getSlotNameFromIndex(slotIndex);
-            if (slotName.isEmpty()) {
-                continue;
-            }
-            int finalSlotIndex = slotIndex;
             data.addAnimationController(
                 new AnimationController<CustomPlayerEntity>(
                     this,
                     ControllerUtils.FP_ARM_ARMOR_CONTROLLER_PREFIX + slotName,
                     0,
-                    manager.scripted(e -> manager.predicateArmor(e, finalSlotIndex))));
+                    manager.scripted(e -> manager.predicateArmor(e, slotIndex))));
         }
         wireControllerListeners(data);
     }

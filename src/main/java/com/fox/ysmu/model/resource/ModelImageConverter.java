@@ -42,6 +42,7 @@ public final class ModelImageConverter {
     /** Format id used by the model formats: 1=BMP, 2=PNG, 3=JPEG, 4=WEBP, 5=AVIF. */
     public static final int FORMAT_PNG = 2;
     private static final int FORMAT_WEBP = 4;
+    private static final int FORMAT_ZTX = 6;
 
     /**
      * Deflate effort for the RGBA-to-PNG bridge. Its output can be written into a serialized model, so a
@@ -209,6 +210,16 @@ public final class ModelImageConverter {
     public static Result toPng(byte[] data, String sourceName) {
         if (data == null || data.length == 0) {
             return new Result(data, 0, 0, 0);
+        }
+        // Image.java:179 and native image.cc:89-108 also accept ZTX as a raw image resource.
+        if (ZtxImage.matches(data)) {
+            try {
+                var image = ZtxImage.decode(data);
+                return new Result(image.toPng(), FORMAT_PNG, image.width(), image.height());
+            } catch (IOException failure) {
+                warnOnce(FORMAT_ZTX, failure.getMessage());
+                return new Result(data, 0, 0, 0);
+            }
         }
         int format = YSMFolderDeserializer.detectFormat(data);
         if (format == FORMAT_PNG) {
@@ -470,6 +481,8 @@ public final class ModelImageConverter {
                 return "WebP";
             case 5:
                 return "AVIF/HEIF";
+            case FORMAT_ZTX:
+                return "ZTX";
             default:
                 return "unrecognised";
         }

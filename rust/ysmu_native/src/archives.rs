@@ -532,7 +532,13 @@ mod tests {
             )
             .unwrap();
             let mut archive = Zip::open(&path).unwrap_or_else(|e| panic!("variant {flags}: {e}"));
-            let metadata = archive.metadata().unwrap();
+            let mut metadata = archive.metadata().unwrap();
+            // NativeArchives.java:99-102 reads the method and flags separately. Only the
+            // method differs for DEFLATE vs STORE. Assert it before comparing the rest.
+            let method = metadata.len() - 4;
+            let expected_method: u16 = if flags & 8 != 0 { 8 } else { 0 };
+            assert_eq!(&metadata[method..method + 2], &expected_method.to_be_bytes());
+            metadata[method..method + 2].fill(0);
             if let Some(expected) = &canonical {
                 assert_eq!(&metadata, expected, "variant {flags}");
             } else {

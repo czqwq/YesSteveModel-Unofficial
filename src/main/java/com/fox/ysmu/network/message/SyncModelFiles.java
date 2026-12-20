@@ -5,14 +5,12 @@ import static com.fox.ysmu.model.ServerModelManager.*;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Collection;
-import java.util.HashSet;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
@@ -25,12 +23,13 @@ import org.apache.commons.io.FileUtils;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.api.ModelAuthorization;
 import com.fox.ysmu.data.EncryptTools;
-import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.model.ServerPreviews;
 import com.fox.ysmu.model.format.ServerModelInfo;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor;
+import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Fragment;
 import com.fox.ysmu.util.DeferredWork;
-import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.util.UuidUtils;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Lists;
@@ -86,55 +85,20 @@ public class SyncModelFiles implements IMessage {
         }
     }
 
-    /**
-     * Whether {@code player} may be handed {@code internalModelId}'s bytes: the one asset gate both sync channels
-     * apply before a model leaves the server, i.e. the port of upstream's asset admission.
-     *
-     * <p>
-     * <b>Upstream.</b> {@code network/dispatch/ServerAssetTransfers.accept(ModelChunkRequest):234-243} reads
-     * {@code ServerConfig.RESTRICTED_AUTH} ({@code config/ServerConfig.java:13,56-57}) and refuses the chunk when
-     * {@code model/session/server/ServerModelSession.canRequest(modelId, AssetRef.Kind.CHUNK, restrictedAuth):205-221}
-     * says no, which is exactly: the switch is on, the model is neither {@code PUBLIC} nor granted, and it is not the
-     * model an operator force-set on this player ({@code ignoresGrantsFor}, {@code :219-220}). With the switch off -
-     * upstream's and this port's default - every request passes, and that is what lets every client render other
-     * players' models. The presentation half of upstream's gate ({@code :299,447} still serves {@code PREVIEW} and
-     * {@code ICON}) has no counterpart here: this port's presentation travels inside the model payload, so there is no
-     * smaller unit to allow - recorded in {@code .agent/phase53-model-authorization.md}.
-     * </p>
-     *
-     * <p>
-     * <b>Callers.</b> {@code SyncModelFiles.Handler.createModelTransfer} (the legacy cache file and its
-     * {@code RequestLoadModel} reply) and {@code network/sync/OpenYsmModelSyncServer} (the 17 index and its packet-05
-     * payload). {@code internalModelId} is the identity both of them hold: a
-     * {@link com.fox.ysmu.model.ServerModelManager#CACHE_NAME_INFO} key in the legacy channel and
-     * {@code OpenYsmSyncInfo.getModelId()} in the 17 channel - the internal id
-     * {@code ModelAuthorization.allRegisteredModelIds} wraps in {@code ysmu:}, so the id is rebuilt the same way here
-     * and {@code ServerModelManager.accessOf} resolves the model's winning source root.
-     * </p>
-     */
+    /** Both transports apply the same authorization when a transfer is admitted. */
     public static boolean mayTransferAssets(EntityPlayer player, String internalModelId) {
-        ResourceLocation modelId = new ResourceLocation(ysmu.MODID, internalModelId);
-        ExtendedModelInfo selection = ExtendedModelInfo.get(player);
-        return mayTransferAssets(
-            Config.RESTRICTED_AUTH,
-            ModelAuthorization.grantsOf(player),
-            internalModelId,
-            selection != null && selection.ignoresGrantsFor(modelId));
+        return !Config.RESTRICTED_AUTH
+            || ModelAuthorization.maySelect(player, new ResourceLocation(ysmu.MODID, internalModelId));
     }
 
-    /**
-     * The same decision with the player-owned inputs already resolved, so a unit JVM can pin it without a server
-     * ({@code network/ModelAssetGateTest}): {@code grants} is {@link ModelAuthorization#grantsOf(EntityPlayer)}, and
-     * {@code null} means the grant table was never attached rather than "no grants" - see
-     * {@code api/ModelAuthorization.canSelect} for why that must not refuse.
-     */
+    /** Retained for older callers. An administrative assignment cannot replace a grant. */
+    @Deprecated
     public static boolean mayTransferAssets(boolean restrictedAuth, @Nullable Set<ResourceLocation> grants,
-        String internalModelId, boolean ignoresGrants) {
+        String internalModelId, boolean ignored) {
         return ModelAuthorization.canRequest(
             restrictedAuth,
             grants,
-            internalModelId == null ? null : new ResourceLocation(ysmu.MODID, internalModelId),
-            ignoresGrants);
+            internalModelId == null ? null : new ResourceLocation(ysmu.MODID, internalModelId));
     }
 
     /**
@@ -152,8 +116,8 @@ public class SyncModelFiles implements IMessage {
 
         @Override
         public IMessage onMessage(SyncModelFiles message, MessageContext ctx) {
-            EntityPlayerMP sender = ctx.getServerHandler().playerEntity;
-            if (sender == null || message.md5Info == null) {
+            var connection = ctx.getServerHandler();
+            if (connection.playerEntity == null || message.md5Info == null) {
                 return null;
             }
             String[] claimed = Arrays.copyOf(message.md5Info, message.md5Info.length);
@@ -162,9 +126,11 @@ public class SyncModelFiles implements IMessage {
             // only for reading owner-thread state; packet batches are sent continuously by the dispatcher.
             try {
                 DeferredWork.server(() -> {
+                    EntityPlayerMP sender = currentPlayerFor(connection);
+                    if (sender == null || !ModelSession.active(sender)) return;
                     try {
                         LegacyTransfer transfer = createModelTransfer(claimed, sender);
-                        ThreadTools.THREAD_POOL.submit(() -> syncToPlayer(transfer, sender));
+                        syncToPlayer(transfer, sender);
                     } catch (Exception e) {
                         ysmu.LOG.warn("Failed to schedule YSM model sync for " + sender.getCommandSenderName(), e);
                     }
@@ -176,25 +142,16 @@ public class SyncModelFiles implements IMessage {
                     }
                 });
             } catch (RuntimeException e) {
-                ysmu.LOG.warn("Failed to schedule YSM model sync for " + sender.getCommandSenderName(), e);
+                ysmu.LOG.warn("Failed to schedule YSM model sync", e);
             }
             return null;
         }
 
         private void syncToPlayer(LegacyTransfer transfer, EntityPlayerMP sender) {
-            try {
-                if (!sendPassword(sender)) {
-                    // Without the password every RequestLoadModel would burn its full retry budget and then drop
-                    // the model, so skip the whole round instead.
-                    return;
-                }
-                ServerModelTransferExecutor.execute(sender, transfer);
-            } catch (Exception e) {
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread()
-                        .interrupt();
-                }
-                ysmu.LOG.warn("Failed to start YSM legacy model sync for " + sender.getCommandSenderName(), e);
+            // ResourceDispatchWorker.java:93-158. The password and its dependent cache stream
+            // are an indivisible admission. Neither opens a file before responsibility transfers.
+            if (!ServerModelTransferExecutor.enqueue(sender, List.of(new Password(transfer), transfer))) {
+                ysmu.LOG.debug("Legacy model sync was not admitted for {}", sender.getCommandSenderName());
             }
         }
 
@@ -220,34 +177,34 @@ public class SyncModelFiles implements IMessage {
             // default, the predicate is true for every model and this round is byte-identical to before.
             // D-01 (network侧): filter through the shared "well-formed cache file name" predicate and drop null
             // md5 entries. A null md5 would otherwise reach CACHE_SERVER.resolve(null) and NPE inside the send task.
-            Collection<String> cache = CACHE_NAME_INFO.entrySet()
-                .stream()
-                .filter(entry -> mayTransferAssets(sender, entry.getKey()))
-                .filter(entry -> !(openYsmOwnsModels && OPEN_YSM_SYNC_INFO.containsKey(entry.getKey())))
-                .map(
-                    entry -> entry.getValue()
-                        .getMd5())
-                .filter(ServerModelInfo::hasWellFormedCacheFileName)
-                .collect(Collectors.toList());
-            List<String> loadFromClientCache = Lists.newArrayList();
-            // 评审 15：旧路径对每个客户端 md5 做 cache.contains（List 线性）再 output.remove（又一次线性）。
-            Set<String> advertised = new HashSet<>(cache);
-            Set<String> stillMissing = new LinkedHashSet<>(cache);
-            for (String md5 : md5Info) {
-                if (md5 != null && advertised.contains(md5)) {
-                    stillMissing.remove(md5);
-                    loadFromClientCache.add(md5);
+            var stillMissing = new LinkedHashMap<String, LegacyCatalogEntry>();
+            for (var entry : CACHE_NAME_INFO.entrySet()) {
+                var name = entry.getKey();
+                if (!mayTransferAssets(sender, name) || openYsmOwnsModels && OPEN_YSM_SYNC_INFO.containsKey(name)) {
+                    continue;
+                }
+                String md5 = entry.getValue()
+                    .getMd5();
+                if (ServerModelInfo.hasWellFormedCacheFileName(md5)) {
+                    stillMissing.put(md5, new LegacyCatalogEntry(md5, registeredLocation(name)));
                 }
             }
-            List<String> output = Lists.newArrayList(stillMissing);
-            return new LegacyTransfer(sender, loadFromClientCache, output);
+            List<LegacyCatalogEntry> loadFromClientCache = Lists.newArrayList();
+            for (String md5 : md5Info) {
+                var hit = stillMissing.remove(md5);
+                if (hit != null) loadFromClientCache.add(hit);
+            }
+            return new LegacyTransfer(sender, loadFromClientCache, Lists.newArrayList(stillMissing.values()));
         }
 
         private static final class LegacyTransfer implements ServerModelTransferExecutor.TransferJob {
 
             private final EntityPlayerMP sender;
-            private final List<String> loadFromClientCache;
-            private final List<String> missingCacheFiles;
+            private final List<LegacyCatalogEntry> loadFromClientCache;
+            private final List<LegacyCatalogEntry> missingCacheFiles;
+            private final Object catalog = catalogIdentity();
+            private final ModelSession.ContentPolicy policy;
+            private final Runnable published;
             private int loadIndex;
             private int fileIndex;
             private String currentMd5;
@@ -256,71 +213,81 @@ public class SyncModelFiles implements IMessage {
             private long fileLength;
             private int offset;
 
-            private LegacyTransfer(EntityPlayerMP sender, List<String> loadFromClientCache,
-                List<String> missingCacheFiles) {
+            private LegacyTransfer(EntityPlayerMP sender, List<LegacyCatalogEntry> loadFromClientCache,
+                List<LegacyCatalogEntry> missingCacheFiles) {
                 this.sender = sender;
+                this.policy = ModelSession.contentPolicy(sender);
                 this.loadFromClientCache = Lists.newArrayList(loadFromClientCache);
                 this.missingCacheFiles = Lists.newArrayList(missingCacheFiles);
+                this.published = ServerPreviews.publication(sender, false);
             }
 
             @Override
             public boolean isCancelled() {
-                return !NetworkHandler.isChannelOpen(sender);
+                return catalog != catalogIdentity() || policy != ModelSession.contentPolicy(sender)
+                    || !ModelSession.active(sender);
             }
 
             @Override
-            public ServerModelTransferExecutor.StepResult sendNextFragment(int writablePayloadBytes)
-                throws IOException {
-                while (loadIndex < loadFromClientCache.size()) {
-                    String md5 = loadFromClientCache.get(loadIndex++);
-                    NetworkHandler.sendToClientPlayer(new RequestLoadModel(md5), sender);
-                    return ServerModelTransferExecutor.StepResult.sent(64);
+            public Fragment buildFragment(int maxFrameBytes) throws IOException {
+                // Frame lengths include the FML discriminator. Validated MD5 names always fit a one-byte length.
+                if (loadIndex < loadFromClientCache.size()) {
+                    var entry = loadFromClientCache.get(loadIndex);
+                    int size = 2 + entry.fileName()
+                        .length() + addressBytes(entry);
+                    return new Fragment(size, false, () -> {
+                        NetworkHandler
+                            .sendToClientPlayer(new RequestLoadModel(entry.fileName(), entry.location()), sender);
+                        loadIndex++;
+                        return true;
+                    });
                 }
 
                 while (fileIndex < missingCacheFiles.size()) {
-                    String md5 = missingCacheFiles.get(fileIndex);
+                    var entry = missingCacheFiles.get(fileIndex);
+                    String md5 = entry.fileName();
                     try {
                         if (input == null && !openFile(md5)) {
                             fileIndex++;
                             continue;
                         }
-
-                        if (fileLength <= LEGACY_DIRECT_SEND_LIMIT && fileLength <= writablePayloadBytes) {
-                            byte[] data = new byte[(int) fileLength];
-                            input.seek(0);
-                            input.readFully(data);
-                            NetworkHandler.sendToClientPlayer(new SendModelFile(data), sender);
-                            advanceFile();
-                            return ServerModelTransferExecutor.StepResult.sent(data.length + 4);
-                        }
-
-                        int chunkLength = (int) Math.min(
-                            Math.min(SendModelFileChunk.MAX_CHUNK_BYTES, writablePayloadBytes),
-                            fileLength - offset);
-                        if (chunkLength <= 0) {
-                            return ServerModelTransferExecutor.StepResult.yield();
-                        }
-                        byte[] chunk = new byte[chunkLength];
+                        int address = addressBytes(entry);
+                        boolean direct = offset == 0 && fileLength <= LEGACY_DIRECT_SEND_LIMIT
+                            && fileLength <= maxFrameBytes - 5 - address;
+                        int header = (direct ? 5 : 14 + md5.length()) + address;
+                        int length = direct ? (int) fileLength
+                            : (int) Math.min(
+                                Math.min(SendModelFileChunk.MAX_CHUNK_BYTES, maxFrameBytes - header),
+                                fileLength - offset);
+                        if (length <= 0) throw new IllegalStateException("Channel cannot fit a legacy cache fragment");
+                        byte[] data = new byte[length];
                         input.seek(offset);
-                        input.readFully(chunk);
-                        NetworkHandler.sendToClientPlayer(
-                            new SendModelFileChunk(currentMd5, (int) fileLength, offset, chunk),
-                            sender);
-                        offset += chunkLength;
-                        if (offset >= fileLength) {
-                            if (input.read() != -1) {
-                                throw new IOException("YSM server cache file grew while being sent: " + currentFile);
-                            }
-                            advanceFile();
-                        }
-                        return ServerModelTransferExecutor.StepResult.sent(chunkLength + 64);
+                        input.readFully(data);
+                        if (offset + length == fileLength && input.read() != -1)
+                            throw new IOException("YSM server cache file grew while being sent: " + currentFile);
+                        IMessage message = direct ? new SendModelFile(data, entry.location())
+                            : new SendModelFileChunk(currentMd5, (int) fileLength, offset, data, entry.location());
+                        return new Fragment(length + header, false, () -> {
+                            NetworkHandler.sendToClientPlayer(message, sender);
+                            offset += length;
+                            if (offset == fileLength) advanceFile();
+                            return true;
+                        });
                     } catch (IOException fileFailure) {
                         ysmu.LOG.warn("Failed to read YSM server model cache file " + md5, fileFailure);
                         abandonCurrentFile();
-                        return ServerModelTransferExecutor.StepResult.yield();
                     }
                 }
-                return ServerModelTransferExecutor.StepResult.complete();
+                if (!isCancelled()) published.run();
+                return null;
+            }
+
+            private static int addressBytes(LegacyCatalogEntry entry) {
+                int length = entry.location() == null ? 0
+                    : entry.location()
+                        .value()
+                        .getBytes(StandardCharsets.UTF_8).length;
+                return ByteBufUtils.varIntByteCount(length) + length;
             }
 
             private boolean openFile(String md5) throws IOException {
@@ -328,7 +295,7 @@ public class SyncModelFiles implements IMessage {
                 currentFile = CACHE_SERVER.resolve(md5)
                     .toFile();
                 fileLength = currentFile.length();
-                if (!currentFile.isFile() || fileLength > Integer.MAX_VALUE) {
+                if (!currentFile.isFile() || fileLength <= 0 || fileLength > Integer.MAX_VALUE) {
                     ysmu.LOG.warn(
                         "Skipping unavailable or oversized YSM legacy model cache file {} ({} bytes)",
                         md5,
@@ -389,24 +356,32 @@ public class SyncModelFiles implements IMessage {
             }
         }
 
-        /**
-         * N-01: sends the password synchronously on the legacy sync worker before it enqueues any RequestLoadModel
-         * work. This happens-before edge plus the single per-connection dispatcher keeps the password ahead of those
-         * cache-load requests without scheduling either operation on the Minecraft server thread.
-         */
-        private boolean sendPassword(EntityPlayerMP sender) {
-            try {
-                byte[] password = FileUtils.readFileToByteArray(PASSWORD_FILE.toFile());
-                UUID playerId = sender.getUniqueID();
-                byte[] uuid = UuidUtils.asBytes(playerId);
-                byte[] output = EncryptTools.encryptPassword(uuid, password);
-                // The client must receive the password blob before RequestLoadModel can decrypt cached files.
-                NetworkHandler.sendToClientPlayer(new SendModelPassword(playerId, output), sender);
-                return true;
-            } catch (Exception e) {
-                ysmu.LOG.warn("Failed to send YSM model sync password to " + sender.getCommandSenderName(), e);
-                return false;
+        /** Disk IO and packet production happen only on the dispatcher, never on a server tick. */
+        private record Password(LegacyTransfer transfer) implements ServerModelTransferExecutor.TransferJob {
+
+            @Override
+            public boolean isCancelled() {
+                return transfer.isCancelled();
             }
+
+            @Override
+            public Fragment buildFragment(int maxFrameBytes) throws Exception {
+                byte[] password = FileUtils.readFileToByteArray(PASSWORD_FILE.toFile());
+                UUID playerId = transfer.sender.getUniqueID();
+                byte[] output = EncryptTools.encryptPassword(UuidUtils.asBytes(playerId), password);
+                return new Fragment(21 + output.length, true, () -> {
+                    NetworkHandler.sendToClientPlayer(new SendModelPassword(playerId, output), transfer.sender);
+                    return true;
+                });
+            }
+
+            @Override
+            public void failed(Throwable failure) {
+                transfer.failed(failure);
+            }
+
+            @Override
+            public void close() {}
         }
     }
 }

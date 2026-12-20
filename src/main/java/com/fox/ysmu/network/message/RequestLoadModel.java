@@ -13,11 +13,16 @@ import net.minecraft.util.ResourceLocation;
 import org.apache.commons.io.FileUtils;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.CatalogLocation;
+import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.util.ThreadTools;
+import com.fox.ysmu.util.TickScheduler;
 import com.fox.ysmu.util.UuidUtils;
 import com.fox.ysmu.ysmu;
 
@@ -41,36 +46,50 @@ public class RequestLoadModel implements IMessage {
     private static final int PASSWORD_WAIT_TICKS = 100;
 
     /** Cache file names queued while the password is still missing (LinkedHashSet: ordered, no duplicates). */
-    private static final Set<String> PENDING_LOADS = new LinkedHashSet<>();
+    private static final Set<LegacyCatalogEntry> PENDING_LOADS = new LinkedHashSet<>();
     private static volatile boolean waitingForPassword;
-    private static com.fox.ysmu.util.TickScheduler.Handle passwordWaiter;
+    private static TickScheduler.Handle passwordWaiter;
 
     private String fileName;
+    private CatalogLocation location;
 
     public RequestLoadModel() {}
 
     public RequestLoadModel(String fileName) {
+        this(fileName, null);
+    }
+
+    public RequestLoadModel(String fileName, CatalogLocation location) {
         this.fileName = fileName;
+        this.location = location;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
-        this.fileName = ByteBufUtils.readUTF8String(buf);
+        try {
+            this.fileName = ByteBufUtils.readUTF8String(buf);
+            this.location = CatalogAddressCodec.read(buf);
+        } catch (RuntimeException invalid) {
+            this.fileName = null;
+            ysmu.LOG.warn("Ignoring malformed YSM cache load request: {}", invalid.toString());
+        }
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
         ByteBufUtils.writeUTF8String(buf, this.fileName);
+        CatalogAddressCodec.write(buf, this.location);
     }
 
     public static class Handler implements IMessageHandler<RequestLoadModel, IMessage> {
 
         @Override
         public IMessage onMessage(RequestLoadModel message, MessageContext ctx) {
-            if (ctx.side == Side.CLIENT) {
+            if (ctx.side == Side.CLIENT && ServerSwitchState.acceptsCatalog(
+                ctx.getClientHandler()
+                    .getNetworkManager())) {
                 try {
-                    ClientModelManager.rememberCachedModel(message.fileName);
-                    loadModel(message.fileName);
+                    loadModel(message.fileName, message.location, ClientModelManager.currentGeneration());
                 } catch (Exception e) {
                     ysmu.LOG.warn("Failed to handle YSM cache load request", e);
                 }
@@ -84,12 +103,12 @@ public class RequestLoadModel implements IMessage {
      * runs on the background pool, never on the packet handler thread (N-04).
      */
     @SideOnly(Side.CLIENT)
-    public static synchronized void loadModel(String fileName) {
-        if (fileName == null || fileName.isEmpty()) {
-            return;
-        }
+    public static synchronized void loadModel(String fileName, CatalogLocation location, long generation) {
+        if (generation != ClientModelManager.currentGeneration()
+            || !ServerModelInfo.hasWellFormedCacheFileName(fileName)) return;
+        ClientModelManager.rememberCachedModel(fileName);
         synchronized (PENDING_LOADS) {
-            PENDING_LOADS.add(fileName);
+            PENDING_LOADS.add(new LegacyCatalogEntry(fileName, location));
         }
         if (passwordAvailable()) {
             drainPendingLoads();
@@ -119,7 +138,7 @@ public class RequestLoadModel implements IMessage {
     }
 
     private static void drainPendingLoads() {
-        List<String> batch;
+        List<LegacyCatalogEntry> batch;
         synchronized (PENDING_LOADS) {
             if (PENDING_LOADS.isEmpty()) {
                 return;
@@ -131,8 +150,8 @@ public class RequestLoadModel implements IMessage {
         long generation = ClientModelManager.currentGeneration();
         byte[] password = ClientModelManager.PASSWORD;
         UUID passwordUuid = ClientModelManager.PASSWORD_UUID;
-        for (String fileName : batch) {
-            ThreadTools.THREAD_POOL.submit(() -> loadModelNow(fileName, generation, password, passwordUuid));
+        for (var entry : batch) {
+            ThreadTools.THREAD_POOL.submit(() -> loadModelNow(entry, generation, password, passwordUuid));
         }
     }
 
@@ -145,7 +164,7 @@ public class RequestLoadModel implements IMessage {
         // 1.7.10 Minecraft.java:2993-2997 executes a callback inline on the client thread: recursion does not wait.
         final long generation = ClientModelManager.currentGeneration();
         final long deadline = System.currentTimeMillis() + PASSWORD_WAIT_TICKS * 50L;
-        passwordWaiter = com.fox.ysmu.util.TickScheduler.client()
+        passwordWaiter = TickScheduler.client()
             .scheduleEvery(50L, () -> {
                 synchronized (RequestLoadModel.class) {
                     if (!waitingForPassword) {
@@ -177,7 +196,7 @@ public class RequestLoadModel implements IMessage {
     }
 
     private static void dropPendingLoads(String reason) {
-        List<String> dropped;
+        List<LegacyCatalogEntry> dropped;
         synchronized (PENDING_LOADS) {
             dropped = new ArrayList<>(PENDING_LOADS);
             PENDING_LOADS.clear();
@@ -189,7 +208,8 @@ public class RequestLoadModel implements IMessage {
 
     /** Pool worker: read the cache file, decrypt it and hand the ModelData back to the client thread. */
     @SideOnly(Side.CLIENT)
-    private static void loadModelNow(String fileName, long generation, byte[] password, UUID passwordUuid) {
+    private static void loadModelNow(LegacyCatalogEntry entry, long generation, byte[] password, UUID passwordUuid) {
+        var fileName = entry.fileName();
         try {
             if (generation != ClientModelManager.currentGeneration()) {
                 return;
@@ -223,9 +243,10 @@ public class RequestLoadModel implements IMessage {
                         // The cache file's own MD5 name IS this payload's content identity: it is content-addressed,
                         // so it can replace the whole-payload hash this funnel would otherwise compute, and it keys
                         // the client's baked-geometry cache.
-                        ClientModelManager.registerAll(data, "l:" + fileName);
-                        ClientModelManager
-                            .rememberLegacyModelCache(new ResourceLocation(ysmu.MODID, data.getModelId()), fileName);
+                        var modelId = new ResourceLocation(ysmu.MODID, data.getModelId());
+                        if (!ClientModelAccess.permitsRuntimeContent(modelId)) return;
+                        ClientModelManager.registerAll(data, "l:" + fileName, false, true, entry.location());
+                        ClientModelManager.rememberLegacyModelCache(modelId, fileName);
                         ClientModelManager.markCatalogContentReloadable(data);
                     });
             } else {

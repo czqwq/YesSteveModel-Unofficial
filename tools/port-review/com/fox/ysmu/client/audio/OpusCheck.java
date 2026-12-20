@@ -7,6 +7,7 @@ import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import com.fox.ysmu.model.resource.RawSoundFile;
 import com.fox.ysmu.model.resource.mxc.PortReviewCheck;
 import com.fox.ysmu.model.resource.mxc.MxcModelReader;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
@@ -75,6 +76,7 @@ public final class OpusCheck {
         check(!codec.initialized() && codec.read() == null, "cleanup is idempotent and releases the decoder");
         Path corrupt = ROOT.resolve("corrupt.ogg"); Files.write(corrupt, badCrc);
         check(!codec.initialize(corrupt.toUri().toURL()) && codec.endOfStream(), "codec rejects corrupt input without a live decoder");
+        passed += OpusRetentionCheck.verify((RawSoundFile) model.soundFiles.get("probe"), monoPcm);
         System.out.println("OPUS_CHECK_RESULT pass=" + passed + " fail=0");
     }
     private static byte[] decode(byte[] data, int size) throws Exception {

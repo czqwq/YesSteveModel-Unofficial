@@ -31,12 +31,13 @@ public class DebugOverlayKey {
 
     @SubscribeEvent
     public static void onKeyboardInput(InputEvent.KeyInputEvent event) {
+        boolean wasSearching = DebugOverlay.isSearching();
         // 搜索模式下：吞掉所有 KeyBinding 的按下计数（isPressed() 会递减 pressTime），
         // 让 vanilla 在 runTick 里后续的 keyBindInventory / keyBindDrop / keyBindChat /
         // 快捷栏等 isPressed() 检查全部落空，避免搜索打字时误触发物品栏/丢物品/聊天。
         // InputEvent.KeyInputEvent 由 fireKeyInput() 在 vanilla 按键处理之前触发，
         // 这里拦截正好来得及（与 GUI 打开时行为一致）。
-        if (DebugOverlay.isSearching()) {
+        if (wasSearching) {
             KeyBinding[] keyBindings = Minecraft.getMinecraft().gameSettings.keyBindings;
             if (keyBindings != null) {
                 for (KeyBinding keyBinding : keyBindings) {
@@ -50,6 +51,12 @@ public class DebugOverlayKey {
             if (DebugOverlay.handleKeyInput()) {
                 return; // 按键被 overlay 消费
             }
+        }
+
+        // If Enter/Escape just changed the overlay out of search mode, do not also dispatch that same key as a
+        // shortcut. Every YSMU shortcut handler checks the live search state for subsequent events.
+        if (wasSearching) {
+            return;
         }
 
         // 未激活或未被消费：检测 Ctrl+<Alt+P绑定的键> 切换

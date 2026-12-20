@@ -4,28 +4,44 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import net.minecraft.client.Minecraft;
 import net.minecraftforge.client.ClientCommandHandler;
+import net.minecraftforge.common.MinecraftForge;
 
 import com.fox.ysmu.CommonProxy;
 import com.fox.ysmu.client.animation.AnimationRegister;
 import com.fox.ysmu.client.animation.RemotePlayerMotionStates;
+import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.compat.touhoulittlemaid.TlmCompat;
 import com.fox.ysmu.client.debug.ModelDebugCapture;
 import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
 import com.fox.ysmu.client.input.AnimationRouletteKey;
+import com.fox.ysmu.client.input.DebugAnimationKey;
 import com.fox.ysmu.client.input.ExtraAnimationKey;
 import com.fox.ysmu.client.input.ExtraPlayerConfigKey;
 import com.fox.ysmu.client.input.PlayerModelScreenKey;
+import com.fox.ysmu.client.model.locator.FirstPersonLocator;
+import com.fox.ysmu.client.model.locator.PlayerLocator;
+import com.fox.ysmu.client.model.locator.ProjectileLocator;
+import com.fox.ysmu.client.model.locator.VehicleLocator;
+import com.fox.ysmu.client.preview.ClientPreviews;
 import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
 import com.fox.ysmu.client.sync.LocalModelLoader;
 import com.fox.ysmu.command.CommandYsmClient;
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedStarModels;
+import com.fox.ysmu.expression.host.MolangExtensionLoader;
+import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.network.message.SyncPlayerMotionState;
 import com.fox.ysmu.network.message.SyncStarModels;
+import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.util.ThreadTools;
 
 import cpw.mods.fml.client.registry.ClientRegistry;
+import cpw.mods.fml.common.FMLCommonHandler;
+import cpw.mods.fml.common.discovery.ASMDataTable;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
+import cpw.mods.fml.common.event.FMLLoadCompleteEvent;
 import software.bernie.geckolib3.geo.GeoReplacedEntityRenderer;
 
 public class ClientProxy extends CommonProxy {
@@ -45,9 +61,15 @@ public class ClientProxy extends CommonProxy {
     public void init(FMLInitializationEvent event) {
         ClientPerfTimeline.markClientInitStart();
         super.init(event);
+        DebugAnimationScreen.start();
         // The earliest client-only entry point: record the client thread here so the model manager's off-thread
         // install guard is meaningful from mod init, not only from the first resource reload or tick.
         ClientModelManager.markClientThread();
+        // ClientStartup.java:105-110. All declarations are frozen before the first client load.
+        PlayerLocator.init(MinecraftForge.EVENT_BUS::post);
+        FirstPersonLocator.init(MinecraftForge.EVENT_BUS::post);
+        ProjectileLocator.init(MinecraftForge.EVENT_BUS::post);
+        VehicleLocator.init(MinecraftForge.EVENT_BUS::post);
         // Optional-mod adapters that contribute Molang bindings must be initialized before registerVariables below:
         // the TacZ adapter replaces the nine ctrl.tac_* defaults with live values (upstream's CtrlBinding shape).
         com.fox.ysmu.client.compat.tacz.TACZCompat.init();
@@ -76,30 +98,11 @@ public class ClientProxy extends CommonProxy {
         // ServerModelManager.reloadPacks()，本地扫描索引 OPEN_YSM_SYNC_INFO 与本地密钥都已就绪。
         // 会话层（服务器目录）不动：它仍由进世界后的 SessionCollectionPublication 送达
         // （ClientSessionRuntime.java:64-65,147,158）。
+        // ClientModelService.java:139 freezes registration before the client model runtime starts.
+        YSMSoundManager.startAudioRuntime();
+        ServerModelManager.setLocalCatalogListener(() -> DeferredWork.client(ClientProxy::localCatalogPublished));
         startLocalModelRegistration();
 
-        // 注册可选模组依赖检测。当控制器使用某模组的变量（如 ctrl.tac_*），
-        // 但该模组未加载时，运行时自动跳过对应控制器。
-        // (reference branch ClientProxy.java:37-60)
-        // TacZ 的 1.7.10 移植（github.com/czqwq/TacZ）真实存在：装了就由 client/compat/tacz 适配器提供
-        // ctrl.tac_* 的值与动画通道；没装时这里的检测让引用这些变量的控制器整条跳过。
-        com.fox.ysmu.client.animation.controller.ModDependencyRegistry
-            .register(new com.fox.ysmu.client.animation.controller.ModDependency("tacz", "ctrl.tac_"));
-        // 以下模组在 1.7.10 上通常不存在，注册后其控制器的变量条件
-        // 会被自动检测并跳过。如需在 1.7.10 上使用这些模组，只需确保
-        // Loader.isModLoaded() 返回 true 即可。
-        com.fox.ysmu.client.animation.controller.ModDependencyRegistry
-            .register(new com.fox.ysmu.client.animation.controller.ModDependency("parcool", "ctrl.parcool_"));
-        com.fox.ysmu.client.animation.controller.ModDependencyRegistry
-            .register(new com.fox.ysmu.client.animation.controller.ModDependency("slashblade", "ctrl.slashblade_"));
-        com.fox.ysmu.client.animation.controller.ModDependencyRegistry
-            .register(new com.fox.ysmu.client.animation.controller.ModDependency("swem", "ctrl.swem_"));
-        // 1.7.10 上不存在的模组：模型用它的命名空间写物品标签/条件时（例如某枪械模型写
-        // equipped_item_any_tag('mainhand','irons_spellbooks:staff')）永远匹配不到。注册后
-        // 控制器解析阶段就能发现它，标签路径也会报"该 mod 未安装"而不是"我们没实现"——
-        // 这是"正确跳过"，不是缺口。
-        com.fox.ysmu.client.animation.controller.ModDependencyRegistry.register(
-            new com.fox.ysmu.client.animation.controller.ModDependency("irons_spellbooks", "irons_spellbooks:"));
         CUSTOM_PLAYER_RENDERER = new CustomPlayerRenderer();
         GeoReplacedEntityRenderer.registerReplacedEntity(CustomPlayerEntity.class, CUSTOM_PLAYER_RENDERER);
         // ...and the first-person arm's animatable, which is a second animatable for the same player and the same
@@ -116,6 +119,7 @@ public class ClientProxy extends CommonProxy {
         // itself still works unregistered, which is why upstream gets away with declaring it without this line.
         ClientRegistry.registerKeyBinding(AnimationRouletteKey.LOCK_ROULETTE_KEY);
         ExtraAnimationKey.registerKeyBindings();
+        ClientRegistry.registerKeyBinding(DebugAnimationKey.KEY);
         ClientRegistry.registerKeyBinding(ExtraPlayerConfigKey.EXTRA_PLAYER_RENDER_KEY);
         ClientRegistry.registerKeyBinding(PlayerModelScreenKey.PLAYER_MODEL_KEY);
         // /ysmclient (alias /ysmc) is a client-only command for every player, so it is registered unconditionally.
@@ -125,10 +129,24 @@ public class ClientProxy extends CommonProxy {
         // registering a client-side "ysm" would swallow every /ysm call before it could reach the server.
         // CommandYsmClient's javadoc carries the 1.7.10 alias/name rationale.
         ClientCommandHandler.instance.registerCommand(new CommandYsmClient());
+        FMLCommonHandler.instance()
+            .bus()
+            .register(ClientPreviews.INSTANCE);
         // Developer-only auto-capture harness (flat world -> select models -> screenshots -> exit). Inert unless
         // YSMU_DEBUG_CAPTURE is set in the client process; see ModelDebugCapture's javadoc for the variables.
         ModelDebugCapture.startIfEnabled();
         ClientPerfTimeline.markClientInit();
+    }
+
+    private static void localCatalogPublished() {
+        var client = Minecraft.getMinecraft();
+        if (client == null || client.thePlayer == null
+            || client.getNetHandler() == null
+            || !ClientSelectionOwner.isLocal()) return;
+        // ClientCatalogProjection.java:136-164. The integrated server can publish on a different thread.
+        ClientModelManager.activateLocalCatalog(true);
+        ClientSelectionOwner.get()
+            .catalogReplaced();
     }
 
     /**
@@ -149,14 +167,20 @@ public class ClientProxy extends CommonProxy {
         if (!LOCAL_MODELS_STARTED.compareAndSet(false, true)) {
             return;
         }
+        long generation = ClientModelManager.currentGeneration();
         ThreadTools.THREAD_POOL.submit(() -> {
             ClientPerfTimeline.markLocalRegistrationStart();
             try {
-                LocalModelLoader.registerLocalModels();
+                LocalModelLoader.registerLocalModels(generation);
             } finally {
                 ClientPerfTimeline.markLocalRegistrationFinished();
             }
         });
+    }
+
+    @Override
+    public void loadComplete(FMLLoadCompleteEvent event, ASMDataTable scan) {
+        MolangExtensionLoader.start(scan);
     }
 
     public static CustomPlayerRenderer getInstance() {

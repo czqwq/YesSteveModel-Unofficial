@@ -41,19 +41,32 @@ public final class PackFunctionScript {
 
     private final List<Statement> statements;
     private final Set<String> assignedVariables;
+    private final String functionName;
 
-    private PackFunctionScript(List<Statement> statements, Set<String> assignedVariables) {
+    private PackFunctionScript(List<Statement> statements, Set<String> assignedVariables, String functionName) {
         this.statements = statements;
         this.assignedVariables = assignedVariables;
+        this.functionName = functionName;
     }
 
     /** Parses a script body; returns {@code null} when the body is empty. */
     public static PackFunctionScript parse(String source) {
+        return parse(source, "");
+    }
+
+    static PackFunctionScript parse(String source, String functionName) {
         if (StringUtils.isBlank(source)) {
             return null;
         }
         List<Statement> statements = parseStatements(stripComments(source));
-        return statements.isEmpty() ? null : new PackFunctionScript(statements, collectAssignedVariables(source));
+        return statements.isEmpty() ? null
+            : new PackFunctionScript(statements, collectAssignedVariables(source), functionName);
+    }
+
+    /** ProgramSourcePath.java:35-37,64-66. Keep the event suffix in the original program identity. */
+    String sourceInSet() {
+        return "function/" + functionName.replace("%", "%25")
+            .replace("/", "%2F");
     }
 
     /**

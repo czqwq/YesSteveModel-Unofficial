@@ -8,6 +8,7 @@ import net.minecraft.client.settings.KeyBinding;
 import org.lwjgl.input.Keyboard;
 
 import com.fox.ysmu.client.gui.AnimationRouletteScreen;
+import com.fox.ysmu.client.gui.debug.DebugOverlay;
 import com.google.common.collect.Lists;
 import com.gtnewhorizon.gtnhlib.eventbus.EventBusSubscriber;
 
@@ -59,6 +60,9 @@ public class ExtraAnimationKey {
         for (KeyBinding key : EXTRA_ANIMATION_KEYS) {
             if (!key.isPressed()) {
                 continue;
+            }
+            if (DebugOverlay.isSearching()) {
+                return;
             }
             if (mc.currentScreen != null || mc.thePlayer == null) {
                 return;

@@ -33,6 +33,15 @@ public class AnimationFactory {
         return animationDataMap.get(uniqueID);
     }
 
+    public AnimationData existing(Integer uniqueID) {
+        return animationDataMap.get(uniqueID);
+    }
+
+    public void dispose(Integer uniqueID) {
+        AnimationData data = animationDataMap.remove(uniqueID);
+        if (data != null) data.dispose();
+    }
+
     public void dispose() {
         for (AnimationData data : animationDataMap.values()) data.dispose();
         animationDataMap.clear();

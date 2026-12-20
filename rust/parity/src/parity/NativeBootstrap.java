@@ -256,13 +256,13 @@ public final class NativeBootstrap {
         if (arch == null) {
             return null;
         }
-        if (os.contains("win")) {
+        if (os.startsWith("windows")) {
             return "windows-" + arch;
         }
-        if (os.contains("mac") || os.contains("darwin")) {
+        if (os.startsWith("mac") || os.startsWith("darwin")) {
             return "macos-" + arch;
         }
-        if (os.contains("linux") || os.contains("freebsd") || os.contains("unix")) {
+        if (os.startsWith("linux")) {
             return "linux-" + arch;
         }
         return null;
@@ -271,10 +271,10 @@ public final class NativeBootstrap {
     public static String libraryFileName() {
         String os = System.getProperty("os.name", "")
             .toLowerCase(Locale.ROOT);
-        if (os.contains("win")) {
+        if (os.startsWith("windows")) {
             return "ysmu_native.dll";
         }
-        if (os.contains("mac") || os.contains("darwin")) {
+        if (os.startsWith("mac") || os.startsWith("darwin")) {
             return "libysmu_native.dylib";
         }
         return "libysmu_native.so";

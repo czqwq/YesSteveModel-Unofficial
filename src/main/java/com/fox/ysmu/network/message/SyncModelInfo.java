@@ -9,17 +9,28 @@ import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientPerfTimeline;
+import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.roaming.ClientRoamingSync;
 import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.PublishedModelId;
+import com.fox.ysmu.network.ModelSession;
+import com.fox.ysmu.network.PlayerBinding;
+import com.fox.ysmu.network.PlayerStateTrace;
+import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.TickScheduler;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
@@ -28,6 +39,7 @@ import cpw.mods.fml.common.network.simpleimpl.IMessageHandler;
 import cpw.mods.fml.common.network.simpleimpl.MessageContext;
 import cpw.mods.fml.relauncher.Side;
 import io.netty.buffer.ByteBuf;
+import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 
 public class SyncModelInfo implements IMessage {
 
@@ -70,12 +82,56 @@ public class SyncModelInfo implements IMessage {
 
     public SyncModelInfo() {}
 
+    /**
+     * ServerModelService.java:284-305,327-338. Only the player's own assignment carries the original
+     * binding and observation watermark. Do not copy the catalog address into a tracking packet.
+     */
+    public static SyncModelInfo forOwner(EntityPlayerMP player, ExtendedModelInfo info) {
+        var message = new SyncModelInfo(player.getEntityId(), info);
+        if (info != null && info.hasSelection()) {
+            // A positive owner receipt also travels on this 1.7 channel. A late echo for the
+            // preceding instance cannot acknowledge a producer after an S07PacketRespawn.
+            message.modelInfoNBT.setLong("owner_instance", PlayerBinding.current(player.playerNetServerHandler));
+            if (info.getSelectionIntent() != 0L) return message;
+            message.modelInfoNBT.setLong("observed_intent", ModelSession.observedSelectionIntentId(player));
+            if (info.getSelection() != null) message.modelInfoNBT.setString(
+                "owner_selection",
+                info.getSelection()
+                    .toString());
+        }
+        return message;
+    }
+
+    // PlayerStateHandler.java:246-252 and ClientPlayerStateOwner.java:221-231. A flag-only update must
+    // never commit, reject or retire a pending selection. The full tracking snapshot also contains this bit.
+    public static SyncModelInfo flags(int entityId, boolean disabled) {
+        SyncModelInfo message = new SyncModelInfo(entityId, null);
+        message.modelInfoNBT.setBoolean("disabled", disabled);
+        return message;
+    }
+
+    boolean flagsOnly() {
+        return modelInfoNBT != null && modelInfoNBT.hasKey("disabled", 1);
+    }
+
+    boolean applyPresentationFlag(ExtendedModelInfo info) {
+        if (flagsOnly()) {
+            info.setDisabled(modelInfoNBT.getBoolean("disabled"));
+            return true;
+        }
+        if (modelInfoNBT.hasKey(ExtendedModelInfo.EXT_PROP_NAME, 10)) {
+            var properties = modelInfoNBT.getCompoundTag(ExtendedModelInfo.EXT_PROP_NAME);
+            info.setDisabled(properties.getBoolean("disabled"));
+        }
+        return false;
+    }
+
     public SyncModelInfo(int entityId, ExtendedModelInfo modelInfo) {
         parsed = true;
         this.entityId = entityId;
         this.modelInfoNBT = new NBTTagCompound();
         if (modelInfo != null) {
-            modelInfo.saveNBTData(this.modelInfoNBT);
+            modelInfo.saveSyncData(this.modelInfoNBT);
             intentId = modelInfo.getSelectionIntent();
             if (perfTraceEnabled()) {
                 ResourceLocation modelId = modelInfo.getModelId();
@@ -180,7 +236,7 @@ public class SyncModelInfo implements IMessage {
 
     @Override
     public void toBytes(ByteBuf buf) {
-        if (perfTraceEnabled()) {
+        if (!flagsOnly() && perfTraceEnabled()) {
             noteSelectionEnqueued();
         }
         buf.writeInt(this.entityId);
@@ -223,10 +279,14 @@ public class SyncModelInfo implements IMessage {
         @Override
         public IMessage onMessage(SyncModelInfo message, MessageContext ctx) {
             if (ctx.side == Side.CLIENT && message.parsed) {
+                if (!ServerSwitchState.acceptsCatalog(
+                    ctx.getClientHandler()
+                        .getNetworkManager()))
+                    return null;
                 // Opt-in diagnostics: the receive timestamp is taken here on the network thread, and the client task
                 // reports the queue and apply halves. 0 means tracing is off and no trace object is allocated.
                 long receivedAt = 0L;
-                if (perfTracing()) {
+                if (!message.flagsOnly() && perfTracing()) {
                     receivedAt = System.nanoTime();
                     noteSelectionReceived(message, receivedAt);
                 }
@@ -276,16 +336,14 @@ public class SyncModelInfo implements IMessage {
         }
 
         private static void scheduleApply(SyncModelInfo message, long receivedAt) {
-            long generation = com.fox.ysmu.client.ClientModelManager.currentGeneration();
+            long generation = ClientModelManager.currentGeneration();
             Minecraft.getMinecraft()
                 .func_152344_a(() -> {
                     ApplyTrace trace = receivedAt == 0L ? null : new ApplyTrace(receivedAt, System.nanoTime());
                     Minecraft mc = Minecraft.getMinecraft();
-                    if (generation != com.fox.ysmu.client.ClientModelManager.currentGeneration()
-                        || mc.theWorld == null) {
+                    if (generation != ClientModelManager.currentGeneration() || mc.theWorld == null) {
                         if (trace != null) {
-                            trace.outcome = generation != com.fox.ysmu.client.ClientModelManager.currentGeneration()
-                                ? "stale-generation"
+                            trace.outcome = generation != ClientModelManager.currentGeneration() ? "stale-generation"
                                 : "world-missing";
                             logApply(message, trace);
                         }
@@ -299,17 +357,16 @@ public class SyncModelInfo implements IMessage {
                     // Reference SyncModelInfo.java:65-79 waits through TickScheduler. In 1.7.10,
                     // Minecraft.java:2993-2997 calls client-thread callbacks inline, so recursion burns all attempts
                     // now.
-                    final net.minecraft.client.multiplayer.WorldClient world = mc.theWorld;
+                    final WorldClient world = mc.theWorld;
                     final long deadline = System.currentTimeMillis() + MAX_APPLY_ATTEMPTS * 50L;
-                    com.fox.ysmu.util.TickScheduler.Handle[] retry = new com.fox.ysmu.util.TickScheduler.Handle[1];
-                    retry[0] = com.fox.ysmu.util.TickScheduler.client()
+                    TickScheduler.Handle[] retry = new TickScheduler.Handle[1];
+                    retry[0] = TickScheduler.client()
                         .scheduleEvery(50L, () -> {
                             if (trace != null) {
                                 trace.retries++;
                             }
                             Minecraft client = Minecraft.getMinecraft();
-                            if (client.theWorld != world
-                                || generation != com.fox.ysmu.client.ClientModelManager.currentGeneration()) {
+                            if (client.theWorld != world || generation != ClientModelManager.currentGeneration()) {
                                 retry[0].cancel();
                                 if (trace != null) {
                                     trace.outcome = "retry-abandoned";
@@ -400,7 +457,15 @@ public class SyncModelInfo implements IMessage {
                     return;
                 }
                 if (entity instanceof EntityPlayer player) {
-                    if (player == Minecraft.getMinecraft().thePlayer) {
+                    ExtendedModelInfo eep = ExtendedModelInfo.get(player);
+                    boolean local = player == Minecraft.getMinecraft().thePlayer;
+                    if (message.modelInfoNBT.hasKey("owner_instance")
+                        && (!local || message.modelInfoNBT.getLong("owner_instance") != PlayerBinding.current(
+                            Minecraft.getMinecraft()
+                                .getNetHandler())))
+                        return;
+                    if (eep != null && message.applyPresentationFlag(eep)) return;
+                    if (local) {
                         if (ClientSelectionOwner.isLocal()) {
                             if (trace != null) {
                                 trace.outcome = "local-owner";
@@ -411,15 +476,27 @@ public class SyncModelInfo implements IMessage {
                             .getCompoundTag(ExtendedModelInfo.EXT_PROP_NAME);
                         ResourceLocation incomingModel = readLocation(incomingInfo, "model_id");
                         ResourceLocation incomingTexture = readLocation(incomingInfo, "select_texture");
-                        if (!ClientSelectionOwner.get()
-                            .acceptAuthority(message.intentId, incomingModel, incomingTexture)) {
+                        boolean accepted = message.intentId == 0L
+                            ? message.modelInfoNBT.hasKey("observed_intent", 4) && ClientSelectionOwner.get()
+                                .acceptDirective(
+                                    incomingModel,
+                                    incomingTexture,
+                                    message.modelInfoNBT.getString("owner_selection"),
+                                    message.modelInfoNBT.getLong("owner_instance"),
+                                    message.modelInfoNBT.getLong("observed_intent"))
+                            : ClientSelectionOwner.get()
+                                .acceptAuthority(message.intentId, incomingModel, incomingTexture);
+                        if (!accepted) {
                             if (trace != null) {
                                 trace.outcome = "intent-rejected";
                             }
                             return;
                         }
+                        // An ordinary assignment takes effect only after its identity and initial settings
+                        // have been prepared. Forced intrinsic default takes effect immediately.
+                        if (message.intentId == 0L
+                            && !"default".equals(message.modelInfoNBT.getString("owner_selection"))) return;
                     }
-                    ExtendedModelInfo eep = ExtendedModelInfo.get(player);
                     if (eep != null) {
                         // RB-4b: a model change on the server reaches an observer twice and out of order - the roaming
                         // FULL for the new model key is pushed first, while this EEP still names the old model, so
@@ -430,12 +507,31 @@ public class SyncModelInfo implements IMessage {
                         // (capability/ClientRoamingSession.java:32-62); the stale values would otherwise survive up to
                         // the observed player's 30 s periodic FULL.
                         ResourceLocation previousModelId = eep.getModelId();
+                        var previousSelection = eep.getSelection();
+                        long previousIntent = eep.getSelectionIntent();
                         eep.loadNBTData(message.modelInfoNBT);
                         eep.setSelectionIntent(message.intentId);
                         ResourceLocation updatedModelId = eep.getModelId();
+                        if (!local) {
+                            var identity = eep.getSelection();
+                            boolean same = identity != null ? identity.equals(previousSelection)
+                                : previousSelection == null && updatedModelId != null
+                                    && updatedModelId.equals(previousModelId);
+                            PlayerStateTrace.remote(
+                                DebugAnimationScreen.syncTrace(player),
+                                message.entityId,
+                                identity == null ? updatedModelId : identity,
+                                message.intentId,
+                                eep.getSelectTexture(),
+                                !same || previousIntent != message.intentId,
+                                message.intentId == 0L && identity == PublishedModelId.INTRINSIC_DEFAULT);
+                        }
                         boolean modelChanged = previousModelId == null ? updatedModelId != null
                             : !previousModelId.equals(updatedModelId);
-                        if (modelChanged) {
+                        if (modelChanged
+                            || previousIntent != message.intentId && player != Minecraft.getMinecraft().thePlayer) {
+                            if (updatedModelId != null)
+                                MolangPhysicsRuntime.retireScope(player, ModelIdUtil.getMainId(updatedModelId));
                             ClientRoamingSync.reseedFromStore(player);
                         }
                         if (trace != null) {

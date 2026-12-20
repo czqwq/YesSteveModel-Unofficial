@@ -24,6 +24,11 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.joml.Quaternionf;
 
 import com.eliotlash.mclib.math.IValue;
+import com.fox.ysmu.api.molang.MolangInputs;
+import com.fox.ysmu.client.animation.AnimationExecutionTrace.Event;
+import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
+import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
 
 import software.bernie.geckolib3.core.AnimationState;
 import software.bernie.geckolib3.core.IAnimatable;
@@ -49,6 +54,7 @@ import software.bernie.geckolib3.core.keyframe.KeyFrame;
 import software.bernie.geckolib3.core.keyframe.KeyFrameLocation;
 import software.bernie.geckolib3.core.keyframe.ParticleEventKeyFrame;
 import software.bernie.geckolib3.core.keyframe.VectorKeyFrameList;
+import software.bernie.geckolib3.core.manager.AnimationData;
 import software.bernie.geckolib3.core.molang.MolangActionPermission;
 import software.bernie.geckolib3.core.molang.MolangParser;
 import software.bernie.geckolib3.core.molang.expressions.MolangExpression;
@@ -97,17 +103,60 @@ public class AnimationController<T extends IAnimatable> {
      * The name of the animation controller
      */
     private final String name;
-    private final Object playbackOwnerToken = new Object();
+
+    // ControllerExecutionState.java:8-17 and AnimationExecutionState.java:7-15. Opaque identities allow
+    // providers to compare positions without handing out a mutable controller.
+    private static final class InputTarget implements MolangInputs.Target {
+    }
+
+    private final InputTarget controllerTarget = new InputTarget();
+    private final InputTarget playbackOwnerToken = new InputTarget();
     private java.util.function.Consumer<Object> playbackStopped = token -> {};
     private boolean emitting = true;
     private boolean beginningHold;
     private boolean bedrockPlayer;
     private double endingStarted = Double.NaN;
-    private double endingLength;
+    private String concurrentHierarchy;
+    private float clipWeight = 1;
+    private float positionWeight = 1;
+
+    // CodedAnimationController.java:238-317. Rotation blends toward the weighted target.
+    // Position ramps from weight 1, while scale has no beginning transition.
+    public float rotationWeight() {
+        return concurrentMode || animationState == AnimationState.Transitioning ? 1 : clipWeight;
+    }
+
+    public float positionWeight() {
+        return concurrentMode ? 1 : positionWeight;
+    }
+
+    public float weightedScale(float value) {
+        return concurrentMode || clipWeight == 1 ? value : 1 + (value - 1) * clipWeight;
+    }
+
+    private float evaluateWeight(MolangParser parser) {
+        if (currentAnimation.blendWeight == null) return 1;
+        try {
+            MolangExpression expression = currentAnimation.blendWeightExpression(parser);
+            return expression == null ? 0 : (float) expression.get();
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
     private final Map<String, double[][]> endingOffsets = new HashMap<>();
 
     public Object getPlaybackOwnerToken() {
         return playbackOwnerToken;
+    }
+
+    public MolangInputs.Controller controllerInput() {
+        return new MolangInputs.Controller(controllerTarget, animationsFinished(true), animationsFinished(false));
+    }
+
+    public MolangInputs.Animation animationInput() {
+        return currentAnimation == null || concurrentMode ? null
+            : new MolangInputs.Animation(playbackOwnerToken, (float) (getSyncTick() / 20));
     }
 
     public boolean allowsEmitting() {
@@ -233,6 +282,12 @@ public class AnimationController<T extends IAnimatable> {
 
     public void setConcurrentAnimations(Object stateKey, List<ConcurrentAnimation> entries, BlendTransition transition,
         double absoluteTick) {
+        setConcurrentAnimations(stateKey, entries, transition, absoluteTick, null);
+    }
+
+    public void setConcurrentAnimations(Object stateKey, List<ConcurrentAnimation> entries, BlendTransition transition,
+        double absoluteTick, String hierarchy) {
+        concurrentHierarchy = hierarchy;
         boolean changed = !concurrentMode || !Objects.equals(stateKey, concurrentStateKey);
         concurrentMode = true;
         if (changed) {
@@ -256,7 +311,6 @@ public class AnimationController<T extends IAnimatable> {
                     entry.name);
                 holder.resolvedLocation = locationAtCreation;
                 holder.controller.bedrockPlayer = true;
-                holder.controller.endingLength = transitionLengthTicks;
                 holder.controller.soundListener = soundListener;
                 holder.controller.particleListener = particleListener;
                 holder.controller.customInstructionListener = customInstructionListener;
@@ -478,7 +532,7 @@ public class AnimationController<T extends IAnimatable> {
     public Animation currentAnimation;
     // Upstream AnimationPlayer:75,205-219,428: at least one real playback completed,
     // including LOOP/HOLD. Host conditions must not reconstruct another clock.
-    private boolean currentAnimationFinished;
+    private boolean currentAnimationFinished = true;
     private boolean bedrockCompletionBoundary;
 
     /** Opt-in for authored Bedrock controllers; legacy sequential controllers retain their >= boundary. */
@@ -487,7 +541,19 @@ public class AnimationController<T extends IAnimatable> {
     }
 
     public boolean hasCurrentAnimationFinished() {
-        return currentAnimationFinished;
+        return animationsFinished(true);
+    }
+
+    /** BedrockAnimationController.java:292-306. Only applying layers count. Both queries accept empty. */
+    public boolean animationsFinished(boolean all) {
+        if (!concurrentMode) return currentAnimationFinished;
+        boolean selected = false;
+        for (ConcurrentPlayer<T> holder : concurrentPlayers) {
+            if (!holder.applies) continue;
+            selected = true;
+            if (holder.controller.currentAnimationFinished != all) return !all;
+        }
+        return all || !selected;
     }
 
     public AnimationBuilder currentAnimationBuilder = new AnimationBuilder();
@@ -496,11 +562,6 @@ public class AnimationController<T extends IAnimatable> {
     // YSMU: justStopped/justStartedTransition — fix PLAY_ONCE restart detection
     private boolean justStopped = false;
     protected boolean justStartedTransition = false;
-    /**
-     * The tick a {@link PlayState#PAUSE} began at, or {@code NaN} when the controller is not paused; see
-     * {@code process}.
-     */
-    private double pausedTick = Double.NaN;
     public Function<Double, Double> customEasingMethod;
     // YSMU: needsAnimationReload — signals rebuild when same builder is re-submitted
     protected boolean needsAnimationReload = false;
@@ -663,6 +724,7 @@ public class AnimationController<T extends IAnimatable> {
         this.animationQueue = animations;
         this.currentAnimationBuilder = builder;
         this.currentAnimation = this.animationQueue.poll();
+        tracePlayback(Event.PLAY, animationState.name());
         this.currentAnimationFinished = false;
         this.tickOffset = absoluteTick - Math.max(0.0D, elapsedTick);
         this.shouldResetTick = false;
@@ -823,6 +885,12 @@ public class AnimationController<T extends IAnimatable> {
      *
      * @return the name
      */
+    private void tracePlayback(Event event, String reason) {
+        if (currentAnimation == null || !(animatable instanceof CustomPlayerEntity player)) return;
+        var trace = DebugAnimationScreen.trace(player.getPlayer(), player instanceof CustomGuiPlayerEntity);
+        event.record(trace, currentAnimation.animationName, reason);
+    }
+
     public String getName() {
         return name;
     }
@@ -1041,9 +1109,12 @@ public class AnimationController<T extends IAnimatable> {
         HashMap<String, Pair<IBone, BoneSnapshot>> boneSnapshotCollection, MolangParser parser,
         boolean crashWhenCantFindBone) {
         if (concurrentMode && boneNameToBone != boneByName) clearConcurrentAnimations();
+        // HybridAnimationController.java:86-102 evaluates the coded branch once on ysm-builtin entry.
+        // Our predicate can itself switch out of concurrent mode. Reuse its decision on this same call.
+        PlayState concurrentResult = null;
         if (concurrentMode) {
             event.setController(this);
-            PlayState concurrentResult = Double.compare(tick, lastConcurrentPredicateTick) == 0 ? PlayState.CONTINUE
+            concurrentResult = Double.compare(tick, lastConcurrentPredicateTick) == 0 ? PlayState.CONTINUE
                 : testAnimationPredicate(event);
             lastConcurrentPredicateTick = tick;
             if (concurrentResult == PlayState.STOP) {
@@ -1085,11 +1156,13 @@ public class AnimationController<T extends IAnimatable> {
         // and returns the elapsed time on later frames, which is exactly how long
         // the current transition has been running.
         if (animationState == AnimationState.Transitioning && tick >= transitionLengthTicks) {
-            this.shouldResetTick = true;
+            // AnimationPlayer.java:243-248 keeps the fractional overshoot on the first running frame.
+            if (animationSpeed > 0) tickOffset += transitionLengthTicks / animationSpeed;
             animationState = AnimationState.Running;
             // Ensure currentAnimation is set from the queue if not already
             if (this.currentAnimation == null && this.animationQueue.size() != 0) {
                 this.currentAnimation = this.animationQueue.poll();
+                tracePlayback(Event.PLAY, animationState.name());
                 this.currentAnimationFinished = false;
             }
         }
@@ -1114,12 +1187,15 @@ public class AnimationController<T extends IAnimatable> {
         // The timeline scheduler must not read it from this point; the definitive
         // report is emitted inside processCurrentAnimation() below.
         // This tests the animation predicate
-        ITimelinePlaybackListener previousTimelineListener = this.timelinePlaybackListener;
-        this.timelinePlaybackListener = ITimelinePlaybackListener.NONE;
-        this.bedrockCompletionBoundary = false;
-        PlayState playState = this.testAnimationPredicate(event);
-        if (bedrockPlayer && this.timelinePlaybackListener == ITimelinePlaybackListener.NONE)
-            this.timelinePlaybackListener = previousTimelineListener;
+        PlayState playState = concurrentResult;
+        if (playState == null) {
+            ITimelinePlaybackListener previousTimelineListener = this.timelinePlaybackListener;
+            this.timelinePlaybackListener = ITimelinePlaybackListener.NONE;
+            this.bedrockCompletionBoundary = false;
+            playState = this.testAnimationPredicate(event);
+            if (bedrockPlayer && this.timelinePlaybackListener == ITimelinePlaybackListener.NONE)
+                this.timelinePlaybackListener = previousTimelineListener;
+        }
         if (concurrentMode) {
             lastConcurrentPredicateTick = actualTick;
             processConcurrent(actualTick, event, boneByName, boneSnapshotCollection, parser, crashWhenCantFindBone);
@@ -1128,17 +1204,28 @@ public class AnimationController<T extends IAnimatable> {
         // Upstream AnimationPlayer.java:190-205 keeps an ended player idle until a new request/reload.
         // CONTINUE from SwingPredicate lets the tail finish; it must not revive that finished clip and
         // dispatch its already-drained timeline again (e.g. swing:sword's t=0 combo trigger).
-        if (animationState == AnimationState.Stopped && currentAnimationFinished
-            && animationQueue.isEmpty()
-            && !needsAnimationReload) {
-            discardPendingPoints();
-            return;
-        }
-        if (playState == PlayState.STOP || (currentAnimation == null && animationQueue.size() == 0)) {
+        PlaybackCapture capture = event.playback();
+        if (capture != null) capture.select(name, null, 0);
+        if (playState == PlayState.STOP || (currentAnimation == null && animationQueue.isEmpty())
+            || (animationState == AnimationState.Stopped && currentAnimationFinished && animationQueue.isEmpty())) {
             if (animationState != AnimationState.Stopped) {
                 stopPlaybackScope();
+                // CodedAnimationController.java:84-98. AnimationProcessor owns the return to bind
+                // pose in this renderer. Report the interruption before releasing the queues.
+                currentAnimationFinished = true;
+                endingStarted = actualTick;
+                animationQueue.clear();
                 // Upstream CodedAnimationController.java:80-85 rearms an interrupted, active request.
                 needsAnimationReload = true;
+            }
+            if (capture != null && currentAnimation != null
+                && !Double.isNaN(endingStarted)
+                && actualTick - endingStarted < AnimationData.DEFAULT_ENDING_TRANSITION_LENGTH) {
+                capture.add(
+                    currentAnimation.animationName,
+                    PlaybackCapture.Phase.ENDING_TRANSITION,
+                    (float) (actualTick - endingStarted),
+                    actualTick == endingStarted ? null : clipWeight);
             }
             // The animation should transition to the model's initial state
             animationState = AnimationState.Stopped;
@@ -1175,21 +1262,37 @@ public class AnimationController<T extends IAnimatable> {
             }
         }
 
-        // A-07: while the predicate asks to hold this frame, keep evaluating at the tick the pause began. Rebuilding
-        // the queues from that same tick applies exactly the values the bones already carry, so the pose neither
-        // advances nor drifts back to rest - which is what "hold the hand pose while that hand swings" means. Upstream
-        // holds it a different way, by discarding the queued bone animation for the frame
-        // (geckolib3/core/controller/CodedAnimationController.java:87-91); this port has no such separate queue, so it
-        // stops the clock instead. A controller with nothing playing has nothing to hold, and that case stopped above.
-        if (playState == PlayState.PAUSE) {
-            if (Double.isNaN(pausedTick)) {
-                pausedTick = tick;
+        // CodedAnimationController.java:98-102,184-190. Pause advances silently and contributes no pose.
+        boolean paused = playState == PlayState.PAUSE;
+        boolean previousEmitting = emitting;
+        if (paused) emitting = false;
+        try {
+            advancePlayback(tick, actualTick, parser, crashWhenCantFindBone, boneSnapshotCollection);
+            if (capture != null && currentAnimation != null) {
+                if (animationState == AnimationState.Transitioning) {
+                    capture.add(
+                        currentAnimation.animationName,
+                        PlaybackCapture.Phase.BEGINNING_TRANSITION,
+                        (float) tick,
+                        clipWeight);
+                } else if (animationState == AnimationState.Stopped && !Double.isNaN(endingStarted)) {
+                    capture.add(currentAnimation.animationName, PlaybackCapture.Phase.ENDING_TRANSITION, 0, clipWeight);
+                } else if (animationState == AnimationState.Running) {
+                    capture.add(
+                        currentAnimation.animationName,
+                        PlaybackCapture.Phase.RUNNING,
+                        (float) getSyncTick(),
+                        clipWeight);
+                }
             }
-            tick = pausedTick;
-        } else {
-            pausedTick = Double.NaN;
+        } finally {
+            emitting = previousEmitting;
+            if (paused) discardPendingPoints();
         }
+    }
 
+    private void advancePlayback(double tick, double actualTick, MolangParser parser, boolean crashWhenCantFindBone,
+        HashMap<String, Pair<IBone, BoneSnapshot>> boneSnapshotCollection) {
         // Handle transitioning to a different animation (or just starting one)
         if (animationState == AnimationState.Transitioning) {
             // Just started transitioning, so set the current animation to the first one.
@@ -1204,6 +1307,7 @@ public class AnimationController<T extends IAnimatable> {
             if ((tick == 0 || isJustStarting) && this.currentAnimation == null) {
                 justStartedTransition = false;
                 this.currentAnimation = animationQueue.poll();
+                tracePlayback(Event.PLAY, animationState.name());
                 resetEventKeyFrames();
                 saveSnapshotsForAnimation(currentAnimation, boneSnapshotCollection);
             }
@@ -1211,6 +1315,9 @@ public class AnimationController<T extends IAnimatable> {
                 setAnimTime(parser, 0);
                 double transitionPointTick = authoredCodedTransition == null ? tick
                     : authoredCodedTransition.progress(tick) * transitionLengthTicks;
+                clipWeight = bedrockPlayer ? 1 : evaluateWeight(parser);
+                double progress = transitionLengthTicks > 0 ? transitionPointTick / transitionLengthTicks : 1;
+                positionWeight = (float) (1 + (clipWeight - 1) * progress);
                 // Reuse boneNameToBone map built by createInitialQueues instead
                 // of building a second HashMap from modelRendererList.
                 for (BoneAnimation boneAnimation : currentAnimation.boneAnimations) {
@@ -1244,21 +1351,21 @@ public class AnimationController<T extends IAnimatable> {
                                 transitionPointTick,
                                 transitionLengthTicks,
                                 boneSnapshot.rotationValueX - initialSnapshot.rotationValueX,
-                                xPoint.animationStartValue));
+                                xPoint.animationStartValue * clipWeight));
                         boneAnimationQueue.rotationYQueue.add(
                             AnimationPoint.obtain(
                                 null,
                                 transitionPointTick,
                                 transitionLengthTicks,
                                 boneSnapshot.rotationValueY - initialSnapshot.rotationValueY,
-                                yPoint.animationStartValue));
+                                yPoint.animationStartValue * clipWeight));
                         boneAnimationQueue.rotationZQueue.add(
                             AnimationPoint.obtain(
                                 null,
                                 transitionPointTick,
                                 transitionLengthTicks,
                                 boneSnapshot.rotationValueZ - initialSnapshot.rotationValueZ,
-                                zPoint.animationStartValue));
+                                zPoint.animationStartValue * clipWeight));
                         xPoint.recycle();
                         yPoint.recycle();
                         zPoint.recycle();
@@ -1301,21 +1408,21 @@ public class AnimationController<T extends IAnimatable> {
                         boneAnimationQueue.scaleXQueue.add(
                             AnimationPoint.obtain(
                                 null,
-                                transitionPointTick,
+                                transitionLengthTicks,
                                 transitionLengthTicks,
                                 boneSnapshot.scaleValueX,
                                 xPoint.animationStartValue));
                         boneAnimationQueue.scaleYQueue.add(
                             AnimationPoint.obtain(
                                 null,
-                                transitionPointTick,
+                                transitionLengthTicks,
                                 transitionLengthTicks,
                                 boneSnapshot.scaleValueY,
                                 yPoint.animationStartValue));
                         boneAnimationQueue.scaleZQueue.add(
                             AnimationPoint.obtain(
                                 null,
-                                transitionPointTick,
+                                transitionLengthTicks,
                                 transitionLengthTicks,
                                 boneSnapshot.scaleValueZ,
                                 zPoint.animationStartValue));
@@ -1389,6 +1496,7 @@ public class AnimationController<T extends IAnimatable> {
         boolean beginning = elapsed < concurrentTransition.length();
         double progress = beginning ? concurrentTransition.progress(elapsed) : 1;
         resetConcurrentFolded();
+        // BedrockAnimationController.java:146-162 advances all layers before sampling their bone points.
         for (ConcurrentPlayer<T> holder : concurrentPlayers) {
             AnimationController<T> child = holder.controller;
             // 上一次解析缺席时，若模型"怎么解析这个名字"的答案已经变了，就在本帧的 process 之前重试。
@@ -1439,22 +1547,27 @@ public class AnimationController<T extends IAnimatable> {
             } finally {
                 event.setController(this);
             }
-            double weight = 1;
+        }
+        int layer = 0;
+        for (ConcurrentPlayer<T> holder : concurrentPlayers) {
+            AnimationController<T> child = holder.controller;
+            int index = layer++;
+            if (child.currentAnimation == null) continue;
+            setAnimTime(parser, child.getSyncTick());
             Animation animation = child.currentAnimation;
-            if (animation != null && animation.blendWeight != null) {
-                // Cached on the animation (upstream keeps the parsed expression there: AnimationPlayer:318).
-                try {
-                    MolangExpression weightExpression = animation.blendWeightExpression(parser);
-                    weight = weightExpression == null ? 0 : weightExpression.get();
-                } catch (Exception ignored) {
-                    weight = 0;
-                }
-            }
+            float weight = child.evaluateWeight(parser);
             boolean ending = !Double.isNaN(child.endingStarted);
-            double fade = 1;
-            if (ending) {
-                double endingTick = tick - concurrentTransition.length() - child.endingStarted;
-                fade = child.endingLength > 0 ? Math.max(0, 1 - endingTick / child.endingLength) : 0;
+            double endingTick = tick - concurrentTransition.length() - child.endingStarted;
+            double fade = ending ? Math.max(0, 1 - endingTick / AnimationData.DEFAULT_ENDING_TRANSITION_LENGTH) : 1;
+            if (event.playback() != null && fade > 0) {
+                PlaybackCapture capture = event.playback();
+                capture.select(name, concurrentHierarchy, index);
+                capture.add(
+                    animation.animationName,
+                    ending ? PlaybackCapture.Phase.ENDING_TRANSITION
+                        : beginning ? PlaybackCapture.Phase.BEGINNING_TRANSITION : PlaybackCapture.Phase.RUNNING,
+                    (float) (ending ? endingTick : beginning ? elapsed : child.getSyncTick()),
+                    weight);
             }
             for (BoneAnimationQueue queue : child.getActiveBoneAnimationQueues()) {
                 resetConcurrentAccumulator(concurrentRaw);
@@ -1737,6 +1850,7 @@ public class AnimationController<T extends IAnimatable> {
             // AnimationPlayer:163-168,286-313: once enters ending at >= and immediately reports finished.
             currentAnimationFinished = true;
             if (Double.isNaN(endingStarted)) {
+                tracePlayback(Event.COMPLETE, "play-once");
                 endingStarted = actualTick;
                 stopPlaybackScope();
             }
@@ -1746,10 +1860,11 @@ public class AnimationController<T extends IAnimatable> {
         if (tick > currentAnimation.animationLength) {
             currentAnimationFinished = true;
         }
-        // Legacy sequential playlists keep their exact-end termination. Authored Bedrock states
-        // opt in so a PLAY_ONCE is not stopped before its strict completion boundary is reached.
-        if (bedrockCompletionBoundary ? tick > currentAnimation.animationLength
-            : tick >= currentAnimation.animationLength) {
+        // AnimationPlayer.java:205-212,251-271. LOOP and HOLD sample the last frame at equality.
+        // The Bedrock PLAY_ONCE branch above holds its last sample throughout the ending transition.
+        if (tick > currentAnimation.animationLength
+            || (!bedrockCompletionBoundary && playedLoopType == EDefaultLoopTypes.PLAY_ONCE
+                && tick >= currentAnimation.animationLength)) {
             if (playedLoopType == EDefaultLoopTypes.HOLD_ON_LAST_FRAME) {
                 tick = Math.max(0.0D, currentAnimation.animationLength);
             } else if (!playedLoopType.isRepeatingAfterEnd()) {
@@ -1762,9 +1877,11 @@ public class AnimationController<T extends IAnimatable> {
                 // Pull the next animation from the queue
                 Animation peek = animationQueue.peek();
                 if (peek == null) {
+                    tracePlayback(Event.COMPLETE, "play-once");
                     // No more animations left, stop the animation controller
                     this.animationState = AnimationState.Stopped;
                     this.currentAnimationFinished = true;
+                    endingStarted = actualTick;
                     stopPlaybackScope();
                     this.lastSyncActualTick = -1.0d;
                     return;
@@ -1791,6 +1908,7 @@ public class AnimationController<T extends IAnimatable> {
         reportTimelinePlayback(tick, wrappedThisFrame ? timelineUnwrappedTick : tick, wrappedThisFrame);
         setAnimTime(parser, tick);
         processKeyFrameEvents(tick, parser);
+        clipWeight = positionWeight = bedrockPlayer ? 1 : evaluateWeight(parser);
 
         // Loop through every boneanimation in the current animation and process the
         // values
@@ -1839,6 +1957,7 @@ public class AnimationController<T extends IAnimatable> {
         }
         if (this.transitionLengthTicks == 0 && shouldResetTick && this.animationState == AnimationState.Transitioning) {
             this.currentAnimation = animationQueue.poll();
+            tracePlayback(Event.PLAY, animationState.name());
         }
         // YSMU: a frame that ends in Transitioning (a non-looping animation handing
         // over to the next one) may not report a playback delta. Re-anchor here so the
@@ -1964,12 +2083,26 @@ public class AnimationController<T extends IAnimatable> {
 
     /** Called only when the animation resource/session itself is retired. */
     public void releaseAnimationResources() {
+        resetPlayback();
+        releaseBoneReferences(null);
+        timelinePlaybackListener = ITimelinePlaybackListener.NONE;
+    }
+
+    /**
+     * AnimationPlayer.java:506-524,597-616 separates a coded reset from retiring its model.
+     * Keep the bound bone queues and listeners available to a new request in this same evaluation.
+     */
+    public final void resetPlayback() {
         clearConcurrentAnimations();
         stopPlaybackScope();
-        releaseBoneReferences(null);
+        discardPendingPoints();
+        boneSnapshots.clear();
         animationQueue.clear();
         currentAnimation = null;
-        currentAnimationFinished = false;
+        currentAnimationFinished = true;
+        endingStarted = Double.NaN;
+        endingOffsets.clear();
+        animationState = AnimationState.Stopped;
         // Drop the resolved-animation cache with the animation it describes; the next play resolves afresh.
         resolvedAnimation = null;
         resolvedAnimationLocation = null;
@@ -1984,9 +2117,7 @@ public class AnimationController<T extends IAnimatable> {
         if (kfCache != null) kfCache.clear();
         currentKeyFrame = null;
         executedKeyFrames.clear();
-        timelinePlaybackListener = ITimelinePlaybackListener.NONE;
         lastSyncActualTick = -1.0d;
-        animationState = AnimationState.Stopped;
         needsAnimationReload = true;
         shouldResetTick = true;
     }
@@ -2345,7 +2476,7 @@ public class AnimationController<T extends IAnimatable> {
         this.lastSyncActualTick = actualTick;
         this.syncReportedThisFrame = true;
         ITimelinePlaybackListener listener = this.timelinePlaybackListener;
-        if (listener != null && listener != ITimelinePlaybackListener.NONE) {
+        if (emitting && listener != null && listener != ITimelinePlaybackListener.NONE) {
             try {
                 listener.onTimelinePlayback(currentAnimation, tick, delta, wrapped);
             } catch (RuntimeException ignored) {

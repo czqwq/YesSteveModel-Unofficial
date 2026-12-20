@@ -12,6 +12,7 @@ import java.util.AbstractList;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -20,9 +21,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.resource.ModelImageConverter;
 import com.fox.ysmu.model.resource.ModelOriginVersion;
 import com.fox.ysmu.model.resource.SupportedAudioProbe;
+import com.fox.ysmu.model.resource.SyncPlayerUpdates;
 import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimation;
@@ -96,8 +99,11 @@ public final class NativeModel {
         try {
             long decodeStart = detailed ? System.nanoTime() : 0L;
             long handle;
+            int flags = syncFormat == 0 ? 0 : SyncPlayerUpdates.flags(bytes);
             try {
-                handle = decodeNative(bytes, syncFormat);
+                byte[] payload = flags == 0 ? bytes
+                    : Arrays.copyOfRange(bytes, SyncPlayerUpdates.payloadOffset(bytes, flags), bytes.length);
+                handle = decodeNative(payload, syncFormat);
             } catch (IllegalArgumentException malformed) {
                 if (detailed) {
                     decodeNanos = System.nanoTime() - decodeStart;
@@ -132,6 +138,11 @@ public final class NativeModel {
                 }
                 raw = owner.read("", RawYsmModel.class, true);
                 raw.nativeOwner = owner;
+                // ABI 3 validates info.hash but leaves stableModelId empty on the original historical path.
+                // Baked sync payloads already carry their own exact logical identity.
+                if (syncFormat == 0) raw.properties.stableModelId = ModelId.fromLegacyHash(raw.properties.sha256)
+                    .toString();
+                SyncPlayerUpdates.apply(raw, flags, bytes);
                 Object index = owner.value("/properties/originIndex", false);
                 if (index instanceof Number n
                     && !Boolean.TRUE.equals(owner.value("/properties/exactOriginVersion", false)))

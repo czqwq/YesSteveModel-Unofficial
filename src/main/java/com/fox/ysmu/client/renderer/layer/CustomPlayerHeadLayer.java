@@ -27,6 +27,7 @@ import software.bernie.geckolib3.core.IAnimatable;
 import software.bernie.geckolib3.core.util.Color;
 import software.bernie.geckolib3.geo.GeoLayerRenderer;
 import software.bernie.geckolib3.geo.IGeoRenderer;
+import software.bernie.geckolib3.geo.RiderPose;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.util.RenderUtils;
@@ -97,6 +98,8 @@ public class CustomPlayerHeadLayer<T extends EntityLivingBase & IAnimatable> ext
         try {
             GL11.glEnable(GL12.GL_RESCALE_NORMAL);
             for (GeoBone headBone : headBones) {
+                // YSM CustomPlayerHeadLayer.java:46 visits only active locators in this draw.
+                if (!RiderPose.isActiveLocator(headBone)) continue;
                 // One matrix per head: the transform below is relative to the current matrix, so without this every
                 // extra head would be drawn on top of the previous one's accumulated chain.
                 GL11.glPushMatrix();

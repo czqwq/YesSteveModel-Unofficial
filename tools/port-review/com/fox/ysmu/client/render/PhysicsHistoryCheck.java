@@ -1,0 +1,204 @@
+package com.fox.ysmu.client.render;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+
+import net.minecraft.util.ResourceLocation;
+
+import org.joml.Matrix4f;
+
+import com.fox.ysmu.client.render.PhysicsLodScheduler.Camera;
+import com.fox.ysmu.client.render.PhysicsLodScheduler.Candidate;
+import com.fox.ysmu.client.render.PhysicsLodScheduler.Mode;
+import com.fox.ysmu.client.render.PhysicsLodScheduler.Settings;
+import com.fox.ysmu.nativebridge.NativePhysics.Action;
+import com.fox.ysmu.nativebridge.NativePhysics.Root;
+
+import software.bernie.geckolib3.core.manager.AnimationData;
+import software.bernie.geckolib3.geo.render.built.GeoBone;
+import software.bernie.geckolib3.geo.render.built.GeoModel;
+
+public final class PhysicsHistoryCheck {
+    private PhysicsHistoryCheck() {}
+
+    public static void run() {
+        var history = new PlayerPhysicsSession.History(1);
+        Root origin = new Root(0, 0, 0, 0, 0, 0, 1);
+        expect(history.decide(1, 0, 0, origin, false, true), Action.HOLD);
+        expect(history.decide(1, 0, 0, origin, false, false), Action.RESET);
+        history.root = origin;
+        history.ticks = 10;
+        history.published = 1;
+        expect(history.decide(2, 10, 0, origin, false, false), Action.REUSE);
+        expect(history.decide(2, 9, 0, origin, false, false), Action.REUSE);
+        expect(history.decide(2, 11, 0, origin, true, false), null);
+        expect(history.decide(3, 12, 0, origin, true, false), Action.ADVANCE);
+        expect(history.decide(2, 15, 0, origin, true, false), Action.RESET);
+        expect(history.decide(2, 11, 0, new Root(16, 0, 0, 0, 0, 0, 1), true, false), Action.RESET);
+        expect(history.decide(2, 11, 1, origin, false, false), Action.RESET);
+        history.hasDelta = true;
+        history.discontinuity();
+        if (history.hasDelta || history.root != null) throw new AssertionError("stale sample");
+        if (!history.needsLanding()) throw new AssertionError("landing before first interpolation sample");
+        history.processed = 4;
+        if (history.needsLanding()) throw new AssertionError("ordinary sample cannot land again");
+        history.held = true;
+        if (!history.needsLanding()) throw new AssertionError("held sample must admit its landing");
+        history.failed = true;
+        if (history.needsLanding()) throw new AssertionError("failed physics cannot bypass the animation rate");
+        System.out.println("PHYSICS_HISTORY_RESULT pass=14 fail=0");
+        checkLod();
+    }
+
+    private static int passed;
+
+    private static void checkLod() {
+        var buffer = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder()).asFloatBuffer();
+        // Vanilla zero yaw looks down +Z. This camera's four-block boom has been clipped to 1.25 blocks.
+        new Matrix4f().translate(0, 0, -1.25f).rotateY((float) Math.PI).get(buffer);
+        var rear = Camera.fromView(buffer, 20_000_000, 65.5, 12);
+        check(close(rear.x(), 20_000_000) && close(rear.y(), 65.5) && close(rear.z(), 10.75),
+            "third person collision and double precision origin");
+        check(close(rear.lookZ(), 1) && close(rear.lookX(), 0) && close(rear.lookY(), 0), "rear camera facing");
+        check(buffer.position() == 0 && close(buffer.get(14), -1.25), "shared ActiveRenderInfo buffer unchanged");
+        new Matrix4f().translate(0, 0, -4).get(buffer);
+        var front = Camera.fromView(buffer, 0, 0, 0);
+        check(close(front.z(), 4) && close(front.lookZ(), -1), "front camera facing and offset");
+        check(!front.candidate(3, false, 0, 0, 10).behindCamera(), "six block threshold");
+        check(front.candidate(3, false, 0, 0, 10.1).behindCamera(), "distant behind");
+        check(!front.candidate(3, false, 20, 0, 7).behindCamera(), "peripheral owner exempt from behind test");
+        check(!front.candidate(3, true, 0, 0, 35).behindCamera(), "exempt owner never behind");
+        new Matrix4f().scale(1, 0.7f, 2).rotateX((float) Math.PI / 2).get(buffer);
+        var tilted = Camera.fromView(buffer, 0, 0, 0);
+        check(close(tilted.lookY(), -1) && close(tilted.lookZ(), 0), "tilted view normalized");
+        new Matrix4f().zero().get(buffer);
+        check(Camera.fromView(buffer, 0, 0, 0) == null, "non-invertible matrix is ignored");
+
+        var lod = new PhysicsLodScheduler();
+        var result = new ArrayList<Mode>();
+        var settings = new Settings(true, 32, 16, 2, 30);
+        var nearest = new Candidate(7, false, 9, false);
+        var firstTie = new Candidate(1, false, 625, false);
+        var lastTie = new Candidate(2, false, 625, false);
+        var exempt = new Candidate(9, true, 4096, false);
+        var order = List.of(firstTie, exempt, nearest, lastTie);
+        lod.evaluate(order, settings, 10, 0, result);
+        check(result.equals(List.of(Mode.REUSE_ONLY, Mode.FULL, Mode.FULL, Mode.SUSPENDED)),
+            "nearest budget and stable tie with exempt owner");
+        lod.evaluate(order, settings, 11, 0.5, result);
+        check(result.get(0) == Mode.FULL, "reduced parity rotates");
+        lod.evaluate(List.of(new Candidate(1, false, 256, false), new Candidate(2, false, 1024, false),
+            new Candidate(3, false, 1024.01, false)), settings, 10, 1, result);
+        check(result.equals(List.of(Mode.FULL, Mode.FULL, Mode.SUSPENDED)), "inclusive distance thresholds");
+        lod.evaluate(order, new Settings(true, 32, 16, 0, 0), 11, 2, result);
+        check(result.equals(List.of(Mode.SUSPENDED, Mode.FULL, Mode.SUSPENDED, Mode.SUSPENDED)),
+            "zero capacity keeps local and debug");
+        lod.evaluate(order, new Settings(false, 32, 16, 2, 30), 12, 3, result);
+        check(result.stream().allMatch(mode -> mode == Mode.SUSPENDED), "disabled suspends all");
+        var hidden = List.of(new Candidate(3, false, 64, true));
+        lod.evaluate(hidden, settings, 13, 50.25, result);
+        lod.evaluate(hidden, settings, 14, 80.24, result);
+        check(result.equals(List.of(Mode.FULL)), "grace includes partial ticks");
+        lod.evaluate(hidden, settings, 15, 80.25, result);
+        check(result.equals(List.of(Mode.SUSPENDED)), "grace expires at the boundary");
+        lod.evaluate(List.of(new Candidate(3, false, 64, false)), settings, 16, 81, result);
+        lod.evaluate(hidden, settings, 17, 82, result);
+        check(result.equals(List.of(Mode.FULL)), "returning to view resets grace");
+        lod.evaluate(List.of(), settings, 18, 83, result);
+        lod.evaluate(hidden, settings, 19, 122, result);
+        check(result.equals(List.of(Mode.FULL)), "absent owner leaves no behind history");
+        lod.clear();
+        lod.evaluate(hidden, settings, 20, 160, result);
+        check(result.equals(List.of(Mode.FULL)), "clear releases grace histories");
+        check(PlayerPhysicsSession.runRequired(true, true, true), "hidden producer still publishes");
+        check(!PlayerPhysicsSession.runRequired(false, false, true), "server disabled consumer");
+        check(!PlayerPhysicsSession.runRequired(false, true, false), "client disabled consumer");
+        check(PlayerPhysicsSession.runRequired(false, false, false), "ordinary consumer");
+        animationFrameRate();
+        retainedPoses();
+        System.out.println("PHYSICS_LOD_RESULT pass=" + passed + " fail=0");
+    }
+
+    private static void animationFrameRate() {
+        check(AnimationFrameRate.limit(false, false, 100, 144) == 144, "local or origin uses display refresh");
+        check(AnimationFrameRate.limit(true, true, 40, 144) == 144, "40 blocks inclusive");
+        check(AnimationFrameRate.limit(true, true, 40.1F, 144) == 60, "mid range");
+        check(AnimationFrameRate.limit(true, true, 64, 144) == 60, "64 blocks inclusive");
+        check(AnimationFrameRate.limit(true, true, 64.1F, 144) == 30, "far range");
+        check(AnimationFrameRate.limit(true, false, 1, 144) == 10, "offscreen even at close range");
+
+        var cadence = new AnimationFrameRate();
+        check(cadence.request(100, true, 1, 100), "new installation starts immediately");
+        check(cadence.request(100, true, 1, 100), "observation does not consume pending tick");
+        cadence.ticked();
+        check(!cadence.request(100, true, 1, 100), "same time advances once");
+        check(!cadence.request(101.9F, true, 1, 100), "offscreen holds");
+        check(cadence.request(102, true, 1, 100), "offscreen advances at ten Hz");
+        cadence.ticked();
+        check(!cadence.request(102.19F, true, 1, 100), "offscreen accumulates");
+        cadence.countRender();
+        check(cadence.request(102.21F, true, 1, 100), "visible rate retains offscreen remainder");
+        cadence.ticked();
+        check(!cadence.request(101, true, 1, 100), "negative time does not advance");
+        cadence.countRender();
+        check(!cadence.request(102.4F, true, 65, 100), "far visible holds");
+        cadence.countRender();
+        check(cadence.request(102.9F, true, 65, 100), "far visible advances");
+        cadence.ticked();
+
+        var local = new AnimationFrameRate();
+        check(local.request(10, false, 0, 100), "local starts");
+        local.ticked();
+        check(!local.request(10.11F, false, 0, 100), "local capped at display rate");
+        check(local.request(10.21F, false, 0, 100), "unrendered local still uses display rate");
+    }
+
+    private static void retainedPoses() {
+        var model = new GeoModel();
+        var bone = new GeoBone();
+        model.topLevelBones.add(bone);
+        var manager = new AnimationData();
+        var id = new ResourceLocation("ysmu", "main");
+        var texture = new ResourceLocation("ysmu", "first");
+        var poses = manager.bindPlayerSession(id).poses;
+        var slots = poses.slots(null, model, texture);
+        var world = PlayerPoses.Source.WORLD;
+        var head = new PlayerPoses.Head(1, 2);
+        bone.setRotationY(0.75F);
+        slots.publish(world, head);
+        bone.setRotationY(3);
+        var changed = new PlayerPoses.Head(3, 4);
+        check(slots.recoverWorld(() -> changed) == changed && bone.getRotationY() == 0.75F,
+            "skipped world tick restores uncoded pose with new head");
+        bone.setRotationY(-1);
+        check(slots.reuse(world) == changed && bone.getRotationY() == 0.75F, "same frame keeps recoded angles");
+        poses.releaseGeometry(Set.of(new GeoBone()));
+        check(slots.reuse(world) == changed, "unrelated geometry is independent");
+        poses.releaseGeometry(Set.of(bone));
+        check(slots.reuse(world) == null, "geometry release clears snapshot");
+        var replacement = poses.slots(null, model, texture);
+        replacement.publish(world, head);
+        manager.bindPlayerSession(new ResourceLocation("ysmu", "replacement"));
+        check(replacement.reuse(world) == null, "reinstall clears snapshot");
+        var last = manager.bindPlayerSession(id).poses.slots(null, model, texture);
+        last.publish(world, head);
+        manager.dispose();
+        check(last.reuse(world) == null, "disposal clears snapshot");
+    }
+
+    private static boolean close(double actual, double expected) {
+        return Math.abs(actual - expected) < 1E-5;
+    }
+
+    private static void check(boolean value, String label) {
+        if (!value) throw new AssertionError(label);
+        passed++;
+    }
+
+    private static void expect(Action action, Action expected) {
+        if (action != expected) throw new AssertionError("Expected " + expected + ", got " + action);
+    }
+}

@@ -587,7 +587,9 @@ fn to_radians(degrees: f32) -> f32 {
 
 /// `Math.round(float)` (floor(x + 0.5)), used by `GeoQuad`'s poly-mesh constructor for `Vec3i`.
 fn java_round(value: f32) -> i32 {
-    (value + 0.5).floor() as i32
+    // Keep the addition exact around half-integers. f32 addition rounds the predecessor
+    // of 0.5 to 1.0 here, while GeoQuad.java:116 rounds the original input to zero.
+    (f64::from(value) + 0.5).floor() as i32
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1196,6 +1198,14 @@ mod tests {
 
     use super::{bake_json, construct_model, into_baked, parse_hierarchy, strip_json_comments};
     use crate::geometry::schema::RawGeoModel;
+
+    #[test]
+    fn poly_mesh_normals_follow_java_round() {
+        assert_eq!(super::java_round(f32::from_bits(0x3eff_ffff)), 0);
+        assert_eq!(super::java_round(0.5), 1);
+        assert_eq!(super::java_round(-0.5), 0);
+        assert_eq!(super::java_round(-0.500_000_06), -1);
+    }
 
     #[test]
     fn comments_are_stripped_outside_strings_only() {

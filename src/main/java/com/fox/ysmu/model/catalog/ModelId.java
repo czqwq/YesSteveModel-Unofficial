@@ -1,6 +1,7 @@
 package com.fox.ysmu.model.catalog;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
@@ -48,6 +49,17 @@ public final class ModelId implements Comparable<ModelId> {
 
     public static ModelId fromHash(String hash) {
         return parse("hash:" + Objects.requireNonNull(hash, "hash"));
+    }
+
+    /**
+     * Native legacy/src/v3/container/decoder.cc:1728-1759 and conversion/projector.cc:1011-1015.
+     * Only the historical container's validated info.hash is a 16-byte digest padded on the right.
+     * Folder cache hashes, though also 32 characters on this port, never take this route.
+     */
+    public static ModelId fromLegacyHash(String hash) {
+        if (hash == null || !hash.matches("[0-9a-fA-F]{32}"))
+            throw new IllegalArgumentException("Model hash is not 32 hexadecimal characters");
+        return fromHash(hash.toLowerCase(Locale.ROOT) + "00000000000000000000000000000000");
     }
 
     public static boolean isValid(String text) {

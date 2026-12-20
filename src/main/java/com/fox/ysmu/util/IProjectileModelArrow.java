@@ -8,6 +8,11 @@ public interface IProjectileModelArrow {
 
     String ysmu$getProjectileModelId();
 
+    /** AbstractArrowEntityMixin.java:22-36. Use the host's actual collision and lifetime state. */
+    boolean ysmu$isInGround();
+
+    int ysmu$getInGroundTime();
+
     /**
      * 射出这支箭的物品在**服务端**的注册名（如 {@code TConstruct:Crossbow}），没有则为空串。
      *
@@ -33,4 +38,7 @@ public interface IProjectileModelArrow {
      * </p>
      */
     int ysmu$getProjectileOwnerId();
+
+    /** Server-only update of slot 18 after an initial assignment, a catalog move or a revocation. */
+    void ysmu$setProjectileModelId(String model);
 }

@@ -8,6 +8,7 @@ import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.lang.ref.Cleaner;
@@ -35,6 +36,7 @@ import rip.ysm.security.YsmCrypt;
 import software.bernie.geckolib3.geo.material.BakedFace;
 import software.bernie.geckolib3.geo.material.MaterialBake;
 import software.bernie.geckolib3.geo.material.MaterialFacing;
+import software.bernie.geckolib3.geo.material.MaterialPartition;
 import software.bernie.geckolib3.geo.raw.pojo.RawGeoModel;
 import software.bernie.geckolib3.geo.raw.tree.RawGeometryTree;
 import software.bernie.geckolib3.geo.render.GeoBuilder;
@@ -53,19 +55,38 @@ public final class NativeModelCheck {
     private static final Matrix4f CLIP = new Matrix4f();
     static { MODEL.setIdentity(); NORMAL.setIdentity(); CLIP.setIdentity(); }
 
+    private static void materialPolicy() {
+        require(MaterialPartition.forceCutoutMaterial(true, 0), "initial all_cutout partition");
+        require(MaterialPartition.forceCutoutMaterial(true, 17), "pre-18 all_cutout partition");
+        require(!MaterialPartition.forceCutoutMaterial(true, 18), "v18 enables sorting");
+        require(!MaterialPartition.forceCutoutMaterial(true, null), "unversioned uses current partition");
+        require(!MaterialPartition.forceCutoutMaterial(false, 17), "unforced pre-18 allows translucent");
+        near(0.75F, MaterialPartition.alpha(false, 0.75F, 0), "opaque preserves model opacity");
+        near(0.0F, MaterialPartition.alpha(true, 0.75F, 0), "translucent zero opacity");
+        near(0.75F, MaterialPartition.alpha(true, 0.75F, 255), "translucent full opacity");
+        near(1.0F / 255, MaterialPartition.alpha(true, 1.0F / 255, 128), "nearest byte rounds up");
+        near(0.0F, MaterialPartition.alpha(true, 1.0F / 255, 127), "nearest byte rounds down");
+    }
+
     public static void main(String[] args) throws Exception {
-        // Use exactly the packaged artifact, in a private directory so repeated development builds cannot
-        // accidentally validate NativeLoader's old same-version extracted DLL.
-        String platform = System.getProperty("os.name").toLowerCase().contains("win") ? "windows-x86_64" : "linux-x86_64";
-        String library = platform.startsWith("windows") ? "ysmu_native.dll" : "libysmu_native.so";
-        Path scratch = Files.createTempDirectory(Path.of("tmp"), "native-model-check-").resolve(library);
-        Files.copy(Path.of(System.getProperty("ysmu.check.library", "build/resources/main/assets/ysmu/native/" + platform + "/" + library)), scratch, StandardCopyOption.REPLACE_EXISTING);
-        System.load(scratch.toAbsolutePath().toString());
+        materialPolicy();
+        // Exercise the same architecture selection and same-version byte comparison as a real launch.
+        Config.ENABLE_RUST_NATIVE = true;
+        String override = System.getProperty("ysmu.check.library");
+        if (override != null) {
+            Path source = Path.of(override);
+            Path scratch = Files.createTempDirectory("native-model-check-").resolve(source.getFileName());
+            Files.copy(source, scratch, StandardCopyOption.REPLACE_EXISTING);
+            System.load(scratch.toAbsolutePath().toString());
+            for (String field : List.of("available", "attempted")) {
+                Field f = NativeLoader.class.getDeclaredField(field);
+                f.setAccessible(true);
+                f.setBoolean(null, true);
+            }
+        }
+        require(NativeLoader.moduleUsable("model"), "Native decoder enabled: " + NativeLoader.status());
         Method version = NativeLoader.class.getDeclaredMethod("nVersion"); version.setAccessible(true);
         require((Integer) version.invoke(null) == NativeLoader.ABI_VERSION, "current Native ABI");
-        for (String field : List.of("attempted", "available")) { Field f = NativeLoader.class.getDeclaredField(field); f.setAccessible(true); f.setBoolean(null, true); }
-        Config.ENABLE_RUST_NATIVE = true;
-        require(NativeLoader.moduleUsable("model"), "Native decoder enabled");
         if (args.length > 0 && args[0].equals("--projection")) {
             projection();
             System.out.println("NATIVE_PROJECTION_RESULT checks="+checks+" fail=0"); return;
@@ -74,7 +95,7 @@ public final class NativeModelCheck {
         fixture.setAccessible(true);
         if (args.length > 0 && args[0].equals("--lifecycle")) {
             byte[] bytes=(byte[])fixture.invoke(null,32,true,false,false);
-            metadataNames(bytes); syncDomains(bytes); folderSync(); lifecycle(bytes);
+            metadataNames(bytes); syncDomains(bytes); folderSync(); lifecycle(bytes); previewBlob();
             System.out.println("NATIVE_LIFECYCLE_RESULT checks="+checks+" fail=0"); return;
         }
         for (int v=1; v<=32; v++) for (boolean export : List.of(false,true)) {
@@ -194,6 +215,7 @@ public final class NativeModelCheck {
             }
             List<GeoBone> a=new ArrayList<>(),b=new ArrayList<>();flatten(expected.topLevelBones,a);flatten(actual.topLevelBones,b);
             require(a.size()==b.size(),label+" skeleton size");
+            BoneAdapterCheck.nativeGeometry(expected,actual,label);
             BufferedImage image=new BufferedImage(4,4,BufferedImage.TYPE_INT_ARGB);
             for (int y=0;y<4;y++) for(int x=0;x<4;x++) image.setRGB(x,y,((x+y)%3==0?0:(x+y)%3==1?128:255)<<24);
             try (NativeFaces.Pixels pixels=new NativeFaces.Pixels(image)) {
@@ -305,6 +327,37 @@ public final class NativeModelCheck {
         }
     }
 
+    private static void previewBlob() throws Exception {
+        Path path = Path.of("src/main/resources/assets/ysmu/builtin/misc/4_default_controllers/models/main.json");
+        long handle = NativeGeometry.bake(Files.readAllBytes(path), 0);
+        require(handle != 0, "full preview geometry baked");
+        try {
+            byte[] blob = NativeGeometry.blob(handle);
+            GeoModel model = NativeGeometryReader.read(blob);
+            require(!model.topLevelBones.isEmpty(), "full preview geometry materialized");
+        } finally {
+            NativeGeometry.release(handle);
+        }
+        // Preview conversion produces poly meshes with a component one ULP below 0.5.
+        String mesh = """
+            {"format_version":"1.12.0","minecraft:geometry":[{"description":{
+            "identifier":"geometry.round","texture_width":16,"texture_height":16},
+            "bones":[{"name":"b","poly_mesh":{"polys":"quad_list",
+            "positions":[0,0,0,1,0,0,1,1,0,0,1,0],"uvs":[0,0,1,0,1,1,0,1],
+            "normals":[0.70710677,-0.5,0.49999997]}}]}]}
+            """;
+        handle = NativeGeometry.bake(mesh.getBytes(StandardCharsets.UTF_8), 0);
+        require(handle != 0, "preview mesh baked");
+        try {
+            GeoModel model = NativeGeometryReader.read(NativeGeometry.blob(handle));
+            GeoQuad quad = model.topLevelBones.get(0).childCubes.get(0).quads[0];
+            require(quad.normal.getZ() == 0 && quad.normalVector.z == Math.nextDown(0.5f),
+                "preview normal preserves precise component and Java rounding");
+        } finally {
+            NativeGeometry.release(handle);
+        }
+    }
+
     private static void lifecycle(byte[] bytes) throws Exception {
         RawYsmModel raw=NativeModel.decode(bytes,0);
         NativeModel.Resource resource=raw.mainEntity.mainModel.nativeResource;
@@ -315,6 +368,7 @@ public final class NativeModelCheck {
         require(bones.get(0)!=null && animations.get(animations.keySet().iterator().next())!=null,"detached lazy projection");
         long handle=resource.bake(true);
         GeoModel model=NativeGeometryReader.readSkeleton(handle);
+        BoneAdapterCheck.run(model);
         Field cleanup=NativeModel.class.getDeclaredField("cleanup");cleanup.setAccessible(true);
         Cleaner.Cleanable releaser=(Cleaner.Cleanable)cleanup.get(resource.owner());
         releaser.clean();releaser.clean();

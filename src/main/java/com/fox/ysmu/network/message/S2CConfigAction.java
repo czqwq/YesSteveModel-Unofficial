@@ -2,6 +2,7 @@ package com.fox.ysmu.network.message;
 
 import javax.annotation.Nullable;
 
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.roaming.ConfigActionRuntime;
 import com.fox.ysmu.data.ConfigAction;
 import com.fox.ysmu.util.DeferredWork;
@@ -132,7 +133,13 @@ public class S2CConfigAction implements IMessage {
                 final ConfigAction action = message.action;
                 // Entity resolution, the local content-hash check and the Molang scope all belong to the client
                 // thread, so the payload is handed over there (same shape as S2CExecuteMolang).
-                DeferredWork.client(() -> ConfigActionRuntime.receive(subjectEntityId, identity, action));
+                var connection = ctx.getClientHandler()
+                    .getNetworkManager();
+                DeferredWork.client(
+                    () -> {
+                        if (ServerSwitchState.acceptsCatalog(connection))
+                            ConfigActionRuntime.receive(subjectEntityId, identity, action);
+                    });
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to handle a YSM config-action event", e);
             }

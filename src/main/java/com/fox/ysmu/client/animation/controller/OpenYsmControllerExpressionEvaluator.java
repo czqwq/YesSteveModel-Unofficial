@@ -4,8 +4,6 @@ import java.util.ArrayList;
 import java.util.List;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.entity.item.EntityBoat;
-import net.minecraft.entity.passive.EntityPig;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.item.EnumAction;
 import net.minecraft.item.ItemStack;
@@ -16,18 +14,32 @@ import org.apache.commons.lang3.StringUtils;
 import com.eliotlash.mclib.math.Operation;
 import com.fox.ysmu.client.animation.AnimationManager;
 import com.fox.ysmu.client.animation.AnimationRegister;
+import com.fox.ysmu.client.animation.FrameRenderQueries;
 import com.fox.ysmu.client.animation.RemotePlayerMotionStates;
 import com.fox.ysmu.client.animation.condition.InnerClassify;
+import com.fox.ysmu.client.animation.molang.MolangFrameContext;
+import com.fox.ysmu.client.animation.molang.QueryBlockTagFunction;
+import com.fox.ysmu.client.animation.molang.Rot2CameraFunction;
+import com.fox.ysmu.client.animation.molang.YsmRelativeBlockNameFunction;
+import com.fox.ysmu.client.animation.molang.YsmSoundFunction;
+import com.fox.ysmu.client.animation.molang.YsmSyncFunction;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.particle.ParticleEffectUtil;
 import com.fox.ysmu.compat.BackhandCompat;
 import com.fox.ysmu.compat.BlockingCompat;
-import com.fox.ysmu.compat.EtFuturumCompat;
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.expression.host.ExtensionPrograms;
+import com.fox.ysmu.expression.host.ModelSoundId;
+import com.fox.ysmu.expression.host.builtin.ControllerPredicateBuiltins;
+import com.fox.ysmu.ysmu;
 
+import dev.semaweave.interpreter.InterpretedValue;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.core.molang.LazyVariable;
 import software.bernie.geckolib3.core.molang.MolangParser;
+import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.core.molang.MolangRandom;
+import software.bernie.geckolib3.core.molang.MolangStringPool;
 
 public final class OpenYsmControllerExpressionEvaluator {
 
@@ -484,6 +496,7 @@ public final class OpenYsmControllerExpressionEvaluator {
             }
             String funcName = identifier;
             return ctx -> {
+                if (ExtensionPrograms.skipArguments(funcName)) return FALSE;
                 List<Argument> evaluated = new ArrayList<>();
                 for (CompiledArg a : compiledArgs) {
                     evaluated.add(a.toArgument(ctx));
@@ -604,7 +617,7 @@ public final class OpenYsmControllerExpressionEvaluator {
             // DEBUG_CONTROLLER 下打印完整堆栈，方便定位表达式求值的真实失败点
             // （warnOnce 只警告一次，掩盖了每次触发的上下文）。
             if (com.fox.ysmu.Config.DEBUG_CONTROLLER) {
-                com.fox.ysmu.ysmu.LOG.debug("Failed to evaluate OpenYSM controller expression: {}", expression, e);
+                ysmu.LOG.debug("Failed to evaluate OpenYSM controller expression: {}", expression, e);
             }
             return FALSE;
         }
@@ -1082,7 +1095,7 @@ public final class OpenYsmControllerExpressionEvaluator {
                 state.setVariable(canonical, value);
                 return;
             }
-            software.bernie.geckolib3.core.molang.MolangPhysicsRuntime.setVariable("v." + canonical, value);
+            MolangPhysicsRuntime.setVariable("v." + canonical, value);
         }
 
         @Override
@@ -1176,9 +1189,52 @@ public final class OpenYsmControllerExpressionEvaluator {
                 // 参考分支把同一个槽放在 QueryPositionDeltaFunction.delta(axis) 静态方法上
                 // (SOURCE:796-805)——本仓没有那个方法，MolangFrameContext 就是它的对应物，
                 // 这里不再新开一个侧信道。
-                return com.fox.ysmu.client.animation.molang.MolangFrameContext.getPositionDelta(
+                return MolangFrameContext.getPositionDelta(
                     (int) arguments.get(0)
                         .asNumber());
+            }
+            if ("query.rotation_to_camera".equals(name)) {
+                // RenderBuiltins.rotationToCamera is a main-camera query shared with the keyframe function
+                // (dev-1.20 RenderBuiltins.java:70). The keyframe path already registers Rot2CameraFunction;
+                // route controller calls through its same interpolated camera values and axis validation.
+                return arguments.size() == 1 ? Rot2CameraFunction.valueForAxis(
+                    (int) arguments.get(0)
+                        .asNumber())
+                    : FALSE;
+            }
+            if ("query.relative_block_has_any_tag".equals(name) || "query.relative_block_has_all_tags".equals(name)) {
+                if (arguments.size() < 4) return FALSE;
+                return QueryBlockTagFunction.query(
+                    player,
+                    arguments.get(0)
+                        .asNumber(),
+                    arguments.get(1)
+                        .asNumber(),
+                    arguments.get(2)
+                        .asNumber(),
+                    name.endsWith("_all_tags"),
+                    arguments.size(),
+                    i -> arguments.get(i)
+                        .blockName());
+            }
+            if ("ysm.relative_block_name".equals(name) || "ysm.relative_block_name_any".equals(name)) {
+                if (arguments.size() < 3) return FALSE;
+                return YsmRelativeBlockNameFunction.query(
+                    player,
+                    arguments.get(0)
+                        .asNumber(),
+                    arguments.get(1)
+                        .asNumber(),
+                    arguments.get(2)
+                        .asNumber(),
+                    name.endsWith("_any"),
+                    arguments.size(),
+                    i -> arguments.get(i)
+                        .blockName());
+            }
+            if (arguments.isEmpty()
+                && ("query.cape_flap_amount".equals(name) || FrameRenderQueries.FUNCTIONS.contains(name))) {
+                return variableValue(name);
             }
             // --- ysm.* 函数（兼容层取数点，与关键帧路径共用同一个 compat 类）---
             // 键码是 GLFW 的（wiki），1.7.10 上要经 KeyboardCompat 换算成 LWJGL2；
@@ -1275,79 +1331,53 @@ public final class OpenYsmControllerExpressionEvaluator {
                 int lifetime = arguments.size() > 9 ? (int) arguments.get(9)
                     .asNumber() : 20;
                 boolean abs = name.startsWith("abs_") || name.startsWith("ysm.abs_");
-                return com.fox.ysmu.client.particle.ParticleEffectUtil
+                return ParticleEffectUtil
                     .handleParticle(player, id, ox, oy, oz, dx, dy, dz, speed, count, lifetime, abs) ? TRUE : FALSE;
             }
-            // --- ysm.* 音效函数（SOURCE:890-921，参数布局对齐上游 SoundFunction）---
-            // ysm.play_sound('id', 'sound_name', flags?, volume?, pitch?)：2~5 参数，
-            // 与本仓关键帧路径的 YsmSoundFunction.Play 同一布局（molang/YsmSoundFunction.java:24-33,
-            // 上游 authority: client/animation/molang/functions/SoundFunction.java:64-130）。
-            if ("ysm.play_sound".equals(name) && arguments.size() >= 2) {
-                if (player == null) {
-                    return FALSE;
-                }
-                String soundName = arguments.get(1)
-                    .asString();
-                float volume = arguments.size() > 3 ? (float) arguments.get(3)
-                    .asNumber() : 1.0f;
-                float pitch = arguments.size() > 4 ? (float) arguments.get(4)
-                    .asNumber() : 1.0f;
-                // 音乐归属模型用关键帧路径同一个取数点（YsmSoundFunction.java:149）：音效名要按
-                // "声明它的模型"解析，否则会命中别的模型的同名音效。
-                com.fox.ysmu.client.audio.YSMSoundManager.playSound(
+            // EffectBuiltins.java:54-87,117-151 keeps numeric and named sound IDs independent.
+            if ("ysm.play_sound".equals(name)) {
+                if (arguments.size() < 2 || arguments.size() > 5) return FALSE;
+                return YsmSoundFunction.play(
                     player,
-                    soundName,
-                    software.bernie.geckolib3.core.molang.MolangPhysicsRuntime.getCurrentModelId(),
-                    volume,
-                    pitch);
-                // YSMSoundManager.playSound 返回 void（关键帧路径也只能回报 1），所以这里按参考分支
-                // 无条件 1.0，而不是上游 playSound(...) 的布尔结果。
-                return TRUE;
+                    arguments.get(0)
+                        .soundId(),
+                    arguments.get(1)
+                        .asString(),
+                    arguments.size() > 2 ? (int) arguments.get(2)
+                        .asNumber() : 0,
+                    arguments.size() > 3 ? arguments.get(3)
+                        .asNumber() : 1,
+                    arguments.size() > 4 ? arguments.get(4)
+                        .asNumber() : 1) ? TRUE : FALSE;
             }
-            if ("ysm.stop_sound".equals(name) && !arguments.isEmpty()) {
-                // 与关键帧路径（YsmSoundFunction）共用同一套归属规则：缺省只停**当前实体**上下文的音效，
-                // 显式 global 参数（第二个实参非 0）才全局停止。(SOURCE:898-911)
-                if (player == null) {
-                    return FALSE;
-                }
-                String stopId = arguments.get(0)
-                    .asString();
-                boolean global = arguments.size() > 1 && arguments.get(1)
-                    .asNumber() != 0;
-                if (global) {
-                    com.fox.ysmu.client.audio.YSMSoundManager.stopSound(stopId);
-                } else {
-                    com.fox.ysmu.client.audio.YSMSoundManager
-                        .stopSound(com.fox.ysmu.client.audio.YSMSoundManager.ownerKey(player), stopId);
-                }
-                return TRUE;
+            if ("ysm.stop_sound".equals(name)) {
+                if (arguments.isEmpty() || arguments.size() > 2) return FALSE;
+                return YsmSoundFunction.stop(
+                    player,
+                    arguments.get(0)
+                        .soundId(),
+                    arguments.size() == 2 && arguments.get(1)
+                        .asNumber() != 0) ? TRUE : FALSE;
             }
             if ("ysm.stop_all_sounds".equals(name)) {
-                if (player == null) {
-                    return FALSE;
-                }
-                boolean global = !arguments.isEmpty() && arguments.get(0)
-                    .asNumber() != 0;
-                if (global) {
-                    com.fox.ysmu.client.audio.YSMSoundManager.stopAll();
-                } else {
-                    com.fox.ysmu.client.audio.YSMSoundManager
-                        .stopAll(com.fox.ysmu.client.audio.YSMSoundManager.ownerKey(player));
-                }
-                return TRUE;
+                if (arguments.size() > 1) return FALSE;
+                return YsmSoundFunction.stopAll(
+                    player,
+                    !arguments.isEmpty() && arguments.get(0)
+                        .asNumber() != 0) ? TRUE : FALSE;
             }
             // ysm.sync(v0, v1, ...)：主动同步（wiki: molang/script）。与关键帧路径的
             // YsmSyncFunction 共用同一个发送点，这里只是把已经求值好的数值交给它。
             // (SOURCE:823-830；上游 authority: functions/Sync.java:14-63)
-            if ("ysm.sync".equals(name) && !arguments.isEmpty()) {
+            if ("ysm.sync".equals(name)) {
                 if (player == null) {
                     return FALSE;
                 }
-                java.util.List<Double> values = new java.util.ArrayList<>(arguments.size());
+                List<Double> values = new ArrayList<>(arguments.size());
                 for (Argument argument : arguments) {
                     values.add(argument.asNumber());
                 }
-                return com.fox.ysmu.client.animation.molang.YsmSyncFunction.request(player, values);
+                return YsmSyncFunction.request(player, values);
             }
             // ysm.perlin_noise(seed, x, y, z)：0-1 的 3D 柏林噪声，复用关键帧路径的实现。
             // (SOURCE:922-929)
@@ -1377,6 +1407,13 @@ public final class OpenYsmControllerExpressionEvaluator {
                     com.fox.ysmu.client.animation.molang.YsmModVersionFunction.modVersion(
                         arguments.get(0)
                             .asString()));
+            }
+            if (ExtensionPrograms.contains(name)) {
+                var values = new ArrayList<InterpretedValue>(arguments.size());
+                for (var argument : arguments) values.add(
+                    argument.string ? InterpretedValue.ofString(argument.stringValue)
+                        : InterpretedValue.ofFloat((float) argument.numberValue));
+                return ExtensionPrograms.evaluate(name, values);
             }
             return unsupportedFunction(name);
         }
@@ -1457,11 +1494,9 @@ public final class OpenYsmControllerExpressionEvaluator {
             if ("math.ln".equals(name)) {
                 return Math.log(a);
             }
-            // 上游 HermitBlend.java:8-11：ceil 后再 floor 三次 Hermite；关键帧路径的
-            // mclib HermiteBlend 是同一个式子。参考分支用的是未取整的 v*v*(3-2v)。
+            // 上游 AdditionalMathBuiltins.java:56-64：平滑插值 v*v*(3-2v)，关键帧路径共用 MolangMath。
             if ("math.hermite_blend".equals(name) || "math.hermite".equals(name)) {
-                double c = Math.ceil(a);
-                return Math.floor(3.0d * c * c - 2.0d * c * c * c);
+                return ControllerMath.hermiteBlend(a);
             }
             // 上游 Sin.java / Cos.java：入参是**角度**（与参考分支一致，与关键帧路径的
             // mclib Sin/Cos 不一致——那对函数直接把入参当弧度用）。
@@ -1550,9 +1585,8 @@ public final class OpenYsmControllerExpressionEvaluator {
             if ("math.lerprotate".equals(name)) {
                 return ControllerMath.lerpRotate(a, b, c);
             }
-            // 上游 DieRoll.java:15-31 / DieRollInteger.java:15-31，与弹射物轴共用 ControllerMath：
-            // 整数形的次数是 Math.round（不是截断）、端点是 getAsInt、上界**独占**，以及本移植的
-            // 100 次护栏都在那一份实现里。
+            // 上游 RandomBuiltins.java:79-117，与弹射物轴共用 ControllerMath：整数形次数 Math.round、
+            // 端点截断、上界独占和 1024 次上限都在共享实现中处理。
             if ("math.die_roll".equals(name) || "math.roll".equals(name)) {
                 return ControllerMath.dieRoll(a, b, c);
             }
@@ -1761,7 +1795,7 @@ public final class OpenYsmControllerExpressionEvaluator {
         private double ctrlValue(String name) {
             // `ctrl.playing_extra_animation` is NOT a controller-state predicate like walk/idle/death: it asks whether
             // the cap controller is playing an external (EEP) animation, so it must not be added to
-            // `isControllerStateDirect`/`hasNonIdleControllerState` - doing that would make `ctrl.idle` false for
+            // the main controller classification - doing that would make `ctrl.idle` false for
             // every actor that has an extra animation lit.
             //
             // Upstream registers it as its own variable, `CtrlBinding.java:75`
@@ -1961,108 +1995,10 @@ public final class OpenYsmControllerExpressionEvaluator {
             // the animation file's own `ctrl.walk` (answered from the main-state cache) was false - the walk clip's
             // `blend_weight` then evaluated to 0 and the engine still emitted its bone pose, overriding the sneak
             // clip's bent legs with the rest pose (tilted body, straight floating legs, no motion).
-            return name.equals(selectedControllerState());
-        }
-
-        /**
-         * The main state this actor's legacy predicates select, using upstream's {@code CtrlBinding} priority order
-         * ({@code client/animation/molang/CtrlBinding.java:51-72}: the list below is that registration order, which is
-         * the same order the port's {@code AnimationManager} registers its states in). {@code idle} is the fallback,
-         * exactly as its always-true LOWEST predicate makes it upstream.
-         */
-        /**
-         * Upstream {@code CtrlBinding} condition registration order
-         * ({@code client/animation/molang/CtrlBinding.java:51-72}): the HIGHEST group first, then HIGH, NORMAL, LOW.
-         * The port registers the same states in the same priority groups
-         * ({@code AnimationRegister#registerDamageJumpSneakStates}/{@code #registerMovementStates} and friends), so
-         * this is the order the first match has to use. {@code riptide} is not in the list: 1.7.10 has no riptide
-         * state, and the port registers none.
-         */
-        private static final String[] CONTROLLER_STATE_PRIORITY_ORDER = { "death", "sleep", "swim", "climb", "climbing",
-            "ladder_up", "ladder_stillness", "ladder_down", "fly", "elytra_fly", "swim_stand", "attacked", "jump",
-            "sneak", "sneaking", "run", "walk" };
-
-        private String selectedControllerState() {
-            for (String candidate : CONTROLLER_STATE_PRIORITY_ORDER) {
-                if (isControllerStateDirect(candidate)) {
-                    return candidate;
-                }
-            }
-            return "idle";
-        }
-
-        private boolean isControllerStateDirect(String name) {
-            if ("death".equals(name)) {
-                return player.isDead;
-            }
-            if ("sleep".equals(name)) {
-                return player.isPlayerSleeping();
-            }
-            if ("swim".equals(name)) {
-                return player.isInWater() && limbSwingAmount() > 0.05f;
-            }
-            if ("climb".equals(name) || "climbing".equals(name)) {
-                return player.isOnLadder();
-            }
-            if ("ladder_up".equals(name)) {
-                return player.isOnLadder() && motionYState(0.1d) > 0;
-            }
-            if ("ladder_stillness".equals(name)) {
-                return player.isOnLadder() && motionYState(0.1d) == 0;
-            }
-            if ("ladder_down".equals(name)) {
-                return player.isOnLadder() && motionYState(0.1d) < 0;
-            }
-            if ("ride_pig".equals(name)) {
-                return player.ridingEntity instanceof EntityPig;
-            }
-            if ("boat".equals(name)) {
-                return player.ridingEntity instanceof EntityBoat;
-            }
-            if ("ride".equals(name) || "sit".equals(name)) {
-                return player.isRiding();
-            }
-            if ("fly".equals(name)) {
-                return isFlying();
-            }
-            if ("elytra_fly".equals(name)) {
-                // A-04: the very source the animation state uses, so `ctrl.elytra_fly` and the `elytra_fly` state
-                // cannot disagree about whether the player is gliding.
-                return EtFuturumCompat.isElytraFlying(player);
-            }
-            if ("swim_stand".equals(name)) {
-                // A-08: upstream gates this on `isInWater() && !entity.onGround()`
-                // (client/animation/molang/CtrlBinding.java:63, Priority.NORMAL). The ground half is not cosmetic in
-                // 1.7.10: standing on the bottom of a shallow puddle has `onGround` true, so answering from
-                // `isInWater()` alone selected `swim_stand` here while the coded main table - which carries the same
-                // rule from the port's own A-08 fix (AnimationRegister.java:135-140) - fell through to `idle`, and the
-                // pack's `idle` is a 0-bone stub: the model stayed in its bind pose (the reported A-pose).
-                //
-                // The ground half is this class's `isOnGround()` (`:2061-2063`), the same delegation `ctrl.sneak`,
-                // `ctrl.sneaking`, `ctrl.run` and `ctrl.walk` below already use, so a remote player is answered through
-                // RemotePlayerMotionStates and the expression and the coded table cannot disagree again. This was the
-                // last name in this chain still answering without the ground term.
-                return player.isInWater() && !isOnGround();
-            }
-            if ("attacked".equals(name)) {
-                return player.hurtTime > 0;
-            }
-            if ("jump".equals(name)) {
-                return isJumping();
-            }
-            if ("sneak".equals(name)) {
-                return isOnGround() && player.isSneaking() && limbSwingAmount() > 0.05f;
-            }
-            if ("sneaking".equals(name)) {
-                return isOnGround() && player.isSneaking();
-            }
-            if ("run".equals(name)) {
-                return isOnGround() && player.isSprinting();
-            }
-            if ("walk".equals(name)) {
-                return isOnGround() && limbSwingAmount() > 0.05f;
-            }
-            return false;
+            // ControllerPredicateBuiltins.java:185-228. Share the actual selection with subject samples.
+            return name.equals(
+                ControllerPredicateBuiltins.classify(player, false, limbSwingAmount())
+                    .text());
         }
 
         /**
@@ -2170,32 +2106,6 @@ public final class OpenYsmControllerExpressionEvaluator {
         }
 
         /**
-         * A-2: whether the player is flying, taken from the keyframe path's implementation.
-         *
-         * <p>
-         * <b>Two deliberate changes from what this method used to be.</b> It counted Et Futurum Requiem's elytra
-         * glide as flight ({@code EtFuturumCompat.isElytraFlying}) while the {@code fly} state and
-         * {@code query.is_jumping} on the keyframe path did not, so a gliding player was "flying" in a controller
-         * condition and "jumping" in the animation file - the exact divergence A-2 is about. Upstream does not count
-         * the glide as flight either: {@code QueryBinding#isFlying} ({@code geckolib3/core/molang/builtin/
-         * QueryBinding.java:115-121}, which {@code query.is_jumping} at {@code :102} uses) reads the flying ability
-         * only, and the glide has its own dedicated state ({@code elytra_fly}, registered in
-         * {@code AnimationRegister#registerFlyingStates}) and its own controller query ({@code ctrl.elytra_fly},
-         * {@code isControllerStateDirect}), both of which still answer from {@code EtFuturumCompat}. The history is
-         * kept because it was a real fix for a real symptom - see below - and it is now answered by the same source as
-         * the state it was meant to fix.
-         *
-         * <p>
-         * History: {@code ctrl.fly=false} while {@code isJumping()=true} made a glide read as a jump; with the glide
-         * excluded from both sides, {@code query.is_jumping} is true during a glide on <em>both</em> paths (upstream's
-         * airborne predicate cannot tell a glide from a fall) and the {@code elytra_fly} state still wins over
-         * {@code jump} by priority ({@code HIGH} against {@code NORMAL}).
-         */
-        private boolean isFlying() {
-            return AnimationRegister.isPlayerFlying(player);
-        }
-
-        /**
          * A-2: the airborne predicate behind {@code query.is_jumping} and {@code ctrl.jump}, delegating to
          * {@link com.fox.ysmu.client.animation.AnimationRegister#isPlayerJumping(net.minecraft.entity.player.EntityPlayer)}.
          *
@@ -2218,17 +2128,6 @@ public final class OpenYsmControllerExpressionEvaluator {
             return MathHelper.sqrt_double(x * x + z * z) * 20.0d;
         }
 
-        private int motionYState(double threshold) {
-            double motionY = player == Minecraft.getMinecraft().thePlayer ? player.motionY
-                : (player.posY - player.prevPosY) * 2.0d;
-            if (motionY > threshold) {
-                return 1;
-            }
-            if (motionY < -threshold) {
-                return -1;
-            }
-            return 0;
-        }
     }
 
     static final class Argument {
@@ -2249,6 +2148,16 @@ public final class OpenYsmControllerExpressionEvaluator {
 
         static Argument number(double value) {
             return new Argument("", value, false);
+        }
+
+        String blockName() {
+            if (string) return stringValue;
+            return numberValue == (int) numberValue ? MolangStringPool.get((int) numberValue) : null;
+        }
+
+        ModelSoundId soundId() {
+            if (string) return ModelSoundId.string(stringValue);
+            return Float.isFinite((float) numberValue) ? ModelSoundId.numeric((float) numberValue) : null;
         }
 
         String asString() {

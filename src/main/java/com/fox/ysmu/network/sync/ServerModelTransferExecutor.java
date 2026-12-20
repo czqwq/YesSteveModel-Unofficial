@@ -5,389 +5,515 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 import net.minecraft.entity.player.EntityPlayerMP;
-import net.minecraft.network.NetHandlerPlayServer;
 import net.minecraft.network.NetworkManager;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.network.ModelSession;
+import com.fox.ysmu.network.message.S2CModelSyncPayload17;
+import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
 /**
- * One off-tick producer for both compatibility model channels. It dispatches one bounded fragment per visit and
- * round-robins exact player connections and yields when Netty reports a connection non-writable, so a slow peer
- * never owns a sleeping sender thread.
- *
- * <p>
- * Scheduling shape follows upstream ResourceDispatchWorker: daemon producer, per-connection bounded work,
- * round-robin visits, writable-state checks, and timed retry. The host's Netty 4.0 has no public pending-byte counter,
- * so this port uses its available channel-level back-pressure signal. See
- * tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/network/dispatch/ResourceDispatchWorker.java:39-64,
- * 137-153, 230-240, 282-312, 330-338 and forge/ForgeTransportPort.java:13-41. Compatibility jobs retain their existing
- * packet types, but expose a resumable fragment cursor because the upstream LogicalPacket contract is absent here.
+ * 9f11443 network/dispatch/ResourceDispatchWorker.java:39-80,93-158,230-370,441-481,582-616.
+ * A server owns one producer and one FIFO per exact connection. Admission transfers every packet in
+ * the request or none. The producer owns file cursors until the last fragment is submitted or retired.
+ * Preview delivery alone needs a server-thread visit to revalidate its permission on this host.
  */
 public final class ServerModelTransferExecutor {
 
-    private static final Object LOCK = new Object();
-    private static final int MAX_QUEUED_JOBS = 512;
-    private static final int MAX_CONNECTION_JOBS = 48;
-    private static final int MAX_FRAGMENT_BYTES = 1_900_000;
-    private static final long WRITABLE_RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
-    private static final long CANCELLATION_CHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
-    private static final long EMPTY_POLL_MILLIS = 100L;
-    private static final Map<EntityPlayerMP, PlayerQueue> BY_CONNECTION = new IdentityHashMap<>();
-    private static final List<PlayerQueue> CONNECTIONS = new ArrayList<>();
-    private static final ArrayDeque<PendingAdmission> PENDING_ADMISSIONS = new ArrayDeque<>();
-    private static final Thread WORKER = createWorker();
-    private static int roundRobinIndex;
-    private static int queuedJobs;
-    private static long nextGlobalSendNanos;
-
-    static {
-        WORKER.start();
-    }
+    static final int MAX_FRAME_BYTES = S2CModelSyncPayload17.MAX_SYNC_PAYLOAD_BYTES;
+    static final long RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+    private static volatile Worker current;
 
     private ServerModelTransferExecutor() {}
 
-    /**
-     * Admits a lazy transfer task. Admission is non-blocking: the caller only appends to a bounded pending list, and
-     * the daemon dispatcher moves work into per-connection queues as capacity becomes available. This keeps the
-     * shared model IO pool from being parked behind a slow peer.
-     */
-    public static void execute(EntityPlayerMP player, TransferJob job) throws InterruptedException {
-        if (player == null || job == null) {
-            throw new NullPointerException("player and transfer job are required");
-        }
-        synchronized (LOCK) {
-            if (job.isCancelled() || !isChannelOpen(player)) {
-                return;
-            }
-            if (queuedJobs >= MAX_QUEUED_JOBS) {
-                throw new IllegalStateException("YSM model transfer queue is full");
-            }
-            PENDING_ADMISSIONS.addLast(new PendingAdmission(player, job));
-            queuedJobs++;
-            LOCK.notifyAll();
-        }
+    public static synchronized void start() {
+        if (current != null) return;
+        var worker = new Worker(ServerModelTransferExecutor::settings, System::nanoTime, DeferredWork::server);
+        worker.start();
+        current = worker;
     }
 
-    private static Thread createWorker() {
-        Thread thread = new Thread(ServerModelTransferExecutor::run, "YSM model transfer dispatcher");
-        thread.setDaemon(true);
-        return thread;
+    public static void stop() {
+        Worker worker;
+        synchronized (ServerModelTransferExecutor.class) {
+            worker = current;
+            current = null;
+        }
+        if (worker != null) worker.close();
     }
 
-    private static void run() {
-        while (true) {
-            PlayerQueue queue = awaitReadyQueue();
-            if (queue == null) {
-                continue;
-            }
-            TransferJob job;
-            synchronized (LOCK) {
-                if (!isRegistered(queue) || queue.jobs.isEmpty()) {
-                    continue;
-                }
-                job = queue.jobs.peekFirst();
-            }
+    public static void disconnect(EntityPlayerMP player) {
+        var worker = current;
+        if (worker != null && player != null && player.playerNetServerHandler != null)
+            worker.disconnect(player.playerNetServerHandler.netManager);
+    }
 
-            if (job.isCancelled() || !isChannelOpen(queue.player)) {
-                finishHead(queue, job, true, null);
-                continue;
-            }
+    /** On rejection the caller still owns every job, including any associated lease. */
+    public static boolean enqueue(EntityPlayerMP player, List<? extends TransferJob> jobs) {
+        var worker = current;
+        if (worker == null || player == null || player.playerNetServerHandler == null) return false;
+        return worker.enqueue(new ForgeTransport(player, player.playerNetServerHandler.netManager), jobs);
+    }
 
-            int writableBytes = writablePayloadBytes(queue.player, MAX_FRAGMENT_BYTES);
-            if (writableBytes <= 0) {
-                defer(queue);
-                continue;
-            }
-
-            long rateLimit = effectiveBandwidthLimit();
-            long now = System.nanoTime();
-            if (rateLimit > 0 && now < nextGlobalSendNanos) {
-                deferUntil(queue, nextGlobalSendNanos);
-                continue;
-            }
-
-            StepResult result;
-            Exception failure = null;
-            try {
-                result = job.sendNextFragment(writableBytes);
-            } catch (Exception thrown) {
-                result = StepResult.complete();
-                failure = thrown;
-            }
-            if (failure != null) {
-                try {
-                    job.failed(failure);
-                } catch (Exception callbackFailure) {
-                    ysmu.LOG.error("Failed to report a YSM model transfer failure", callbackFailure);
-                }
-            }
-
-            if (result.bytesSent > 0 && rateLimit > 0) {
-                scheduleNextGlobalSend(result.bytesSent, rateLimit);
-            }
-            if (result.complete || failure != null || job.isCancelled()) {
-                finishHead(queue, job, true, failure);
-            } else {
-                finishHead(queue, job, false, null);
-            }
+    private static Settings settings() {
+        synchronized (Config.class) {
+            return new Settings(Config.DISPATCH_SOFT_LIMIT, Config.DISPATCH_HARD_LIMIT, Config.BANDWIDTH_LIMIT);
         }
     }
 
-    private static PlayerQueue awaitReadyQueue() {
-        synchronized (LOCK) {
-            while (true) {
-                promotePendingAdmissions();
-                if (CONNECTIONS.isEmpty()) {
-                    waitOnLock(EMPTY_POLL_MILLIS);
-                    continue;
-                }
+    record Settings(int softLimit, int hardLimit, long bytesPerSecond) {
 
-                long now = System.nanoTime();
-                long earliestRetry = Long.MAX_VALUE;
-                int count = CONNECTIONS.size();
-                for (int checked = 0; checked < count; checked++) {
-                    if (roundRobinIndex >= CONNECTIONS.size()) {
-                        roundRobinIndex = 0;
-                    }
-                    PlayerQueue queue = CONNECTIONS.get(roundRobinIndex++);
-                    if (queue.jobs.isEmpty()) {
-                        removeQueue(queue);
-                        checked--;
-                        count--;
-                        if (count == 0) {
-                            break;
-                        }
-                        continue;
-                    }
-                    if (queue.retryAtNanos <= now) {
-                        return queue;
-                    }
-                    earliestRetry = Math.min(earliestRetry, queue.retryAtNanos);
-                }
-
-                long wakeAt = earliestRetry;
-                long bandwidthLimit = effectiveBandwidthLimit();
-                if (bandwidthLimit > 0) {
-                    wakeAt = Math.min(wakeAt, nextGlobalSendNanos);
-                }
-                if (wakeAt == Long.MAX_VALUE) {
-                    waitOnLock(EMPTY_POLL_MILLIS);
-                } else {
-                    long waitNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(1), wakeAt - System.nanoTime());
-                    waitOnLock(Math.min(EMPTY_POLL_MILLIS, TimeUnit.NANOSECONDS.toMillis(waitNanos) + 1));
-                }
-            }
+        Settings {
+            if (softLimit < 1 || softLimit >= hardLimit || hardLimit > 256)
+                throw new IllegalArgumentException("Dispatch limits must satisfy 1 <= soft < hard <= 256");
+            if (bytesPerSecond != 0 && bytesPerSecond < 32 * 1024)
+                throw new IllegalArgumentException("Bandwidth must be 0 or at least 32 KiB/s");
         }
-    }
-
-    private static void waitOnLock(long millis) {
-        try {
-            LOCK.wait(Math.max(1L, millis));
-        } catch (InterruptedException ignored) {
-            // This is a daemon lifetime worker; an incidental interrupt should not discard accepted transfers.
-        }
-    }
-
-    private static void defer(PlayerQueue queue) {
-        deferUntil(queue, System.nanoTime() + WRITABLE_RETRY_NANOS);
-    }
-
-    private static void deferUntil(PlayerQueue queue, long timeNanos) {
-        synchronized (LOCK) {
-            if (isRegistered(queue)) {
-                long now = System.nanoTime();
-                long earliestRetry = Math.max(now + TimeUnit.MILLISECONDS.toNanos(1), timeNanos);
-                queue.retryAtNanos = Math.min(earliestRetry, now + CANCELLATION_CHECK_NANOS);
-                LOCK.notifyAll();
-            }
-        }
-    }
-
-    private static void finishHead(PlayerQueue queue, TransferJob job, boolean complete, Throwable failure) {
-        boolean close = false;
-        synchronized (LOCK) {
-            if (!isRegistered(queue) || queue.jobs.peekFirst() != job) {
-                return;
-            }
-            if (complete) {
-                queue.jobs.removeFirst();
-                queuedJobs--;
-                close = true;
-            } else {
-                queue.jobs.removeFirst();
-                queue.jobs.addLast(job);
-            }
-            queue.retryAtNanos = 0;
-            if (queue.jobs.isEmpty()) {
-                removeQueue(queue);
-            }
-            LOCK.notifyAll();
-        }
-        if (close) {
-            try {
-                job.close();
-            } catch (Exception closeFailure) {
-                ysmu.LOG.warn("Failed to close a YSM model transfer", closeFailure);
-            }
-        }
-    }
-
-    private static boolean isRegistered(PlayerQueue queue) {
-        return BY_CONNECTION.get(queue.player) == queue;
-    }
-
-    private static void removeQueue(PlayerQueue queue) {
-        BY_CONNECTION.remove(queue.player, queue);
-        int index = CONNECTIONS.indexOf(queue);
-        if (index >= 0) {
-            CONNECTIONS.remove(index);
-            if (index < roundRobinIndex) {
-                roundRobinIndex--;
-            }
-            if (roundRobinIndex >= CONNECTIONS.size()) {
-                roundRobinIndex = 0;
-            }
-        }
-    }
-
-    private static void promotePendingAdmissions() {
-        int count = PENDING_ADMISSIONS.size();
-        for (int i = 0; i < count; i++) {
-            PendingAdmission pending = PENDING_ADMISSIONS.removeFirst();
-            if (pending.job.isCancelled() || !isChannelOpen(pending.player)) {
-                queuedJobs--;
-                closeQuietly(pending.job);
-                continue;
-            }
-            PlayerQueue queue = BY_CONNECTION.get(pending.player);
-            if (queue == null) {
-                queue = new PlayerQueue(pending.player);
-                BY_CONNECTION.put(pending.player, queue);
-                CONNECTIONS.add(queue);
-            }
-            if (queue.jobs.size() < MAX_CONNECTION_JOBS) {
-                queue.jobs.addLast(pending.job);
-            } else {
-                PENDING_ADMISSIONS.addLast(pending);
-            }
-        }
-    }
-
-    private static void closeQuietly(TransferJob job) {
-        try {
-            job.close();
-        } catch (Exception closeFailure) {
-            ysmu.LOG.debug("Failed to close an unadmitted YSM transfer", closeFailure);
-        }
-    }
-
-    private static int writablePayloadBytes(EntityPlayerMP player, int desiredBytes) {
-        NetworkManager manager = getNetworkManager(player);
-        if (manager == null || !manager.isChannelOpen()) {
-            return 0;
-        }
-        if (manager.isLocalChannel()) {
-            return desiredBytes;
-        }
-        if (manager.channel() == null || !manager.channel()
-            .isWritable()) {
-            return 0;
-        }
-        // Netty 4.0 in the 1.7.10 host exposes only the channel-level water-mark signal; unlike upstream's Netty
-        // version it has no public pending-byte counter. isWritable() is therefore the available back-pressure gate.
-        return desiredBytes;
-    }
-
-    private static boolean isChannelOpen(EntityPlayerMP player) {
-        NetworkManager manager = getNetworkManager(player);
-        return manager != null && manager.isChannelOpen();
-    }
-
-    private static NetworkManager getNetworkManager(EntityPlayerMP player) {
-        NetHandlerPlayServer handler = player.playerNetServerHandler;
-        return handler == null ? null : handler.netManager;
-    }
-
-    private static long effectiveBandwidthLimit() {
-        int limit = Config.BANDWIDTH_LIMIT;
-        if (Config.LOW_BANDWIDTH_USAGE && limit <= 0) {
-            return 64L * 1024L;
-        }
-        return Math.max(0, limit);
-    }
-
-    private static void scheduleNextGlobalSend(long sentBytes, long bytesPerSecond) {
-        long now = System.nanoTime();
-        long delay = (long) Math.ceil((double) sentBytes * TimeUnit.SECONDS.toNanos(1) / bytesPerSecond);
-        synchronized (LOCK) {
-            nextGlobalSendNanos = saturatingAdd(Math.max(nextGlobalSendNanos, now), delay);
-            LOCK.notifyAll();
-        }
-    }
-
-    private static long saturatingAdd(long left, long right) {
-        return right > 0 && left > Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
     }
 
     public interface TransferJob {
 
         boolean isCancelled();
 
-        StepResult sendNextFragment(int writablePayloadBytes) throws Exception;
+        /** May be called again with the same cursor. Only submission may advance it. Null means exhausted. */
+        Fragment buildFragment(int maxFrameBytes) throws Exception;
+
+        default boolean onServerThread() {
+            return false;
+        }
 
         void failed(Throwable failure);
 
         void close() throws Exception;
     }
 
-    public static final class StepResult {
+    @FunctionalInterface
+    public interface Submission {
 
-        private static final StepResult COMPLETE = new StepResult(true, 0);
-        private static final StepResult YIELD = new StepResult(false, 0);
-        private final boolean complete;
-        private final int bytesSent;
+        /** False retires this request without charging bandwidth, e.g. after permission was revoked. */
+        boolean submit() throws Exception;
+    }
 
-        private StepResult(boolean complete, int bytesSent) {
-            this.complete = complete;
-            this.bytesSent = bytesSent;
-        }
+    public record Fragment(int bytes, boolean last, Submission submission) {
 
-        public static StepResult sent(int bytes) {
-            return new StepResult(false, Math.max(1, bytes));
-        }
-
-        public static StepResult complete() {
-            return COMPLETE;
-        }
-
-        public static StepResult yield() {
-            return YIELD;
+        public Fragment {
+            if (bytes <= 0 || bytes > MAX_FRAME_BYTES)
+                throw new IllegalArgumentException("Invalid YSM transfer frame length " + bytes);
+            Objects.requireNonNull(submission);
         }
     }
 
-    private static final class PlayerQueue {
+    interface Transport {
 
-        private final EntityPlayerMP player;
-        private final java.util.ArrayDeque<TransferJob> jobs = new java.util.ArrayDeque<>();
-        private long retryAtNanos;
+        Object identity();
 
-        private PlayerQueue(EntityPlayerMP player) {
-            this.player = player;
+        boolean open();
+
+        boolean writable();
+
+        int highWatermark();
+
+        long pendingBytes();
+    }
+
+    // ForgeTransportPort.java:13-41. Netty 4.0 exposes the configured high mark and isWritable(),
+    // but no public count of queued bytes. Never produce a network frame larger than the high mark.
+    private record ForgeTransport(EntityPlayerMP player, NetworkManager manager) implements Transport {
+
+        @Override
+        public Object identity() {
+            return manager;
+        }
+
+        @Override
+        public boolean open() {
+            return manager != null && manager.isChannelOpen()
+                && player.playerNetServerHandler != null
+                && player.playerNetServerHandler.netManager == manager
+                && ModelSession.active(player);
+        }
+
+        @Override
+        public boolean writable() {
+            return manager.isLocalChannel() || manager.channel()
+                .isWritable();
+        }
+
+        @Override
+        public int highWatermark() {
+            return manager.isLocalChannel() ? MAX_FRAME_BYTES
+                : manager.channel()
+                    .config()
+                    .getWriteBufferHighWaterMark();
+        }
+
+        @Override
+        public long pendingBytes() {
+            return 0;
         }
     }
 
-    private static final class PendingAdmission {
+    private static final class Batch {
 
-        private final EntityPlayerMP player;
-        private final TransferJob job;
+        final List<TransferJob> jobs;
+        int cursor;
 
-        private PendingAdmission(EntityPlayerMP player, TransferJob job) {
-            this.player = player;
-            this.job = job;
+        Batch(List<TransferJob> jobs) {
+            this.jobs = jobs;
+        }
+
+        TransferJob head() {
+            return jobs.get(cursor);
+        }
+    }
+
+    private static final class Session {
+
+        final Transport transport;
+        final ArrayDeque<Batch> batches = new ArrayDeque<>();
+        int count;
+        long retryAt;
+        boolean deferred;
+        boolean visiting;
+        volatile boolean closed;
+
+        Session(Transport transport) {
+            this.transport = transport;
+        }
+
+        TransferJob head() {
+            return batches.getFirst()
+                .head();
+        }
+
+        List<TransferJob> detach(boolean wholeBatch) {
+            var batch = batches.getFirst();
+            int first = batch.cursor;
+            batch.cursor = wholeBatch ? batch.jobs.size() : first + 1;
+            count -= batch.cursor - first;
+            if (batch.cursor == batch.jobs.size()) batches.removeFirst();
+            return batch.jobs.subList(first, batch.cursor);
+        }
+
+        List<TransferJob> detachAll() {
+            var packets = new ArrayList<TransferJob>(count);
+            while (!batches.isEmpty()) packets.addAll(detach(true));
+            return packets;
+        }
+    }
+
+    /** Package-private single visits also let the contract check exercise the real scheduler without a game. */
+    static final class Worker implements AutoCloseable {
+
+        private final Supplier<Settings> settings;
+        private final LongSupplier nanos;
+        private final Consumer<Runnable> server;
+        private final Map<Object, Session> sessions = new IdentityHashMap<>();
+        private final ArrayDeque<Session> ready = new ArrayDeque<>();
+        private final Thread producer;
+        private final Object pacing = new Object();
+        private volatile long nextSend;
+        private boolean closed;
+
+        Worker(Supplier<Settings> settings, LongSupplier nanos, Consumer<Runnable> server) {
+            this.settings = settings;
+            this.nanos = nanos;
+            this.server = server;
+            producer = new Thread(this::run, "YSM model transfer dispatcher");
+            producer.setDaemon(true);
+        }
+
+        synchronized void start() {
+            if (!closed && producer.getState() == Thread.State.NEW) producer.start();
+        }
+
+        boolean enqueue(Transport transport, List<? extends TransferJob> offered) {
+            List<TransferJob> jobs = List.copyOf(offered);
+            if (jobs.isEmpty() || !transport.open()
+                || jobs.stream()
+                    .anyMatch(TransferJob::isCancelled))
+                return false;
+            var identity = Objects.requireNonNull(transport.identity());
+            int hardLimit = settings.get()
+                .hardLimit();
+            synchronized (this) {
+                if (closed || !transport.open()) return false;
+                var session = sessions.get(identity);
+                if (jobs.size() > hardLimit - (session == null ? 0 : session.count)) return false;
+                if (session == null) {
+                    session = new Session(transport);
+                    sessions.put(identity, session);
+                    ready.addLast(session);
+                }
+                session.batches.addLast(new Batch(jobs));
+                session.count += jobs.size();
+                notifyAll();
+                return true;
+            }
+        }
+
+        synchronized int queued(Object identity) {
+            var session = sessions.get(identity);
+            return session == null ? 0 : session.count;
+        }
+
+        void disconnect(Object identity) {
+            List<TransferJob> retired;
+            synchronized (this) {
+                var session = sessions.remove(identity);
+                if (session == null) return;
+                session.closed = true;
+                ready.remove(session);
+                // A live visit can be in a file read. Its finally block takes the close duty instead.
+                retired = session.visiting ? List.of() : session.detachAll();
+                notifyAll();
+            }
+            closeDetached(retired);
+        }
+
+        private Session select() {
+            if (closed) return null;
+            long now = nanos.getAsLong();
+            for (int remaining = ready.size(); remaining > 0; remaining--) {
+                var session = ready.removeFirst();
+                if (session.retryAt == 0 || now - session.retryAt >= 0) {
+                    session.retryAt = 0;
+                    session.visiting = true;
+                    return session;
+                }
+                ready.addLast(session);
+            }
+            return null;
+        }
+
+        boolean dispatchOnce() {
+            var limits = settings.get();
+            Session session;
+            synchronized (this) {
+                session = select();
+                if (session == null) return false;
+                if (session.head()
+                    .onServerThread()) {
+                    session.visiting = false;
+                    session.deferred = true;
+                    server.accept(() -> {
+                        synchronized (this) {
+                            if (session.closed || !session.deferred) return;
+                            session.deferred = false;
+                            session.visiting = true;
+                        }
+                        visit(session, limits, true);
+                    });
+                    return true;
+                }
+            }
+            visit(session, limits, false);
+            return true;
+        }
+
+        private void visit(Session session, Settings limits, boolean onServerThread) {
+            try {
+                int budget;
+                synchronized (this) {
+                    budget = session.count >= limits.softLimit() ? 1 : Integer.MAX_VALUE;
+                }
+                while (budget > 0) {
+                    TransferJob job;
+                    synchronized (this) {
+                        if (session.closed || session.count == 0) return;
+                        job = session.head();
+                        if (job.onServerThread() != onServerThread) return;
+                    }
+                    var port = session.transport;
+                    try {
+                        if (!port.open()) {
+                            retire(session);
+                            return;
+                        }
+                        if (job.isCancelled()) {
+                            detach(session, true);
+                            continue;
+                        }
+                        if (paced(session, limits)) return;
+                        if (!port.writable()) {
+                            retry(session);
+                            return;
+                        }
+                        int high = Math.min(MAX_FRAME_BYTES, port.highWatermark());
+                        if (high <= 0) throw new IllegalStateException("Invalid channel high water mark " + high);
+                        var frame = job.buildFragment(high);
+                        if (frame == null) {
+                            detach(session, false);
+                            continue;
+                        }
+                        if (session.closed) return;
+                        // Preview visits and ordinary visits share the same submission clock.
+                        boolean submitted;
+                        synchronized (pacing) {
+                            if (session.closed) return;
+                            if (!port.open()) {
+                                retire(session);
+                                return;
+                            }
+                            if (job.isCancelled()) {
+                                submitted = false;
+                            } else {
+                                if (paced(session, limits)) return;
+                                high = port.highWatermark();
+                                long pending = port.pendingBytes();
+                                if (frame.bytes() > high || pending < 0)
+                                    throw new IllegalStateException("Resource frame exceeds channel capacity");
+                                if (!port.writable() || pending > high - frame.bytes()) {
+                                    retry(session);
+                                    return;
+                                }
+                                submitted = frame.submission()
+                                    .submit();
+                                if (submitted && limits.bytesPerSecond() != 0) {
+                                    long delay = (long) Math
+                                        .ceil(frame.bytes() * 1_000_000_000D / limits.bytesPerSecond());
+                                    nextSend = nanos.getAsLong() + delay;
+                                }
+                            }
+                        }
+                        if (!submitted || frame.last()) detach(session, !submitted);
+                        if (submitted) budget--;
+                    } catch (Exception failure) {
+                        // Only the failed request's remaining packets depend on this missing prefix.
+                        // Report before the preview lease queues its close on the game thread.
+                        try {
+                            job.failed(failure);
+                        } catch (RuntimeException callbackFailure) {
+                            ysmu.LOG.error("Failed to report resource dispatch failure", callbackFailure);
+                        }
+                        detach(session, true);
+                        return;
+                    }
+                }
+            } finally {
+                finishVisit(session);
+            }
+        }
+
+        private void retry(Session session) {
+            session.retryAt = nanos.getAsLong() + RETRY_NANOS;
+        }
+
+        private boolean paced(Session session, Settings limits) {
+            if (limits.bytesPerSecond() == 0 || nextSend == 0) return false;
+            long now = nanos.getAsLong();
+            long remaining = nextSend - now;
+            if (remaining <= 0) return false;
+            session.retryAt = now + Math.min(RETRY_NANOS, remaining);
+            return true;
+        }
+
+        private void detach(Session session, boolean batch) {
+            List<TransferJob> detached;
+            synchronized (this) {
+                detached = session.detach(batch);
+            }
+            closeDetached(detached);
+        }
+
+        private synchronized void retire(Session session) {
+            session.closed = true;
+            sessions.remove(session.transport.identity(), session);
+        }
+
+        private void finishVisit(Session session) {
+            List<TransferJob> retired;
+            synchronized (this) {
+                session.visiting = false;
+                if (session.closed || session.count == 0) {
+                    retire(session);
+                    retired = session.detachAll();
+                } else {
+                    ready.addLast(session);
+                    retired = List.of();
+                }
+                notifyAll();
+            }
+            closeDetached(retired);
+        }
+
+        private void run() {
+            while (true) {
+                synchronized (this) {
+                    if (closed) return;
+                }
+                try {
+                    if (dispatchOnce()) continue;
+                } catch (IllegalArgumentException invalidHotConfig) {
+                    // ResourceDispatchWorker.java:204-218 waits for a consistent configuration snapshot.
+                    synchronized (this) {
+                        if (closed) return;
+                        try {
+                            TimeUnit.NANOSECONDS.timedWait(this, RETRY_NANOS);
+                        } catch (InterruptedException ignored) {
+                            // The next loop observes close().
+                        }
+                    }
+                    continue;
+                }
+                synchronized (this) {
+                    if (closed) return;
+                    long wait = RETRY_NANOS;
+                    long now = nanos.getAsLong();
+                    for (var session : ready) wait = Math.min(wait, session.retryAt == 0 ? 0 : session.retryAt - now);
+                    if (wait <= 0) continue;
+                    try {
+                        if (ready.isEmpty()) wait();
+                        else TimeUnit.NANOSECONDS.timedWait(this, wait);
+                    } catch (InterruptedException ignored) {
+                        // close() owns shutdown. A spurious interruption does not discard accepted packets.
+                    }
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            var retired = new ArrayList<TransferJob>();
+            synchronized (this) {
+                closed = true;
+                for (var session : sessions.values()) {
+                    session.closed = true;
+                    if (!session.visiting) retired.addAll(session.detachAll());
+                }
+                sessions.clear();
+                ready.clear();
+                notifyAll();
+            }
+            closeDetached(retired);
+            boolean interrupted = false;
+            while (producer.isAlive()) {
+                try {
+                    producer.join();
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) Thread.currentThread()
+                .interrupt();
+        }
+
+        private static void closeDetached(List<? extends TransferJob> retired) {
+            for (var job : retired) {
+                try {
+                    job.close();
+                } catch (Exception failure) {
+                    ysmu.LOG.warn("Failed to close YSM resource transfer", failure);
+                }
+            }
         }
     }
 }

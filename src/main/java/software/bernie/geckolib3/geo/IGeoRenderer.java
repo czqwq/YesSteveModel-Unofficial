@@ -12,6 +12,7 @@ import javax.vecmath.Vector4f;
 
 import net.geckominecraft.client.renderer.GlStateManager;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.texture.ITextureObject;
 import net.minecraft.util.ResourceLocation;
@@ -125,8 +126,7 @@ public interface IGeoRenderer<T> {
 
             // builder.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
             tess.startDrawing(GL11.GL_QUADS);// , DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
-            MaterialDrawSession session = MaterialDrawSession
-                .begin(model.properties != null && Boolean.TRUE.equals(model.properties.getForceCulling()), type);
+            MaterialDrawSession session = MaterialDrawSession.begin(model, type, alpha);
             try {
                 // M4: the Rust emitter replaces the per-vertex Java loops only when every model-level
                 // condition holds (native geometry handle, no face-classifying material session, no
@@ -221,34 +221,21 @@ public interface IGeoRenderer<T> {
                     return;
                 }
 
-                // Per-bone render state, upstream's bone_color / bone_transparency / bone_glow. A bone that never sets
-                // them carries white, opaque and "not emissive", so every multiplication below is by one and the
-                // lighting branch is not taken: a model that uses none of these draws exactly as it did before.
+                // The initial appearance is white and opaque. Only ysmGlow bones start with
+                // a light override. Per-entity bone_glow can select ambient light on any bone.
                 float boneRed = red * bone.getRenderRed();
                 float boneGreen = green * bone.getRenderGreen();
                 float boneBlue = blue * bone.getRenderBlue();
-                float boneAlpha = alpha * bone.getRenderAlpha();
                 // The material segment classifies faces for a translucent or force-culled model. Its per-face draw
                 // needs the fixed-function lighting state that applies to this bone, and the material path is the one
                 // place that used to ask GL per face (`glIsEnabled`); carrying it in the segment instead keeps that
                 // state decision where it is already made and removes the per-face query.
                 MaterialDrawSession materialSession = MaterialDrawSession.active();
-                boolean emissive = bone.getRenderGlow() >= 0;
-                boolean savedLighting = emissive && GL11.glIsEnabled(GL11.GL_LIGHTING);
-                if (emissive) {
-                    // The fixed-function pipeline has no per-bone lightmap, so an emissive bone is simply drawn
-                    // unlit. Upstream's level selects a light value there; what a pack asks for by calling
-                    // bone_glow at all is that the bone glows, and the level is kept on the bone for a future
-                    // brightness mapping rather than being invented here.
-                    // Upstream writes packed_light per bone (native render_state_impl.inc:248-253). Our GL
-                    // lighting switch is sampled at submission, so finish plain vertices on both sides. This
-                    // does not drain classified faces: their stored lighting still travels with the sorted face.
-                    flushBatch(builder);
-                    GlStateManager.disableLighting();
-                    if (materialSession != null) {
-                        materialSession.setLit(false);
-                    }
-                }
+                int glow = bone.getRenderGlow();
+                boolean savedLighting = glow >= 0 && GL11.glIsEnabled(GL11.GL_LIGHTING);
+                float savedX = OpenGlHelper.lastBrightnessX;
+                float savedY = OpenGlHelper.lastBrightnessY;
+                if (glow >= 0) applyGlow(builder, materialSession, glow);
 
                 // Per-bone texture override: if this bone specifies a different texture,
                 // bind it before rendering cubes and restore afterwards.
@@ -267,19 +254,11 @@ public interface IGeoRenderer<T> {
                             if (materialSession != null) materialSession.setTexture(bone.textureOverride);
                         }
                     }
+                    float boneAlpha = materialSession == null ? alpha * bone.getRenderAlpha()
+                        : materialSession.boneAlpha(alpha, bone.getRenderTransparency());
                     renderBoneCubes(builder, bone, boneRed, boneGreen, boneBlue, boneAlpha);
                 } finally {
-                    if (emissive) {
-                        flushBatch(builder);
-                        if (savedLighting) {
-                            GlStateManager.enableLighting();
-                        } else {
-                            GlStateManager.disableLighting();
-                        }
-                        if (materialSession != null) {
-                            materialSession.setLit(savedLighting);
-                        }
-                    }
+                    if (glow >= 0) restoreGlow(builder, materialSession, savedLighting, savedX, savedY);
                     if (materialSession != null) materialSession.restoreSource(savedSource, savedMaterialTexture);
                     // Restore binding on failures too; otherwise the next bone can inherit an override.
                     if (savedTextureId >= 0) {
@@ -344,22 +323,18 @@ public interface IGeoRenderer<T> {
                 float boneRed = red * bone.getRenderRed();
                 float boneGreen = green * bone.getRenderGreen();
                 float boneBlue = blue * bone.getRenderBlue();
-                float boneAlpha = alpha * bone.getRenderAlpha();
                 MaterialDrawSession materialSession = MaterialDrawSession.active();
-                boolean emissive = bone.getRenderGlow() >= 0;
-                boolean savedLighting = emissive && GL11.glIsEnabled(GL11.GL_LIGHTING);
-                if (emissive) {
-                    // 与 renderRecursively 一致：固定管线没有逐骨骼光照图，发光骨骼就是不参与光照。
-                    flushBatch(builder);
-                    GlStateManager.disableLighting();
-                    if (materialSession != null) {
-                        materialSession.setLit(false);
-                    }
-                }
+                int glow = bone.getRenderGlow();
+                boolean savedLighting = glow >= 0 && GL11.glIsEnabled(GL11.GL_LIGHTING);
+                float savedX = OpenGlHelper.lastBrightnessX;
+                float savedY = OpenGlHelper.lastBrightnessY;
+                if (glow >= 0) applyGlow(builder, materialSession, glow);
 
                 try {
                     copyModelMatrix(MATRIX_STACK.getModelMatrix(), NATIVE_MODEL_MATRIX);
                     copyNormalMatrix(MATRIX_STACK.getNormalMatrix(), NATIVE_NORMAL_MATRIX);
+                    float boneAlpha = materialSession == null ? alpha * bone.getRenderAlpha()
+                        : materialSession.boneAlpha(alpha, bone.getRenderTransparency());
                     int colorArgb = packNativeColor(boneRed, boneGreen, boneBlue, boneAlpha);
                     if (!renderBoneCubesNative(
                         builder,
@@ -374,17 +349,7 @@ public interface IGeoRenderer<T> {
                         renderBoneCubes(builder, bone, boneRed, boneGreen, boneBlue, boneAlpha);
                     }
                 } finally {
-                    if (emissive) {
-                        flushBatch(builder);
-                        if (savedLighting) {
-                            GlStateManager.enableLighting();
-                        } else {
-                            GlStateManager.disableLighting();
-                        }
-                        if (materialSession != null) {
-                            materialSession.setLit(savedLighting);
-                        }
-                    }
+                    if (glow >= 0) restoreGlow(builder, materialSession, savedLighting, savedX, savedY);
                 }
             }
 
@@ -872,6 +837,27 @@ public interface IGeoRenderer<T> {
         out[8] = matrix.m22;
     }
 
+    // Native modules/gfx/src/renderer/render_state_impl.inc:248-253. Both lightmap axes
+    // use the requested level, including values below the ambient light. The GUI lightmap
+    // remains disabled by RenderUtil to preserve the host's night-vision behavior.
+    private static void applyGlow(Tessellator builder, MaterialDrawSession session, int glow) {
+        flushBatch(builder);
+        GlStateManager.disableLighting();
+        if (session != null) session.setLit(false);
+        OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, glow << 4, glow << 4);
+    }
+
+    private static void restoreGlow(Tessellator builder, MaterialDrawSession session, boolean lit, float x, float y) {
+        try {
+            flushBatch(builder);
+        } finally {
+            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, x, y);
+            if (lit) GlStateManager.enableLighting();
+            else GlStateManager.disableLighting();
+            if (session != null) session.setLit(lit);
+        }
+    }
+
     /**
      * 原生通道的逐骨骼颜色：与 {@code Tessellator.setColorRGBA_F} 完全相同的量化和钳制，然后按 Java
      * ARGB 顺序打包；Rust 侧只做字节重排（对应上游 {@code NativeRenderer.packColor}）。
@@ -894,9 +880,7 @@ public interface IGeoRenderer<T> {
         YsmRenderType type) {
         Tessellator builder = Tessellator.instance;
         builder.startDrawing(GL11.GL_QUADS);
-        MaterialDrawSession session = MaterialDrawSession.begin(
-            model != null && model.properties != null && Boolean.TRUE.equals(model.properties.getForceCulling()),
-            type);
+        MaterialDrawSession session = MaterialDrawSession.begin(model, type, 1.0F);
         try {
             renderRecursively(builder, animatable, root, 1, 1, 1, 1);
         } finally {

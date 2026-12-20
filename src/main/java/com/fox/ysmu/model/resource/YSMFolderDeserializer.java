@@ -3,22 +3,31 @@ package com.fox.ysmu.model.resource;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.stream.Stream;
 
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.ModelId;
+import com.fox.ysmu.model.catalog.ModelScanReport.Diagnostic;
+import com.fox.ysmu.model.catalog.ModelScanReport.Kind;
+import com.fox.ysmu.model.catalog.ModelScanReport.RawSourceFailure;
+import com.fox.ysmu.model.resource.mxc.PlayerPhysics;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.ysmu;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -33,9 +42,20 @@ public class YSMFolderDeserializer implements AutoCloseable {
     private static final String YSM_JSON = "ysm.json";
     private static final String MAIN_JSON = "main.json";
     private static final String ARM_JSON = "arm.json";
-    private static final String MAIN_ANIMATION_JSON = "main.animation.json";
-    private static final String ARM_ANIMATION_JSON = "arm.animation.json";
-    private static final String EXTRA_ANIMATION_JSON = "extra.animation.json";
+    // RawModelAssembler.java:66-67,256-274 and LegacyManifestBuilder.java:41-46 use exactly these domains.
+    public static final List<String> PLAYER_MAIN_ANIMATION_TYPES = List.of(
+        "main",
+        "arm",
+        "fp_arm",
+        "extra",
+        "tac",
+        "carryon",
+        "parcool",
+        "swem",
+        "slashblade",
+        "tlm",
+        "immersive_melodies",
+        "irons_spell_books");
 
     /**
      * The resource directories a manifest may rename with {@code files.sound_path} / {@code files.function_path} /
@@ -50,8 +70,10 @@ public class YSMFolderDeserializer implements AutoCloseable {
     private static final String DEFAULT_FUNCTION_PATH = "functions";
     private static final String DEFAULT_LANGUAGE_PATH = "lang";
 
+    private ModelHashCanonicalizer sources;
     private final Map<String, String> readFilesMd5Map = new TreeMap<>();
     private final Path rootPath;
+    private final boolean forExport;
     private final RawYsmModel model = new RawYsmModel();
     private String finalFolderHash = "";
     /** See {@link #DEFAULT_SOUND_PATH}; replaced by the manifest's declaration when it has one. */
@@ -61,7 +83,30 @@ public class YSMFolderDeserializer implements AutoCloseable {
     /** See {@link #DEFAULT_LANGUAGE_PATH}. */
     private String languagePath = DEFAULT_LANGUAGE_PATH;
 
+    private final List<Diagnostic> diagnostics = new ArrayList<>();
+
+    /** RawModelAssembler.java:151-171 returns the diagnostics of the particular source. */
+    public List<Diagnostic> diagnostics() {
+        return List.copyOf(diagnostics);
+    }
+
     public YSMFolderDeserializer(Path sourcePath) throws IOException {
+        this(sourcePath, false);
+    }
+
+    /**
+     * The 1.7 catalog can display the player after dropping a broken replacement. Export reopens the raw
+     * source because this catalog has no upstream ManagedContainer. Require every matched target and its
+     * declared images here, as in RawModelAssembler.java:332-377,500-530 and ModelInfoBuilder.java:71-78,132-135.
+     */
+    public static RawYsmModel readForExport(Path sourcePath) throws IOException {
+        try (var parser = new YSMFolderDeserializer(sourcePath, true)) {
+            return parser.deserialize();
+        }
+    }
+
+    private YSMFolderDeserializer(Path sourcePath, boolean forExport) throws IOException {
+        this.forExport = forExport;
         if (sourcePath == null || !Files.exists(sourcePath)) {
             throw new FileNotFoundException("Model source not found: " + sourcePath);
         }
@@ -77,10 +122,25 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     public RawYsmModel deserialize() throws IOException {
-        byte[] ysmJsonBytes = readResource(YSM_JSON);
+        sources = new ModelHashCanonicalizer();
+        try {
+            return readModel();
+        } finally {
+            // Release original bytes before the 1.7 scanner bakes its JSON or encrypted binary payload.
+            sources = null;
+        }
+    }
+
+    private RawYsmModel readModel() throws IOException {
+        byte[] ysmJsonBytes = readResource(YSM_JSON, "manifest");
         if (ysmJsonBytes != null) {
-            JsonObject ysmJson = parseObject(ysmJsonBytes, YSM_JSON);
-            parseYsmJson(ysmJson);
+            try {
+                parseYsmJson(parseObject(ysmJsonBytes, YSM_JSON));
+            } catch (RawSourceFailure failure) {
+                throw failure;
+            } catch (IOException | RuntimeException failure) {
+                throw new RawSourceFailure(YSM_JSON, failure.getMessage(), failure);
+            }
         } else {
             parseLegacyFormat();
         }
@@ -94,6 +154,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
         this.model.properties.sha256 = this.finalFolderHash;
         this.model.footer.version = 65535;
         validateMainPlayerModel();
+        // RawModelAssembler.java:147-154. Resolve only after all source reads, including common assets.
+        if (model.properties.stableModelId.isEmpty()) model.properties.stableModelId = sources.modelId();
         return this.model;
     }
 
@@ -104,7 +166,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return this.finalFolderHash;
     }
 
-    private byte[] readResource(String relativePath) throws IOException {
+    private byte[] readResource(String relativePath, String role) throws IOException {
         if (relativePath == null || relativePath.isEmpty()) {
             return null;
         }
@@ -114,10 +176,24 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (!target.startsWith(this.rootPath) || !Files.isRegularFile(target)) {
             return null;
         }
-        byte[] data = Files.readAllBytes(target);
+        byte[] data = StorageFile.readAllBytes(target, StorageFile.Target.MODEL);
+        sources.add(role, relativePath, data);
         if (!this.readFilesMd5Map.containsKey(normalizedRelative)) {
             this.readFilesMd5Map.put(normalizedRelative, md5Hex(data));
         }
+        return data;
+    }
+
+    /** RawModelSource.java:41-58 and RawModelAssembler.java:434-449. Keep a required member's path separate. */
+    private byte[] requiredResource(String path, String role) throws IOException {
+        if (path == null || path.isBlank()) throw new RawSourceFailure(YSM_JSON, "Missing " + role + " path", null);
+        byte[] data;
+        try {
+            data = readResource(path, role);
+        } catch (IOException | RuntimeException failure) {
+            throw new RawSourceFailure(path, failure.getMessage(), failure);
+        }
+        if (data == null) throw new RawSourceFailure(path, "Missing " + role + " file: " + path, null);
         return data;
     }
 
@@ -144,6 +220,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (hasObject(ysmJson, "metadata")) {
             parseMetadata(ysmJson.getAsJsonObject("metadata"));
         }
+        this.model.properties.defaultTexture = "";
         if (hasObject(ysmJson, "properties")) {
             parseProperties(ysmJson.getAsJsonObject("properties"));
         }
@@ -156,11 +233,17 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (hasObject(files, "player")) {
             parseMainEntity(files.getAsJsonObject("player"));
         }
-        if (files.has("vehicles")) {
-            parseSubEntities(files.get("vehicles"), this.model.vehicles, "vehicle");
-        }
         if (files.has("projectiles")) {
             parseSubEntities(files.get("projectiles"), this.model.projectiles, "projectile");
+        }
+        // RawModelAssembler.java:312-345 treats files.arrow as one additional replaced target.
+        if (hasObject(files, "arrow")) {
+            JsonArray arrow = new JsonArray();
+            arrow.add(files.get("arrow"));
+            parseSubEntities(arrow, this.model.projectiles, "arrow");
+        }
+        if (files.has("vehicles")) {
+            parseSubEntities(files.get("vehicles"), this.model.vehicles, "vehicle");
         }
     }
 
@@ -178,7 +261,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
      */
     private void parseResourcePaths(JsonObject files) {
         String declaredSoundPath = getStr(files, "sound_path", "");
-        if (declaredSoundPath.isEmpty() && hasObject(files, "player")) {
+        if (declaredSoundPath.isBlank() && hasObject(files, "player")) {
             declaredSoundPath = getStr(files.getAsJsonObject("player"), "sound_path", "");
         }
         this.soundPath = normalizeResourceRoot(declaredSoundPath, DEFAULT_SOUND_PATH);
@@ -188,7 +271,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
 
     /**
      * A manifest-declared resource root, or {@code defaultPath} when it is absent/blank or unusable. Usable means a
-     * relative path that stays inside the model directory: {@link #readResource(String)} reads relative to
+     * relative path that stays inside the model directory: {@link #readResource(String, String)} reads relative to
      * {@link #rootPath} and refuses to escape it, so a declaration like {@code ../sounds} is dropped here rather than
      * turning every resource read into a silent miss.
      */
@@ -209,11 +292,14 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private void parseMetadata(JsonObject metaObj) throws IOException {
+        this.model.metadata.declared = true;
         this.model.metadata.name = getStr(metaObj, "name", "");
         this.model.metadata.tips = getStr(metaObj, "tips", "");
+        // ModelInfoBuilder.java:80-86,112-118 defaults the license only for declared metadata.
+        this.model.metadata.licenseType = "All Rights Reserved";
         if (hasObject(metaObj, "license")) {
             JsonObject license = metaObj.getAsJsonObject("license");
-            this.model.metadata.licenseType = getStr(license, "type", "");
+            this.model.metadata.licenseType = getStr(license, "type", this.model.metadata.licenseType);
             this.model.metadata.licenseDescription = getStr(license, "desc", "");
         }
 
@@ -231,8 +317,9 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     copyStringMap(authorObj.getAsJsonObject("contact"), author.contacts);
                 }
                 author.avatar = getStr(authorObj, "avatar", "");
-                if (!author.avatar.isEmpty()) {
-                    byte[] avatarData = readResource(author.avatar);
+                if (!author.avatar.isBlank()) {
+                    byte[] avatarData = forExport ? requiredResource(author.avatar, "avatar")
+                        : readResource(author.avatar, "avatar");
                     if (avatarData != null) {
                         author.avatarImage = parseImage(author.name, avatarData);
                     }
@@ -256,16 +343,35 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return value.getAsString();
     }
 
+    // Upstream manifest/settings/ModelProperties.java:43-55,77-92 rejects explicit null and coercions.
+    private static Boolean optionalUpdate(JsonObject properties, String key) throws IOException {
+        JsonElement value = properties.get(key);
+        if (value == null) return null;
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive()
+            .isBoolean()) {
+            throw new IOException("Expected boolean at properties." + key);
+        }
+        return value.getAsBoolean();
+    }
+
     private void parseProperties(JsonObject propsObj) throws IOException {
+        model.properties.individualExtraPlayerUpdate = optionalUpdate(propsObj, "individual_extra_player_update");
+        model.properties.individualShadowPlayerUpdate = optionalUpdate(propsObj, "individual_shadow_player_update");
         String originVer = getStr(propsObj, "origin_ver", getStr(propsObj, "originVer", ""));
         if (!originVer.isBlank()) this.model.properties.originVer = originVer;
         this.model.properties.widthScale = (float) getDouble(propsObj, "width_scale", 0.7d);
         this.model.properties.heightScale = (float) getDouble(propsObj, "height_scale", 0.7d);
-        this.model.properties.defaultTexture = getStr(propsObj, "default_texture", "default");
+        this.model.properties.defaultTexture = getStr(propsObj, "default_texture", "");
         this.model.properties.previewAnimation = getStr(propsObj, "preview_animation", "");
         this.model.properties.isFree = getBool(propsObj, "free", false);
         this.model.properties.renderLayersFirst = getBool(propsObj, "render_layers_first", false);
-        this.model.properties.allCutout = getBool(propsObj, "all_cutout", false);
+        // ModelProperties.java:54-55. Gson binds both spellings in document order.
+        for (var property : propsObj.entrySet()) {
+            String key = property.getKey();
+            if ("force_culling".equals(key) || "all_cutout".equals(key)) {
+                this.model.properties.allCutout = getBool(propsObj, key, this.model.properties.allCutout);
+            }
+        }
         this.model.properties.disablePreviewRotation = getBool(propsObj, "disable_preview_rotation", false);
         this.model.properties.guiNoLighting = getBool(propsObj, "gui_no_lighting", false);
         this.model.properties.mergeMultilineExpr = getBool(propsObj, "merge_multiline_expr", false);
@@ -293,8 +399,11 @@ public class YSMFolderDeserializer implements AutoCloseable {
             parseExtraAnimationButtons(propsObj.getAsJsonArray("extra_animation_buttons"));
         }
 
-        loadGuiImage(this.model.properties.guiForeground, "gui_foreground");
-        loadGuiImage(this.model.properties.guiBackground, "gui_background");
+        loadGuiImage(propsObj, this.model.properties.guiForeground, "gui_foreground");
+        loadGuiImage(propsObj, this.model.properties.guiBackground, "gui_background");
+        // RawModelAssembler.java:420-431 includes optional source previews even during a hash-only scan.
+        model.iconImage = readResource(getStr(propsObj, "icon", ""), "icon");
+        this.model.previewImage = readResource(getStr(propsObj, "thumbnail", ""), "thumbnail");
     }
 
     private void parseExtraAnimationButtons(JsonArray buttons) {
@@ -306,6 +415,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
             RawYsmModel.ExtraAnimationButton button = new RawYsmModel.ExtraAnimationButton();
             button.id = getStr(buttonObj, "id", "");
             button.name = getStr(buttonObj, "name", "");
+            button.sound = getStr(buttonObj, "sound", "");
             button.description = getStr(buttonObj, "description", "");
             if (hasArray(buttonObj, "config_forms")) {
                 for (JsonElement formElem : buttonObj.getAsJsonArray("config_forms")) {
@@ -335,13 +445,19 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
     }
 
-    private void loadGuiImage(String path, String id) throws IOException {
+    private void loadGuiImage(JsonObject properties, String path, String id) throws IOException {
         if (path == null || path.isEmpty()) {
+            if (forExport && properties.has(id)
+                && !properties.get(id)
+                    .isJsonNull()) {
+                throw new RawSourceFailure(YSM_JSON, "Missing " + id + " path", null);
+            }
             return;
         }
-        byte[] data = readResource(path);
+        String role = "gui_background".equals(id) ? "gui-background" : "gui-foreground";
+        byte[] data = forExport ? requiredResource(path, role) : readResource(path, role);
         if (data == null) {
-            data = readResource("background/" + id + ".png");
+            data = readResource("background/" + id + ".png", role);
         }
         if (data != null) {
             this.model.properties.backgroundImages.add(parseImage(id, data));
@@ -353,73 +469,54 @@ public class YSMFolderDeserializer implements AutoCloseable {
             throw new IOException("OpenYSM player section is missing model object");
         }
         JsonObject modelObj = playerObj.getAsJsonObject("model");
-        if (modelObj.has("main")) {
-            byte[] data = readResource(
-                modelObj.get("main")
-                    .getAsString());
-            if (data != null) {
-                this.model.mainEntity.mainModel = parseGeometry(
-                    data,
-                    1,
-                    modelObj.get("main")
-                        .getAsString());
+        String main = getStr(modelObj, "main", "");
+        String arm = getStr(modelObj, "arm", "");
+        this.model.mainEntity.mainModel = parseGeometry(requiredResource(main, "model"), 1, main);
+        this.model.mainEntity.armModel = parseGeometry(requiredResource(arm, "model"), 2, arm);
+        if (playerObj.has("physics") && !playerObj.get("physics")
+            .isJsonNull()) {
+            var reference = playerObj.get("physics");
+            if (!reference.isJsonPrimitive() || !reference.getAsJsonPrimitive()
+                .isString()
+                || reference.getAsString()
+                    .trim()
+                    .isEmpty())
+                throw new IOException("Invalid files.player.physics");
+            String file = reference.getAsString();
+            byte[] data = requiredResource(file, "physics");
+            try {
+                this.model.mainEntity.physics = PlayerPhysics
+                    .parse(this.model.modelId, file, data, this.model.mainEntity.mainModel, diagnostics::add);
+            } catch (IOException | RuntimeException failure) {
+                throw new RawSourceFailure(file, failure.getMessage(), failure);
             }
         }
-        if (modelObj.has("arm")) {
-            byte[] data = readResource(
-                modelObj.get("arm")
-                    .getAsString());
-            if (data != null) {
-                this.model.mainEntity.armModel = parseGeometry(
-                    data,
-                    2,
-                    modelObj.get("arm")
-                        .getAsString());
-            }
-        }
-
         if (playerObj.has("texture")) {
             Iterable<JsonElement> textureElements = asIterable(playerObj.get("texture"));
             for (JsonElement elem : textureElements) {
                 parseTextureReference(elem, this.model.mainEntity.textures);
             }
+            // RawModelAssembler.java:289-296 derives the default from the first declared player's texture.
+            if (model.properties.defaultTexture.isEmpty() && !model.mainEntity.textures.isEmpty())
+                model.properties.defaultTexture = model.mainEntity.textures.keySet()
+                    .iterator()
+                    .next();
         }
 
         if (hasObject(playerObj, "animation")) {
             JsonObject animObj = playerObj.getAsJsonObject("animation");
-            for (Map.Entry<String, JsonElement> entry : animObj.entrySet()) {
-                if (!entry.getValue()
-                    .isJsonPrimitive()) {
-                    continue;
-                }
-                byte[] animData = readResource(
-                    entry.getValue()
-                        .getAsString());
-                if (animData != null) {
-                    RawYsmModel.RawAnimationFile animationFile = parseAnimations(animData);
-                    animationFile.sourceJson = animData;
-                    animationFile.fileHash = sha256Hex(animData);
-                    animationFile.animType = getAnimTypeFromKey(entry.getKey());
-                    this.model.mainEntity.animationFiles.put(entry.getKey(), animationFile);
-                }
+            for (String domain : PLAYER_MAIN_ANIMATION_TYPES) {
+                JsonElement reference = animObj.get(domain);
+                if (reference == null || reference.isJsonNull()) continue;
+                var file = readAnimation(reference.getAsString());
+                file.animType = getAnimTypeFromKey(domain);
+                this.model.mainEntity.animationFiles.put(domain, file);
             }
         }
 
         if (hasArray(playerObj, "animation_controllers")) {
             for (JsonElement elem : playerObj.getAsJsonArray("animation_controllers")) {
-                if (!elem.isJsonPrimitive()) {
-                    continue;
-                }
-                String path = elem.getAsString();
-                byte[] data = readResource(path);
-                if (data != null) {
-                    RawYsmModel.RawAnimationControllerFile file = new RawYsmModel.RawAnimationControllerFile();
-                    file.name = extractFileName(path);
-                    file.hash = sha256Hex(data);
-                    file.sourceJson = data;
-                    parseAnimationControllers(data, file.controllers);
-                    this.model.mainEntity.animationControllerFiles.add(file);
-                }
+                this.model.mainEntity.animationControllerFiles.add(readController(elem.getAsString()));
             }
         }
     }
@@ -435,25 +532,20 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     .get("uv")
                     .getAsString();
             }
-        if (texturePath == null || texturePath.isEmpty()) {
-            return;
-        }
-        byte[] textureData = readResource(texturePath);
-        if (textureData == null) {
-            return;
-        }
-
+        byte[] textureData = requiredResource(texturePath, "texture");
         RawYsmModel.RawTexture texture = parseTexture(texturePath, textureData);
         if (elem.isJsonObject()) {
             JsonObject obj = elem.getAsJsonObject();
-            if (obj.has("normal")) {
+            if (obj.has("normal") && !obj.get("normal")
+                .isJsonNull()) {
                 addSubTexture(
                     texture,
                     obj.get("normal")
                         .getAsString(),
                     1);
             }
-            if (obj.has("specular")) {
+            if (obj.has("specular") && !obj.get("specular")
+                .isJsonNull()) {
                 addSubTexture(
                     texture,
                     obj.get("specular")
@@ -465,10 +557,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private void addSubTexture(RawYsmModel.RawTexture texture, String path, int specularType) throws IOException {
-        byte[] data = readResource(path);
-        if (data == null) {
-            return;
-        }
+        if (path.isBlank()) return;
+        byte[] data = requiredResource(path, specularType == 1 ? "texture/normal" : "texture/specular");
         ModelImageConverter.Result converted = ModelImageConverter.toPng(data, path);
         RawYsmModel.RawTexture.SubTexture subTexture = new RawYsmModel.RawTexture.SubTexture();
         subTexture.specularType = specularType;
@@ -500,11 +590,11 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (!sectionElem.isJsonArray() && !sectionElem.isJsonObject()) {
             return;
         }
-        List<JsonObject> items = new ArrayList<>();
+        Map<String, JsonObject> items = new LinkedHashMap<>();
         if (sectionElem.isJsonArray()) {
             for (JsonElement elem : sectionElem.getAsJsonArray()) {
                 if (elem.isJsonObject()) {
-                    items.add(elem.getAsJsonObject());
+                    items.put(defaultIdentifier + "_" + items.size(), elem.getAsJsonObject());
                 }
             }
         } else {
@@ -512,63 +602,62 @@ public class YSMFolderDeserializer implements AutoCloseable {
             for (Map.Entry<String, JsonElement> entry : object.entrySet()) {
                 if (entry.getValue()
                     .isJsonObject()) {
-                    JsonObject item = entry.getValue()
-                        .getAsJsonObject();
-                    if (!item.has("match")) {
-                        item.addProperty("__temp_identifier", entry.getKey());
-                    }
-                    items.add(item);
+                    items.put(
+                        entry.getKey(),
+                        entry.getValue()
+                            .getAsJsonObject());
                 }
             }
         }
 
-        int index = 0;
-        for (JsonObject item : items) {
-            // 单个子实体（载具/投掷物）失败不得拖垮整个玩家模型：01_taisho_maid 的 models/foxcar.json 声明
-            // format_version 1.21.0，以前会让整只"酒狐"从模型列表里消失；现在只丢这一个子实体。
-            String identifier = getStr(item, "__temp_identifier", defaultIdentifier + "_" + index);
+        for (var entry : items.entrySet()) {
+            JsonObject item = entry.getValue();
+            // Catalog scans tolerate a broken replacement so the player remains usable on 1.7.
+            // Export must surface that failure before replacing the destination file.
+            String identifier = entry.getKey();
             try {
                 RawYsmModel.RawSubEntity sub = new RawYsmModel.RawSubEntity();
                 sub.identifier = identifier;
-                if (item.has("match")) {
-                    sub.matchIds = readStringArray(item.get("match"));
+                String[] matches = item.has("match") && !item.get("match")
+                    .isJsonNull() ? readStringArray(item.get("match")) : new String[0];
+                // ModelFilesWarper.java:94-103 appends the object key even if a match list already exists.
+                if (sectionElem.isJsonObject()) {
+                    matches = Arrays.copyOf(matches, matches.length + 1);
+                    matches[matches.length - 1] = identifier;
                 }
-                if (item.has("model")) {
-                    byte[] modelData = readResource(
-                        item.get("model")
-                            .getAsString());
-                    if (modelData != null) {
-                        sub.model = parseGeometry(
-                            modelData,
-                            0,
-                            item.get("model")
-                                .getAsString());
-                    }
-                }
+                if (matches.length == 0) continue;
+                sub.matchIds = matches;
+                String modelPath = getStr(item, "model", "");
+                sub.model = parseGeometry(requiredResource(modelPath, "model"), 0, modelPath);
                 if (item.has("texture")) {
                     for (JsonElement textureElem : asIterable(item.get("texture"))) {
                         parseTextureReference(textureElem, sub.textures);
                     }
                 }
+                if (forExport && sub.textures.isEmpty()) {
+                    throw new RawSourceFailure(YSM_JSON, "Missing texture for " + identifier, null);
+                }
                 if (item.has("animation")) {
                     for (JsonElement animElem : asIterable(item.get("animation"))) {
                         if (!animElem.isJsonPrimitive()) {
+                            if (forExport) {
+                                throw new RawSourceFailure(YSM_JSON, "Invalid animation for " + identifier, null);
+                            }
                             continue;
                         }
-                        byte[] animData = readResource(animElem.getAsString());
-                        if (animData != null) {
-                            RawYsmModel.RawAnimationFile animationFile = parseAnimations(animData);
-                            animationFile.sourceJson = animData;
-                            animationFile.fileHash = sha256Hex(animData);
-                            sub.animationFiles.put(extractFileName(animElem.getAsString()), animationFile);
-                        }
+                        String animation = animElem.getAsString();
+                        if (!animation.isBlank())
+                            sub.animationFiles.put(extractFileName(animation), readAnimation(animation));
                     }
                 }
+                // RawModelAssembler.java:342-345,363-365 uses the same controller loader for replaced targets.
+                String controller = getStr(item, "controller", "");
+                if (!controller.isBlank()) sub.animationControllerFiles.add(readController(controller));
                 targetMap.put(sub.identifier, sub);
-            } catch (Exception e) {
+            } catch (IOException | RuntimeException e) {
+                if (forExport) throw e;
                 ysmu.LOG.warn("Skipping {} '{}' of model {}: it cannot be parsed", defaultIdentifier, identifier, e);
             }
-            index++;
         }
     }
 
@@ -590,11 +679,12 @@ public class YSMFolderDeserializer implements AutoCloseable {
         JsonObject root;
         try {
             root = parseObject(data, sourcePath);
+            validateGeometryDocument(root, sourcePath);
         } catch (RuntimeException malformed) {
-            // The removed Jackson bind used to report syntax errors as IOException before this point.
-            throw new IOException("Invalid geometry JSON " + sourcePath, malformed);
+            throw new RawSourceFailure(sourcePath, "Invalid geometry JSON " + sourcePath, malformed);
+        } catch (IOException invalid) {
+            throw new RawSourceFailure(sourcePath, invalid.getMessage(), invalid);
         }
-        validateGeometryDocument(root, sourcePath);
 
         RawYsmModel.RawGeometry geometry = new RawYsmModel.RawGeometry();
         geometry.modelType = modelType;
@@ -608,6 +698,17 @@ public class YSMFolderDeserializer implements AutoCloseable {
             geometry.visibleBoundsWidth = (float) getDouble(description, "visible_bounds_width", 0d);
             geometry.visibleBoundsHeight = (float) getDouble(description, "visible_bounds_height", 0d);
             geometry.visibleBoundsOffset = getFloatArray(description, "visible_bounds_offset", 3);
+            // RawModelAssembler.java:246-251 and GeometryDescription.java:23-27. Only the player's main
+            // geometry supplies defaults. An explicit, non-default manifest value wins independently per axis.
+            if (modelType == 1) {
+                var properties = this.model.properties;
+                if (properties.heightScale == 0.7f) {
+                    properties.heightScale = (float) getDouble(description, "ysm_height_scale", 0.7d);
+                }
+                if (properties.widthScale == 0.7f) {
+                    properties.widthScale = (float) getDouble(description, "ysm_width_scale", 0.7d);
+                }
+            }
         }
         JsonArray bones = findGeometryBones(root);
         if (bones != null) {
@@ -967,6 +1068,11 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private RawYsmModel.RawAnimationFile parseAnimations(byte[] data) {
+        return parseAnimations(data, this.model.properties.mergeMultilineExpr);
+    }
+
+    /** Also used by the MXC default-animation contract to read packaged files without a mutable catalog. */
+    public static RawYsmModel.RawAnimationFile parseAnimations(byte[] data, boolean mergeLines) {
         RawYsmModel.RawAnimationFile file = new RawYsmModel.RawAnimationFile();
         JsonObject root = parseObject(data, "animation");
         if (!hasObject(root, "animations")) {
@@ -980,9 +1086,6 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 .isJsonObject()) {
                 JsonObject animObj = entry.getValue()
                     .getAsJsonObject();
-                // M-20（非目标）：`animation_length` 缺失时的默认值仍按 dev 保持 0d，
-                // 与参考实现的 Float.POSITIVE_INFINITY 不同，本阶段不改。
-                animation.length = (float) getDouble(animObj, "animation_length", 0d);
                 animation.loopMode = parseLoopMode(animObj.get("loop"));
                 // Bedrock's per-animation playback rate and custom time advance. Both are "number or MoLang
                 // expression", so they are carried as text: the engine's Animation fields are Strings and its own
@@ -997,9 +1100,10 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     if (blend.isJsonPrimitive() && blend.getAsJsonPrimitive()
                         .isNumber()) {
                         animation.blendWeight = blend.getAsFloat();
-                    } else {
-                        animation.blendWeight = blend.getAsString();
-                    }
+                    } else if (blend.isJsonPrimitive() && blend.getAsJsonPrimitive()
+                        .isString()) {
+                            animation.blendWeight = blend.getAsString();
+                        }
                 }
                 if (hasObject(animObj, "bones")) {
                     for (Map.Entry<String, JsonElement> boneEntry : animObj.getAsJsonObject("bones")
@@ -1019,7 +1123,13 @@ public class YSMFolderDeserializer implements AutoCloseable {
                         animation.boneAnimations.add(bone);
                     }
                 }
-                parseTimeline(animObj, animation, this.model.properties.mergeMultilineExpr);
+                // Animation.java:62-80,194-202. A missing duration follows the last bone key, not the
+                // last instruction or sound. Transport keeps seconds until the final builder writes ticks.
+                var length = animObj.get("animation_length");
+                animation.length = length != null && length.isJsonPrimitive()
+                    && length.getAsJsonPrimitive()
+                        .isNumber() ? length.getAsFloat() : inferredDuration(animation);
+                parseTimeline(animObj, animation, mergeLines);
                 parseSoundEffects(animObj, animation);
             }
             file.animations.put(animation.name, animation);
@@ -1027,7 +1137,17 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return file;
     }
 
-    /** M-02:把一条骨骼轨道的 JSON 关键帧解析成内部 {@link RawYsmModel.RawKeyframe} 列表。 */
+    private static float inferredDuration(RawYsmModel.RawAnimation animation) {
+        float duration = 0;
+        for (var bone : animation.boneAnimations) {
+            for (var channel : List.of(bone.rotation, bone.position, bone.scale)) {
+                if (!channel.isEmpty()) duration = Math.max(duration, channel.get(channel.size() - 1).timestamp);
+            }
+        }
+        return duration == 0 ? Float.MAX_VALUE / 20f : duration;
+    }
+
+    /** BoneKeyFrameList.java:28-94 normalizes scalar, vector/easing and pre/post/lerp_mode keyframes. */
     private static void parseChannelToKeyframes(JsonObject boneObj, String channel,
         List<RawYsmModel.RawKeyframe> target) {
         JsonElement channelElem = boneObj.get(channel);
@@ -1059,27 +1179,22 @@ public class YSMFolderDeserializer implements AutoCloseable {
             JsonElement value = entry.getValue();
             if (value != null && value.isJsonObject()) {
                 JsonObject valueObj = value.getAsJsonObject();
-                if (valueObj.has("lerp_mode") && !valueObj.get("lerp_mode")
-                    .isJsonNull()) {
-                    String lerpMode = valueObj.get("lerp_mode")
-                        .getAsString();
-                    if ("catmullrom".equals(lerpMode)) {
-                        keyframe.interpolationMode = 2;
-                    } else if ("step".equals(lerpMode)) {
-                        keyframe.interpolationMode = 1;
-                    }
+                boolean vector = valueObj.has("vector") && !valueObj.get("vector")
+                    .isJsonNull();
+                var easing = valueObj.get(vector ? "easing" : "lerp_mode");
+                if (easing != null && easing.isJsonPrimitive() && "catmullrom".equalsIgnoreCase(easing.getAsString()))
+                    keyframe.interpolationMode = 2;
+                if (vector) {
+                    keyframe.postData = molangArray(valueObj.get("vector"));
                 } else {
-                    keyframe.interpolationMode = 1;
-                }
-                if (valueObj.has("pre") && valueObj.has("post")) {
-                    keyframe.hasPreData = true;
-                    keyframe.preData = molangArray(valueObj.get("pre"));
-                    keyframe.postData = molangArray(valueObj.get("post"));
-                } else {
-                    keyframe.hasPreData = false;
-                    keyframe.postData = molangArray(
-                        valueObj.has("post") ? valueObj.get("post")
-                            : valueObj.has("pre") ? valueObj.get("pre") : valueObj);
+                    boolean pre = valueObj.has("pre") && !valueObj.get("pre")
+                        .isJsonNull();
+                    boolean post = valueObj.has("post") && !valueObj.get("post")
+                        .isJsonNull();
+                    if (!pre && !post) throw new IllegalArgumentException("Expected pre or post at " + entry.getKey());
+                    keyframe.hasPreData = pre && post;
+                    if (keyframe.hasPreData) keyframe.preData = molangArray(valueObj.get("pre"));
+                    keyframe.postData = molangArray(valueObj.get(post ? "post" : "pre"));
                 }
             } else {
                 keyframe.hasPreData = false;
@@ -1120,7 +1235,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                         event.events.add(line.getAsString());
                     }
                 }
-                if (mergeLines) {
+                if (mergeLines && merged.length() > 0) {
                     event.events.add(merged.toString());
                 }
             } else if (value != null && value.isJsonPrimitive()
@@ -1140,19 +1255,17 @@ public class YSMFolderDeserializer implements AutoCloseable {
         for (Map.Entry<String, JsonElement> entry : animObj.getAsJsonObject("sound_effects")
             .entrySet()) {
             float timestamp = parseTimestamp(entry.getKey());
-            if (timestamp < 0f || !entry.getValue()
-                .isJsonObject()) {
-                continue;
+            if (timestamp < 0f) continue;
+            // Animation.java:153-178. An array denotes multiple sounds at exactly the same instant.
+            for (var value : asIterable(entry.getValue())) {
+                if (!value.isJsonObject()) throw new IllegalArgumentException("Expected a sound effect object");
+                var effect = new RawYsmModel.RawSoundEffect();
+                effect.timestamp = timestamp;
+                effect.effectName = getStr(value.getAsJsonObject(), "effect", "");
+                animation.soundEffects.add(effect);
             }
-            RawYsmModel.RawSoundEffect effect = new RawYsmModel.RawSoundEffect();
-            effect.timestamp = timestamp;
-            effect.effectName = getStr(
-                entry.getValue()
-                    .getAsJsonObject(),
-                "effect",
-                "");
-            animation.soundEffects.add(effect);
         }
+        animation.soundEffects.sort(Comparator.comparingDouble(effect -> effect.timestamp));
     }
 
     /** Keyframe/timeline 的时间键，非法键返回 -1 以便调用方跳过。 */
@@ -1164,37 +1277,24 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
     }
 
+    /** Vector3v.java:24-41 and UnionValue.java:35-45 retain scalar arity through the MXC compiler. */
     private static Object[] molangArray(JsonElement elem) {
-        Object[] values = new Object[] { 0f, 0f, 0f };
-        if (elem == null || elem.isJsonNull()) {
-            return values;
-        }
-        if (elem.isJsonArray()) {
-            JsonArray array = elem.getAsJsonArray();
-            for (int i = 0; i < Math.min(3, array.size()); i++) {
-                JsonElement value = array.get(i);
-                if (value.isJsonPrimitive() && value.getAsJsonPrimitive()
-                    .isNumber()) {
-                    values[i] = value.getAsFloat();
-                } else {
-                    values[i] = value.getAsString();
-                }
-            }
-        } else {
-            Object scalar = elem.isJsonPrimitive() && elem.getAsJsonPrimitive()
-                .isNumber() ? elem.getAsFloat() : elem.getAsString();
-            values[0] = scalar;
-            values[1] = scalar;
-            values[2] = scalar;
+        JsonArray array = elem.isJsonArray() ? elem.getAsJsonArray() : null;
+        int size = array == null ? 1 : array.size();
+        if (size != 1 && size != 3) throw new IllegalArgumentException("Expected one or three vector components");
+        Object[] values = new Object[size];
+        for (int i = 0; i < size; i++) {
+            var value = array == null ? elem : array.get(i);
+            if (!value.isJsonPrimitive()) throw new IllegalArgumentException("Invalid expression value");
+            var primitive = value.getAsJsonPrimitive();
+            if (primitive.isNumber()) values[i] = primitive.getAsFloat();
+            else if (primitive.isString()) values[i] = primitive.getAsString();
+            else throw new IllegalArgumentException("Expected a number or a Molang string");
         }
         return values;
     }
 
-    /**
-     * ysm.json 的 {@code loop} 取值到内部 loopMode 的映射：1 = LOOP、3 = HOLD_ON_LAST_FRAME、
-     * 0 = PLAY_ONCE。M-17 只修 {@code hold_on_last_frame} 的编号（dev 基线错写成 2）；
-     * {@code loop} 缺失时的默认值仍按 M-20 保持 dev 的 0（参考实现为 2，属非目标）。
-     */
+    /** LoopType.java:8-34. The legacy transport uses 0 for PLAY_ONCE, MXC's equivalent is 2. */
     private static int parseLoopMode(JsonElement loop) {
         if (loop == null || loop.isJsonNull()) {
             return 0;
@@ -1205,18 +1305,54 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
         if (loop.isJsonPrimitive()) {
             String value = loop.getAsString();
-            if ("true".equals(value) || "loop".equals(value)) {
+            if ("true".equalsIgnoreCase(value) || "loop".equalsIgnoreCase(value)) {
                 return 1;
             }
-            if ("hold_on_last_frame".equals(value)) {
+            if ("hold_on_last_frame".equalsIgnoreCase(value)) {
                 return 3;
             }
         }
         return 0;
     }
 
-    private void parseAnimationControllers(byte[] data, Map<String, RawYsmModel.RawAnimationController> targetMap) {
-        JsonObject root = parseObject(data, "animation_controller");
+    /** RawModelAssembler.java:256-285,331-345,466-497. Declared references are required. */
+    private RawYsmModel.RawAnimationFile readAnimation(String path) throws IOException {
+        byte[] data = requiredResource(path, "animation");
+        try {
+            var file = parseAnimations(data);
+            file.sourceJson = data;
+            file.fileHash = sha256Hex(data);
+            return file;
+        } catch (RuntimeException failure) {
+            throw new RawSourceFailure(path, failure.getMessage(), failure);
+        }
+    }
+
+    private RawYsmModel.RawAnimationControllerFile readController(String path) throws IOException {
+        byte[] data = requiredResource(path, "controller");
+        var file = new RawYsmModel.RawAnimationControllerFile();
+        file.name = extractFileName(path);
+        file.hash = sha256Hex(data);
+        boolean merge = model.properties.mergeMultilineExpr;
+        JsonObject root;
+        try {
+            root = parseObject(data, "animation_controller");
+            parseAnimationControllers(root, file.controllers, merge);
+        } catch (RuntimeException failure) {
+            throw new RawSourceFailure(path, failure.getMessage(), failure);
+        }
+        // The legacy renderer reads JSON while the binary serializer consumes the structured entries.
+        file.sourceJson = merge ? root.toString()
+            .getBytes(StandardCharsets.UTF_8) : data;
+        return file;
+    }
+
+    static void parseAnimationControllers(byte[] data, Map<String, RawYsmModel.RawAnimationController> targetMap) {
+        parseAnimationControllers(parseObject(data, "animation_controller"), targetMap, false);
+    }
+
+    private static void parseAnimationControllers(JsonObject root,
+        Map<String, RawYsmModel.RawAnimationController> targetMap, boolean merge) {
         if (!hasObject(root, "animation_controllers")) {
             return;
         }
@@ -1230,7 +1366,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 .getAsJsonObject();
             RawYsmModel.RawAnimationController controller = new RawYsmModel.RawAnimationController();
             controller.animationName = entry.getKey();
-            controller.initialState = getStr(controllerObj, "initial_state", "");
+            controller.initialState = getStr(controllerObj, "initial_state", "default");
             if (hasObject(controllerObj, "states")) {
                 JsonObject states = controllerObj.getAsJsonObject("states");
                 for (Map.Entry<String, JsonElement> stateEntry : states.entrySet()) {
@@ -1242,38 +1378,52 @@ public class YSMFolderDeserializer implements AutoCloseable {
                         parseControllerState(
                             stateEntry.getKey(),
                             stateEntry.getValue()
-                                .getAsJsonObject()));
+                                .getAsJsonObject(),
+                            merge));
                 }
             }
             targetMap.put(controller.animationName, controller);
         }
     }
 
-    private RawYsmModel.RawControllerState parseControllerState(String name, JsonObject stateObj) {
+    private static RawYsmModel.RawControllerState parseControllerState(String name, JsonObject stateObj,
+        boolean merge) {
         RawYsmModel.RawControllerState state = new RawYsmModel.RawControllerState();
         state.name = name;
         if (hasArray(stateObj, "animations")) {
             for (JsonElement elem : stateObj.getAsJsonArray("animations")) {
                 if (elem.isJsonPrimitive()) {
-                    state.animations.put(elem.getAsString(), "");
+                    state.addAnimation(elem.getAsString(), "");
                 } else if (elem.isJsonObject()) {
-                    copyStringMap(elem.getAsJsonObject(), state.animations);
+                    for (var entry : elem.getAsJsonObject()
+                        .entrySet()) {
+                        if (!entry.getValue()
+                            .isJsonNull())
+                            state.addAnimation(
+                                entry.getKey(),
+                                entry.getValue()
+                                    .getAsString());
+                    }
                 }
             }
         }
         if (hasArray(stateObj, "transitions")) {
             for (JsonElement elem : stateObj.getAsJsonArray("transitions")) {
                 if (elem.isJsonObject()) {
-                    copyStringMap(elem.getAsJsonObject(), state.transitions);
+                    for (var entry : elem.getAsJsonObject()
+                        .entrySet()) {
+                        if (!entry.getValue()
+                            .isJsonNull())
+                            state.addTransition(
+                                entry.getKey(),
+                                entry.getValue()
+                                    .getAsString());
+                    }
                 }
             }
         }
-        if (hasArray(stateObj, "on_entry")) {
-            addStringArray(stateObj.getAsJsonArray("on_entry"), state.onEntry);
-        }
-        if (hasArray(stateObj, "on_exit")) {
-            addStringArray(stateObj.getAsJsonArray("on_exit"), state.onExit);
-        }
+        controllerInstructions(stateObj, "on_entry", state.onEntry, merge);
+        controllerInstructions(stateObj, "on_exit", state.onExit, merge);
         if (hasArray(stateObj, "sound_effects")) {
             for (JsonElement elem : stateObj.getAsJsonArray("sound_effects")) {
                 if (elem.isJsonObject()) {
@@ -1303,63 +1453,73 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private void parseGlobalResources() throws IOException {
-        try (Stream<Path> stream = Files.walk(this.rootPath)) {
-            for (Path path : iterable(stream)) {
-                if (!Files.isRegularFile(path)) {
-                    continue;
-                }
-                String relative = normalizeResourcePath(
-                    this.rootPath.relativize(path)
-                        .toString());
-                // Upstream collects each kind from its declared root only (RawModelSource.collectFiles is given that
-                // root and is recursive), so a file outside every root is not part of the model's resources. The entry
-                // name is the path under the root without its extension (RawModelSource.collectFileNames:98-100), which
-                // is the basename for a flat sounds/functions/lang directory.
-                String sound = resourceUnderRoot(relative, this.soundPath);
-                if (sound != null) {
-                    byte[] data = readResource(relative);
-                    if (data != null) {
-                        this.model.soundFiles
-                            .put(stripExtension(sound), new RawYsmModel.RawDataFile(sha256Hex(data), data));
+        collectCommonSources(rootPath, soundPath, functionPath, languagePath, (role, relative, name) -> {
+            byte[] data = readResource(relative, role);
+            if (data == null) return;
+            switch (role) {
+                case "sound" -> {
+                    // RawModelAssembler.java:550-578. Hash the original file above, even when playback is skipped.
+                    var inspection = SupportedAudioProbe.inspect(ByteBuffer.wrap(data));
+                    if (inspection.disposition() == SupportedAudioProbe.Disposition.UNKNOWN) {
+                        diagnostics.add(new Diagnostic(Kind.UNKNOWN_AUDIO, relative, inspection.diagnostic()));
+                        return;
                     }
-                    continue;
+                    if (!inspection.playable()) throw new RawSourceFailure(
+                        relative,
+                        "Invalid raw sound " + relative + ": " + inspection.diagnostic(),
+                        null);
+                    if (model.soundFiles.putIfAbsent(name, new RawYsmModel.RawDataFile(sha256Hex(data), data)) != null)
+                        throw new RawSourceFailure(relative, "Duplicate raw sound name " + name, null);
                 }
-                String function = resourceUnderRoot(relative, this.functionPath);
-                if (function != null && function.endsWith(".molang")) {
-                    byte[] data = readResource(relative);
-                    if (data != null) {
-                        this.model.functionFiles
-                            .put(stripExtension(function), new RawYsmModel.RawDataFile(sha256Hex(data), data));
-                    }
-                    continue;
-                }
-                String language = resourceUnderRoot(relative, this.languagePath);
-                if (language != null && language.endsWith(".json")) {
-                    byte[] data = readResource(relative);
-                    if (data != null) {
-                        this.model.languageFiles.put(stripExtension(language), parseLanguageFile(data));
-                    }
-                }
+                case "molang-func" -> model.functionFiles.put(name, new RawYsmModel.RawDataFile(sha256Hex(data), data));
+                case "language" -> model.languageFiles.put(name, parseLanguageFile(data));
             }
-        }
+        });
     }
 
-    /**
-     * {@code relative} as a path under {@code root}, or {@code null} when it is not inside that root. Both arguments
-     * are
-     * {@code /}-separated and already normalised. {@code root} itself is never a file, so the result is always
-     * non-empty
-     * for a hit.
-     */
-    private static String resourceUnderRoot(String relative, String root) {
-        if (root.isEmpty()) {
-            return relative;
+    /** The 1.7 flat-file cache bypasses this parser. Its source identity still uses the default common roots. */
+    public static void addLegacyCommonSources(Path root, ModelHashCanonicalizer sources) throws IOException {
+        Path absolute = root.toAbsolutePath()
+            .normalize();
+        collectCommonSources(
+            absolute,
+            DEFAULT_SOUND_PATH,
+            DEFAULT_FUNCTION_PATH,
+            DEFAULT_LANGUAGE_PATH,
+            (role, relative, name) -> sources
+                .add(role, relative, StorageFile.readAllBytes(absolute.resolve(relative), StorageFile.Target.MODEL)));
+    }
+
+    @FunctionalInterface
+    private interface SourceConsumer {
+
+        void accept(String role, String relative, String name) throws IOException;
+    }
+
+    // RawModelSource.java:116-156 and RawModelAssembler.java:394-410,549-554,655-675. Each root is independent.
+    private static void collectCommonSources(Path root, String sound, String function, String language,
+        SourceConsumer consumer) throws IOException {
+        collectFiles(root, sound, "", "sound", consumer);
+        collectFiles(root, function, ".molang", "molang-func", consumer);
+        collectFiles(root, language, ".json", "language", consumer);
+    }
+
+    private static void collectFiles(Path root, String folder, String extension, String role, SourceConsumer consumer)
+        throws IOException {
+        Path directory = root.resolve(folder)
+            .normalize();
+        if (!directory.startsWith(root) || !Files.isDirectory(directory) || Files.isSymbolicLink(directory)) return;
+        try (Stream<Path> stream = Files.walk(directory)) {
+            for (Path path : iterable(
+                stream.filter(Files::isRegularFile)
+                    .sorted())) {
+                String underRoot = normalizeResourcePath(
+                    directory.relativize(path)
+                        .toString());
+                if (underRoot.toLowerCase(Locale.ROOT)
+                    .endsWith(extension)) consumer.accept(role, folder + "/" + underRoot, stripExtension(underRoot));
+            }
         }
-        if (relative.equals(root)) {
-            return null;
-        }
-        String prefix = root + "/";
-        return relative.startsWith(prefix) ? relative.substring(prefix.length()) : null;
     }
 
     /** {@code name} without its last extension, matching {@code RawModelSource.removeExtension:128-131}. */
@@ -1371,13 +1531,20 @@ public class YSMFolderDeserializer implements AutoCloseable {
     private RawYsmModel.RawLanguageFile parseLanguageFile(byte[] data) {
         Map<String, String> values = new LinkedHashMap<>();
         JsonObject root = parseObject(data, "lang");
-        copyStringMap(root, values);
+        // RawModelAssembler.java:671-682 skips every non-string, including nested JSON values.
+        for (var entry : root.entrySet()) {
+            var value = entry.getValue();
+            if (value.isJsonPrimitive() && value.getAsJsonPrimitive()
+                .isString()) {
+                values.put(entry.getKey(), value.getAsString());
+            }
+        }
         return new RawYsmModel.RawLanguageFile(sha256Hex(data), values);
     }
 
     private void parseLegacyFormat() throws IOException {
-        byte[] mainData = readResource(MAIN_JSON);
-        byte[] armData = readResource(ARM_JSON);
+        byte[] mainData = readResource(MAIN_JSON, "model");
+        byte[] armData = readResource(ARM_JSON, "model");
         if (mainData == null) {
             throw new IOException("Legacy model missing main.json");
         }
@@ -1387,8 +1554,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
         this.model.mainEntity.mainModel = parseGeometry(mainData, 1, MAIN_JSON);
         this.model.mainEntity.armModel = parseGeometry(armData, 2, ARM_JSON);
 
-        byte[] arrowModel = readResource(LegacyArrow.MODEL_FILE);
-        byte[] arrowTexture = readResource(LegacyArrow.TEXTURE_FILE);
+        byte[] arrowModel = readResource(LegacyArrow.MODEL_FILE, "model");
+        byte[] arrowTexture = readResource(LegacyArrow.TEXTURE_FILE, "texture");
         if (LegacyArrow.validatePair(arrowModel, arrowTexture)) {
             RawYsmModel.RawSubEntity arrow = new RawYsmModel.RawSubEntity();
             arrow.identifier = "arrow";
@@ -1396,7 +1563,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
             arrow.model = parseGeometry(arrowModel, 0, LegacyArrow.MODEL_FILE);
             RawYsmModel.RawTexture texture = parseTexture(LegacyArrow.TEXTURE_FILE, arrowTexture);
             arrow.textures.put(texture.name, texture);
-            byte[] arrowAnimation = readResource(LegacyArrow.ANIMATION_FILE);
+            byte[] arrowAnimation = readResource(LegacyArrow.ANIMATION_FILE, "animation");
             if (arrowAnimation != null) {
                 RawYsmModel.RawAnimationFile animation = parseAnimations(arrowAnimation);
                 animation.sourceJson = arrowAnimation;
@@ -1411,27 +1578,33 @@ public class YSMFolderDeserializer implements AutoCloseable {
         // on that path (format/parser/LegacyManifestBuilder.java:18,72-93). Filling it here keeps a RawYsmModel built
         // from a legacy directory equivalent to one built from a modern pack; the flat legacy *payload* path
         // (FolderFormat) folds the same file into the geometry's ysm_extra_info, see LegacyInfo's javadoc.
-        byte[] infoData = readResource(LegacyInfo.FILE_NAME);
+        byte[] infoData = readResource(LegacyInfo.FILE_NAME, "info");
         if (infoData != null) {
             LegacyInfo.applyToRawModel(this.model, LegacyInfo.parse(infoData));
         }
 
         boolean hasTexture = false;
         try (Stream<Path> stream = Files.list(this.rootPath)) {
-            for (Path path : iterable(stream)) {
+            // RawModelSource.java:141-166 uses String order even on a case-insensitive file system.
+            for (Path path : iterable(
+                stream.sorted(
+                    Comparator.comparing(
+                        p -> p.getFileName()
+                            .toString())))) {
                 if (!Files.isRegularFile(path)) {
                     continue;
                 }
                 String fileName = path.getFileName()
                     .toString();
-                if (fileName.endsWith(".png")) {
+                if (fileName.toLowerCase(Locale.ROOT)
+                    .endsWith(".png")) {
                     if (ServerModelManager.ARROW_TEXTURE_FILE_NAME.equals(fileName)) {
                         // A flat model's arrow.png is the arrow sub-entity's texture, never one of the player's skins
                         // (upstream's legacy manifest, format/parser/LegacyManifestBuilder.java:49-66). Same rule as
                         // FolderFormat/YsmFormat, kept here so every reader of the flat layout agrees.
                         continue;
                     }
-                    byte[] textureData = readResource(fileName);
+                    byte[] textureData = readResource(fileName, "texture");
                     RawYsmModel.RawTexture texture = parseTexture(fileName, textureData);
                     this.model.mainEntity.textures.put(texture.name, texture);
                     hasTexture = true;
@@ -1442,9 +1615,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
             throw new IOException("Legacy model requires at least one PNG texture");
         }
 
-        readLegacyAnimation(MAIN_ANIMATION_JSON, "main");
-        readLegacyAnimation(ARM_ANIMATION_JSON, "arm");
-        readLegacyAnimation(EXTRA_ANIMATION_JSON, "extra");
+        for (String domain : PLAYER_MAIN_ANIMATION_TYPES) readLegacyAnimation(domain + ".animation.json", domain);
         if (!this.model.mainEntity.textures.isEmpty()) {
             this.model.properties.defaultTexture = this.model.mainEntity.textures.keySet()
                 .iterator()
@@ -1453,7 +1624,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private void readLegacyAnimation(String fileName, String key) throws IOException {
-        byte[] data = readResource(fileName);
+        byte[] data = readResource(fileName, "animation");
         if (data == null) {
             return;
         }
@@ -1678,7 +1849,8 @@ public class YSMFolderDeserializer implements AutoCloseable {
     private static final String[] MODEL_PROPERTY_BOOLEAN_FIELDS = { "animationArmsDown", "animationArmsOutFront",
         "animationDontShowArmor", "animationInvertedCrouch", "animationNoHeadBob", "animationSingleArmAnimation",
         "animationSingleLegAnimation", "animationStationaryLegs", "animationStatueOfLibertyArms", "animationUpsideDown",
-        "preserve_model_pose", "ysm_all_cutout", "ysm_render_layers_first" };
+        "preserve_model_pose", "ysm_all_cutout", "ysm_render_layers_first", "ysm_individual_extra_player_update",
+        "ysm_individual_shadow_player_update" };
     private static final String[] MODEL_PROPERTY_DOUBLE_ARRAY_FIELDS = { "visible_bounds_offset" };
     private static final String[] EXTRA_INFO_STRING_FIELDS = { "license", "name", "tips" };
     private static final String[] EXTRA_INFO_STRING_ARRAY_FIELDS = { "authors", "extra_animation_names" };
@@ -2167,11 +2339,19 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
     }
 
-    private static void addStringArray(JsonArray array, List<String> target) {
-        for (JsonElement elem : array) {
-            if (!elem.isJsonNull()) {
-                target.add(elem.getAsString());
-            }
+    // AnimationControllerBuilder.java:113-122 converts null items to empty lines and joins without a final newline.
+    private static void controllerInstructions(JsonObject state, String key, List<String> target, boolean merge) {
+        if (!hasArray(state, key)) return;
+        for (var element : state.getAsJsonArray(key)) {
+            target.add(element.isJsonNull() ? "" : element.getAsString());
+        }
+        if (merge && target.size() > 1) {
+            String joined = String.join("\n", target);
+            target.clear();
+            target.add(joined);
+            JsonArray normalized = new JsonArray();
+            normalized.add(new JsonPrimitive(joined));
+            state.add(key, normalized);
         }
     }
 

@@ -8,7 +8,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
-import net.minecraft.client.Minecraft;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityBoat;
@@ -33,19 +32,28 @@ import com.fox.ysmu.client.animation.condition.ConditionalSwing;
 import com.fox.ysmu.client.animation.condition.ConditionalUse;
 import com.fox.ysmu.client.animation.condition.ConditionalVehicle;
 import com.fox.ysmu.client.animation.condition.InnerClassify;
+import com.fox.ysmu.client.animation.controller.HandItemController;
+import com.fox.ysmu.client.animation.controller.OpenYsmAnimationControllerRegistry;
 import com.fox.ysmu.client.animation.controller.OpenYsmPlayerControllerRuntime;
+import com.fox.ysmu.client.animation.controller.OpenYsmScriptScope;
+import com.fox.ysmu.client.animation.molang.AnimationControlResult;
+import com.fox.ysmu.client.animation.molang.AnimationControlScripts;
 import com.fox.ysmu.client.animation.molang.CtrlScriptBinding;
 import com.fox.ysmu.client.animation.molang.MolangFrameContext;
+import com.fox.ysmu.client.animation.molang.MolangScriptRegistry;
 import com.fox.ysmu.client.animation.molang.PackFunctionScript;
 import com.fox.ysmu.client.animation.molang.PackUserFunctions;
 import com.fox.ysmu.client.animation.store.AnimationResolution;
 import com.fox.ysmu.client.animation.store.AnimationStore;
+import com.fox.ysmu.client.audio.MolangSoundContext;
 import com.fox.ysmu.client.compat.tacz.TACZCompat;
+import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.compat.BackhandCompat;
 import com.fox.ysmu.data.EntityClips;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.resource.ModelOriginVersion;
+import com.fox.ysmu.util.ControllerUtils;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Lists;
 
@@ -223,7 +231,7 @@ public final class AnimationManager {
             event.getController(),
             player,
             animationName,
-            com.fox.ysmu.util.ControllerUtils.MAIN_CONTROLLER.equals(
+            ControllerUtils.MAIN_CONTROLLER.equals(
                 event.getController()
                     .getName()),
             store);
@@ -241,67 +249,34 @@ public final class AnimationManager {
     }
 
     public PlayState predicateParallel(AnimationEvent<CustomPlayerEntity> event, String animationName) {
-        if (Minecraft.getMinecraft()
-            .isGamePaused()) {
-            return PlayState.STOP;
-        }
-        PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
-        if (controllerState != null) {
-            return controllerState;
-        }
+        // ParallelPredicate.java:14-16 always requests the loop. The engine's clock freezes in a
+        // paused world, while a GUI preview uses shouldPlayWhilePaused. STOP would restart both.
         return playParallelIfPresent(event, animationName);
     }
 
     /**
-     * 并行动画族（{@code pre_parallel0..7} / {@code parallel0..7}）这一帧的收尾：模型真的声明了
-     * {@code animationName} 才交给引擎，否则 {@link PlayState#STOP}。
-     *
-     * <p>
-     * 这一段就是 SOURCE 的收尾：{@code predicateParallel} 末尾先问
-     * {@code animationExistsInFile(animId, animationName)}，命中才 {@code playLoopAnimation}，否则
-     * {@code PlayState.STOP}（SOURCE {@code client/animation/AnimationManager.java:852-855}，判定在
-     * {@code :740-746}），注释写明理由就是 "Skip if the animation doesn't exist in the model's file to avoid
-     * GeckoLib's System.out.printf spam ("Could not load animation: ...")"（SOURCE {@code :822-823}）。
-     * 本仓的等价判定是 {@link #hasAnimation}（先 {@code ensureAnimationStore} 安装懒加载的动画，再问 store），
-     * 所以这里复用它，没有新机制。
-     *
-     * <p>
-     * 少了这一步的后果有两层，第二层才是真正的 bug：
-     * <ol>
-     * <li>引擎那条分支会打印 "Could not load animation: parallelN. Is it missing?"；</li>
-     * <li>它在填 {@code animationQueue} 之前就 {@code return}，于是
-     * {@code currentAnimationBuilder} 不更新、{@code currentAnimation} 不被清，下一帧同样的 builder
-     * 又判定为"变了"、又走一遍同一分支 —— 每帧刷屏，控制器还停在上一次动画（或什么都没有）。</li>
-     * </ol>
-     * 8 个槽位是**按 animatable 固定注册**的（{@code CustomPlayerEntity#registerControllers} 的
-     * {@code pre_parallel%d} / {@code parallel%d}，以及第一人称手臂的同名族），而模型可以随时切换，
-     * 所以"这个模型有没有 parallelN"只能在运行时问。上游没有这个问题，因为它在构建模型资源集时只为
-     * "模型声明且非空"的 {@code parallelN} 建控制器（{@code client/controller/ParallelControllerDiscovery.java:64-71}），
-     * 永远不会向引擎要一个不存在的名字；固定池 + 运行时路由是本仓既有的分歧，存在性检查就是它对应的形状。
-     *
-     * <p>
-     * 包内可见是为了让 JUnit 能钉住这个判定：{@code predicateParallel} 本身要一个活着的
-     * {@code Minecraft}（{@link Minecraft#isGamePaused()}），普通测试 JVM 起不来。
+     * ParallelControllerDiscovery.java:46-72 creates implicit slots only for non-empty animations.
+     * The 1.7.10 controller pool is shared across model changes, so resolve that membership on use.
      */
     static PlayState playParallelIfPresent(AnimationEvent<CustomPlayerEntity> event, String animationName) {
-        if (animationName == null || animationName.isEmpty() || !hasAnimation(event, animationName)) {
+        if (animationName == null || animationName.isEmpty()) return PlayState.STOP;
+        AnimationStore store = ensureAnimationStore(event);
+        Animation clip = store == null ? null : store.get(animationName);
+        if (clip == null) return PlayState.STOP;
+        // ParallelControllerDiscovery.java:46-72 keeps a numbered event's clip even when the clip is
+        // empty. Empty stand-alone placeholders do not create an implicit player.
+        if (clip.isEmpty() && PackUserFunctions.scriptForController(
+            event.getController()
+                .getName())
+            == null) {
             return PlayState.STOP;
         }
         return playLoopAnimation(event, animationName);
     }
 
     public PlayState predicateOpenYsmSlot(AnimationEvent<CustomPlayerEntity> event) {
-        if (Minecraft.getMinecraft()
-            .isGamePaused()) {
-            return PlayState.STOP;
-        }
-        // 动画控制脚本优先（pre_main / post_main / pre_hold / pre_swing / pre_use …）。
-        PlayState scriptState = applyControlScript(event, controlSlotFor(event));
-        if (scriptState != null) {
-            return scriptState;
-        }
-        PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
-        return controllerState == null ? PlayState.STOP : controllerState;
+        // The hybrid wrapper has already considered its authored state and the coded handler.
+        return PlayState.STOP;
     }
 
     public PlayState predicateCap(AnimationEvent<CustomPlayerEntity> event) {
@@ -436,11 +411,6 @@ public final class AnimationManager {
             rememberMainState(player, "");
             return PlayState.STOP;
         }
-        PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
-        if (controllerState != null) {
-            rememberMainState(player, "");
-            return controllerState;
-        }
         for (int i = Priority.HIGHEST; i <= Priority.LOWEST; i++) {
             if (!data.containsKey(i)) {
                 continue;
@@ -557,9 +527,17 @@ public final class AnimationManager {
         }
         // 槽位后缀备用池（openysm_slot_extra_N_controller）同理：要控制的是运行时路由到的
         // player.<slot>_<后缀>（如 pre_main_mecha_mgr），名字只有运行时路由知道。
-        if (geckoControllerName.startsWith(com.fox.ysmu.util.ControllerUtils.SLOT_EXTRA_CONTROLLER_PREFIX)) {
+        if (geckoControllerName.startsWith(ControllerUtils.SLOT_EXTRA_CONTROLLER_PREFIX)) {
             return null;
         }
+        if (ControllerUtils.HOVER_CONTROLLER.equals(geckoControllerName)) return "gui_hover";
+        String armorSlot = OpenYsmPlayerControllerRuntime.armorSlotOf(geckoControllerName);
+        if (armorSlot != null) return "armor_" + armorSlot;
+        if (geckoControllerName.startsWith(ControllerUtils.FP_ARM_CATEGORY + ".")) {
+            return geckoControllerName.startsWith(ControllerUtils.FP_ARM_PARALLEL_CONTROLLER_PREFIX + "extra_") ? null
+                : geckoControllerName;
+        }
+        if (ControllerUtils.FOCUS_CONTROLLER.equals(geckoControllerName)) return "gui_focus";
         if (geckoControllerName.startsWith("player.")) {
             return geckoControllerName.substring("player.".length());
         }
@@ -588,17 +566,11 @@ public final class AnimationManager {
         if (slot != null) {
             return slot;
         }
-        // 池名：解析它只为给动画控制脚本用。没开脚本、或当前模型根本没有脚本时，
-        // applyControlScript 也会直接返回 null，所以省掉这次按模型的路由（绝大多数模型走这里）。
-        if (!Config.MOLANG_CONTROL_SCRIPTS) {
-            return null;
-        }
+        // Upstream event programs are compiled independently of the optional legacy script interpreter.
         CustomPlayerEntity animatable = event.getAnimatable();
         ResourceLocation animId = animatable == null ? null : animatable.getAnimation();
-        if (animId == null || !com.fox.ysmu.client.animation.molang.MolangScriptRegistry.hasScripts(animId)) {
-            return null;
-        }
-        // 槽位后缀备用池：名字里没有槽位名，按当前模型路由到 player.<slot>_<后缀> 对应的脚本槽位。
+        if (animId == null || !PackUserFunctions.hasBoundEvents()
+            && (!Config.MOLANG_CONTROL_SCRIPTS || !MolangScriptRegistry.hasScripts(animId))) return null;
         if (OpenYsmPlayerControllerRuntime.isSlotExtraController(name)) {
             return OpenYsmPlayerControllerRuntime.slotExtraControlSlot(animId, name);
         }
@@ -620,7 +592,7 @@ public final class AnimationManager {
         }
         CustomPlayerEntity animatable = event.getAnimatable();
         ResourceLocation animId = animatable.getAnimation();
-        if (animId == null || !com.fox.ysmu.client.animation.molang.MolangScriptRegistry.hasScripts(animId)) {
+        if (animId == null || !MolangScriptRegistry.hasScripts(animId)) {
             // 绝大多数模型没有任何 .molang 脚本：一次 map 查询就退出，不做后面的动画表查询。
             return null;
         }
@@ -628,16 +600,11 @@ public final class AnimationManager {
         // held, asked through the store the rest of the animation path now reads (see
         // AnimationManager#ensureAnimationStore).
         AnimationStore store = ClientModelManager.animationStoreFor(animId);
-        com.fox.ysmu.client.animation.molang.AnimationControlResult result = com.fox.ysmu.client.animation.molang.AnimationControlScripts
-            .evaluate(animId, slot, () -> {
-                EntityPlayer player = animatable.getPlayer();
-                return player == null ? null
-                    : new com.fox.ysmu.client.animation.controller.OpenYsmScriptScope(
-                        player,
-                        event,
-                        animId,
-                        java.util.Collections.emptyList());
-            });
+        AnimationControlResult result = AnimationControlScripts.evaluate(animId, slot, () -> {
+            EntityPlayer player = animatable.getPlayer();
+            return player == null ? null
+                : new OpenYsmScriptScope(player, event, animId, java.util.Collections.emptyList());
+        });
         if (result == null) {
             return null;
         }
@@ -645,7 +612,7 @@ public final class AnimationManager {
         if (player == null) {
             return null;
         }
-        com.fox.ysmu.client.animation.molang.AnimationControlResult.LoopType scriptLoop = result.loopType();
+        AnimationControlResult.LoopType scriptLoop = result.loopType();
         ControlScriptDecision decision = decideControlScript(result, store, null, animId, slot);
         if (decision == null) {
             return null;
@@ -653,6 +620,13 @@ public final class AnimationManager {
         if (decision.stop) {
             applyControlScriptStop(animId, slot, event, decision.reset);
             return PlayState.STOP;
+        }
+        if (result.action() == AnimationControlResult.Action.PAUSE) {
+            if (result.indicateReload() && event.getController() != null) {
+                event.getController()
+                    .markNeedsReload();
+            }
+            return PlayState.PAUSE;
         }
         if (decision.animationName == null) {
             return null;
@@ -677,8 +651,7 @@ public final class AnimationManager {
 
     /** 脚本给出的循环类型 → GeckoLib 的 loop 类型；没写（null）返回 null（用动画自带的）。 */
     @Nullable
-    private static ILoopType loopTypeOf(
-        @Nullable com.fox.ysmu.client.animation.molang.AnimationControlResult.LoopType type) {
+    private static ILoopType loopTypeOf(@Nullable AnimationControlResult.LoopType type) {
         if (type == null) {
             return null;
         }
@@ -743,17 +716,46 @@ public final class AnimationManager {
      * </p>
      */
     @Nullable
-    static ControlScriptDecision decideControlScript(com.fox.ysmu.client.animation.molang.AnimationControlResult result,
-        @Nullable AnimationStore store, @Nullable String fallbackName, ResourceLocation animId, String slot) {
+    static ControlScriptDecision decideControlScript(AnimationControlResult result, @Nullable AnimationStore store,
+        @Nullable String fallbackName, ResourceLocation animId, String slot) {
         if (result == null) {
             return null;
         }
-        com.fox.ysmu.client.animation.molang.AnimationControlResult.Action action = result.action();
+        AnimationControlResult.Action action = result.action();
         String name = result.animationName();
+        if (result.reset()) {
+            // wiki：ctrl.reset = 立刻重置控制器至初始状态、粗暴中止当前动画，并含 indicate_reload。
+            if (Config.DEBUG_CONTROLLER && LOGGED_CONTROL_SCRIPT.add(animId + "|" + slot + "|reset")) {
+                ysmu.LOG.info(
+                    "[YSMU-CTRLSCRIPT] {} slot '{}' ctrl.reset -> aborting the current animation and resetting the "
+                        + "controller state",
+                    animId,
+                    slot);
+            }
+            return new ControlScriptDecision(null, true, true);
+        }
+        if (action == AnimationControlResult.Action.PAUSE) {
+            // The GeckoLib controller advances the clip while suppressing this frame's keyframe actions and bone
+            // output, matching YSM CodedAnimationController.java:91-95.
+            if (Config.DEBUG_CONTROLLER && LOGGED_CONTROL_SCRIPT.add(animId + "|" + slot + "|pause")) {
+                ysmu.LOG.info("[YSMU-CTRLSCRIPT] {} slot '{}' -> state_pause", animId, slot);
+            }
+            return new ControlScriptDecision(null, false, false);
+        }
+        if (action == AnimationControlResult.Action.STOP) {
+            // Upstream CodedAnimationController.java:81-97 enters its ending transition after state_stop.
+            // The vendored processor starts its bind-pose reset at the current seekTime, so the default three-tick
+            // reset is the 1.7.10 equivalent of that ending transition.
+            if (Config.DEBUG_CONTROLLER && LOGGED_CONTROL_SCRIPT.add(animId + "|" + slot + "|stop")) {
+                ysmu.LOG
+                    .info("[YSMU-CTRLSCRIPT] {} slot '{}' -> state_stop (three-tick fade to bind pose)", animId, slot);
+            }
+            return new ControlScriptDecision(null, true, false);
+        }
         if (store != null && name != null && !store.contains(name)) {
             // 脚本算出了一个模型里不存在的动画：不覆盖（否则看起来像"动画丢了"）。
             if (Config.DEBUG_CONTROLLER && LOGGED_CONTROL_SCRIPT.add(animId + "|" + slot + "|missing")) {
-                com.fox.ysmu.ysmu.LOG.info(
+                ysmu.LOG.info(
                     "[YSMU-CTRLSCRIPT] {} slot '{}' set_animation('{}') but that animation is not in the file; keeping '{}'",
                     animId,
                     slot,
@@ -762,53 +764,16 @@ public final class AnimationManager {
             }
             return null;
         }
-        if (action == com.fox.ysmu.client.animation.molang.AnimationControlResult.Action.PAUSE) {
-            // GeckoLib 没有"暂停播放但不暂停时间轴"的原语：tick 由 AnimationProcessor 统一推进，
-            // 骨骼关键帧与 timeline/音效/粒子事件都吃同一个 tick。先按"不动内置逻辑"处理。
-            if (Config.DEBUG_CONTROLLER && LOGGED_CONTROL_SCRIPT.add(animId + "|" + slot + "|pause")) {
-                com.fox.ysmu.ysmu.LOG.info(
-                    "[YSMU-CTRLSCRIPT] {} slot '{}' requested state_pause - GeckoLib has no pause-without-stopping-clock "
-                        + "primitive, keeping the built-in logic",
-                    animId,
-                    slot);
-            }
-            return null;
-        }
-        if (result.reset()) {
-            // wiki：ctrl.reset = 立刻重置控制器至初始状态、粗暴中止当前动画，并含 indicate_reload。
-            if (Config.DEBUG_CONTROLLER && LOGGED_CONTROL_SCRIPT.add(animId + "|" + slot + "|reset")) {
-                com.fox.ysmu.ysmu.LOG.info(
-                    "[YSMU-CTRLSCRIPT] {} slot '{}' ctrl.reset -> aborting the current animation and resetting the "
-                        + "controller state",
-                    animId,
-                    slot);
-            }
-            return new ControlScriptDecision(null, true, true);
-        }
-        if (action == com.fox.ysmu.client.animation.molang.AnimationControlResult.Action.STOP) {
-            // wiki 说的是"平滑地停止"，但 GeckoLib 的 STOP 会把骨骼队列直接清掉、由
-            // AnimationProcessor 的 reset 分支还原初值，而那个分支当前是**瞬时**的
-            // （resetTickLength 默认 1 且无人设置；rotation/position 的 mostRecentReset*Tick
-            // 被写成 0，见那里的 TODO）。所以这里只能做到"中止"，"平滑"要改 vendored 才能做。
-            if (Config.DEBUG_CONTROLLER && LOGGED_CONTROL_SCRIPT.add(animId + "|" + slot + "|stop")) {
-                com.fox.ysmu.ysmu.LOG.info(
-                    "[YSMU-CTRLSCRIPT] {} slot '{}' state_stop -> aborting the current animation (smooth fade-out "
-                        + "not implemented)",
-                    animId,
-                    slot);
-            }
-            return new ControlScriptDecision(null, true, false);
-        }
-        if (action != com.fox.ysmu.client.animation.molang.AnimationControlResult.Action.CONTINUE || name == null) {
+        if (action != AnimationControlResult.Action.CONTINUE || name == null) {
             // bypass / NONE：脚本明确要求交回内置逻辑。
             return null;
         }
         if (!name.equals(fallbackName) && Config.DEBUG_CONTROLLER
             && LOGGED_CONTROL_SCRIPT.add(animId + "|" + slot + "|override|" + name)) {
             if (fallbackName == null) {
-                com.fox.ysmu.ysmu.LOG.info("[YSMU-CTRLSCRIPT] {} slot '{}' -> '{}'", animId, slot, name);
+                ysmu.LOG.info("[YSMU-CTRLSCRIPT] {} slot '{}' -> '{}'", animId, slot, name);
             } else {
-                com.fox.ysmu.ysmu.LOG.info(
+                ysmu.LOG.info(
                     "[YSMU-CTRLSCRIPT] {} slot '{}' -> '{}' (script overrides static mapping '{}')",
                     animId,
                     slot,
@@ -826,9 +791,10 @@ public final class AnimationManager {
     private static void applyControlScriptStop(ResourceLocation animId, String slot,
         AnimationEvent<CustomPlayerEntity> event, boolean reset) {
         if (event != null && event.getController() != null) {
-            // wiki：ctrl.reset 包含 indicate_reload 的作用；state_stop 也一并重载，
-            // 否则下次播同一个动画会"接着上次的进度"而不像重新开始。
-            event.getController()
+            // CodedAnimationController.java:84-98,191-193 resets immediately only for ctrl.reset.
+            if (reset) event.getController()
+                .resetPlayback();
+            else event.getController()
                 .markNeedsReload();
         }
         if (!reset || animId == null || event == null) {
@@ -841,44 +807,61 @@ public final class AnimationManager {
             // 这里只给得出 wiki 槽位名（如 parallel_6）；clearControllerState 内部会把
             // player. 前缀 / _controller 后缀归一化后再匹配，因此具名并行备用池承载的
             // 槽位（运行时键是 player.parallel_6 或短名）也能被 reset 到。
-            com.fox.ysmu.client.animation.controller.OpenYsmPlayerControllerRuntime
-                .clearControllerState(player.getUniqueID(), animId, "player." + slot);
+            OpenYsmPlayerControllerRuntime.clearControllerState(player.getUniqueID(), animId, "player." + slot);
         }
     }
 
-    /**
-     * Wraps a built-in predicate so a pack script bound to that controller is consulted first - see
-     * {@link #predicateWithPackScript}. Applied at every registration site, because upstream binds scripts in the
-     * shared controller class rather than per controller.
-     */
+    /** HybridAnimationController.java:86-102 selects an authored state before evaluating a coded hook. */
     public AnimationController.IAnimationPredicate<CustomPlayerEntity> scripted(
         AnimationController.IAnimationPredicate<CustomPlayerEntity> fallback) {
         return event -> predicateWithPackScript(event, fallback::test);
     }
 
-    /**
-     * Runs the script a pack bound to this controller when it has one, and otherwise defers to the built-in predicate.
-     * <p>
-     * Upstream binds scripts inside {@code CodedAnimationController}: {@code updateModel} looks the handler up by
-     * {@code name.replace(".", "_ctrl_")} and {@code process} lets it decide before the coded predicate
-     * ({@code geckolib3/core/controller/CodedAnimationController.java:65-72,124-134}). This port wires its controllers
-     * straight to their predicates, so the equivalent seam is here - the one place every controller's predicate passes
-     * through - and it is applied at the registration site in {@code CustomPlayerEntity#registerControllers}.
-     *
-     * @param fallback the built-in predicate, used whenever the script has no opinion this frame
-     */
+    // PlayerControllerCollection.java:33-77. Cap and the two UI slots are coded-only controllers.
+    static boolean hybridSlot(String name) {
+        return !ControllerUtils.CAP_CONTROLLER.equals(name) && !ControllerUtils.HOVER_CONTROLLER.equals(name)
+            && !ControllerUtils.FOCUS_CONTROLLER.equals(name);
+    }
+
+    /** The coded branch invokes one bound script, then its predicate on bypass (CodedAnimationController:68-77). */
     public PlayState predicateWithPackScript(AnimationEvent<CustomPlayerEntity> event,
         Function<AnimationEvent<CustomPlayerEntity>, PlayState> fallback) {
-        EntityPlayer player = event.getAnimatable()
-            .getPlayer();
-        if (player == null || event.getController() == null) {
-            return fallback.apply(event);
+        var animatable = event.getAnimatable();
+        EntityPlayer player = animatable.getQueryPlayer();
+        var controller = event.getController();
+        if (player == null || controller == null) return fallback.apply(event);
+        String controllerName = controller.getName();
+        if (hybridSlot(controllerName)) {
+            PlayState authored = OpenYsmPlayerControllerRuntime.tryApply(event);
+            if (authored != null) {
+                if (ControllerUtils.MAIN_CONTROLLER.equals(controllerName)) rememberMainState(player, "");
+                return authored;
+            }
         }
-        PackFunctionScript script = PackUserFunctions.scriptForController(
-            event.getController()
-                .getName());
+        boolean ui = animatable instanceof CustomGuiPlayerEntity;
+        try (var sound = MolangSoundContext.push(
+            ui ? animatable : player,
+            player,
+            animatable.getMainModel(),
+            controller.getPlaybackOwnerToken(),
+            ui,
+            controller.allowsEmitting())) {
+            return codedPredicate(event, player, controllerName, fallback);
+        }
+    }
+
+    private PlayState codedPredicate(AnimationEvent<CustomPlayerEntity> event, EntityPlayer player,
+        String controllerName, Function<AnimationEvent<CustomPlayerEntity>, PlayState> fallback) {
+        String slot = controlSlotFor(event);
+        // An unassigned pool controller has no upstream event name. Its synthetic name must never be dispatched.
+        if (slot == null) return fallback.apply(event);
+        boolean arm = controllerName.startsWith(ControllerUtils.FP_ARM_CATEGORY + ".");
+        PackFunctionScript script = PackUserFunctions.scriptForController(arm ? slot : "player." + slot);
         if (script == null) {
-            return fallback.apply(event);
+            // Only use the compatibility interpreter when no compiled hook was selected.
+            // CodedAnimationController.java:70-78 delegates bypass directly to the predicate.
+            PlayState legacy = arm ? null : applyControlScript(event, slot);
+            return legacy == null ? fallback.apply(event) : legacy;
         }
         PlayState scripted = CtrlScriptBinding.evaluate(
             script,
@@ -1014,7 +997,8 @@ public final class AnimationManager {
             entity,
             event.getAnimatable() == null ? null
                 : event.getAnimatable()
-                    .getMainModel());
+                    .getMainModel(),
+            event.getRenderContext());
         // The pack's own scripts resolve fn.<name> against the frame's model; a non-player animatable never reaches
         // AnimationRegister#setParserValue, so this is its publish point.
         PackUserFunctions.begin(
@@ -1058,10 +1042,6 @@ public final class AnimationManager {
         if (player == null) {
             return PlayState.STOP;
         }
-        PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
-        if (controllerState != null) {
-            return controllerState;
-        }
 
         // A-01: 1.7.10 has no vanilla offhand slot (Backhand provides it). With Backhand present an *empty*
         // offhand must still reach ConditionalHold#doTest so it can answer `hold_offhand:empty`, so the
@@ -1082,13 +1062,16 @@ public final class AnimationManager {
                     return charged;
                 }
             }
+            if (event.getController() instanceof HandItemController hand) {
+                hand.observe(BackhandCompat.getOffhandItem(player));
+            }
             return playCompatIfPresent(
                 event,
                 findHoldAnimation(event, player, false),
                 ILoopType.EDefaultLoopTypes.LOOP);
         }
         // A-07: upstream answers PAUSE here, not STOP (client/animation/predicate/OffhandPredicate.java:27-29).
-        // Stopping made the off-hand clip reload mid-swing; pausing holds the pose the player had instead.
+        // Stopping made the off-hand clip reload mid-swing; pause yields the pose while advancing silently.
         return PlayState.PAUSE;
     }
 
@@ -1107,16 +1090,12 @@ public final class AnimationManager {
             PlayState gunHoldAnimation = TACZCompat.playGunHoldAnimation(entity.getHeldItem(), event);
             return gunHoldAnimation == null ? PlayState.STOP : gunHoldAnimation;
         }
-        PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
-        if (controllerState != null) {
-            return controllerState;
-        }
         // Upstream MainhandPredicate#test:78-83 yields first, then asks the gun channel, then the crossbow/fishing
         // branches, then the held-item conditions. The yield is the port's checkSwingAndUse (it also folds in
         // Backhand's off-hand swing bookkeeping).
         if (!checkSwingAndUse(player, true)) {
             // A-07: upstream answers PAUSE here, not STOP (client/animation/predicate/MainhandPredicate.java:31-33).
-            // Stopping made the held-item clip reload mid-swing; pausing holds the pose the player had instead.
+            // Stopping made the held-item clip reload mid-swing; pause yields the pose while advancing silently.
             return PlayState.PAUSE;
         }
         // TacZ hold channel (upstream MainhandPredicate.java:35-38): tac:hold/aim/run/climb:<type> while a gun is held.
@@ -1145,6 +1124,7 @@ public final class AnimationManager {
 
         // A-01: the "main hand must hold something" precondition is gone - an empty hand now reaches
         // ConditionalHold#doTest, which answers `hold_mainhand:empty` (1.20.1 MainHandHoldPredicate does the same).
+        if (event.getController() instanceof HandItemController hand) hand.observe(player.getHeldItem());
         return playCompatIfPresent(event, findHoldAnimation(event, player, true), ILoopType.EDefaultLoopTypes.LOOP);
     }
 
@@ -1174,14 +1154,10 @@ public final class AnimationManager {
         if (player == null) {
             return PlayState.STOP;
         }
-        PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
-        if (controllerState != null) {
-            return controllerState;
-        }
         // 1.7.10: 剑/盾右键格挡会触发 isSwingInProgress，但不应播放挥动动画。
         // 依据 SOURCE OpenYsmPlayerControllerRuntime.java:1557-1566：格挡期间把 swing /
         // swing_sword 清零，不让 OpenYSM 控制器播放挥动动画；内置模型没有 OpenYSM 控制器
-        // （上面的 tryApply 返回 null），挥动只由这条 legacy 选择路径产出，所以抑制点必须在这里。
+        // 或已转入 ysm-builtin 时，才在这里处理原版挥动。
         // 上游没有对应机制：1.20 的 SwingPredicate.java:50 只看 entity.swinging，而 1.20 的盾牌
         // 格挡不会把它置起；1.7.10 的右键格挡会（Minecraft.java:1532 的 swingItem()）。
         if (swingMustYieldToBlocking(com.fox.ysmu.compat.BlockingCompat.isBlocking(player))) {
@@ -1305,10 +1281,6 @@ public final class AnimationManager {
         if (player == null) {
             return PlayState.STOP;
         }
-        PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
-        if (controllerState != null) {
-            return controllerState;
-        }
         // SOURCE AnimationManager.java:1474-1477: 使用物品，或 TiCon 十字弩正在装填（1.7.10 的
         // "拉弦"没有 isUsingItem 标志），或正在格挡；睡觉时不播。
         boolean isUsingItem = (player.isUsingItem()
@@ -1319,7 +1291,9 @@ public final class AnimationManager {
 
         if (isUsingItem || isBlocking) {
             // 格挡期间每帧重置尾迹：标志消失后再放行 5 帧（SOURCE :1487）。
-            blockingTailTicks.put(playerId, BLOCKING_TAIL_TICKS);
+            // UsePredicate.java:24-50 ends ordinary use immediately. Only the 1.7.10 blocking flag needs a tail.
+            if (isBlocking) blockingTailTicks.put(playerId, BLOCKING_TAIL_TICKS);
+            else blockingTailTicks.remove(playerId);
 
             boolean needReset = isUsingItem && markUseStart(player);
             if (needReset || isBlocking && event.getController()
@@ -1404,12 +1378,17 @@ public final class AnimationManager {
         if (player == null) {
             return PlayState.STOP;
         }
-        PlayState controllerState = OpenYsmPlayerControllerRuntime.tryApply(event);
-        if (controllerState != null) {
-            return controllerState;
+        if (ConditionArmor.handSlot(slotIndex)) {
+            // ArmorControllerDiscovery.java:36-47 only discovers hands from an explicit controller or event.
+            // A standalone mainhand:default or offhand:default clip must not create another hold animation.
+            String name = event.getController()
+                .getName();
+            if (!OpenYsmAnimationControllerRegistry
+                .hasController(AnimationDomain.controllerSetId(getAnimationId(event)), name)
+                && PackUserFunctions.scriptForController(name) == null) return PlayState.STOP;
         }
-        ItemStack itemBySlot = player.getEquipmentInSlot(slotIndex);
-        if (itemBySlot == null) {
+        ItemStack itemBySlot = ConditionArmor.equippedItem(player, slotIndex);
+        if (itemBySlot == null || itemBySlot.getItem() == null || itemBySlot.stackSize <= 0) {
             return PlayState.STOP;
         }
 

@@ -5,11 +5,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.fox.ysmu.model.resource.mxc.PlayerPhysics;
 import com.fox.ysmu.nativebridge.NativeModel;
 
 public class RawYsmModel {
 
     public transient NativeModel nativeOwner;
+    /** Source thumbnail for the server preview store, outside the legacy model payload. */
+    public transient byte[] previewImage;
+    /** RawModelAssembler.java:420-430 keeps the optional icon separate from the model button thumbnail. */
+    public transient byte[] iconImage;
 
     public String modelId = "";
     public int formatVersion;
@@ -24,6 +29,8 @@ public class RawYsmModel {
     public RawFooter footer = new RawFooter();
 
     public static class RawMainEntity {
+
+        public transient PlayerPhysics physics;
 
         public RawGeometry mainModel;
         public RawGeometry armModel;
@@ -226,6 +233,18 @@ public class RawYsmModel {
 
     public static class RawControllerState {
 
+        // AnimationControllerBuilder.java:77-93 preserves every array position, including repeated destinations.
+        // Legacy lookups still use the last value by name, while serialization reads the ordered entries.
+        public void addAnimation(String name, String condition) {
+            animationEntries.add(new RawEntry(name, condition));
+            animations.put(name, condition);
+        }
+
+        public void addTransition(String name, String condition) {
+            transitionEntries.add(new RawEntry(name, condition));
+            transitions.put(name, condition);
+        }
+
         public List<RawEntry> animationEntries = new ArrayList<>();
         public List<RawEntry> transitionEntries = new ArrayList<>();
         public String name = "";
@@ -241,6 +260,8 @@ public class RawYsmModel {
 
     public static class RawMetadata {
 
+        /** ModelManifest.java:19-20 permits absent metadata. The 1.7 legacy wire always needs a non-null object. */
+        public transient boolean declared;
         public String name = "";
         public String tips = "";
         public String licenseType = "";
@@ -286,6 +307,8 @@ public class RawYsmModel {
         public boolean isFree;
         public boolean renderLayersFirst;
         public boolean allCutout;
+        public Boolean individualExtraPlayerUpdate;
+        public Boolean individualShadowPlayerUpdate;
         public boolean disablePreviewRotation;
         /**
          * {@code gui_no_lighting} - parsed (YSMFolderDeserializer:176) and carried over the wire
@@ -322,7 +345,8 @@ public class RawYsmModel {
         public Map<String, String> extraAnimations = new LinkedHashMap<>();
         public List<ExtraAnimationClassify> extraAnimationClassifies = new ArrayList<>();
         public List<ExtraAnimationButton> extraAnimationButtons = new ArrayList<>();
-        /** MXC manifest's validated player render-target roaming declaration when the source has one. */
+        /** Field presence distinguishes a checked empty MAIN declaration from a historical source with no list. */
+        public boolean hasRoamingDeclaration;
         public List<String> roamingFields = new ArrayList<>();
     }
 

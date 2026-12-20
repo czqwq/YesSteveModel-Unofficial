@@ -11,7 +11,7 @@ import javax.annotation.Nullable;
  * One payload's animation files, already parsed into per-clip JSON text off the client thread.
  *
  * <p>
- * Parsing a model's animation files is pure CPU (Gson over every file's text, plus the optional-mod scan per animation)
+ * Parsing a model's animation files is pure CPU (Gson over every file's text)
  * but it used to happen on the client thread the first time the model was drawn, so a large pack cost a visible hitch
  * at
  * that moment. The loader thread now produces each clip's own JSON text as soon as the payload is parked, and the
@@ -37,14 +37,12 @@ public final class PreparedAnimations {
     private final AnimationPayload payload;
     private final Map<String, Map<String, String>> clips;
     private final Set<String> controllerFiles;
-    private final Map<String, Map<String, Set<String>>> modIds;
 
     public PreparedAnimations(AnimationPayload payload, Map<String, Map<String, String>> clips,
-        Set<String> controllerFiles, Map<String, Map<String, Set<String>>> modIds) {
+        Set<String> controllerFiles) {
         this.payload = payload;
         this.clips = clips == null ? Collections.emptyMap() : new LinkedHashMap<>(clips);
         this.controllerFiles = controllerFiles == null ? Collections.emptySet() : Set.copyOf(controllerFiles);
-        this.modIds = modIds == null ? Collections.emptyMap() : new LinkedHashMap<>(modIds);
     }
 
     /** The payload these texts were built from; only a bundle for the currently parked payload may be installed. */
@@ -64,14 +62,5 @@ public final class PreparedAnimations {
     /** Whether this key was a controller file, which the install rule routes to the controller registry instead. */
     public boolean isControllerFile(String key) {
         return this.controllerFiles.contains(key);
-    }
-
-    /**
-     * The optional-mod ids each animation of one file references, keyed by animation name - the same answer the
-     * on-demand scan derives from the file's JSON text.
-     */
-    public Map<String, Set<String>> modsForFile(String key) {
-        Map<String, Set<String>> mods = this.modIds.get(key);
-        return mods == null ? Collections.emptyMap() : mods;
     }
 }

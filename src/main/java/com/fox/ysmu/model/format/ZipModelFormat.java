@@ -276,6 +276,7 @@ public final class ZipModelFormat {
                 }
             });
         } catch (IOException e) {
+            ServerModelManager.scanFailure(rootPath, rootPath, e);
             ysmu.LOG.warn("Failed to scan ZIP model packages under {}", rootPath, e);
         }
     }
@@ -330,7 +331,8 @@ public final class ZipModelFormat {
                     OpenYsmFormat.cacheExtractedFolderModel(rootPath, materialized.root(), modelId, source, archive);
                     break;
                 case LEGACY_FLAT: {
-                    BakedModel baked = FolderFormat.cacheExtractedFolderModel(materialized.root(), modelId, archive);
+                    BakedModel baked = FolderFormat
+                        .cacheExtractedFolderModel(rootPath, materialized.root(), modelId, archive);
                     if (baked != null) {
                         // phase78：设置声明快照与登记一起交出（legacy 平铺包通常为空声明）。
                         registerModel(modelId, baked.info, null, archive, rootPath, baked.declarations);
@@ -340,6 +342,7 @@ public final class ZipModelFormat {
                 }
                 case UNSUPPORTED:
                 default:
+                    ServerModelManager.scanFailure(rootPath, archive, null);
                     ysmu.LOG.warn(
                         "Rejected ZIP model package {}: it contains no supported model ({})",
                         archive,
@@ -347,8 +350,10 @@ public final class ZipModelFormat {
                     break;
             }
         } catch (RejectedException e) {
+            ServerModelManager.scanFailure(rootPath, archive, e);
             ysmu.LOG.warn("Rejected ZIP model package {}: {}", archive, e.detail());
         } catch (Exception | LinkageError e) {
+            ServerModelManager.scanFailure(rootPath, archive, e);
             ysmu.LOG.warn("Failed to load ZIP model package {}", archive, e);
         }
     }

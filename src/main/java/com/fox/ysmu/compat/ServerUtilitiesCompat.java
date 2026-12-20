@@ -553,6 +553,7 @@ public final class ServerUtilitiesCompat {
          * {@code /ysm help}：今天在权限检查之前直接执行。
          */
         HELP("help", VanillaGate.OPEN, DefaultLevel.ALL, "Allow /ysm help"),
+        PING("ping", VanillaGate.OPEN, DefaultLevel.ALL, "Allow /ysm ping (show server version)"),
 
         /**
          * {@code /ysm reload}：重扫模型目录并重新同步。
@@ -607,7 +608,11 @@ public final class ServerUtilitiesCompat {
         /**
          * {@code /ysm model set ...}：强制选择模型/贴图（上游 ModelCommand 的 2 级门）。
          */
-        MODEL("model", VanillaGate.LEVEL_TWO, DefaultLevel.OP, "Allow /ysm model (force a player's model and texture)"),
+        MODEL("model", VanillaGate.LEVEL_TWO, DefaultLevel.OP, "Allow /ysm model (set or hide a player's model)"),
+        EXPORT("export", VanillaGate.LEVEL_TWO, DefaultLevel.OP, "Allow /ysm export on an integrated server"),
+        EXPORT_ALL("export-all", VanillaGate.LEVEL_TWO, DefaultLevel.OP,
+            "Allow /ysm export-all on an integrated server"),
+        CACHE("cache", VanillaGate.LEVEL_TWO, DefaultLevel.OP, "Allow /ysm cache prune-next"),
 
         /**
          * {@code /ysm molang execute <targets> <expression>}：上游 {@code MolangCommand} 的 2 级门。

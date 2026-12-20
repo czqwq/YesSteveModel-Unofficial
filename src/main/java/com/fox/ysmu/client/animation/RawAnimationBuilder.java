@@ -11,7 +11,6 @@ import org.apache.commons.lang3.math.NumberUtils;
 import com.eliotlash.mclib.math.IValue;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
-import com.google.gson.JsonPrimitive;
 
 import software.bernie.geckolib3.core.ConstantValue;
 import software.bernie.geckolib3.core.builder.Animation;
@@ -50,7 +49,7 @@ import software.bernie.geckolib3.util.AnimationUtils;
  * <li>rotation degrees become radians with X and Y negated, but <b>only</b> for literal numbers: a MoLang string is
  * left alone, which is what {@code xValue instanceof ConstantValue} does on the JSON side;</li>
  * <li>timeline events sharing a timestamp are merged into one instruction string joined by {@code ";\n"}, and sound
- * effects sharing one keep the last;</li>
+ * effects sharing one remain separate in declaration order;</li>
  * <li>{@code animation_length} comes from the payload when positive, and is then raised to at least the keyframe span
  * (a step {@code post} on the last frame would otherwise never be reachable).</li>
  * </ul>
@@ -104,17 +103,13 @@ public final class RawAnimationBuilder {
         animation.animSpeed = blankToNull(source.animSpeed);
         animation.animTimeUpdate = blankToNull(source.animTimeUpdate);
 
-        Map<String, String> soundEffects = new LinkedHashMap<>();
+        // BakedAnimationMapper.java:63-65 preserves all same-time sounds in the file.
         for (RawYsmModel.RawSoundEffect effect : source.soundEffects) {
             if (StringUtils.isBlank(effect.effectName)) {
                 continue;
             }
-            // JSON object keys are unique: a later effect at the same timestamp replaces the earlier one.
-            soundEffects.put(timeKey(effect.timestamp), effect.effectName);
-        }
-        for (Map.Entry<String, String> entry : soundEffects.entrySet()) {
             animation.soundKeyFrames
-                .add(new EventKeyFrame<>(Double.parseDouble(entry.getKey()) * 20, entry.getValue()));
+                .add(new EventKeyFrame<>(Double.parseDouble(timeKey(effect.timestamp)) * 20, effect.effectName));
         }
 
         Map<String, List<String>> timeline = new LinkedHashMap<>();
@@ -369,9 +364,12 @@ public final class RawAnimationBuilder {
             double difference = currentLocation - previousLocation;
             double length = AnimationUtils.convertSecondsToTicks(difference);
 
-            IValue xValue = rotateIfLiteral(parse(parser, sample.vector, 0), rotation, -1);
-            IValue yValue = rotateIfLiteral(parse(parser, sample.vector, 1), rotation, -1);
-            IValue zValue = rotateIfLiteral(parse(parser, sample.vector, 2), rotation, 1);
+            // BakedAnimationMapper.java:132-141. A scalar has one program binding shared across axes.
+            IValue x = parse(parser, sample.vector, 0);
+            boolean scalar = sample.vector != null && sample.vector.length == 1;
+            IValue xValue = rotateIfLiteral(x, rotation, -1);
+            IValue yValue = rotateIfLiteral(scalar ? x : parse(parser, sample.vector, 1), rotation, -1);
+            IValue zValue = rotateIfLiteral(scalar ? x : parse(parser, sample.vector, 2), rotation, 1);
 
             KeyFrame<IValue> xKeyFrame;
             KeyFrame<IValue> yKeyFrame;
@@ -410,7 +408,7 @@ public final class RawAnimationBuilder {
             // The JSON path throws here (JsonPrimitive#getAsDouble on a boolean), which drops the whole animation.
             throw new IllegalArgumentException("boolean keyframe component");
         }
-        return parser.parseJson(new JsonPrimitive(raw == null ? "0" : raw.toString()));
+        return parser.parseAnimationSample(raw == null ? "0" : raw.toString());
     }
 
     private static IValue rotateIfLiteral(IValue value, boolean rotation, int sign) {
@@ -421,8 +419,8 @@ public final class RawAnimationBuilder {
     }
 
     private static EasingType easingType(String lerpMode) {
-        String name = Character.toUpperCase(lerpMode.charAt(0)) + lerpMode.substring(1);
-        return EasingType.valueOf(name);
+        // EasingType.java:10-25. This mirrors JsonKeyFrameUtils for old payloads carrying "step".
+        return "catmullrom".equalsIgnoreCase(lerpMode) ? EasingType.Catmullrom : EasingType.Linear;
     }
 
     private static String lerpMode(int interpolationMode) {

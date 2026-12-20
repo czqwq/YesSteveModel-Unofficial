@@ -12,6 +12,7 @@ import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientModelMetadataRegistry;
 import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
 import com.fox.ysmu.client.gui.ModelSelectionTarget;
 import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
@@ -57,11 +58,15 @@ public class TextureButton extends GuiButton {
         super(id, pX, pY, 54, 102, "");
         this.modelId = modelId;
         this.textureId = textureId;
-        this.name = ModelIdUtil.getSubNameFromId(textureId);
+        this.name = ClientModelMetadataRegistry.textureName(textureId);
         this.target = target;
 
         Minecraft mc = Minecraft.getMinecraft();
         this.guiScale = mc == null ? 1 : new ScaledResolution(mc, mc.displayWidth, mc.displayHeight).getScaleFactor();
+    }
+
+    public ResourceLocation textureId() {
+        return textureId;
     }
 
     public void doPress() {
@@ -118,9 +123,22 @@ public class TextureButton extends GuiButton {
             // 同 ModelButton:几何不在时缓存画面不可信,标脏等它回来;已有的缓存画面继续 blit。
             this.modelCacheDirty = true;
             this.fboCache.draw(this.xPosition, this.yPosition, this.width, this.height - 20);
+            // Upstream CatalogTextureButton.java:48-54 distinguishes pending from failed thumbnails.
+            boolean failed = ClientModelManager.isGeometryFailed(modelId);
+            String status = failed ? "!" : ".".repeat((int) (Minecraft.getSystemTime() / 250L % 4L));
+            drawCenteredString(
+                font,
+                status,
+                xPosition + width / 2,
+                yPosition + (height - 20) / 2,
+                failed ? 0xffff5555 : 0xfff3efe0);
         }
 
-        List<String> split = font.listFormattedStringToWidth(name, 50);
+        // PlayerTextureScreen.java:241-251 resolves the pack's texture names for the active locale.
+        var metadata = ClientModelMetadataRegistry.get(modelId);
+        String label = metadata == null ? name
+            : metadata.localizedOr("files.player.texture." + name, ClientModelMetadataRegistry.currentLocale(), name);
+        List<String> split = font.listFormattedStringToWidth(label, 50);
         if (split.size() > 1) {
             this.drawCenteredString(
                 font,
@@ -137,7 +155,7 @@ public class TextureButton extends GuiButton {
         } else {
             this.drawCenteredString(
                 font,
-                name,
+                label,
                 this.xPosition + this.width / 2,
                 this.yPosition + this.height - 15,
                 0xF3EFE0);

@@ -17,6 +17,7 @@ public class YSMBinarySerializer {
             throw new UnsupportedOperationException("Unsupported YSMU sync format: " + format);
         YSMByteBuf buf = new YSMByteBuf(Unpooled.buffer());
         try {
+            SyncPlayerUpdates.write(buf, model);
             writeModern(buf, model, format);
 
             if (writeFooter) {
@@ -290,15 +291,16 @@ public class YSMBinarySerializer {
             buf.writeFloat(kf.timestamp * 20f);
             buf.writeVarInt(kf.interpolationMode);
 
-            if (kf.hasPreData) {
-                for (int i = 0; i < 3; i++) writeMolangValue(buf, kf.preData[i]);
-                buf.writeVarInt(1);
-                for (int i = 0; i < 3; i++) writeMolangValue(buf, kf.postData[i]);
-            } else {
-                for (int i = 0; i < 3; i++) writeMolangValue(buf, kf.postData[i]);
-                buf.writeVarInt(0);
-            }
+            writeVector(buf, kf.hasPreData ? kf.preData : kf.postData);
+            buf.writeVarInt(kf.hasPreData ? 1 : 0);
+            if (kf.hasPreData) writeVector(buf, kf.postData);
         }
+    }
+
+    // BakedAnimationMapper.java:132-141 broadcasts a single component to all axes. Only the legacy
+    // transport is fixed-width, so retain scalar arity for the MXC path and expand at this boundary.
+    private static void writeVector(YSMByteBuf buf, Object[] values) {
+        for (int i = 0; i < 3; i++) writeMolangValue(buf, values[values.length == 1 ? 0 : i]);
     }
 
     private static void writeMolangValue(YSMByteBuf buf, Object val) {
@@ -624,7 +626,8 @@ public class YSMBinarySerializer {
         }
     }
 
-    static List<RawYsmModel.RawEntry> orderedEntries(List<RawYsmModel.RawEntry> entries, Map<String, String> values) {
+    public static List<RawYsmModel.RawEntry> orderedEntries(List<RawYsmModel.RawEntry> entries,
+        Map<String, String> values) {
         if (!entries.isEmpty()) return entries;
         List<RawYsmModel.RawEntry> result = new ArrayList<>();
         values.forEach((name, value) -> result.add(new RawYsmModel.RawEntry(name, value)));

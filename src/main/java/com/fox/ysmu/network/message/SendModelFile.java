@@ -6,7 +6,9 @@ import java.util.Locale;
 import org.apache.commons.io.FileUtils;
 
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.CatalogLocation;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
@@ -14,16 +16,23 @@ import com.fox.ysmu.ysmu;
 import cpw.mods.fml.common.network.simpleimpl.IMessage;
 import cpw.mods.fml.common.network.simpleimpl.IMessageHandler;
 import cpw.mods.fml.common.network.simpleimpl.MessageContext;
+import cpw.mods.fml.relauncher.Side;
 import io.netty.buffer.ByteBuf;
 
 public class SendModelFile implements IMessage {
 
     private byte[] data;
+    private CatalogLocation location;
 
     public SendModelFile() {}
 
     public SendModelFile(byte[] data) {
+        this(data, null);
+    }
+
+    public SendModelFile(byte[] data, CatalogLocation location) {
         this.data = data;
+        this.location = location;
     }
 
     @Override
@@ -31,6 +40,10 @@ public class SendModelFile implements IMessage {
         // N-06: the length prefix comes from the peer. Validate it against the readable bytes before allocating
         // and soft-fail (null data => the handler ignores the packet) instead of throwing, because a decode-time
         // exception is turned into a disconnect by FMLProxyPacket.processPacket -> rejectHandshake.
+        if (buf.readableBytes() < Integer.BYTES) {
+            this.data = null;
+            return;
+        }
         int length = buf.readInt();
         if (length < 0 || length > buf.readableBytes()) {
             ysmu.LOG.warn(
@@ -42,6 +55,12 @@ public class SendModelFile implements IMessage {
         }
         this.data = new byte[length];
         buf.readBytes(this.data);
+        try {
+            this.location = CatalogAddressCodec.read(buf);
+        } catch (RuntimeException invalid) {
+            this.data = null;
+            ysmu.LOG.warn("Ignoring malformed YSM model address: {}", invalid.toString());
+        }
     }
 
     @Override
@@ -49,13 +68,17 @@ public class SendModelFile implements IMessage {
         byte[] safeData = this.data == null ? new byte[0] : this.data;
         buf.writeInt(safeData.length);
         buf.writeBytes(safeData);
+        CatalogAddressCodec.write(buf, this.location);
     }
 
     public static class Handler implements IMessageHandler<SendModelFile, IMessage> {
 
         @Override
         public IMessage onMessage(SendModelFile message, MessageContext ctx) {
-            if (message.data == null) {
+            if (message.data == null || ctx.side != Side.CLIENT
+                || !ServerSwitchState.acceptsCatalog(
+                    ctx.getClientHandler()
+                        .getNetworkManager())) {
                 return null;
             }
             byte[] data = message.data;
@@ -67,14 +90,15 @@ public class SendModelFile implements IMessage {
             // hit it set PASSWORD without PASSWORD_UUID, which made every RequestLoadModel wait out its full retry
             // budget. The legacy password now travels as SendModelPassword (that blob is exactly 48 bytes).
             try {
-                ThreadTools.THREAD_POOL.submit(() -> receiveFile(data));
+                long generation = ClientModelManager.currentGeneration();
+                ThreadTools.THREAD_POOL.submit(() -> receiveFile(data, message.location, generation));
             } catch (RuntimeException e) {
                 ysmu.LOG.warn("Failed to schedule YSM model cache save", e);
             }
             return null;
         }
 
-        private void receiveFile(byte[] data) {
+        private void receiveFile(byte[] data, CatalogLocation location, long generation) {
             try {
                 // The name is the payload's own MD5, upper case, exactly as before. This used to be a private
                 // digest+hex loop; it is now Md5Utils.md5Hex, which has the same per-call MessageDigest (M-07) and
@@ -86,8 +110,7 @@ public class SendModelFile implements IMessage {
                 File file = ServerModelManager.CACHE_CLIENT.resolve(fileName)
                     .toFile();
                 FileUtils.writeByteArrayToFile(file, data);
-                ClientModelManager.rememberCachedModel(fileName);
-                RequestLoadModel.loadModel(fileName);
+                RequestLoadModel.loadModel(fileName, location, generation);
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to save YSM model cache file", e);
             }

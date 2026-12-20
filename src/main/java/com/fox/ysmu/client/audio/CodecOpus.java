@@ -16,10 +16,40 @@ import paulscode.sound.SoundSystemConfig;
 public final class CodecOpus implements ICodec {
 
     private static final AudioFormat FORMAT = new AudioFormat(48000, 16, 1, true, false);
-    private OpusPcmStream stream;
+    private static final AudioRuntimeCapacity MODEL_CAPACITY = new AudioRuntimeCapacity();
+    private static final AudioRetentionCache MODEL_RETENTION = new AudioRetentionCache();
+
+    private final AudioRuntimeCapacity capacity;
+    private final AudioRetentionCache retention;
+    private OpusPlayback stream;
     private boolean eof;
     private long initializations;
     private long framesRead;
+
+    public CodecOpus() {
+        this(MODEL_CAPACITY, MODEL_RETENTION);
+    }
+
+    CodecOpus(AudioRuntimeCapacity capacity, AudioRetentionCache retention) {
+        this.capacity = capacity;
+        this.retention = retention;
+    }
+
+    static void maintain() {
+        MODEL_RETENTION.maintain();
+    }
+
+    static void shutdown() {
+        MODEL_RETENTION.close();
+    }
+
+    static AudioRuntimeCapacity.Snapshot modelCapacity() {
+        return MODEL_CAPACITY.snapshot();
+    }
+
+    static long retainedPcmBytes() {
+        return MODEL_RETENTION.retainedBytes();
+    }
 
     synchronized long initializations() {
         return initializations;
@@ -36,7 +66,7 @@ public final class CodecOpus implements ICodec {
     public synchronized boolean initialize(URL url) {
         cleanup();
         try {
-            stream = new OpusPcmStream(ModelAudio.readEncoded(url));
+            stream = new OpusPlayback(ModelAudio.openOpus(url), capacity, retention);
             initializations++;
             return true;
         } catch (IOException | RuntimeException failure) {
@@ -54,9 +84,9 @@ public final class CodecOpus implements ICodec {
     @Override
     public synchronized SoundBuffer read() {
         if (stream == null || eof) return null;
-        byte[] data = new byte[Math.max(2, SoundSystemConfig.getStreamingBufferSize() & ~1)];
         try {
-            int count = stream.read(data, 0, data.length);
+            byte[] data = new byte[Math.max(2, SoundSystemConfig.getStreamingBufferSize() & ~1)];
+            int count = stream.read(data);
             if (count < 0) {
                 eof = true;
                 return null;
@@ -74,6 +104,10 @@ public final class CodecOpus implements ICodec {
             cleanup();
             eof = true;
             return null;
+        } catch (Error error) {
+            cleanup();
+            eof = true;
+            throw error;
         }
     }
 

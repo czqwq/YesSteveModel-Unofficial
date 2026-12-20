@@ -5,6 +5,9 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Supplier;
 
+import com.fox.ysmu.api.client.audio.AudioBackend.CancelReason;
+import com.fox.ysmu.expression.host.ModelSoundId;
+
 /** Upstream SoundInstanceManager:47-108: named instances replace only on request; id 0 is anonymous. */
 final class SoundInstanceRegistry {
 
@@ -13,38 +16,45 @@ final class SoundInstanceRegistry {
         boolean isStopped();
 
         void stop();
+
+        default void stop(CancelReason reason) {
+            stop();
+        }
     }
 
-    private final Map<Integer, Instance> named = new HashMap<>();
+    private final Map<ModelSoundId, Instance> named = new HashMap<>();
     private final ArrayList<Instance> unnamed = new ArrayList<>();
 
-    boolean play(int id, boolean replace, Supplier<Instance> create) {
+    boolean play(ModelSoundId id, boolean replace, Supplier<Instance> create) {
+        if (!id.playable()) return false;
         Instance old = named.get(id);
-        if (id != 0 && !replace && old != null && !old.isStopped()) return false;
-        Instance next = create.get();
-        if (next == null) return false;
-        if (id == 0) unnamed.add(next);
-        else {
-            named.put(id, next);
-            if (old != null && !old.isStopped()) old.stop();
+        // SoundInstanceManager.java:69-91 retires the previous playback before acquiring the new one.
+        if (old != null && !old.isStopped()) {
+            if (!replace) return false;
+            named.remove(id, old);
+            old.stop(CancelReason.FORCE_REPLACED);
         }
+        Instance next = create.get();
+        if (next == null || next.isStopped()) return false;
+        if (id instanceof ModelSoundId.Numeric numeric && numeric.value() == 0) unnamed.add(next);
+        else named.put(id, next);
         return true;
     }
 
-    boolean stop(int id) {
-        if (id == 0) return false;
+    boolean stop(ModelSoundId id) {
+        if (!id.playable() || id instanceof ModelSoundId.Numeric numeric && numeric.value() == 0) return false;
         Instance instance = named.remove(id);
         if (instance == null) return false;
-        instance.stop();
+        instance.stop(CancelReason.AUTHOR_STOP);
         return true;
     }
 
     void stopAll() {
-        named.values()
-            .forEach(Instance::stop);
-        unnamed.forEach(Instance::stop);
+        var instances = new ArrayList<>(named.values());
+        instances.addAll(unnamed);
         named.clear();
         unnamed.clear();
+        for (var instance : instances) instance.stop(CancelReason.SCOPE_RETIRED);
     }
 
     boolean isEmpty() {

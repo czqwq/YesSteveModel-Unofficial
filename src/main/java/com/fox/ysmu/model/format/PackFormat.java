@@ -88,12 +88,14 @@ public final class PackFormat {
                         ServerPackData pack = read(dir, OpenYsmFormat.toModelName(rootPath, dir) + "/");
                         sink.accept(pack.hierarchy, pack, dir);
                     } catch (Exception | LinkageError e) {
+                        ServerModelManager.scanFailure(rootPath, dir, e);
                         ysmu.LOG.warn("Failed to read model pack manifest under {}", dir, e);
                     }
                     return FileVisitResult.CONTINUE;
                 }
             });
         } catch (IOException e) {
+            ServerModelManager.scanFailure(rootPath, rootPath, e);
             ysmu.LOG.warn("Failed to scan model packs under {}", rootPath, e);
         }
     }

@@ -1,5 +1,7 @@
 package com.fox.ysmu.client.animation.molang;
 
+import java.util.ArrayDeque;
+
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 
@@ -47,5 +49,93 @@ public class QueryDebugOutputFunction extends Function {
             // 调试函数本身绝不能把表达式求值带崩。
         }
         return 0.0d;
+    }
+
+    // DebugOutputBuiltins.java:15-63. Nested output is local to one evaluation.
+    private static final ThreadLocal<ArrayDeque<StringBuilder>> MESSAGES = ThreadLocal.withInitial(ArrayDeque::new);
+
+    public static void clear() {
+        MESSAGES.get()
+            .clear();
+    }
+
+    public static final class Enabled extends Function {
+
+        public Enabled(IValue[] values, String name) throws Exception {
+            super(values, name);
+        }
+
+        @Override
+        public int getRequiredArguments() {
+            return 0;
+        }
+
+        @Override
+        public double get() {
+            return MolangDebugOutput.isEnabled() ? 1 : 0;
+        }
+    }
+
+    public static final class Begin extends Function {
+
+        public Begin(IValue[] values, String name) throws Exception {
+            super(values, name);
+        }
+
+        @Override
+        public int getRequiredArguments() {
+            return 0;
+        }
+
+        @Override
+        public double get() {
+            if (MolangActionPermission.isAllowed() && MolangDebugOutput.isEnabled()) {
+                MESSAGES.get()
+                    .push(new StringBuilder());
+            }
+            return 0;
+        }
+    }
+
+    public static final class Append extends Function {
+
+        public Append(IValue[] values, String name) throws Exception {
+            super(values, name);
+        }
+
+        @Override
+        public int getRequiredArguments() {
+            return 1;
+        }
+
+        @Override
+        public double get() {
+            if (!MolangActionPermission.isAllowed()) return 0;
+            var message = MESSAGES.get()
+                .peek();
+            if (message != null) message.append(MolangDebugOutput.formatArg(getArg(0)));
+            return 0;
+        }
+    }
+
+    public static final class End extends Function {
+
+        public End(IValue[] values, String name) throws Exception {
+            super(values, name);
+        }
+
+        @Override
+        public int getRequiredArguments() {
+            return 0;
+        }
+
+        @Override
+        public double get() {
+            if (!MolangActionPermission.isAllowed()) return 0;
+            var message = MESSAGES.get()
+                .poll();
+            if (message != null) MolangDebugOutput.emit(message.toString());
+            return 0;
+        }
     }
 }

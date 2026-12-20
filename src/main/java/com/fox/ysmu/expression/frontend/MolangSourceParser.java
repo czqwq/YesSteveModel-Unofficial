@@ -6,6 +6,7 @@ import static com.fox.ysmu.expression.frontend.MolangLexer.Token;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.TreeSet;
 
 import dev.semaweave.compilation.TaskContext;
@@ -190,7 +191,7 @@ final class MolangSourceParser {
                         }
                         if (frame.state == 4) value = node(new ProgramNode.Unary(frame.unary, value));
                         if (frame.state == 5) value = node(
-                            new ProgramNode.Control(ProgramNode.ControlOperator.RETURN, java.util.Optional.of(value)));
+                            new ProgramNode.Control(ProgramNode.ControlOperator.RETURN, Optional.of(value)));
                         if (frame.state <= 3) {
                             frame.state = 6;
                             var postfix = new ParseFrame(ParseKind.POSTFIX, 0);
@@ -249,9 +250,7 @@ final class MolangSourceParser {
                             advance();
                             if (statementEnd(current.kind(), Kind.RBRACE) || current.kind() == Kind.EOF) {
                                 value = node(
-                                    new ProgramNode.Control(
-                                        ProgramNode.ControlOperator.RETURN,
-                                        java.util.Optional.empty()));
+                                    new ProgramNode.Control(ProgramNode.ControlOperator.RETURN, Optional.empty()));
                                 pending.pop();
                             } else {
                                 frame.state = 5;
@@ -263,7 +262,7 @@ final class MolangSourceParser {
                                 new ProgramNode.Control(
                                     current.kind() == Kind.BREAK ? ProgramNode.ControlOperator.BREAK
                                         : ProgramNode.ControlOperator.CONTINUE,
-                                    java.util.Optional.empty()));
+                                    Optional.empty()));
                             advance();
                             pending.pop();
                         }

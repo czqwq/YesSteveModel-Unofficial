@@ -8,10 +8,12 @@ import javax.annotation.Nullable;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.api.rendering.Bone;
+
 import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 
-public class GeoBone implements IBone, Serializable {
+public class GeoBone implements IBone, Bone.Pose, Serializable {
 
     private static final long serialVersionUID = 42L;
     public GeoBone parent;
@@ -123,7 +125,12 @@ public class GeoBone implements IBone, Serializable {
     public void resetRenderState() {
         this.renderColor = 0xFFFFFF;
         this.renderTransparency = 255;
-        this.renderGlow = -1;
+        this.renderGlow = defaultGlow();
+    }
+
+    // GeoBone.java:26 and AnimatedGeoBone.java:47 initialize ysmGlow* to 0x0FFF (level 15).
+    private int defaultGlow() {
+        return name != null && name.startsWith("ysmGlow") ? 15 : -1;
     }
 
     /**
@@ -141,6 +148,7 @@ public class GeoBone implements IBone, Serializable {
     @Override
     public void setModelRendererName(String modelRendererName) {
         this.name = modelRendererName;
+        this.renderGlow = defaultGlow();
     }
 
     @Override
