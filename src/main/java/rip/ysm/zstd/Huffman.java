@@ -140,14 +140,9 @@ class Huffman {
         // 4 symbols at a time
         long output = outputAddress;
         long fastOutputLimit = outputLimit - 4;
+        BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, inputAddress);
         while (output < fastOutputLimit) {
-            BitInputStream.Loader loader = new BitInputStream.Loader(
-                inputBase,
-                inputAddress,
-                currentAddress,
-                bits,
-                bitsConsumed);
-            boolean done = loader.load();
+            boolean done = loader.load(currentAddress, bits, bitsConsumed);
             bits = loader.getBits();
             bitsConsumed = loader.getBitsConsumed();
             currentAddress = loader.getCurrentAddress();
@@ -162,7 +157,7 @@ class Huffman {
             output += SIZE_OF_INT;
         }
 
-        decodeTail(inputBase, inputAddress, currentAddress, bitsConsumed, bits, outputBase, output, outputLimit);
+        decodeTail(loader, inputAddress, currentAddress, bitsConsumed, bits, outputBase, output, outputLimit);
     }
 
     public void decode4Streams(final Object inputBase, final long inputAddress, final long inputLimit,
@@ -216,6 +211,10 @@ class Huffman {
         byte[] numbersOfBits = this.numbersOfBits;
         byte[] symbols = this.symbols;
 
+        BitInputStream.Loader loader1 = new BitInputStream.Loader(inputBase, start1);
+        BitInputStream.Loader loader2 = new BitInputStream.Loader(inputBase, start2);
+        BitInputStream.Loader loader3 = new BitInputStream.Loader(inputBase, start3);
+        BitInputStream.Loader loader4 = new BitInputStream.Loader(inputBase, start4);
         while (output4 < fastOutputLimit) {
             stream1bitsConsumed = decodeSymbol(
                 outputBase,
@@ -354,60 +353,36 @@ class Huffman {
             output3 += SIZE_OF_INT;
             output4 += SIZE_OF_INT;
 
-            BitInputStream.Loader loader = new BitInputStream.Loader(
-                inputBase,
-                start1,
-                stream1currentAddress,
-                stream1bits,
-                stream1bitsConsumed);
-            boolean done = loader.load();
-            stream1bitsConsumed = loader.getBitsConsumed();
-            stream1bits = loader.getBits();
-            stream1currentAddress = loader.getCurrentAddress();
+            boolean done = loader1.load(stream1currentAddress, stream1bits, stream1bitsConsumed);
+            stream1bitsConsumed = loader1.getBitsConsumed();
+            stream1bits = loader1.getBits();
+            stream1currentAddress = loader1.getCurrentAddress();
 
             if (done) {
                 break;
             }
 
-            loader = new BitInputStream.Loader(
-                inputBase,
-                start2,
-                stream2currentAddress,
-                stream2bits,
-                stream2bitsConsumed);
-            done = loader.load();
-            stream2bitsConsumed = loader.getBitsConsumed();
-            stream2bits = loader.getBits();
-            stream2currentAddress = loader.getCurrentAddress();
+            done = loader2.load(stream2currentAddress, stream2bits, stream2bitsConsumed);
+            stream2bitsConsumed = loader2.getBitsConsumed();
+            stream2bits = loader2.getBits();
+            stream2currentAddress = loader2.getCurrentAddress();
 
             if (done) {
                 break;
             }
 
-            loader = new BitInputStream.Loader(
-                inputBase,
-                start3,
-                stream3currentAddress,
-                stream3bits,
-                stream3bitsConsumed);
-            done = loader.load();
-            stream3bitsConsumed = loader.getBitsConsumed();
-            stream3bits = loader.getBits();
-            stream3currentAddress = loader.getCurrentAddress();
+            done = loader3.load(stream3currentAddress, stream3bits, stream3bitsConsumed);
+            stream3bitsConsumed = loader3.getBitsConsumed();
+            stream3bits = loader3.getBits();
+            stream3currentAddress = loader3.getCurrentAddress();
             if (done) {
                 break;
             }
 
-            loader = new BitInputStream.Loader(
-                inputBase,
-                start4,
-                stream4currentAddress,
-                stream4bits,
-                stream4bitsConsumed);
-            done = loader.load();
-            stream4bitsConsumed = loader.getBitsConsumed();
-            stream4bits = loader.getBits();
-            stream4currentAddress = loader.getCurrentAddress();
+            done = loader4.load(stream4currentAddress, stream4bits, stream4bitsConsumed);
+            stream4bitsConsumed = loader4.getBitsConsumed();
+            stream4bits = loader4.getBits();
+            stream4currentAddress = loader4.getCurrentAddress();
             if (done) {
                 break;
             }
@@ -420,7 +395,7 @@ class Huffman {
 
         /// finish streams one by one
         decodeTail(
-            inputBase,
+            loader1,
             start1,
             stream1currentAddress,
             stream1bitsConsumed,
@@ -429,7 +404,7 @@ class Huffman {
             output1,
             outputStart2);
         decodeTail(
-            inputBase,
+            loader2,
             start2,
             stream2currentAddress,
             stream2bitsConsumed,
@@ -438,7 +413,7 @@ class Huffman {
             output2,
             outputStart3);
         decodeTail(
-            inputBase,
+            loader3,
             start3,
             stream3currentAddress,
             stream3bitsConsumed,
@@ -447,7 +422,7 @@ class Huffman {
             output3,
             outputStart4);
         decodeTail(
-            inputBase,
+            loader4,
             start4,
             stream4currentAddress,
             stream4bitsConsumed,
@@ -457,21 +432,15 @@ class Huffman {
             outputLimit);
     }
 
-    private void decodeTail(final Object inputBase, final long startAddress, long currentAddress, int bitsConsumed,
-        long bits, final Object outputBase, long outputAddress, final long outputLimit) {
+    private void decodeTail(BitInputStream.Loader loader, final long startAddress, long currentAddress,
+        int bitsConsumed, long bits, final Object outputBase, long outputAddress, final long outputLimit) {
         int tableLog = this.tableLog;
         byte[] numbersOfBits = this.numbersOfBits;
         byte[] symbols = this.symbols;
 
         // closer to the end
         while (outputAddress < outputLimit) {
-            BitInputStream.Loader loader = new BitInputStream.Loader(
-                inputBase,
-                startAddress,
-                currentAddress,
-                bits,
-                bitsConsumed);
-            boolean done = loader.load();
+            boolean done = loader.load(currentAddress, bits, bitsConsumed);
             bitsConsumed = loader.getBitsConsumed();
             bits = loader.getBits();
             currentAddress = loader.getCurrentAddress();

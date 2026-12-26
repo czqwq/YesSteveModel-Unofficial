@@ -7,14 +7,13 @@ import java.util.Map;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.GuiButton;
+import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.ResourceLocation;
 
 import org.lwjgl.opengl.GL11;
 
-import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
-import com.fox.ysmu.model.storage.GlobalCache;
 
 /**
  * One author tile on the model information screen: the author's avatar, name, role and comment; the port of the 1.20
@@ -43,7 +42,6 @@ public class AuthorButton extends GuiButton {
     private final ClientModelMetadataRegistry.Author author;
     private final ResourceLocation modelId;
     private final int authorIndex;
-    private boolean avatarDisplayed;
     /** Contacts as pre-formatted tooltip lines; the screen renders them while hovered. */
     public final List<String> tooltips = new ArrayList<>();
     /** Set by the screen after it copied a contact, so the tooltip can say so. */
@@ -117,12 +115,7 @@ public class AuthorButton extends GuiButton {
             mc.getTextureManager()
                 .bindTexture(avatar);
             drawScaledAvatar(this.xPosition + 3, this.yPosition + 3);
-            // PageImages.java:235-245. Only the first delivery of a live image consumes the page slot.
-            if (!avatarDisplayed) {
-                avatarDisplayed = true;
-                var container = ClientModelManager.remoteContainer(modelId);
-                if (container != null) GlobalCache.recordUsage(container);
-            }
+            author.recordAvatarDelivery();
             if (!blending) {
                 GL11.glDisable(GL11.GL_BLEND);
             }
@@ -163,7 +156,7 @@ public class AuthorButton extends GuiButton {
      * 256x256 atlas and would show a scaled-down corner of a larger image.
      */
     private void drawScaledAvatar(int x, int y) {
-        net.minecraft.client.renderer.Tessellator tessellator = net.minecraft.client.renderer.Tessellator.instance;
+        Tessellator tessellator = Tessellator.instance;
         tessellator.startDrawingQuads();
         tessellator.addVertexWithUV(x, y + AVATAR_SIZE, this.zLevel, 0.0D, 1.0D);
         tessellator.addVertexWithUV(x + AVATAR_SIZE, y + AVATAR_SIZE, this.zLevel, 1.0D, 1.0D);
@@ -172,14 +165,15 @@ public class AuthorButton extends GuiButton {
         tessellator.draw();
     }
 
-    /** Upstream AuthorButton.java:79-85,137-149; contacts still copy their raw manifest value. */
+    /** Upstream AuthorButton.java:82-85,140-146 uses per-key English fallback only for contacts. */
     private String localized(String suffix, String fallback) {
         ClientModelMetadataRegistry.Metadata metadata = modelId == null ? null
             : ClientModelMetadataRegistry.get(modelId);
-        String value = metadata == null ? null
-            : metadata.localized(
-                "metadata.authors." + authorIndex + "." + suffix,
-                ClientModelMetadataRegistry.currentLocale());
+        if (metadata == null || author == null) return fallback;
+        String key = author.key(authorIndex, suffix);
+        String locale = ClientModelMetadataRegistry.currentLocale();
+        if (!suffix.startsWith("contact.")) return metadata.localizedOr(key, locale, fallback);
+        String value = metadata.localized(key, locale);
         return value == null ? fallback : value;
     }
 

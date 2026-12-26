@@ -28,6 +28,7 @@ import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
+import com.fox.ysmu.model.resource.mxc.MxcModelReader;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.network.message.PreviewPacket;
 import com.fox.ysmu.util.UuidUtils;
@@ -56,7 +57,23 @@ public record PreviewSource(byte[] geometry, byte[] diffuse, Map<Integer, byte[]
             String name = String.format(Locale.ROOT, "%016x%016x", open.getHash1(), open.getHash2());
             if (!name.equals(open.getCacheFileName()) || !expected.model()
                 .equals(open.getModelId())) throw new IOException("Mismatched model cache");
-            byte[] cache = cache(name);
+        }
+        // ServerAssetTransfers.java:476-504,526-544 binds the request to the catalog identity
+        // and permits only the default player target. open() verifies both MXC identities and
+        // readTarget checks the manifest. The 1.7 registration name is separate (OpenYsmFormat.java:390-400).
+        var direct = info.getMxcSource();
+        if (direct != null) {
+            if (catalogIdentity == null || !direct.modelId()
+                .equals(catalogIdentity.toString())) throw new IOException("Mismatched MXC preview identity");
+            RawYsmModel raw;
+            try (var opened = direct.open()) {
+                raw = MxcModelReader.readTarget(opened.container(), "player", null);
+            }
+            raw.modelId = expected.model();
+            return project(raw);
+        }
+        if (open != null) {
+            byte[] cache = cache(open.getCacheFileName());
             if (!YsmCrypt.verifyServerCache(cache, open.getHash1(), open.getHash2()))
                 throw new IOException("Model cache integrity failure");
             // The server representation has different framing from the client cache. Read through the

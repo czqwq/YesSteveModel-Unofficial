@@ -78,6 +78,14 @@ pub fn compress(data: &[u8], level: i32) -> Result<Vec<u8>, String> {
     zstd::bulk::compress(data, level).map_err(|error| format!("zstd compress failed: {error}"))
 }
 
+fn compression_range(size: jint, offset: jint, length: jint) -> Option<std::ops::Range<usize>> {
+    let end = offset.checked_add(length)?;
+    if offset < 0 || length <= 0 || end > size {
+        return None;
+    }
+    Some(offset as usize..end as usize)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeCodecs_zstdDecompressNative<'local>(
     mut env: JNIEnv<'local>,
@@ -120,9 +128,40 @@ pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeCodecs_zstdCompressN
     result.map(|array| array.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
+/// Upstream buffer/ArrayBuffer.java:61-71 and natives/Zstd.java:18-29 borrow just the source slice.
+/// The 1.7 heap buffer can have unused capacity after the payload. This optional ABI 3 entry passes
+/// the same bytes to the existing compressor without allocating a trimmed input array.
+#[no_mangle]
+pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeCodecs_zstdCompressRangeNative<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    source: JByteArray<'local>,
+    offset: jint,
+    length: jint,
+    level: jint,
+) -> jbyteArray {
+    jni_util::guard(&mut env, std::ptr::null_mut(), |env| {
+        if source.is_null() {
+            return Ok(std::ptr::null_mut());
+        }
+        let size = env.get_array_length(&source).map_err(|e| e.to_string())?;
+        let Some(range) = compression_range(size, offset, length) else {
+            return Ok(std::ptr::null_mut());
+        };
+        let output =
+            jni_util::with_bytes(env, &source, |input| compress(&input[range], level).ok())?;
+        match output {
+            Some(bytes) => Ok(jni_util::new_bytes(env, &bytes)?.into_raw()),
+            None => Ok(std::ptr::null_mut()),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compress, decompress};
+    use super::{compress, compression_range, decompress};
 
     fn payload(length: usize) -> Vec<u8> {
         // Compressible but not trivial: a repeating pattern with a per-block counter, which is closer to
@@ -137,6 +176,31 @@ mod tests {
         }
         data.truncate(length);
         data
+    }
+
+    #[test]
+    fn compression_slice_matches_exact_array_frames() {
+        let source = payload(128 * 1024 + 17);
+        let mut padded = vec![0x81; 7];
+        padded.extend_from_slice(&source);
+        padded.extend_from_slice(&[0x42; 31]);
+        let len = source.len() as i32;
+        let full = compression_range(len, 0, len).unwrap();
+        let part = compression_range(padded.len() as i32, 7, len).unwrap();
+        for level in [0, 3, 20] {
+            let frame = compress(&source, level).unwrap();
+            assert_eq!(compress(&source[full.clone()], level).unwrap(), frame);
+            assert_eq!(compress(&padded[part.clone()], level).unwrap(), frame);
+        }
+        assert_eq!(compression_range(8, 7, 1), Some(7..8));
+    }
+
+    #[test]
+    fn compression_slice_rejects_empty_overflow_and_out_of_bounds() {
+        assert_eq!(compression_range(0, 0, 0), None);
+        for (start, len) in [(-1, 1), (0, -1), (0, 0), (7, 2), (8, 1), (1, i32::MAX)] {
+            assert_eq!(compression_range(8, start, len), None);
+        }
     }
 
     #[test]

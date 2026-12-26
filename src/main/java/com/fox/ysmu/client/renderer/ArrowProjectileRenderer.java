@@ -221,11 +221,7 @@ public final class ArrowProjectileRenderer {
         // A build takes a frame or two, during which this returns false and the arrow is drawn vanilla - which is the
         // correct fallback rather than an invisible arrow.
         ModelTargetRetention.request(entity, modelId);
-        ClientModelManager.ensureGeometry(modelId);
-        var mainId = ModelIdUtil.getMainId(modelId);
-        ClientModelManager.ensureAnimations(mainId);
-        // ModelRenderTargetLoader.java:500-502. Installing the animation domain can withdraw this match.
-        if (ClientModelManager.animationsPending(mainId) || !projectileTypes.contains(match)) return false;
+        if (!ClientModelManager.prepareReplacement(modelId, projectileGeoId, projectileTypes, match)) return false;
         GeoModel projectileModel = GeckoLibCache.getInstance()
             .getGeoModels()
             .get(projectileGeoId);

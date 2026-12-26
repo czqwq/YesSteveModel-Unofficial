@@ -14,6 +14,8 @@ import net.minecraft.util.Vec3;
 
 import org.jetbrains.annotations.Nullable;
 
+import com.fox.ysmu.client.animation.molang.CameraDistanceQuery;
+
 import software.bernie.geckolib3.molang.binding.ContextBinding;
 import software.bernie.geckolib3.molang.builtin.query.BiomeHasAllTags;
 import software.bernie.geckolib3.molang.builtin.query.BiomeHasAnyTag;
@@ -113,10 +115,8 @@ public class QueryBinding extends ContextBinding {
 
         entityVar("yaw_speed", QueryBinding::getYawSpeed);
         entityVar("cardinal_facing_2d", ctx -> cardinalFacing(ctx.entity()));
-        entityVar("distance_from_camera", ctx -> {
-            Entity camera = ctx.mc() == null ? null : ctx.mc().renderViewEntity;
-            return camera == null ? 0f : (double) camera.getDistanceToEntity(ctx.entity());
-        });
+        // RenderBuiltins.java:79-84. Use the same main camera as keyframes and controller expressions.
+        entityVar("distance_from_camera", ctx -> CameraDistanceQuery.forEntity(ctx.entity()));
         entityVar(
             "eye_target_x_rotation",
             ctx -> interpolatedPitch(

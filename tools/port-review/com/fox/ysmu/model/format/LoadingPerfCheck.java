@@ -3,11 +3,15 @@ package com.fox.ysmu.model.format;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 
@@ -18,6 +22,9 @@ import com.fox.ysmu.client.ClientModelMetadataRegistry;
 import com.fox.ysmu.client.ClientPackInfo;
 import com.fox.ysmu.client.ClientPackRegistry;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
+import com.fox.ysmu.diagnostics.RuntimeTrace;
+import com.fox.ysmu.diagnostics.StorageTrace;
+import com.fox.ysmu.diagnostics.TraceCategory;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
@@ -49,12 +56,14 @@ public final class LoadingPerfCheck {
             checkWhitespaceProbe(temp);
             checkFolderPredicateChecksPngFirst(temp);
             checkScanTreeIndex(temp);
+            checkBuiltinDirectoryDigest(temp);
             checkLegacyScannerSkipsModernHeader(root);
             checkLegacyHeaderStillScanned(root);
             checkVerifiedLocalClientCacheHit(temp);
             checkZstdOwnedPathPreservesPublicSemantics();
             checkTextureConversionMemo();
             checkImagesAreLazy();
+            passed += BuiltinMxcCheck.check(temp);
             System.out.println("LOADING_PERF_RESULT pass=" + passed + " fail=0");
         } finally {
             deleteTree(temp);
@@ -210,6 +219,63 @@ public final class LoadingPerfCheck {
                 "17 the fallback still follows the link and sees the png target");
         } catch (IOException | UnsupportedOperationException | SecurityException unavailable) {
             System.out.println("SKIP 17 symbolic link fixture unavailable: " + unavailable.getMessage());
+        }
+    }
+
+    /** Compare the streamed 1.7 contract with the original whole-file canonical form, including a failed scan. */
+    private static void checkBuiltinDirectoryDigest(Path temp) throws Exception {
+        Path model = Files.createDirectories(temp.resolve("builtin_digest"));
+        Files.createDirectories(model.resolve("a"));
+        List<String> names = List.of("a/空.bin", "b.bin", "c.bin", "d.bin", "z.bin");
+        int[] sizes = { 0, 65535, 65536, 65537, 2 * 1024 * 1024 + 7 };
+        for (int i = names.size() - 1; i >= 0; i--) {
+            byte[] data = new byte[sizes[i]];
+            for (int j = 0; j < data.length; j++) data[j] = (byte) (31 * j + i);
+            Files.write(model.resolve(names.get(i)), data);
+        }
+        var sha256 = MessageDigest.getInstance("SHA-256");
+        var hex = HexFormat.of();
+        var canonical = new StringBuilder();
+        for (String name : names) {
+            canonical.append(name).append('\u0000')
+                .append(hex.formatHex(sha256.digest(Files.readAllBytes(model.resolve(name)))))
+                .append('\n');
+        }
+        String expected = hex.formatHex(sha256.digest(canonical.toString().getBytes(StandardCharsets.UTF_8)));
+        var tree = ModelScanWork.ScanTree.capture(model);
+        Path last = model.resolve("z.bin");
+        Path moved = Files.move(last, temp.resolve("held.bin"));
+        var trace = RuntimeTrace.client();
+        boolean enabled = trace.setting(TraceCategory.STORAGE);
+        var events = new ArrayList<String>();
+        trace.set(TraceCategory.STORAGE, true);
+        trace.setDisplay((time, level, scope, line) -> {
+            if (line.contains("target=MODEL")) events.add(line);
+        });
+        try (var binding = StorageTrace.use(trace.context())) {
+            try {
+                BuiltinModelIndex.sha256OfModelDir(model, tree);
+                throw new AssertionError("builtin digest silently accepted a missing file");
+            } catch (NoSuchFileException expectedFailure) {
+                check(events.size() == names.size() && events.get(names.size() - 1)
+                    .contains("file_read_failed operation=file target=MODEL"), "missing file emits one failed read");
+            }
+            Files.move(moved, last);
+            events.clear();
+            check(expected.equals(BuiltinModelIndex.sha256OfModelDir(model, tree)),
+                "retry hashes each complete file and preserves the UTF-8 directory digest");
+            check(events.size() == names.size() && events.stream()
+                .allMatch(line -> line.contains("file_read operation=file target=MODEL")),
+                "one whole-file event per member, including empty and multi-chunk files");
+            events.clear();
+            check(expected.equals(BuiltinModelIndex.sha256OfModelDir(model)) && events.isEmpty(),
+                "unchanged directory reuses the same digest across snapshot and filesystem paths");
+            Files.write(last, new byte[] { 1 });
+            check(!expected.equals(BuiltinModelIndex.sha256OfModelDir(model)) && events.size() == names.size(),
+                "a changed file invalidates the directory digest");
+        } finally {
+            trace.setDisplay(null);
+            trace.set(TraceCategory.STORAGE, enabled);
         }
     }
 

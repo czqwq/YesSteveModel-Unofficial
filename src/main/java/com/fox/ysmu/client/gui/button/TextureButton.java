@@ -115,7 +115,7 @@ public class TextureButton extends GuiButton {
         // either bind an id that does not exist yet or show the built-in default in every tile. The null test comes
         // first because the id has to be derived before it can be looked up, and deriving it from null throws.
         boolean drawable = modelId != null && ClientModelManager.isModelPublished(ModelIdUtil.getMainId(modelId));
-        ClientModelManager.ensureGeometry(modelId);
+        ClientModelManager.ensureBoundGeometry(modelId);
         if (drawable) {
             // 行 43: 贴图预览也走"按策略烘焙到离屏 FBO,其余帧只 blit"(参考 TextureButton.java:73-128)。
             this.bakePreviewIfDue(mc, selected);

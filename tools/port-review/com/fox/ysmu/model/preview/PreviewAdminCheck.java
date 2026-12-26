@@ -18,6 +18,7 @@ import com.fox.ysmu.client.animation.molang.MolangScriptRegistry;
 import com.fox.ysmu.client.preview.DetachedPreviewTarget;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.data.WheelDeclarations;
+import com.fox.ysmu.model.PreviewPublicationCheck;
 import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.Type;
@@ -64,6 +65,7 @@ public final class PreviewAdminCheck {
     }
 
     public static void main(String[] args) throws Exception {
+        PreviewPublicationCheck.run();
         access();
         PreviewSource source = projection();
         detached(transfer(source));

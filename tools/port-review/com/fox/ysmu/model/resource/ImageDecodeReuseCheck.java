@@ -3,7 +3,9 @@ package com.fox.ysmu.model.resource;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferByte;
 import java.awt.image.WritableRaster;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,7 +16,9 @@ import javax.imageio.ImageIO;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawImage;
 import com.fox.ysmu.nativebridge.NativeImages;
+import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.nativebridge.NativeModel;
 
 import rip.ysm.imagestream.webp.WebpEncoder;
@@ -57,7 +61,9 @@ public final class ImageDecodeReuseCheck {
                 checkPngRejects(png, nativeEnabled);
                 checkJpegReuse(jpeg, nativeEnabled);
                 checkAuthorOnly(jpeg, nativeEnabled);
+                checkBuiltinAvatars(nativeEnabled);
                 checkRgbaCache(rgba, nativeEnabled);
+                checkPresentations(png, jpeg);
                 checkNativeValidationAndSerializer(jpeg, nativeEnabled);
                 if (nativeEnabled) {
                     checkNativeWebpReuse();
@@ -67,6 +73,37 @@ public final class ImageDecodeReuseCheck {
                 Config.ENABLE_RUST_NATIVE = previous;
             }
         }
+    }
+
+    private static void checkBuiltinAvatars(boolean nativeEnabled) throws Exception {
+        Path root = Path.of(System.getProperty("ysmu.repoRoot", "."), "src/main/resources/assets/ysmu/builtin");
+        int matches = 0;
+        try (var all = Files.walk(root)) {
+            for (var file : all.filter(p -> p.getFileName().toString().endsWith(".avif")).sorted().toList()) {
+                byte[] source = Files.readAllBytes(file);
+                ModelImageConverter.resetDecodeCallsForTest();
+                var reference = ModelImageConverter.toPng(source, file.toString());
+                if (!reference.isPng() || ModelImageConverter.decodeCallsForTest() != 1)
+                    throw new AssertionError("AVIF reference decoder " + file);
+                ModelImageConverter.resetDecodeCallsForTest();
+                var candidate = ModelImageConverter.avatarToPng(source);
+                if (ModelImageConverter.decodeCallsForTest() != 0 || ModelImageConverter.pngEncodeCallsForTest() != 1
+                    || !candidate.isPng() || candidate.width != reference.width || candidate.height != reference.height
+                    || !Arrays.equals(candidate.data, reference.data))
+                    throw new AssertionError("Bundled avatar must use the local PNG encoder " + file);
+                if (matches++ == 0) {
+                    // Change the major brand in ftyp, leaving mdat decodable but invalidating the content key.
+                    source[11] ^= 1;
+                    ModelImageConverter.resetDecodeCallsForTest();
+                    var changed = ModelImageConverter.avatarToPng(source);
+                    check(ModelImageConverter.decodeCallsForTest() == 1 && Arrays.equals(changed.data, reference.data),
+                        "changed AVIF source uses the real decoder");
+                }
+            }
+        }
+        check(matches > 0, "source and bundled avatar PNG bytes match");
+        System.out.println("BUILTIN_AVATAR_RESULT compared=" + matches + " nativeRequested=" + nativeEnabled
+            + " nativeImage=" + NativeLoader.moduleUsable("image"));
     }
 
     private static void checkPngPassThrough(byte[] png, boolean nativeEnabled) {
@@ -158,6 +195,74 @@ public final class ImageDecodeReuseCheck {
         byte[] subAgain = RawYsmModelAdapter.rgbaPngFor(sub);
         check(Arrays.equals(subPng, subAgain), "08 rgba sub-texture reuses the cached PNG");
         check(ModelImageConverter.rgbaEncodeCallsForTest() == 1, "08 rgba sub-texture does not encode again");
+    }
+
+    private static void checkPresentations(byte[] png, byte[] jpeg) throws Exception {
+        var image = new RawImage();
+        image.width = image.height = 16;
+        image.format = 2;
+        image.data = png;
+        ModelImageConverter.resetDecodeCallsForTest();
+        check(ModelImageConverter.presentationPng(image) == png && ModelImageConverter.decodeCallsForTest() == 0,
+            "presentation PNG is passed through without decoding");
+        image.width++;
+        invalidPresentation(image, "presentation PNG dimension conflict");
+        image.width--;
+        image.format = 4;
+        invalidPresentation(image, "presentation codec conflict");
+        image.data = losslessWebpBytes();
+        check(isPng(ModelImageConverter.presentationPng(image)), "WebP avatar converts to PNG");
+        var bitmap = new ByteArrayOutputStream();
+        if (!ImageIO.write(new BufferedImage(16, 16, BufferedImage.TYPE_INT_RGB), "bmp", bitmap))
+            throw new AssertionError("BMP writer unavailable");
+        image.data = bitmap.toByteArray();
+        image.format = 1;
+        check(isPng(ModelImageConverter.presentationPng(image)), "BMP data is distinct from legacy raw RGBA");
+        image.data = Files.readAllBytes(Path.of(System.getProperty("ysmu.repoRoot", "."))
+            .resolve("src/main/resources/assets/ysmu/builtin/wine_fox/05_magical/avatar/xinghai.avif"));
+        image.width = 128;
+        image.height = 126;
+        image.format = 5;
+        check(isPng(ModelImageConverter.presentationPng(image)), "builtin AVIF avatar converts to PNG");
+
+        image.width = image.height = 32;
+        image.format = 3;
+        image.data = jpeg;
+        var once = ModelImageConverter.presentationPng(image);
+        check(isPng(once) && image.data == jpeg && image.convertedPngData == null,
+            "JPEG avatar conversion leaves the raw model unchanged");
+        image.convertedPngData = once;
+        ModelImageConverter.resetDecodeCallsForTest();
+        check(ModelImageConverter.presentationPng(image) == once && ModelImageConverter.decodeCallsForTest() == 0,
+            "validated JPEG GUI images reuse their converted bytes");
+
+        // ChunkImageSource.java:105-117. These are valid pixels despite the exact PNG signature.
+        image.convertedPngData = null;
+        image.width = 2;
+        image.height = 1;
+        image.format = -1;
+        image.data = new byte[] { (byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
+        var bytes = ModelImageConverter.presentationPng(image);
+        var pixels = ImageIO.read(new ByteArrayInputStream(bytes));
+        check(pixels.getRGB(0, 0) == 0x4789504e && pixels.getRGB(1, 0) == 0x0a0d0a1a,
+            "declared RGBA wins over codec magic and keeps alpha");
+        image.data = new byte[9];
+        invalidPresentation(image, "trailing RGBA bytes");
+        image.data = new byte[7];
+        invalidPresentation(image, "truncated RGBA bytes");
+        image.width = 4097;
+        image.data = new byte[4097 * 4];
+        invalidPresentation(image, "oversize presentation");
+        check(ModelImageConverter.rgbaEncodeCallsForTest() == 1, "invalid dimensions rejected before encoding");
+    }
+
+    private static void invalidPresentation(RawImage image, String label) {
+        try {
+            ModelImageConverter.presentationPng(image);
+            throw new AssertionError("accepted " + label);
+        } catch (IOException expected) {
+            check(true, label);
+        }
     }
 
     private static void checkNativeValidationAndSerializer(byte[] jpeg, boolean nativeEnabled) throws Exception {

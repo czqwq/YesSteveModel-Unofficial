@@ -52,8 +52,8 @@ final class FiniteStateEntropy {
         int state1 = (int) peekBits(bitsConsumed, bits, table.log2Size);
         bitsConsumed += table.log2Size;
 
-        BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-        loader.load();
+        BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, input);
+        loader.load(currentAddress, bits, bitsConsumed);
         bits = loader.getBits();
         bitsConsumed = loader.getBitsConsumed();
         currentAddress = loader.getCurrentAddress();
@@ -62,8 +62,7 @@ final class FiniteStateEntropy {
         int state2 = (int) peekBits(bitsConsumed, bits, table.log2Size);
         bitsConsumed += table.log2Size;
 
-        loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-        loader.load();
+        loader.load(currentAddress, bits, bitsConsumed);
         bits = loader.getBits();
         bitsConsumed = loader.getBitsConsumed();
         currentAddress = loader.getCurrentAddress();
@@ -98,8 +97,7 @@ final class FiniteStateEntropy {
 
             output += SIZE_OF_INT;
 
-            loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-            boolean done = loader.load();
+            boolean done = loader.load(currentAddress, bits, bitsConsumed);
             bitsConsumed = loader.getBitsConsumed();
             bits = loader.getBits();
             currentAddress = loader.getCurrentAddress();
@@ -115,8 +113,7 @@ final class FiniteStateEntropy {
             state1 = (int) (newStates[state1] + peekBits(bitsConsumed, bits, numberOfBits));
             bitsConsumed += numberOfBits;
 
-            loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-            loader.load();
+            loader.load(currentAddress, bits, bitsConsumed);
             bitsConsumed = loader.getBitsConsumed();
             bits = loader.getBits();
             currentAddress = loader.getCurrentAddress();
@@ -132,8 +129,7 @@ final class FiniteStateEntropy {
             state2 = (int) (newStates[state2] + peekBits(bitsConsumed, bits, numberOfBits1));
             bitsConsumed += numberOfBits1;
 
-            loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-            loader.load();
+            loader.load(currentAddress, bits, bitsConsumed);
             bitsConsumed = loader.getBitsConsumed();
             bits = loader.getBits();
             currentAddress = loader.getCurrentAddress();

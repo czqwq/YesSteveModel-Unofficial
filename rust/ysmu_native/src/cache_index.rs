@@ -7,9 +7,11 @@ use jni::objects::{JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jobjectArray, jstring};
 use jni::JNIEnv;
 use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    params, params_from_iter, types::ValueRef, Connection, OpenFlags, OptionalExtension,
+    Transaction, TransactionBehavior,
 };
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, String>;
+type Location<'a> = (&'a str, i64, &'a str);
 const ROLES: [&str; 3] = ["catalog", "remote", "bake"];
 const CATALOG: usize = 0;
 const REMOTE: usize = 1;
@@ -299,6 +302,20 @@ fn valid_location(instance: &str, size: i64, digest: &str) -> bool {
     valid_hex(instance, 32) && valid_hex(digest, 64) && (1..=i32::MAX as i64).contains(&size)
 }
 
+// NativeCacheIndex.Location.parse uses a positive decimal size without signs or leading zeroes.
+fn chunk_location(wire: &str) -> Result<Location<'_>> {
+    let (instance, rest) = wire.split_once(':').ok_or("Missing chunk instance")?;
+    let (length, digest) = rest.split_once(':').ok_or("Missing chunk digest")?;
+    if length.len() > 10 || !matches!(length.bytes().next(), Some(b'1'..=b'9')) {
+        return Err("Invalid chunk size".into());
+    }
+    let size = length.parse::<i64>().map_err(|_| "Invalid chunk size")?;
+    if !valid_location(instance, size, digest) {
+        return Err("Bad shared file descriptor".into());
+    }
+    Ok((instance, size, digest))
+}
+
 fn descriptor(r: &rusqlite::Row) -> rusqlite::Result<String> {
     let instance: String = r.get(0)?;
     let size: i64 = r.get(1)?;
@@ -475,6 +492,88 @@ impl Index {
             .map_err(|e| e.to_string())
     }
 
+    fn check_chunk_page(&self, version: &str, keys: &[String]) -> Result<()> {
+        if self.role != REMOTE || version.is_empty() || !(1..=MAXIMUM_ROWS).contains(&keys.len()) {
+            return Err("Invalid remote chunk batch".into());
+        }
+        check_keys(&[version])?;
+        for key in keys {
+            check_keys(&[key])?;
+            if key.is_empty() {
+                return Err("Empty chunk key".into());
+            }
+        }
+        Ok(())
+    }
+
+    // RemoteModelStore.java:575-607, cache_remote.cc:99-110, cache_queries.cc:180-213.
+    // Only the bounded ordinals enter the SQL. A left join keeps duplicate keys and misses
+    // at their input positions, all in one snapshot of the port's versioned objects.
+    fn lookup_chunks(&mut self, version: &str, keys: &[String]) -> Result<Vec<String>> {
+        self.check_chunk_page(version, keys)?;
+        let mut sql = String::from("WITH keys(idx,key) AS (VALUES ");
+        for ordinal in 0..keys.len() {
+            if ordinal != 0 {
+                sql.push(',');
+            }
+            write!(sql, "({ordinal},?)").map_err(|e| e.to_string())?;
+        }
+        sql.push_str(
+            ") SELECT o.instance,o.size,o.digest FROM keys LEFT JOIN objects o
+             ON o.scope='chunk' AND o.key=keys.key AND o.live=1 AND o.version=? ORDER BY keys.idx",
+        );
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let page = tx
+            .prepare_cached(&sql)
+            .map_err(|e| e.to_string())?
+            .query_map(
+                params_from_iter(keys.iter().map(String::as_str).chain([version])),
+                |row| match row.get_ref(0)? {
+                    ValueRef::Null => Ok(String::new()),
+                    _ => descriptor(row),
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        if page.len() != keys.len() {
+            return Err("Incomplete remote chunk lookup".into());
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(page)
+    }
+
+    // RemoteChunkWrites.java:100-148, cache_remote.cc:112-125, cache_queries.cc:215-236.
+    // The upstream map owns one staged file per key. On 1.7 each immutable replacement
+    // must retire the previous instance in that same transaction for later cleanup.
+    fn publish_chunks(
+        &mut self,
+        version: &str,
+        keys: &[String],
+        locations: &[String],
+    ) -> Result<()> {
+        self.check_chunk_page(version, keys)?;
+        if keys.len() != locations.len() {
+            return Err("Mismatched remote chunk batch".into());
+        }
+        let mut seen_keys = HashSet::with_capacity(keys.len());
+        let mut instances = HashSet::with_capacity(keys.len());
+        let mut rows = Vec::with_capacity(keys.len());
+        for (key, wire) in keys.iter().zip(locations) {
+            let location = chunk_location(wire)?;
+            if !seen_keys.insert(key) || !instances.insert(location.0) {
+                return Err("Duplicate remote chunk publication".into());
+            }
+            rows.push((key.as_str(), location));
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        Self::replace_objects(&tx, REMOTE, "chunk", version, "", rows)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     fn publish(
         &mut self,
         scope: &str,
@@ -505,28 +604,14 @@ impl Index {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        if self.role == BAKE {
-            tx.execute(
-                "UPDATE objects SET live=0 WHERE live=1 AND scope=? AND key=? AND version=?",
-                params![scope, key, version],
-            )
-        } else {
-            tx.execute(
-                "UPDATE objects SET live=0 WHERE live=1 AND scope=? AND key=?",
-                params![scope, key],
-            )
-        }
-        .map_err(|e| e.to_string())?;
-        let inserted = tx
-            .execute(
-                "INSERT INTO objects(instance,scope,key,version,size,digest,live,container)
-                 VALUES(?,?,?,?,?,?,1,?)",
-                params![instance, scope, key, version, size, digest, container],
-            )
-            .map_err(|e| e.to_string())?;
-        if inserted != 1 {
-            return Err("Incomplete cache publication".into());
-        }
+        Self::replace_objects(
+            &tx,
+            self.role,
+            scope,
+            version,
+            container,
+            [(key, (instance, size, digest))],
+        )?;
         if self.role != BAKE && !container.is_empty() {
             if self.role == CATALOG {
                 tx.execute(
@@ -543,6 +628,47 @@ impl Index {
             .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    fn replace_objects<'a>(
+        tx: &Transaction<'_>,
+        role: usize,
+        scope: &str,
+        version: &str,
+        container: &str,
+        rows: impl IntoIterator<Item = (&'a str, Location<'a>)>,
+    ) -> Result<()> {
+        let mut retire = tx
+            .prepare_cached(if role == BAKE {
+                "UPDATE objects SET live=0 WHERE live=1 AND scope=? AND key=? AND version=?"
+            } else {
+                "UPDATE objects SET live=0 WHERE live=1 AND scope=? AND key=?"
+            })
+            .map_err(|e| e.to_string())?;
+        let mut insert = tx
+            .prepare_cached(
+                "INSERT INTO objects(instance,scope,key,version,size,digest,live,container)
+                 VALUES(?,?,?,?,?,?,1,?)",
+            )
+            .map_err(|e| e.to_string())?;
+        for (key, (instance, size, digest)) in rows {
+            if role == BAKE {
+                retire.execute(params![scope, key, version])
+            } else {
+                retire.execute(params![scope, key])
+            }
+            .map_err(|e| e.to_string())?;
+            if insert
+                .execute(params![
+                    instance, scope, key, version, size, digest, container
+                ])
+                .map_err(|e| e.to_string())?
+                != 1
+            {
+                return Err("Incomplete cache publication".into());
+            }
+        }
+        Ok(())
     }
 
     // CachePruner.java:65-79. Neither the existence of an index nor an empty table proves
@@ -1090,6 +1216,23 @@ fn string_batch(env: &mut JNIEnv, input: &JObjectArray) -> Result<Vec<String>> {
     Ok(keys)
 }
 
+fn string_array(
+    env: &mut JNIEnv,
+    size: usize,
+    fields: impl IntoIterator<Item = String>,
+) -> Result<jobjectArray> {
+    let result = env
+        .new_object_array(size as jint, "java/lang/String", JObject::null())
+        .map_err(|e| e.to_string())?;
+    for (i, field) in fields.into_iter().enumerate() {
+        let value = env.new_string(field).map_err(|e| e.to_string())?;
+        env.set_object_array_element(&result, i as jint, &value)
+            .map_err(|e| e.to_string())?;
+        env.delete_local_ref(value).map_err(|e| e.to_string())?;
+    }
+    Ok(result.into_raw())
+}
+
 fn register_index(index: Index) -> Result<jlong> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed) as jlong;
     owners()
@@ -1160,6 +1303,42 @@ pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeCacheIndex_lookupNat
         .unwrap_or(Ok(std::ptr::null_mut()))
     })
 }
+// Optional ABI 3 extensions. The Java facade can still call the original single-row symbols.
+#[no_mangle]
+pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeCacheIndex_lookupChunksNative<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: jlong,
+    version: JString<'a>,
+    keys: JObjectArray<'a>,
+) -> jobjectArray {
+    jni_util::guard(&mut env, std::ptr::null_mut(), |env| {
+        let version = jni_util::strict_string(env, &version)?;
+        let keys = string_batch(env, &keys)?;
+        let page = access(id, |index| index.lookup_chunks(&version, &keys))?;
+        string_array(env, page.len(), page)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeCacheIndex_publishChunksNative<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: jlong,
+    version: JString<'a>,
+    keys: JObjectArray<'a>,
+    locations: JObjectArray<'a>,
+) {
+    jni_util::guard(&mut env, (), |env| {
+        let version = jni_util::strict_string(env, &version)?;
+        let keys = string_batch(env, &keys)?;
+        let locations = string_batch(env, &locations)?;
+        access(id, |index| {
+            index.publish_chunks(&version, &keys, &locations)
+        })
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeCacheIndex_publishNative<'a>(
     mut env: JNIEnv<'a>,
@@ -1288,20 +1467,7 @@ pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeCacheIndex_pageBakes
         let page = access(id, |index| index.page_bakes(&after))?;
         // Keep the descriptor, container, scope and version in separate fields. Business
         // keys can contain colons and arbitrary Unicode characters.
-        let result = env
-            .new_object_array(
-                (page.len() * 4) as jint,
-                "java/lang/String",
-                JObject::null(),
-            )
-            .map_err(|e| e.to_string())?;
-        for (i, field) in page.into_iter().flatten().enumerate() {
-            let value = env.new_string(field).map_err(|e| e.to_string())?;
-            env.set_object_array_element(&result, i as jint, &value)
-                .map_err(|e| e.to_string())?;
-            env.delete_local_ref(value).map_err(|e| e.to_string())?;
-        }
-        Ok(result.into_raw())
+        string_array(env, page.len() * 4, page.into_iter().flatten())
     })
 }
 
@@ -1487,6 +1653,189 @@ mod tests {
             .publish(scope, key, version, &instance, 2, &"a".repeat(64))
             .unwrap();
         instance
+    }
+
+    fn chunk_wire(id: usize) -> String {
+        format!("{id:032x}:2:{}", "a".repeat(64))
+    }
+
+    #[test]
+    fn chunk_pages_keep_duplicates_misses_and_retired_versions_in_their_scopes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer = Index::open(tmp.path(), REMOTE).unwrap();
+        let mut reader = Index::open(tmp.path(), REMOTE).unwrap();
+        let keys = ["chunk-v1:one/2".to_owned(), "two".to_owned()];
+        publish(&mut writer, "metadata", &keys[0], "1", 1);
+        assert_eq!(reader.lookup_chunks("1", &keys).unwrap(), ["", ""]);
+        writer
+            .publish_chunks("1", &keys, &[chunk_wire(2), chunk_wire(3)])
+            .unwrap();
+        let requested = [
+            keys[1].clone(),
+            "absent".into(),
+            keys[0].clone(),
+            keys[1].clone(),
+            "absent".into(),
+        ];
+        assert_eq!(
+            reader.lookup_chunks("1", &requested).unwrap(),
+            [
+                chunk_wire(3),
+                String::new(),
+                chunk_wire(2),
+                chunk_wire(3),
+                String::new()
+            ]
+        );
+        assert_eq!(reader.lookup_chunks("2", &keys).unwrap(), ["", ""]);
+        writer
+            .publish_chunks("1", &keys[..1], &[chunk_wire(4)])
+            .unwrap();
+        assert_eq!(
+            reader.lookup_chunks("1", &keys).unwrap(),
+            [chunk_wire(4), chunk_wire(3)]
+        );
+        writer
+            .publish_chunks("2", &keys[..1], &[chunk_wire(5)])
+            .unwrap();
+        assert_eq!(
+            reader.lookup_chunks("1", &keys).unwrap(),
+            [String::new(), chunk_wire(3)]
+        );
+        assert_eq!(
+            reader.lookup("chunk", &keys[0], "2").unwrap(),
+            Some(chunk_wire(5))
+        );
+        assert_eq!(
+            reader.lookup("metadata", &keys[0], "1").unwrap(),
+            Some(chunk_wire(1))
+        );
+        assert_eq!(
+            reader.retired().unwrap(),
+            [chunk_wire(2), chunk_wire(4)].join("\n")
+        );
+        assert_eq!(
+            number(&reader.db, "SELECT count(*) FROM sources").unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn chunk_pages_validate_bounds_keys_and_unique_publications() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut index = Index::open(tmp.path(), REMOTE).unwrap();
+        let keys: Vec<_> = (0..=MAXIMUM_ROWS).map(|i| format!("k{i}")).collect();
+        let locations: Vec<_> = (0..=MAXIMUM_ROWS).map(chunk_wire).collect();
+        for n in [0, MAXIMUM_ROWS + 1] {
+            assert!(index.lookup_chunks("1", &keys[..n]).is_err());
+            assert!(index
+                .publish_chunks("1", &keys[..n], &locations[..n])
+                .is_err());
+        }
+        for bad in [String::new(), "a\0b".into(), "字".repeat(1366)] {
+            let bad_keys = [keys[0].clone(), bad.clone()];
+            assert!(index.lookup_chunks("1", &bad_keys).is_err());
+            assert!(index
+                .publish_chunks("1", &bad_keys, &locations[..2])
+                .is_err());
+            assert!(index.lookup_chunks(&bad, &keys[..1]).is_err());
+            assert!(index
+                .publish_chunks(&bad, &keys[..1], &locations[..1])
+                .is_err());
+        }
+        assert!(index
+            .publish_chunks("1", &keys[..2], &locations[..1])
+            .is_err());
+        assert!(index
+            .publish_chunks("1", &keys[..1], &locations[..2])
+            .is_err());
+        assert!(index
+            .publish_chunks("1", &[keys[0].clone(), keys[0].clone()], &locations[..2])
+            .is_err());
+        assert!(index
+            .publish_chunks("1", &keys[..2], &[chunk_wire(1), chunk_wire(1)])
+            .is_err());
+        for invalid in [
+            String::new(),
+            chunk_wire(1).replace(":2:", ":0:"),
+            chunk_wire(1).replace(":2:", ":+2:"),
+            chunk_wire(1).replace(":2:", ":02:"),
+            chunk_wire(1).replace(":2:", ":2147483648:"),
+            chunk_wire(1).to_uppercase(),
+            format!("{}:extra", chunk_wire(1)),
+        ] {
+            assert!(index
+                .publish_chunks("1", &keys[..2], &[chunk_wire(0), invalid])
+                .is_err());
+        }
+        assert_eq!(
+            number(&index.db, "SELECT count(*) FROM objects").unwrap(),
+            0
+        );
+        let keys = &keys[..MAXIMUM_ROWS];
+        let locations = &locations[..MAXIMUM_ROWS];
+        index.publish_chunks("1", keys, locations).unwrap();
+        assert_eq!(index.lookup_chunks("1", keys).unwrap(), locations);
+    }
+
+    #[test]
+    fn chunk_pages_reject_non_remote_indexes_and_corrupt_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keys = ["key".to_owned()];
+        for role in [CATALOG, BAKE] {
+            let mut index = Index::open(tmp.path(), role).unwrap();
+            assert!(index.lookup_chunks("1", &keys).is_err());
+            assert!(index.publish_chunks("1", &keys, &[chunk_wire(1)]).is_err());
+        }
+        let mut remote = Index::open(tmp.path(), REMOTE).unwrap();
+        publish(&mut remote, "chunk", &keys[0], "1", 1);
+        assert_eq!(remote.lookup_chunks("1", &keys).unwrap(), [chunk_wire(1)]);
+        remote
+            .db
+            .execute("UPDATE objects SET size=2147483648", [])
+            .unwrap();
+        assert!(remote.lookup_chunks("1", &keys).is_err());
+        assert!(remote.db.is_autocommit());
+    }
+
+    #[test]
+    fn failed_chunk_page_rolls_back_every_insert_and_retirement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut index = Index::open(tmp.path(), REMOTE).unwrap();
+        let mut peer = Index::open(tmp.path(), REMOTE).unwrap();
+        let keys = ["first".to_owned(), "second".to_owned()];
+        let original = [chunk_wire(1), chunk_wire(2)];
+        index.publish_chunks("1", &keys, &original).unwrap();
+        // The second instance still belongs to the old production, even after its retirement.
+        assert!(index
+            .publish_chunks("2", &keys, &[chunk_wire(3), chunk_wire(2)])
+            .is_err());
+        assert!(index.db.is_autocommit());
+        assert_eq!(peer.lookup_chunks("1", &keys).unwrap(), original);
+        assert_eq!(peer.lookup_chunks("2", &keys).unwrap(), ["", ""]);
+        assert!(peer.retired().unwrap().is_empty());
+        index
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER skip_chunk BEFORE INSERT ON objects WHEN NEW.key='second'
+                 BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .unwrap();
+        assert!(index
+            .publish_chunks("2", &keys, &[chunk_wire(3), chunk_wire(4)])
+            .is_err());
+        assert!(index.db.is_autocommit());
+        assert_eq!(peer.lookup_chunks("1", &keys).unwrap(), original);
+        assert_eq!(peer.lookup_chunks("2", &keys).unwrap(), ["", ""]);
+        assert!(peer.retired().unwrap().is_empty());
+        // After rollback the same handle can retry. A stale file read cannot evict its successor.
+        index.db.execute_batch("DROP TRIGGER skip_chunk").unwrap();
+        let replacements = [chunk_wire(3), chunk_wire(4)];
+        index.publish_chunks("2", &keys, &replacements).unwrap();
+        let (instance, size, digest) = chunk_location(&original[0]).unwrap();
+        assert!(!peer.retire_exact(instance, size, digest).unwrap());
+        assert_eq!(peer.lookup_chunks("2", &keys).unwrap(), replacements);
+        assert_eq!(peer.retired().unwrap(), original.join("\n"));
     }
 
     #[test]

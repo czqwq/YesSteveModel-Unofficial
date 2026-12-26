@@ -44,9 +44,9 @@ final class PreviewRenderHost {
             .equals(ClientModelManager.previewContentKey(model))) throw new IOException("Catalog identity retired");
         if (ClientModelManager.previewFailed(model)) throw new IOException("Preview target failed");
         ResourceLocation main = ModelIdUtil.getMainId(model);
-        ClientModelManager.ensureGeometry(model);
+        ClientModelManager.ensureBoundGeometry(model);
         if (!ClientModelManager.isModelPublished(model)) return null;
-        ClientModelManager.ensureGeometry(main);
+        ClientModelManager.ensureBoundGeometry(main);
         ClientModelManager.ensureAnimations(main);
         return ready(key);
     }

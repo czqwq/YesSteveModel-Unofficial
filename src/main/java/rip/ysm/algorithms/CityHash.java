@@ -114,8 +114,10 @@ public class CityHash {
         long x = fetch64(byteArray, start + len - 40);
         long y = fetch64(byteArray, start + len - 16) + fetch64(byteArray, start + len - 56);
         long z = hashLen16(fetch64(byteArray, start + len - 48) + len, fetch64(byteArray, start + len - 24));
-        Number128 v = weakHashLen32WithSeeds(byteArray, start + len - 64, len, z);
-        Number128 w = weakHashLen32WithSeeds(byteArray, start + len - 32, y + k1, x);
+        // Native modules/legacy/src/v3/codec/modified_city_hash.cc:165-199,220-225 keeps v and w
+        // in one LongHashState. Reuse those two local pairs instead of allocating two per Java block.
+        final Number128 v = weakHashLen32WithSeeds(byteArray, start + len - 64, len, z);
+        final Number128 w = weakHashLen32WithSeeds(byteArray, start + len - 32, y + k1, x);
         x = x * k1 + fetch64(byteArray, start);
 
         // Decrease len to the nearest multiple of 64, and operate on 64-byte chunks.
@@ -127,8 +129,8 @@ public class CityHash {
             x ^= w.getHiValue();
             y += v.getLowValue() + fetch64(byteArray, pos + 40);
             z = rotate(z + w.getLowValue(), 33) * k1;
-            v = weakHashLen32WithSeeds(byteArray, pos, v.getHiValue() * k1, x + w.getLowValue());
-            w = weakHashLen32WithSeeds(byteArray, pos + 32, z + w.getHiValue(), y + fetch64(byteArray, pos + 16));
+            weakHashLen32WithSeeds(byteArray, pos, v.getHiValue() * k1, x + w.getLowValue(), v);
+            weakHashLen32WithSeeds(byteArray, pos + 32, z + w.getHiValue(), y + fetch64(byteArray, pos + 16), w);
             // swap z,x value
             long swapValue = x;
             x = z;
@@ -422,24 +424,25 @@ public class CityHash {
         return h * 5 + 0xe6546b64;
     }
 
-    private Number128 weakHashLen32WithSeeds(long w, long x, long y, long z, long a, long b) {
+    private Number128 weakHashLen32WithSeeds(byte[] byteArray, int start, long a, long b) {
+        Number128 result = new Number128(0L, 0L);
+        weakHashLen32WithSeeds(byteArray, start, a, b, result);
+        return result;
+    }
+
+    private void weakHashLen32WithSeeds(byte[] byteArray, int start, long a, long b, Number128 result) {
+        long w = fetch64(byteArray, start);
+        long x = fetch64(byteArray, start + 8);
+        long y = fetch64(byteArray, start + 16);
+        long z = fetch64(byteArray, start + 24);
         a += w;
         b = rotate(b + a + z, 21);
         long c = a;
         a += x;
         a += y;
         b += rotate(a, 44);
-        return new Number128(a + z, b + c);
-    }
-
-    private Number128 weakHashLen32WithSeeds(byte[] byteArray, int start, long a, long b) {
-        return weakHashLen32WithSeeds(
-            fetch64(byteArray, start),
-            fetch64(byteArray, start + 8),
-            fetch64(byteArray, start + 16),
-            fetch64(byteArray, start + 24),
-            a,
-            b);
+        result.setLowValue(a + z);
+        result.setHiValue(b + c);
     }
 
     private Number128 cityMurmur(final byte[] byteArray, Number128 seed) {

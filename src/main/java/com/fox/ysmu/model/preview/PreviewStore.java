@@ -20,8 +20,6 @@ import java.util.function.Supplier;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
 
-import org.apache.commons.codec.digest.Blake3;
-
 import com.fox.ysmu.diagnostics.ResourceTrace;
 import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.diagnostics.TextureTrace;
@@ -34,6 +32,7 @@ import com.fox.ysmu.model.catalog.CatalogRoot;
 import com.fox.ysmu.model.resource.ModelImageConverter;
 import com.fox.ysmu.model.storage.CacheReadFailure;
 import com.fox.ysmu.model.storage.GlobalCache;
+import com.fox.ysmu.model.storage.ModelHashing;
 import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
 import com.fox.ysmu.util.Md5Utils;
@@ -293,9 +292,7 @@ public final class PreviewStore {
     }
 
     private static byte[] digest(byte[] png) {
-        return Blake3.initHash()
-            .update(png)
-            .doFinalize(32);
+        return ModelHashing.blake3(png);
     }
 
     // PreviewStore.java:155-170. A corrupt optional cache remains a miss, including with tracing on.

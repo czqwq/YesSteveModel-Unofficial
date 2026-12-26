@@ -12,8 +12,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import com.fox.ysmu.Config;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 
+import io.netty.buffer.Unpooled;
+import rip.ysm.algorithms.CityHash;
 import rip.ysm.algorithms.XChaCha20;
+import rip.ysm.security.YSMByteBuf;
 import rip.ysm.security.YsmCrypt;
+import rip.ysm.zstd.ZstdLoaderCheck;
 
 /**
  * 评审 12：解密/解压工作区复用夹具。覆盖 63/64/65 字节边界、XChaCha 分段边界、服务端缓存转码、
@@ -36,6 +40,8 @@ public final class DecryptWorkspaceCheck {
     }
 
     private static void run() throws Exception {
+        ZstdLoaderCheck.run();
+        checkCityHashVectors();
         for (boolean nativeEnabled : new boolean[] { false, true }) {
             boolean previous = Config.ENABLE_RUST_NATIVE;
             Config.ENABLE_RUST_NATIVE = nativeEnabled;
@@ -44,12 +50,47 @@ public final class DecryptWorkspaceCheck {
                     checkYsmFile(size, nativeEnabled);
                 }
                 checkServerCache(4097, nativeEnabled);
+                checkBorrowedCache(false, nativeEnabled);
+                checkBorrowedCache(true, nativeEnabled);
             } finally {
                 Config.ENABLE_RUST_NATIVE = previous;
             }
         }
         checkAllocationBudget();
         checkConcurrentRoundTrips();
+    }
+
+    // Native modules/test/src/legacy_city_hash_test.cc:17-51. These values belong to the YSM fork.
+    private static void checkCityHashVectors() {
+        CityHash hash = new CityHash();
+        checkCityHash(hash, 0, 0x6F9E3C421AE61EAFL);
+        checkCityHash(hash, 1, 0xCB7B0F7326142EECL);
+        checkCityHash(hash, 3, 0x0B26DC9BB2FC9818L);
+        checkCityHash(hash, 4, 0xDA10E0040CAC659FL);
+        checkCityHash(hash, 7, 0xC0231377C305EB59L);
+        checkCityHash(hash, 8, 0xE2C5FFBDB28A07BCL);
+        checkCityHash(hash, 16, 0xF628D01804784906L);
+        checkCityHash(hash, 17, 0x95B730E9FB35C6AAL);
+        checkCityHash(hash, 32, 0xF910DF883461826FL);
+        checkCityHash(hash, 33, 0x17701453BE6C0F49L);
+        checkCityHash(hash, 63, 0x845F50B24BD69ACFL);
+        checkCityHash(hash, 64, 0x3F5BE918268C5A67L);
+        checkCityHash(hash, 65, 0x9C459E1C1D3F6EA5L);
+        checkCityHash(hash, 127, 0xD8B845C54335D438L);
+        checkCityHash(hash, 128, 0x8C0402EF6428D1ACL);
+        checkCityHash(hash, 1024, 0x93BA89BB4335061EL);
+        checkCityHash(hash, 8191, 0x620B7CE5435B0699L);
+    }
+
+    private static void checkCityHash(CityHash hash, int length, long expected) {
+        long seed = 0x9E5599DB80C67C29L;
+        byte[] padded = new byte[length + 12];
+        for (int i = 0; i < length; i++) {
+            padded[7 + i] = (byte) (i * 131 + 17);
+        }
+        byte[] whole = Arrays.copyOfRange(padded, 7, 7 + length);
+        check(hash.hash64WithSeed(whole, seed) == expected, "12 historical CityHash length=" + length);
+        check(hash.hash64WithSeed(padded, 7, length, seed) == expected, "12 ranged CityHash length=" + length);
     }
 
     private static void checkYsmFile(int size, boolean nativeEnabled) throws Exception {
@@ -76,6 +117,33 @@ public final class DecryptWorkspaceCheck {
             "12 client cache read " + size + " native=" + nativeEnabled);
     }
 
+    // ArrayBuffer.java:61-71. Both the slice offset and the reader position contribute to the borrowed span.
+    private static void checkBorrowedCache(boolean direct, boolean nativeEnabled) throws Exception {
+        byte[] source = randomBytes(131_137);
+        byte[] serverKey = randomBytes(56);
+        byte[] clientKey = OpenYsmModelSyncServer.createClientCacheKey(serverKey);
+        var buffer = direct ? Unpooled.directBuffer(source.length) : Unpooled.buffer(source.length);
+        String context = " borrowed cache direct=" + direct + " native=" + nativeEnabled;
+        try (var owner = new YSMByteBuf(buffer)) {
+            buffer.writeBytes(source);
+            var slice = buffer.slice(7, source.length - 19);
+            slice.setIndex(13, slice.capacity() - 3);
+            byte[] expected = Arrays.copyOfRange(source, 20, source.length - 15);
+            check(slice.readableBytes() == expected.length && (direct || slice.arrayOffset() == 7),
+                "nonzero offsets" + context);
+            try (var serialized = new YSMByteBuf(slice.retain())) {
+                byte[] record = YsmCrypt.encryptServerCacheBuffer(serialized, serverKey, 71, 79);
+                check(YsmCrypt.verifyServerCache(record, 71, 79), "valid record" + context);
+                var decoded = YsmCrypt.transcodeServerDataToClientCacheWithClear(record, serverKey, clientKey, 71, 79);
+                check(Arrays.equals(expected, decoded.clearPayload()), "exact contents" + context);
+                check(Arrays.equals(expected, YsmCrypt.read(decoded.clientCache(), clientKey)), "reopen" + context);
+                check(slice.readerIndex() == 13 && slice.writerIndex() == slice.capacity() - 3, "indices" + context);
+            }
+            check(buffer.refCnt() == 1 && Arrays.equals(source, owner.toArray()), "retains input" + context);
+        }
+        check(buffer.refCnt() == 0, "source released by owner" + context);
+    }
+
     /** 1 MiB 固定 20 轮：直接区间写入不应再为每个 64 字节块分配 workingState/keystream。 */
     private static void checkAllocationBudget() throws Exception {
         XChaCha20 cipher = new XChaCha20(randomBytes(32), randomBytes(24), 20);
@@ -99,6 +167,14 @@ public final class DecryptWorkspaceCheck {
         check(direct < 256L * 1024, "12 direct range write allocation " + direct + " bytes");
         check(allocating < 2L * input.length + 256L * 1024,
             "12 allocating processBytes allocation " + allocating + " bytes");
+
+        CityHash hash = new CityHash();
+        long expected = hash.hash64(Arrays.copyOfRange(input, 7, input.length - 3));
+        before = allocatedBytes();
+        long actual = hash.hash64(input, 7, input.length - 10);
+        long hashAllocation = allocatedBytes() - before;
+        check(actual == expected, "12 large ranged CityHash");
+        check(hashAllocation < 64L * 1024, "12 ranged CityHash allocation " + hashAllocation + " bytes");
 
         byte[] clear = randomBytes(1024 * 1024);
         byte[] encrypted = YsmCrypt.encryptYsmFile(clear);

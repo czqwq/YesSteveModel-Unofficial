@@ -41,6 +41,7 @@ import com.fox.ysmu.client.ClientProxy;
 import com.fox.ysmu.client.animation.AnimationManager;
 import com.fox.ysmu.client.animation.store.AnimationStore;
 import com.fox.ysmu.client.audio.OpusDebugProbe;
+import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.client.gui.AnimationRouletteScreen;
@@ -55,6 +56,7 @@ import com.fox.ysmu.client.renderer.EntityModelRenderApi;
 import com.fox.ysmu.client.roaming.ConfigActionRuntime;
 import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.event.api.SpecialPlayerRenderEvent;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.SetPlayAnimation;
@@ -67,6 +69,7 @@ import com.mojang.authlib.GameProfile;
 
 import cpw.mods.fml.client.FMLClientHandler;
 import cpw.mods.fml.common.FMLCommonHandler;
+import cpw.mods.fml.common.eventhandler.EventPriority;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import software.bernie.geckolib3.core.builder.Animation;
@@ -461,6 +464,52 @@ public final class ModelDebugCapture {
     private long observedFrame;
     private ReloadDebugProbe reloadProbe;
     private boolean renderStateChecked;
+    private boolean observedPlayerTexture;
+    private boolean observedArmTexture;
+    private boolean observedBodyMaterial;
+
+    // VanillaPlayerRenderEvent.java:31-44. Observe the actual event after the skin override
+    // listener. An applied pack texture alone cannot identify the skin drawn for Steve or Alex.
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onPlayerTexture(SpecialPlayerRenderEvent event) {
+        boolean arm = event.getCustomPlayer() instanceof CustomFirstPersonArmEntity;
+        if ((arm ? observedArmTexture : observedPlayerTexture) || modelId == null
+            || mc.thePlayer == null
+            || mc.thePlayer != event.getEntity()
+            || !modelId.equals(event.getModelId())
+            || !RenderStateDebugProbe.enabled()) return;
+        if (arm) observedArmTexture = true;
+        else observedPlayerTexture = true;
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][PLAYER-SKIN] model={} part={} player={} personal={} override={}",
+            ModelIdUtil.getModelDisplayName(modelId),
+            arm ? "arm" : "body",
+            mc.thePlayer.getLocationSkin(),
+            mc.thePlayer.func_152123_o(),
+            event.getTextureLocationOverride());
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onBodyMaterial(RenderModelEvent event) {
+        if (observedBodyMaterial || mainId == null
+            || modelId == null
+            || mc.thePlayer == null
+            || event.target() != mc.thePlayer
+            || !RenderStateDebugProbe.enabled()
+            || event.modelKey() != geometry()
+            || !RenderContext.NONE.equals(event.renderData().ctx)) return;
+        var type = event.renderType();
+        if (type == null) return;
+        observedBodyMaterial = true;
+        ysmu.LOG.info(
+            "[YSMU-DEBUG][BODY-MATERIAL] model={} texture={} blend={} alphaTest={} alphaRef={} cull={}",
+            ModelIdUtil.getModelDisplayName(modelId),
+            type.getTexture(),
+            type.isBlend(),
+            type.isAlphaTest(),
+            type.getAlphaRef(),
+            type.isCull());
+    }
 
     @SubscribeEvent
     public void onRenderTick(TickEvent.RenderTickEvent event) {
@@ -1002,6 +1051,9 @@ public final class ModelDebugCapture {
     /** Starts the next requested model; exits when every model has been captured. */
     private void startModel() {
         modelId = null;
+        observedPlayerTexture = false;
+        observedArmTexture = false;
+        observedBodyMaterial = false;
         mainId = null;
         shotIndex = 0;
         modelWait = 0;

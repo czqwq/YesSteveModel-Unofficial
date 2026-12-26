@@ -39,11 +39,11 @@ public final class CatalogModelTooltipFormatter {
                 var authors = new ArrayList<String>(info.authors.size());
                 for (int i = 0; i < info.authors.size(); i++) {
                     var author = info.authors.get(i);
-                    String key = "metadata.authors." + i + ".";
-                    String authorName = info.localizedOr(key + "name", locale, author.name);
+                    // CatalogModelTooltipFormatter.java:43-48 uses the author's unfiltered manifest position.
+                    String authorName = info.localizedOr(author.key(i, "name"), locale, author.name);
                     authors.add(
                         author.role.isEmpty() ? authorName
-                            : info.localizedOr(key + "role", locale, author.role) + ": " + authorName);
+                            : info.localizedOr(author.key(i, "role"), locale, author.role) + ": " + authorName);
                 }
                 lines.add(detail("authors", String.join("丨", authors)));
             }

@@ -21,6 +21,7 @@ import net.minecraft.entity.projectile.EntityThrowable;
 import net.minecraft.entity.projectile.EntityWitherSkull;
 
 import com.fox.ysmu.data.VehicleModelStates;
+import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.util.IFishingHookState;
 import com.fox.ysmu.util.IProjectileModelArrow;
 import com.fox.ysmu.util.ProjectileShootItemIds;
@@ -130,9 +131,6 @@ public final class ProjectileQueries {
 
     /** A historical arrow declaration is bare. Preserve its exact key when looking up the model's resources. */
     public static boolean matches(String declared, String type) {
-        if (type.isEmpty()) return false;
-        String name = declared.startsWith("#") ? declared.substring(1) : declared;
-        if (name.indexOf(':') < 0) name = "minecraft:" + name;
-        return type.equals(name.toLowerCase(Locale.ROOT));
+        return !type.isEmpty() && type.equals(RawYsmModelAdapter.replacementEntityId(declared));
     }
 }

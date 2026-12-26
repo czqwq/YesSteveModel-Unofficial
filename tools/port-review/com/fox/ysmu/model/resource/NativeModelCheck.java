@@ -15,12 +15,16 @@ import java.lang.ref.Cleaner;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import javax.vecmath.Matrix3f;
 import javax.vecmath.Matrix4f;
 
+import net.minecraft.util.ResourceLocation;
+
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.animation.store.StructuredAnimationBinder;
 import software.bernie.geckolib3.core.molang.MolangParser;
 import software.bernie.geckolib3.core.keyframe.KeyFrame;
@@ -329,7 +333,8 @@ public final class NativeModelCheck {
 
     private static void previewBlob() throws Exception {
         Path path = Path.of("src/main/resources/assets/ysmu/builtin/misc/4_default_controllers/models/main.json");
-        long handle = NativeGeometry.bake(Files.readAllBytes(path), 0);
+        byte[] source = Files.readAllBytes(path);
+        long handle = NativeGeometry.bake(source, 0);
         require(handle != 0, "full preview geometry baked");
         try {
             byte[] blob = NativeGeometry.blob(handle);
@@ -338,6 +343,7 @@ public final class NativeModelCheck {
         } finally {
             NativeGeometry.release(handle);
         }
+        failedGeometryHandoff(source);
         // Preview conversion produces poly meshes with a component one ULP below 0.5.
         String mesh = """
             {"format_version":"1.12.0","minecraft:geometry":[{"description":{
@@ -358,6 +364,39 @@ public final class NativeModelCheck {
         }
     }
 
+    private static void failedGeometryHandoff(byte[] source) throws Exception {
+        Field field = NativeGeometry.class.getDeclaredField("LIVE_HANDLES");
+        field.setAccessible(true);
+        Set<?> live = (Set<?>) field.get(null);
+        Set<?> before = Set.copyOf(live);
+        long[] rejected = {0L};
+        AssertionError interrupted = new AssertionError("failure before BuiltGeo handoff");
+        // ModelResourceDiagnostics.prepared formats this id inside the constructor, after the native
+        // bake and before a preview, worker list or engine cache can own the returned geometry.
+        var id = new ResourceLocation("ysmu", "failed_handoff/main") {
+            @Override
+            public String toString() {
+                for (Object value : live) {
+                    if (!before.contains(value)) rejected[0] = (Long) value;
+                }
+                throw interrupted;
+            }
+        };
+        try {
+            ClientModelManager.buildPreviewGeometry(id, source);
+            throw new AssertionError("failed geometry construction returned a model");
+        } catch (AssertionError failure) {
+            if (failure != interrupted) throw failure;
+        }
+        require(rejected[0] != 0L && before.equals(live), "failed JSON bake removed its private handle");
+        try {
+            NativeFaces.samplesTranslucent(rejected[0], new BufferedImage(4, 4, BufferedImage.TYPE_INT_ARGB));
+            throw new AssertionError("failed JSON bake left native geometry alive");
+        } catch (IllegalStateException expected) {
+            checks++;
+        }
+    }
+
     private static void lifecycle(byte[] bytes) throws Exception {
         RawYsmModel raw=NativeModel.decode(bytes,0);
         NativeModel.Resource resource=raw.mainEntity.mainModel.nativeResource;
@@ -368,6 +407,7 @@ public final class NativeModelCheck {
         require(bones.get(0)!=null && animations.get(animations.keySet().iterator().next())!=null,"detached lazy projection");
         long handle=resource.bake(true);
         GeoModel model=NativeGeometryReader.readSkeleton(handle);
+        model.nativeHandle=handle;
         BoneAdapterCheck.run(model);
         Field cleanup=NativeModel.class.getDeclaredField("cleanup");cleanup.setAccessible(true);
         Cleaner.Cleanable releaser=(Cleaner.Cleanable)cleanup.get(resource.owner());
@@ -376,13 +416,22 @@ public final class NativeModelCheck {
         List<GeoBone> flat=new ArrayList<>();flatten(model.topLevelBones,flat);
         GeoCube cube=flat.stream().flatMap(b->b.childCubes.stream()).findFirst().orElseThrow();
         require(NativeFaces.transform(cube,MODEL,NORMAL,null,null,false,null,false).count()==cube.nativeQuadCount,"baked geometry survives decoded owner release");
+        // ModelRenderTargetCache.java:296-314,504-530. Reproduce the gap between a worker bake
+        // and its first alpha sample, before the candidate is present in any engine cache.
+        ClientModelManager.beginRemoteCatalog();
+        require(model.nativeHandle == handle && NativeGeometry.info(handle).length > 0,
+            "catalog replacement preserves the worker's native geometry");
+        require(NativeFaces.transform(cube,MODEL,NORMAL,null,null,false,null,false).count()==cube.nativeQuadCount,
+            "detached geometry remains drawable across catalog replacement");
         BufferedImage image=new BufferedImage(4,4,BufferedImage.TYPE_INT_ARGB);
         require(NativeFaces.samplesTranslucent(handle,image),"JNI-rooted temporary alpha sampling owner");
         NativeFaces.Pixels pixels=new NativeFaces.Pixels(image);
         NativeFaces.transform(cube,MODEL,NORMAL,CLIP,MaterialFacing.coefficient(CLIP),false,pixels,false);
         pixels.close();pixels.close();
         try {NativeFaces.transform(cube,MODEL,NORMAL,CLIP,MaterialFacing.coefficient(CLIP),false,pixels,false);throw new AssertionError("released texture accepted");}catch(IllegalStateException expected){checks++;}
-        NativeGeometry.release(handle);NativeGeometry.release(handle);
+        ClientModelManager.releaseNativeGeometry(model);
+        ClientModelManager.releaseNativeGeometry(model);
+        require(model.nativeHandle == 0L, "rejected worker candidate gives up its handle once");
         try {NativeFaces.transform(cube,MODEL,NORMAL,null,null,false,null,false);throw new AssertionError("released geometry accepted");}catch(IllegalStateException expected){checks++;}
     }
 

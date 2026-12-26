@@ -255,9 +255,12 @@ public final class LocalModelLoader {
         private long serverReadNanos = -1L;
         private long transcodeNanos = -1L;
         private long cacheWriteNanos = -1L;
+        private long parseOpenNanos = -1L;
         private long deserializeNanos = -1L;
+        private long footerNanos = -1L;
         private long bridgeNanos = -1L;
         private long sidecarNanos = -1L;
+        private int sidecarHits;
 
         private void add(ClientPerfTimeline.RegistrationTrace trace) {
             if (trace == null) {
@@ -274,9 +277,12 @@ public final class LocalModelLoader {
             serverReadNanos = add(serverReadNanos, trace.serverReadNanos);
             transcodeNanos = add(transcodeNanos, trace.transcodeNanos);
             cacheWriteNanos = add(cacheWriteNanos, trace.cacheWriteNanos);
+            parseOpenNanos = add(parseOpenNanos, trace.parseOpenNanos);
             deserializeNanos = add(deserializeNanos, trace.deserializeNanos);
+            footerNanos = add(footerNanos, trace.footerNanos);
             bridgeNanos = add(bridgeNanos, trace.bridgeNanos);
             sidecarNanos = add(sidecarNanos, trace.sidecarNanos);
+            if ("cache-sidecar".equals(trace.path)) sidecarHits++;
         }
 
         private static long add(long current, long value) {
@@ -287,7 +293,11 @@ public final class LocalModelLoader {
             long sidecarWrites, long sidecarReuses) {
             double modelAverage = traced == 0 ? -1.0D : modelSumNanos / (double) traced / 1_000_000.0D;
             ysmu.LOG.info(
-                "[YSMU-PERF] local registration stages models={} traced={} registered={} skipped={} failed={} cacheHits={} serverReads={} totalMs={} modelSumMs={} modelAvgMs={} modelMaxMs={} cacheVerifyMs={} decryptMs={} readMs={} transcodeMs={} writeMs={} deserializeMs={} bridgeMs={} sidecarMs={} sidecarWrites={} sidecarReuses={}",
+                "[YSMU-PERF] local registration stages models={} traced={} registered={} skipped={} failed={}"
+                    + " cacheHits={} serverReads={} totalMs={} modelSumMs={} modelAvgMs={} modelMaxMs={}"
+                    + " cacheVerifyMs={} decryptMs={} readMs={} transcodeMs={} writeMs={} parseOpenMs={}"
+                    + " deserializeMs={} footerMs={} bridgeMs={} sidecarMs={} sidecarWrites={} sidecarReuses={}"
+                    + " sidecarHits={}",
                 models,
                 traced,
                 registered,
@@ -304,11 +314,14 @@ public final class LocalModelLoader {
                 millis(serverReadNanos),
                 millis(transcodeNanos),
                 millis(cacheWriteNanos),
+                millis(parseOpenNanos),
                 millis(deserializeNanos),
+                millis(footerNanos),
                 millis(bridgeNanos),
                 millis(sidecarNanos),
                 sidecarWrites,
-                sidecarReuses);
+                sidecarReuses,
+                sidecarHits);
         }
 
         private static double millis(long nanos) {

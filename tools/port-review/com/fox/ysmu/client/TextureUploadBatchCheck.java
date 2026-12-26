@@ -17,9 +17,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.compat.PbrConsumptionCheck;
+import com.fox.ysmu.client.texture.ModelTextureRegistry;
+import com.fox.ysmu.client.texture.OuterFileTexture;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.nativebridge.NativeFacesPixelsCheck;
+import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.geo.raw.pojo.Cube;
@@ -86,6 +89,9 @@ public final class TextureUploadBatchCheck {
         replacementBeforeTick(true);
         replacementBeforeTick(false);
         replacementPendingUploadBeforeTick();
+        replacementTextureCommit(true);
+        replacementTextureCommit(false);
+        registeredTextureOwnership();
 
         ClientModelManager.installTextureUploadProbeForTest(null);
         ClientModelManager.installMainGeometryPresentForTest(null);
@@ -888,6 +894,124 @@ public final class TextureUploadBatchCheck {
             && ClientModelManager.inFlightPixelsForTest() == beforePixels,
             "B3b the stale pending upload releases its lease exactly once");
         ClientModelManager.clearBuildQueuesForTest();
+    }
+
+    /**
+     * Exercise the actual registry. MinecraftHost skips only the platform call without a Minecraft instance.
+     * In particular, a probe that returns true for the first texture would never create any binding to retire.
+     */
+    private static void registeredTextureOwnership() {
+        int before = ModelTextureRegistry.size();
+        ClientModelManager.installMainGeometryPresentForTest(key -> true);
+        ClientModelManager.installTextureUploadProbeForTest(null);
+        ResourceLocation ready = submitTextures("bindings_ready", textures("a.png", "b.png"), Collections.emptyMap());
+        check(ClientModelManager.isModelPublished(ready) && ModelTextureRegistry.size() == before + 2,
+            "a committed target keeps both registrations after the build closes");
+        ModelTextureRegistry.releaseTexture(ModelIdUtil.getSubModelId(ready, "a.png"));
+        ModelTextureRegistry.releaseTexture(ModelIdUtil.getSubModelId(ready, "b.png"));
+        check(ModelTextureRegistry.size() == before, "the target releases the adopted registrations");
+
+        AtomicInteger failures = new AtomicInteger();
+        Map<String, BufferedImage> failSecond = new LinkedHashMap<>() {
+            @Override
+            public BufferedImage get(Object key) {
+                if ("b.png".equals(key) && ModelTextureRegistry.size() == before + 1) {
+                    failures.incrementAndGet();
+                    throw new IllegalStateException("fixture failure after first registration");
+                }
+                return null;
+            }
+        };
+        ResourceLocation failed = submitTextures("bindings_sync", textures("a.png", "b.png"), failSecond);
+        check(failures.get() == 1 && ClientModelManager.isGeometryFailed(failed)
+            && ModelTextureRegistry.size() == before, "synchronous failure retires the first binding");
+
+        ResourceLocation partial = registerFirstTexture("bindings_partial", before);
+        ClientModelManager.installTextureUploadProbeForTest((modelId, key) -> false);
+        ClientModelManager.tick();
+        check(ClientModelManager.isGeometryFailed(partial) && ModelTextureRegistry.size() == before,
+            "a failed later tick retires the first binding");
+        ClientModelManager.installTextureUploadProbeForTest(null);
+
+        ResourceLocation stale = registerFirstTexture("bindings_stale", before);
+        ClientModelManager.parkGeometryForTest(model("bindings_stale", 1));
+        ClientModelManager.tick();
+        check(ModelTextureRegistry.size() == before && ClientModelManager.pendingGeometryForTest(stale),
+            "a stale batch retires its partial upload and leaves the new payload pending");
+
+        ResourceLocation same = registerFirstTexture("bindings_replaced", before);
+        ResourceLocation replaced = ModelIdUtil.getSubModelId(same, "a.png");
+        ClientModelManager.parkGeometryForTest(model("bindings_replaced", 1));
+        ModelTextureRegistry.register(replaced, new OuterFileTexture(tinyBytes()));
+        ClientModelManager.tick();
+        check(ModelTextureRegistry.size() == before + 1 && ClientModelManager.pendingTextureUploadsForTest() == 0,
+            "discarding the old batch leaves another registration at the same id intact");
+        ModelTextureRegistry.releaseTexture(replaced);
+        check(ModelTextureRegistry.size() == before, "only the replacement owner retires the replacement");
+
+        registerFirstTexture("default", before);
+        ClientModelManager.clearBuildQueuesForTest();
+        check(ModelTextureRegistry.size() == before, "queue cancellation does not pin an unpublished default texture");
+    }
+
+    /** ModelRenderTargetCache.java:587-604. Only a wholly published batch can replace the catalog texture ids. */
+    private static void replacementTextureCommit(boolean success) {
+        String path = "replacement_commit_" + success;
+        var id = id(path);
+        var geometry = Map.of("main", tinyBytes(), "projectile_arrow", tinyBytes(), "vehicle_boat", tinyBytes());
+        var catalog = new ModelData(path, Type.FOLDER, geometry,
+            textures("skin.png", "projectile_arrow_red.png", "vehicle_boat_blue.png"), Map.of());
+        ClientModelManager.registerAll(catalog, "o:" + path, false, true);
+        var oldArrow = List.of(ModelIdUtil.getSubModelId(id, "projectile_arrow_red.png"));
+        var oldBoat = List.of(ModelIdUtil.getSubModelId(id, "vehicle_boat_blue.png"));
+        String arrow = "projectile_arrow_base_texture_0.png";
+        String boat = "vehicle_boat_base_texture_0.png";
+        var textures = textures(arrow, boat, "skin.png");
+        textures.put(arrow, fakePngHeader(LARGE_EDGE, LARGE_EDGE));
+        textures.put(boat, fakePngHeader(LARGE_EDGE, LARGE_EDGE));
+        var reopened = new ModelData(path, Type.FOLDER, geometry, textures, Map.of());
+        ClientModelManager.installMainGeometryPresentForTest(key -> true);
+        ClientModelManager.installTextureUploadProbeForTest((base, name) -> success || !"skin.png".equals(name));
+        ClientModelManager.parkGeometryForTest(reopened);
+        ClientModelManager.enqueueCompletedBuildForTest(ClientModelManager.reserveBuiltModelForTest(
+            id, textures, Map.of(), reopened, ClientModelManager.currentGeneration(), 1L, 1L));
+        ClientModelManager.tick();
+        ClientModelManager.tick();
+        check(ClientModelManager.pendingTextureUploadsForTest() == 1 && !ClientModelManager.isModelPublished(id)
+            && oldArrow.equals(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(id))
+            && oldBoat.equals(ClientModelManager.VEHICLE_TEXTURE_IDS.get(id)),
+            "a partial upload never advertises the reopened replacement names");
+        tickUntilUploadsDrained(8, path);
+        check(ClientModelManager.isModelPublished(id) == success && ClientModelManager.isGeometryFailed(id) != success,
+            "replacement texture batch reaches the expected terminal state");
+        check((success ? List.of(ModelIdUtil.getSubModelId(id, arrow)) : oldArrow)
+            .equals(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(id))
+            && (success ? List.of(ModelIdUtil.getSubModelId(id, boat)) : oldBoat)
+                .equals(ClientModelManager.VEHICLE_TEXTURE_IDS.get(id)),
+            "only a successful final upload changes both replacement texture indices");
+    }
+
+    private static ResourceLocation registerFirstTexture(String name, int before) {
+        Map<String, byte[]> skins = new LinkedHashMap<>();
+        skins.put("a.png", fakePngHeader(LARGE_EDGE, LARGE_EDGE));
+        skins.put("b.png", fakePngHeader(LARGE_EDGE, LARGE_EDGE));
+        ResourceLocation modelId = submitTextures(name, skins, Collections.emptyMap());
+        ClientModelManager.tick();
+        check(ClientModelManager.pendingTextureUploadsForTest() == 1 && ModelTextureRegistry.size() == before + 1,
+            name + " owns its first real registration across ticks");
+        return modelId;
+    }
+
+    private static ResourceLocation submitTextures(String name, Map<String, byte[]> skins,
+        Map<String, BufferedImage> decoded) {
+        ModelData data = new ModelData(name, Type.FOLDER, Collections.emptyMap(), skins, Collections.emptyMap());
+        ResourceLocation modelId = id(name);
+        ClientModelManager.parkGeometryForTest(data);
+        Object built = ClientModelManager.reserveBuiltModelForTest(
+            modelId, skins, decoded, data, ClientModelManager.currentGeneration(), 1L, 1L);
+        ClientModelManager.enqueueCompletedBuildForTest(built);
+        ClientModelManager.tick();
+        return modelId;
     }
 
     private static void preparePublishHooks() {

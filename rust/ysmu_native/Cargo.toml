@@ -16,6 +16,8 @@ crate-type = ["cdylib", "rlib"]
 jni = { version = "0.21", default-features = false }
 # Standard zstd frames. The YSM protocol's own frame mangling (YsmZstd.wash/obfuscate) stays in Java.
 zstd = "0.13"
+# ModelHashing.java:17-33 and modules/codec/src/codec/blake3.cc:11-23 use the standard BLAKE3 digest.
+blake3 = "=1.8.7"
 # PNG decoding/encoding for model textures.
 png = "0.17"
 # WebP (VP8L lossless) decoding for model textures the packs ship in that format. Pure Rust: the

@@ -11,15 +11,26 @@ import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.IChatComponent;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.AvatarPreparationCheck;
 import com.fox.ysmu.client.ClientFailedCatalogEntry;
 import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
 import com.fox.ysmu.client.ClientModelMetadataRegistry.Author;
 import com.fox.ysmu.client.ClientModelMetadataRegistry.Metadata;
+import com.fox.ysmu.client.gui.AnimationRouletteScreen.Level;
+import com.fox.ysmu.client.gui.AnimationRouletteScreen.NavigationButtons;
+import com.fox.ysmu.client.gui.ModelInfoScreen.AuthorPage;
+import com.fox.ysmu.client.gui.button.FlatSliderCheck;
 import com.fox.ysmu.client.renderer.HudPresentationCheck;
+import com.fox.ysmu.model.catalog.CatalogLocation;
+import com.fox.ysmu.model.preview.PreviewKey;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawMetadata;
+import com.fox.ysmu.network.message.S2CPreviewCatalog.Entry;
 import com.fox.ysmu.network.message.S2CServerConfig;
+import com.fox.ysmu.util.ModelIdUtil;
 
 import io.netty.buffer.Unpooled;
+import software.bernie.geckolib3.geo.raw.pojo.ExtraInfo;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 
@@ -82,12 +93,182 @@ public final class TexturePreviewCheck {
         check("skin.variant".equals(ClientModelMetadataRegistry.textureName(
             new ResourceLocation("ysmu", "m/skin.variant.png"))), "translation key strips the final extension only");
         checkFailedCatalog();
+        checkLockedPreviews();
         checkSearch();
         checkAddresses();
         checkTooltip();
+        checkAuthorPages();
+        AvatarPreparationCheck.verify();
         checkServerConfig();
+        FlatSliderCheck.verify();
+        checkRouletteNavigation();
         HudPresentationCheck.verify();
         System.out.println("TEXTURE_PREVIEW_RESULT pass=" + passed + " fail=0");
+    }
+
+    private static void checkAuthorPages() {
+        var id = new ResourceLocation("ysmu", "author-pages");
+        var empty = AuthorPage.open(id, 0);
+        check(empty.count() == 0 && empty.author(0) == null, "pending metadata yields placeholders");
+        check(!PlayerModelScreen.hasCatalogModelInfo(id, true), "missing catalog info keeps the geometry fallback");
+        var languageOnly = new ResourceLocation("ysmu", "language-only");
+        ClientModelMetadataRegistry.acceptLanguageFiles(languageOnly, Map.of("en_us", Map.of("button.test", "Test")));
+        check(!PlayerModelScreen.hasCatalogModelInfo(languageOnly, true),
+            "a language table alone is not a metadata declaration");
+        ModelConfigRegistry.acceptLinks(languageOnly, Map.of("home", "https://example.invalid/home"));
+        check(PlayerModelScreen.hasCatalogModelInfo(languageOnly, true)
+            && !PlayerModelScreen.hasCatalogModelInfo(languageOnly, false), "MXC links are available without geometry");
+        var info = new ExtraInfo();
+        info.setAuthors(new String[] { "", "Flat" });
+        ClientModelMetadataRegistry.acceptExtraInfo(id, info);
+        check(PlayerModelScreen.hasCatalogModelInfo(id, true) && !PlayerModelScreen.hasCatalogModelInfo(id, false),
+            "MXC catalog text skips the full request while legacy folders keep their extra_info fallback");
+        check(!empty.matches(id, 0), "initial publication fills the open page");
+        var flat = AuthorPage.open(id, 0);
+        check(flat.author(0).avatarIndex() == -1 && flat.author(0).key(0, "name").equals("metadata.authors.1.name"),
+            "flat names preserve source keys without requesting an avatar");
+        ClientModelMetadataRegistry.acceptExtraInfo(new ResourceLocation("ysmu", "elsewhere"), info);
+        check(flat.matches(id, 0), "another model's publication keeps the current page");
+        var raw = new ArrayList<RawMetadata.Author>();
+        raw.add(new RawMetadata.Author());
+        for (int i = 1; i <= 6; i++) {
+            var author = new RawMetadata.Author();
+            author.name = "Author" + i;
+            author.role = "Model";
+            raw.add(author);
+        }
+        ClientModelMetadataRegistry.acceptStructuredAuthors(id, raw);
+        check(!flat.matches(id, 0), "structured metadata replaces flat authors in place");
+        var first = AuthorPage.open(id, 0);
+        check(first.authors().size() == 5 && first.count() == 6 && first.author(0).avatarIndex() == 1
+            && first.author(4).avatarIndex() == 5, "five visible authors retain original manifest indices");
+        check(!first.matches(id, 5), "changing the page replaces its image scope");
+        var last = AuthorPage.open(id, 5);
+        check(last.author(0).avatarIndex() == 6 && last.author(1) == null, "last page fills its remaining slots");
+        var pending = AvatarPreparationCheck.pending(id, last.author(0));
+        ModelConfigRegistry.acceptLinks(id, Map.of("home", "https://example.invalid/home"));
+        check(!last.matches(id, 5), "link-only publication replaces the buttons");
+        var links = last.refresh(id, 5);
+        check(links.links().containsKey("home") && !pending.isDone(), "new links retain an active avatar request");
+        ClientModelMetadataRegistry.acceptLanguageFiles(id, Map.of("zh_cn", Map.of(
+            "metadata.authors.0.name", "Skipped", "metadata.authors.1.name", "Alice", "metadata.authors.1.role", "Art")));
+        check(!links.matches(id, 5), "late translations rebuild contact tooltips and link labels");
+        var metadata = ClientModelMetadataRegistry.get(id);
+        check(metadata.matchesSearch("zh_cn", "@alice") && !metadata.matchesSearch("zh_cn", "@skipped"),
+            "search uses manifest indices after skipped names");
+        var lines = new ArrayList<IChatComponent>();
+        CatalogModelTooltipFormatter.metadata(lines, metadata, "zh_cn", false, "", null);
+        var summary = (IChatComponent) ((ChatComponentTranslation) lines.get(1)).getFormatArgs()[0];
+        check(summary.getUnformattedTextForChat().startsWith("Art: Alice丨"), "catalog author name and role agree");
+        var translated = links.refresh(id, 5);
+        check(!pending.isDone(), "late translations retain an active avatar request");
+        translated.refresh(id, 0);
+        check(pending.isCancelled(), "leaving the page cancels its avatar requests");
+        ClientModelMetadataRegistry.acceptStructuredAuthors(id, raw.subList(1, 2));
+        check(!translated.matches(id, 5) && AuthorPage.open(id, 5).first() == 0, "shorter replacement returns to page one");
+        ModelConfigRegistry.clear();
+        ClientModelMetadataRegistry.clear();
+    }
+
+    private static void checkRouletteNavigation() {
+        check(Level.pathSuffix(List.of()).isEmpty(), "root uses only the translated root label");
+        var path = List.of(new Level("poses", 2), new Level("arm", 0));
+        check(Level.pathSuffix(path).equals(" > poses > arm"), "nested path uses category ids in order");
+        check(Level.pathSuffix(path.subList(0, 1)).equals(" > poses"), "return removes the last category");
+        for (int width : new int[] { 320, 427, 640 }) {
+            int x = width / 2;
+            int y = 240 / 2 - 8;
+            var controls = NavigationButtons.create(width, x, y, "Return");
+            var prev = controls.previous();
+            var next = controls.next();
+            var back = controls.back();
+            check(prev.xPosition + prev.width + 32 <= next.xPosition, "page text fits between the arrows");
+            check(back.xPosition == prev.xPosition && back.xPosition + back.width == next.xPosition + next.width
+                && back.xPosition + back.width <= width, "navigation fits the screen");
+            check(prev.yPosition >= 0 && prev.yPosition + prev.height <= back.yPosition
+                && back.yPosition + back.height <= y + 105, "separate navigation and reset rows");
+            for (var button : List.of(prev, next, back)) {
+                int dx = button.xPosition - x;
+                int dy = button.yPosition + button.height - y;
+                check(dx * dx + dy * dy > 105 * 105, "navigation stays outside the drawn wheel");
+                check(controls.hit(null, button.xPosition + button.width / 2, button.yPosition + button.height / 2),
+                    "navigation consumes the click before stale sector selection");
+            }
+            check(!controls.hit(null, x + 70, y + 20) && !controls.hit(null, x - 140, y)
+                && !controls.hit(null, x, y + 112), "navigation leaves the wheel, lock and reset clicks alone");
+        }
+    }
+
+    private static void checkLockedPreviews() {
+        var localId = new ResourceLocation("ysmu", ModelIdUtil.getInternalModelId("misc/角色"));
+        var globalId = new ResourceLocation("ysmu", ModelIdUtil.getInternalModelId("global:misc/角色"));
+        var local = new Entry(new PreviewKey(localId.getResourcePath(), "o:1:2"),
+            CatalogLocation.parse("local:misc/角色.ysm"));
+        var global = new Entry(new PreviewKey(globalId.getResourcePath(), "o:3:4"),
+            CatalogLocation.parse("global:misc/角色.mxc"));
+        var granted = new Entry(new PreviewKey("granted", "o:5:6"), CatalogLocation.parse("local:granted"));
+        var free = new Entry(new PreviewKey("free", "o:7:8"), CatalogLocation.parse("local:free"));
+        var restricted = Set.of(local.key().model(), global.key().model(), "granted");
+        var page = List.of(local, granted, free);
+        try {
+            ClientModelAccess.clear();
+            ClientModelAccess.acceptPreviews(page);
+            check(ClientModelAccess.isEmpty(), "a preview alone cannot establish access");
+            ClientModelAccess.update(restricted, Set.of("granted"), false);
+            ClientModelAccess.acceptPreviews(page);
+            check(ClientModelAccess.previews().isEmpty() && ClientModelAccess.permitsRuntimeContent(localId),
+                "ordinary selection locks keep their runtime path");
+            ClientModelAccess.update(restricted, Set.of("granted"), true);
+            check(ModelBrowserState.catalogPaths(List.of(localId)).isEmpty(),
+                "stale runtime registration cannot supply a denied card");
+            ClientModelAccess.acceptPreviews(page);
+            var first = ClientModelAccess.previews();
+            ClientModelAccess.acceptPreviews(List.of(global));
+            check(first.size() == 1 && first.contains(local) && ClientModelAccess.previews().size() == 2,
+                "incremental preview pages filter allowed entries and preserve old snapshots");
+            var snapshot = ClientModelAccess.snapshot();
+            ClientModelAccess.update(restricted, Set.of("granted"), true);
+            ClientModelAccess.acceptPreviews(page);
+            check(ClientModelAccess.snapshot() == snapshot && ClientModelAccess.needsAuth(globalId)
+                && !ClientModelAccess.permitsRuntimeContent(globalId), "repeated pages and grants preserve the view");
+            var paths = ModelBrowserState.catalogPaths(List.of(localId));
+            String localPath = local.location().value();
+            String globalPath = global.location().value();
+            check(paths.equals(Map.of(localPath, localId, globalPath, globalId))
+                && ModelBrowserState.displayPath(globalId).equals(globalPath)
+                && ModelBrowserState.displayPath(localId).equals(localPath),
+                "preview-only members carry the canonical root and archive extension");
+            var browser = new ModelBrowserState();
+            browser.rebuild(paths.keySet(), Map.of(), Map.of());
+            browser.filter("", null, null);
+            check(browser.packs().equals(List.of("global:misc/", "local:misc/")), "separate preview folders");
+            browser.filter("角色", null, null, null, Set.of(localPath));
+            check(browser.models().equals(List.of(globalPath)), "exact hidden address suppresses only that member");
+            browser.category(ModelBrowserState.Category.AUTH);
+            browser.filter("", path -> ClientModelAccess.needsAuth(paths.get(path)), null);
+            check(browser.models().isEmpty(), "authorization filter excludes denied presentations");
+            var replacement = new Entry(new PreviewKey(local.key().model(), "o:9:a"), local.location());
+            ClientModelAccess.acceptPreviews(List.of(replacement));
+            check(ClientModelAccess.snapshot() != snapshot && replacement.equals(ClientModelAccess.preview(localId)),
+                "a replacement signature refreshes existing cards");
+            ClientModelAccess.update(restricted, Set.of(local.key().model()), true);
+            check(ClientModelAccess.preview(localId) == null && ClientModelAccess.permitsRuntimeContent(localId)
+                && global.equals(ClientModelAccess.preview(globalId)), "a new grant retires only its preview");
+            ClientModelAccess.update(Set.of(local.key().model()), Set.of(), true);
+            check(ClientModelAccess.previews().isEmpty(), "removed restrictions retire old presentations");
+            ClientModelAccess.acceptPreviews(page);
+            ClientModelAccess.clearPreviews();
+            check(ClientModelAccess.previews().isEmpty() && !ClientModelAccess.permitsRuntimeContent(localId),
+                "a catalog reset keeps the runtime gate");
+            ClientModelAccess.acceptPreviews(page);
+            ClientModelAccess.update(restricted, Set.of(), false);
+            check(ClientModelAccess.previews().isEmpty(), "leaving strict mode discards all preview-only rows");
+            ClientModelAccess.update(restricted, Set.of(), true);
+            ClientModelAccess.acceptPreviews(page);
+        } finally {
+            ClientModelAccess.clear();
+        }
+        check(ClientModelAccess.isEmpty() && ClientModelAccess.previews().isEmpty(), "disconnect drops preview pages");
     }
 
     private static void checkFailedCatalog() {

@@ -3,6 +3,8 @@ package rip.ysm.algorithms;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
+import java.util.Objects;
 
 import com.fox.ysmu.nativebridge.NativeCodecs;
 
@@ -54,6 +56,15 @@ public class YsmZstd {
             zstdData = ZstdUtil.compress(rawData, 3);
         }
         return YsmZstd.obfuscate(zstdData);
+    }
+
+    /** Use just the readable part of a borrowed buffer. Older codecs still get an exact-length array. */
+    public static byte[] compress(byte[] rawData, int offset, int length) {
+        Objects.checkFromIndexSize(offset, length, rawData.length);
+        if (length == rawData.length) return compress(rawData);
+        byte[] frame = NativeCodecs.zstdCompressRange(rawData, offset, length, 3);
+        if (frame != null) return obfuscate(frame);
+        return compress(Arrays.copyOfRange(rawData, offset, offset + length));
     }
 
     private static byte[] wash(byte[] data) {

@@ -60,7 +60,30 @@ public class YsmCrypt {
 
     public static byte[] encryptServerCache(byte[] clearText, byte[] serverKey, long hash1, long hash2)
         throws Exception {
-        byte[] zstdData = YsmZstd.compress(clearText);
+        return encryptCompressedCache(YsmZstd.compress(clearText), serverKey, hash1, hash2);
+    }
+
+    /**
+     * ArrayBuffer.java:61-71 and natives/Zstd.java:18-29. Borrow only the written range for compression.
+     * The owner keeps the Netty buffer open until return. A direct buffer still needs an exact copy.
+     */
+    public static byte[] encryptServerCacheBuffer(YSMByteBuf serialized, byte[] serverKey, long hash1, long hash2)
+        throws Exception {
+        var source = serialized.getRawBuf();
+        int length = source.readableBytes();
+        byte[] compressed;
+        if (source.hasArray()) {
+            compressed = YsmZstd.compress(source.array(), source.arrayOffset() + source.readerIndex(), length);
+        } else {
+            byte[] copy = new byte[length];
+            source.getBytes(source.readerIndex(), copy);
+            compressed = YsmZstd.compress(copy);
+        }
+        return encryptCompressedCache(compressed, serverKey, hash1, hash2);
+    }
+
+    private static byte[] encryptCompressedCache(byte[] zstdData, byte[] serverKey, long hash1, long hash2)
+        throws Exception {
         int paddingLength = 16 + theRandom.nextInt(112);
         int randomTop6Bits = theRandom.nextInt(64) << 10;
         int headerWord = (paddingLength & 0x3FF) | randomTop6Bits;

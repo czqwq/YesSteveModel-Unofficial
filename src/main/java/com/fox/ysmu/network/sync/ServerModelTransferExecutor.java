@@ -1,5 +1,7 @@
 package com.fox.ysmu.network.sync;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -20,6 +22,8 @@ import com.fox.ysmu.network.message.S2CModelSyncPayload17;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
+import io.netty.channel.ChannelOutboundBuffer;
+
 /**
  * 9f11443 network/dispatch/ResourceDispatchWorker.java:39-80,93-158,230-370,441-481,582-616.
  * A server owns one producer and one FIFO per exact connection. Admission transfers every packet in
@@ -30,6 +34,7 @@ public final class ServerModelTransferExecutor {
 
     static final int MAX_FRAME_BYTES = S2CModelSyncPayload17.MAX_SYNC_PAYLOAD_BYTES;
     static final long RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+    private static final Field PENDING_BYTES = findPendingBytes();
     private static volatile Worker current;
 
     private ServerModelTransferExecutor() {}
@@ -83,6 +88,11 @@ public final class ServerModelTransferExecutor {
 
         boolean isCancelled();
 
+        /** No I/O or cursor changes. Zero leaves sizing to the builder, negative means not yet ready. */
+        default long estimateFrameBytes(int maxFrameBytes) {
+            return 0;
+        }
+
         /** May be called again with the same cursor. Only submission may advance it. Null means exhausted. */
         Fragment buildFragment(int maxFrameBytes) throws Exception;
 
@@ -124,8 +134,30 @@ public final class ServerModelTransferExecutor {
         long pendingBytes();
     }
 
-    // ForgeTransportPort.java:13-41. Netty 4.0 exposes the configured high mark and isWritable(),
-    // but no public count of queued bytes. Never produce a network frame larger than the high mark.
+    // ForgeTransportPort.java:25-39. 1.7.10's Netty 4.0.10 has the same volatile counter but lacks
+    // totalPendingWriteBytes(). Resolve it once, retaining isWritable() and the frame cap on other builds.
+    private static Field findPendingBytes() {
+        try {
+            var field = ChannelOutboundBuffer.class.getDeclaredField("totalPendingSize");
+            int modifiers = field.getModifiers();
+            if (field.getType() != long.class || Modifier.isStatic(modifiers) || !Modifier.isVolatile(modifiers))
+                return null;
+            field.setAccessible(true);
+            return field;
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    static long pendingBytes(ChannelOutboundBuffer buffer) {
+        if (buffer == null || PENDING_BYTES == null) return 0;
+        try {
+            return PENDING_BYTES.getLong(buffer);
+        } catch (IllegalAccessException unavailable) {
+            return 0;
+        }
+    }
+
     private record ForgeTransport(EntityPlayerMP player, NetworkManager manager) implements Transport {
 
         @Override
@@ -157,7 +189,11 @@ public final class ServerModelTransferExecutor {
 
         @Override
         public long pendingBytes() {
-            return 0;
+            return manager.isLocalChannel() ? 0
+                : ServerModelTransferExecutor.pendingBytes(
+                    manager.channel()
+                        .unsafe()
+                        .outboundBuffer());
         }
     }
 
@@ -347,9 +383,18 @@ public final class ServerModelTransferExecutor {
                             retry(session);
                             return;
                         }
-                        int high = Math.min(MAX_FRAME_BYTES, port.highWatermark());
+                        // ResourceDispatchWorker.java:279-324,404-406. Avoid reading and encoding a slice
+                        // that cannot fit. A conservative estimate larger than the entire channel still
+                        // gets a real size check, and only the submitted frame spends bandwidth.
+                        int high = port.highWatermark();
                         if (high <= 0) throw new IllegalStateException("Invalid channel high water mark " + high);
-                        var frame = job.buildFragment(high);
+                        int maxFrameBytes = Math.min(MAX_FRAME_BYTES, high);
+                        long estimate = job.estimateFrameBytes(maxFrameBytes);
+                        if (estimate < 0 || estimate <= high && wouldExceed(port.pendingBytes(), estimate, high)) {
+                            retry(session);
+                            return;
+                        }
+                        var frame = job.buildFragment(maxFrameBytes);
                         if (frame == null) {
                             detach(session, false);
                             continue;
@@ -401,6 +446,10 @@ public final class ServerModelTransferExecutor {
             } finally {
                 finishVisit(session);
             }
+        }
+
+        private static boolean wouldExceed(long pending, long estimate, long high) {
+            return pending < 0 || pending > high - estimate;
         }
 
         private void retry(Session session) {

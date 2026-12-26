@@ -166,7 +166,7 @@ public class PlayerTextureScreen extends GuiScreen {
         // ClientModelManager replaces the model's texture list and AnimationStore on republish.
         // Query names only after publication so the fallback model never supplies a temporary animation list.
         binding.bind(modelId);
-        ClientModelManager.ensureGeometry(modelId);
+        ClientModelManager.ensureBoundGeometry(modelId);
         AnimationStore ready = ClientModelManager.isModelPublished(mainId)
             ? ClientModelManager.animationStoreFor(mainId)
             : null;

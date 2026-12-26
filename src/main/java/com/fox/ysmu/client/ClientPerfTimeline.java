@@ -199,7 +199,7 @@ public final class ClientPerfTimeline {
 
         public final String modelId;
         public final long startedNanos;
-        /** Which read path this attempt used: {@code cache}, {@code server}, {@code skip} or {@code none}. */
+        /** Read path: {@code cache-sidecar}, {@code cache}, {@code server}, {@code skip} or {@code none}. */
         public String path = "none";
         /** Terminal local outcome, e.g. {@code queued-cache}, {@code skipped-available}, {@code registered}. */
         public String outcome = "pending";

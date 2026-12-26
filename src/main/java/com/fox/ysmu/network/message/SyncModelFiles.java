@@ -5,7 +5,6 @@ import static com.fox.ysmu.model.ServerModelManager.*;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -37,6 +36,7 @@ import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Fragment;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.util.UuidUtils;
 import com.fox.ysmu.ysmu;
+import com.google.common.base.Utf8;
 import com.google.common.collect.Lists;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
@@ -165,7 +165,11 @@ public class SyncModelFiles implements IMessage {
         private void syncToPlayer(LegacyTransfer transfer, EntityPlayerMP sender) {
             // ResourceDispatchWorker.java:93-158. The password and its dependent cache stream
             // are an indivisible admission. Neither opens a file before responsibility transfers.
-            if (!ServerModelTransferExecutor.enqueue(sender, List.of(new Password(transfer), transfer))) {
+            if (ServerModelTransferExecutor.enqueue(sender, List.of(new Password(transfer), transfer))) {
+                // SessionProtocolHandler.java:422-431. The dispatcher now owns this catalog. Waiting for the
+                // final file would reject preview requests for entries the client has already registered.
+                if (!transfer.isCancelled()) ServerPreviews.publishLegacy(sender);
+            } else {
                 ysmu.LOG.debug("Legacy model sync was not admitted for {}", sender.getCommandSenderName());
             }
         }
@@ -187,7 +191,6 @@ public class SyncModelFiles implements IMessage {
             private final LegacyFrames frames;
             private final Object catalog = catalogIdentity();
             private final ModelSession.ContentPolicy policy;
-            private final Runnable published;
 
             private LegacyTransfer(EntityPlayerMP sender, List<LegacyCatalogEntry> loadFromClientCache,
                 List<LegacyCatalogEntry> missingCacheFiles) {
@@ -198,7 +201,6 @@ public class SyncModelFiles implements IMessage {
                     message -> NetworkHandler.sendToClientPlayer(message, sender),
                     loadFromClientCache,
                     missingCacheFiles);
-                this.published = ServerPreviews.publication(sender, false);
             }
 
             @Override
@@ -208,10 +210,13 @@ public class SyncModelFiles implements IMessage {
             }
 
             @Override
+            public long estimateFrameBytes(int maxFrameBytes) {
+                return frames.estimateFrameBytes(maxFrameBytes);
+            }
+
+            @Override
             public Fragment buildFragment(int maxFrameBytes) {
-                var frame = frames.buildFragment(maxFrameBytes);
-                if (frame == null && !isCancelled()) published.run();
-                return frame;
+                return frames.buildFragment(maxFrameBytes);
             }
 
             @Override
@@ -253,14 +258,53 @@ public class SyncModelFiles implements IMessage {
                 this.missingCacheFiles = List.copyOf(missingCacheFiles);
             }
 
+            // ResourceDispatchWorker.java:279-324,404-406 and RangePacket.java:98-115. A 1.7 job
+            // owns multiple files. Without opening the next one, bound both its direct and chunk
+            // alternatives. After a read or a retry, size just the current unsent range.
+            int estimateFrameBytes(int maxFrameBytes) {
+                for (int i = loadIndex; i < loadFromClientCache.size(); i++) {
+                    int size = hitBytes(loadFromClientCache.get(i));
+                    if (size > 0 && size <= maxFrameBytes) return size;
+                }
+                if (fileIndex >= missingCacheFiles.size()) return 0;
+                var entry = missingCacheFiles.get(fileIndex);
+                int address = addressBytes(entry);
+                if (address < 0) return 0;
+                int directHeader = 5 + address;
+                int chunkHeader = chunkHeader(entry, address);
+                if (input == null) return Math.min(
+                    maxFrameBytes,
+                    Math.max(
+                        directHeader + LEGACY_DIRECT_SEND_LIMIT,
+                        chunkHeader + SendModelFileChunk.MAX_CHUNK_BYTES));
+                if (direct(maxFrameBytes, address)) return directHeader + (int) fileLength;
+                int capacity = Math.min(SendModelFileChunk.MAX_CHUNK_BYTES, maxFrameBytes - chunkHeader);
+                return capacity <= 0 ? 0 : chunkHeader + (int) Math.min(capacity, fileLength - offset);
+            }
+
+            // Include the FML discriminator. Validated MD5 names always fit a one-byte length prefix.
+            private static int hitBytes(LegacyCatalogEntry entry) {
+                int address = addressBytes(entry);
+                return address < 0 ? -1
+                    : 2 + entry.fileName()
+                        .length() + address;
+            }
+
+            private static int chunkHeader(LegacyCatalogEntry entry, int address) {
+                return 14 + entry.fileName()
+                    .length() + address;
+            }
+
+            private boolean direct(int maxFrameBytes, int address) {
+                return offset == 0 && fileLength <= LEGACY_DIRECT_SEND_LIMIT
+                    && fileLength <= maxFrameBytes - 5 - address;
+            }
+
             Fragment buildFragment(int maxFrameBytes) {
-                // Frame lengths include the FML discriminator. Validated MD5 names always fit a one-byte length.
                 while (loadIndex < loadFromClientCache.size()) {
                     var entry = loadFromClientCache.get(loadIndex);
-                    int address = addressBytes(entry);
-                    int size = 2 + entry.fileName()
-                        .length() + address;
-                    if (address < 0 || size > maxFrameBytes) {
+                    int size = hitBytes(entry);
+                    if (size < 0 || size > maxFrameBytes) {
                         ysmu.LOG.warn("Skipping YSM legacy cache hit {} beyond the channel limit", entry.fileName());
                         loadIndex++;
                         continue;
@@ -286,9 +330,8 @@ public class SyncModelFiles implements IMessage {
                             advanceFile();
                             continue;
                         }
-                        boolean direct = offset == 0 && fileLength <= LEGACY_DIRECT_SEND_LIMIT
-                            && fileLength <= maxFrameBytes - 5 - address;
-                        int header = (direct ? 5 : 14 + md5.length()) + address;
+                        boolean direct = direct(maxFrameBytes, address);
+                        int header = direct ? 5 + address : chunkHeader(entry, address);
                         // RangePacket.java:83-113 and ClientAssetTransfer.java:78,365-390. The 1.7 frame
                         // size varies with the channel watermark and address. Recheck the remaining
                         // record budget before reading or sending a prefix the client cannot finish.
@@ -329,10 +372,12 @@ public class SyncModelFiles implements IMessage {
             }
 
             private static int addressBytes(LegacyCatalogEntry entry) {
-                int length = entry.location() == null ? 0
-                    : entry.location()
-                        .value()
-                        .getBytes(StandardCharsets.UTF_8).length;
+                var location = entry.location();
+                int length = location == null ? 0
+                    : Utf8.encodedLength(
+                        location.root()
+                            .prefix())
+                        + Utf8.encodedLength(location.entry());
                 // Forge 1.7.10 ByteBufUtils.java:116-135 uses a two-byte VarInt for the UTF-8 length.
                 int prefix = ByteBufUtils.varIntByteCount(length);
                 return prefix <= 2 ? prefix + length : -1;
@@ -390,6 +435,13 @@ public class SyncModelFiles implements IMessage {
 
         /** Disk IO and packet production happen only on the dispatcher, never on a server tick. */
         private record Password(LegacyTransfer transfer) implements ServerModelTransferExecutor.TransferJob {
+
+            // SendModelPassword.java:17-18,49-55. The 1.7 prefix has a fixed 48-byte payload.
+            // ResourceDispatchWorker.java:279-324 rechecks the constructed frame before submitting.
+            @Override
+            public long estimateFrameBytes(int maxFrameBytes) {
+                return 21 + 48;
+            }
 
             @Override
             public boolean isCancelled() {

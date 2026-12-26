@@ -12,12 +12,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
@@ -28,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 
 import javax.annotation.Nullable;
 
@@ -48,15 +53,26 @@ import com.fox.ysmu.client.animation.molang.MolangScriptRegistry;
 import com.fox.ysmu.client.animation.molang.PackUserFunctions;
 import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.input.ServerSwitchState;
+import com.fox.ysmu.client.preview.ClientPreviews;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.diagnostics.ResourceTrace;
 import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.CatalogLocation;
+import com.fox.ysmu.model.format.MxcCatalogSource;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
+import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.preview.PackCover;
+import com.fox.ysmu.model.preview.PreviewKey;
+import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
+import com.fox.ysmu.model.resource.YSMBinarySerializer;
+import com.fox.ysmu.model.resource.mxc.MxcContainer;
+import com.fox.ysmu.model.resource.mxc.MxcModelReader;
+import com.fox.ysmu.model.resource.mxc.MxcPresentation;
+import com.fox.ysmu.model.resource.mxc.RemoteModelStore;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
@@ -65,8 +81,11 @@ import com.fox.ysmu.network.message.C2SCompleteFeedback17;
 import com.fox.ysmu.network.message.C2SModelSyncPayload17;
 import com.fox.ysmu.network.message.C2SOpenYsmCacheRequest;
 import com.fox.ysmu.network.message.CatalogAddressCodec;
+import com.fox.ysmu.network.message.MxcAssetPacket;
+import com.fox.ysmu.network.message.PresentationPacket;
 import com.fox.ysmu.network.message.S2COpenYsmCacheFragment;
 import com.fox.ysmu.network.message.SyncModelInfo;
+import com.fox.ysmu.network.sync.OpenYsmAssetChannel;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.ThreadTools;
@@ -96,14 +115,15 @@ public final class OpenYsmModelSyncClient {
     private static final int MAX_SERVER_MODELS = 100_000;
     /** N-06: sane upper bound for the pack count advertised in the server index. */
     private static final int MAX_SERVER_PACKS = 4096;
-    /** N-06: a pack cover is a tile image; anything far larger than a texture atlas is not one. */
-    private static final int MAX_PACK_ICON_BYTES = 1024 * 1024;
     private static final int MAX_PACK_LANGUAGES = 64;
     private static final int MAX_PACK_TRANSLATIONS = 512;
 
     private static final Map<UUID, ServerModelContext> SERVER_MODELS = Maps.newConcurrentMap();
     /** Immutable catalog index retained after the handshake for geometry requests made later in the connection. */
     private static volatile Map<ResourceLocation, RemoteModelDescriptor> REMOTE_MODELS = Map.of();
+    private static volatile ClientMxcTransfers remoteTransfers;
+    private static volatile ClientMxcTransfers.Transport mxcTestTransport;
+    private static volatile Function<PresentationPacket.Icon, CompletableFuture<byte[]>> testPresentationRequest;
     /** Serializes catalog replacement/connection teardown against first-use demand admission. */
     private static final Object ON_DEMAND_STATE_LOCK = new Object();
     private static final Map<Long, PendingOnDemandDownload> ON_DEMAND_DOWNLOADS = Maps.newConcurrentMap();
@@ -119,7 +139,7 @@ public final class OpenYsmModelSyncClient {
      * from packet ordering and give it a small bounded worker set. A cold catalog can also exceed the client
      * registration window, so its rows are queued from those same workers. Upstream's {@code ClientAssetTransfer} and
      * {@code RemoteCatalogActivation} use asynchronous requests and resource scheduling; this is the smallest 1.7.10
-     * adaptation because this protocol ships complete encrypted cache files rather than chunk descriptors. The
+     * adaptation for a catalog supporting both encrypted cache files and direct MXC descriptors. The
      * worker count is capped at four because each admitted parse can temporarily retain a full decoded model graph.
      */
     private static final int CACHE_WORKER_COUNT = Math.max(
@@ -282,10 +302,21 @@ public final class OpenYsmModelSyncClient {
         }
     }
 
+    static void installMxcTransportForTest(Consumer<MxcAssetPacket.Page> requests, LongConsumer cancels) {
+        mxcTestTransport = new ClientMxcTransfers.Transport(requests, cancels);
+    }
+
+    static void installPresentationTransportForTest(
+        Function<PresentationPacket.Icon, CompletableFuture<byte[]>> request) {
+        testPresentationRequest = request;
+    }
+
     static void clearTestTransportForTest() {
         clientTaskDispatcher = null;
         payloadSink = null;
         demandSink = null;
+        mxcTestTransport = null;
+        testPresentationRequest = null;
     }
 
     /** Test seam: enter the packet-03 stage without the encrypted handshake, as {@code handlePacket01} leaves it. */
@@ -430,6 +461,10 @@ public final class OpenYsmModelSyncClient {
     }
 
     public static synchronized void resetConnectionState() {
+        resetConnectionState(false);
+    }
+
+    private static void resetConnectionState(boolean keepPublishedCatalog) {
         SyncProgress previousProgress = currentProgress;
         if (previousProgress != null) {
             synchronized (previousProgress) {
@@ -467,13 +502,20 @@ public final class OpenYsmModelSyncClient {
         ClientPerfTimeline.markSelection(null);
         SyncModelInfo.resetSendTracesForConnection();
         SERVER_MODELS.clear();
+        // RemoteCatalogActivation.java:279-286. Only a successful round hands its active content
+        // channel to later runtime requests. Retire a pending metadata page after invalidating its token.
+        if (!keepPublishedCatalog && previousProgress != null) {
+            replaceRemoteCatalog(Map.of(), ClientModelManager.currentGeneration());
+        }
     }
 
     public static synchronized void clearConnectionState() {
         resetConnectionState();
         synchronized (ON_DEMAND_STATE_LOCK) {
             clearOnDemandDownloads();
+            if (remoteTransfers != null) remoteTransfers.close();
             REMOTE_MODELS = Map.of();
+            remoteTransfers = null;
             currentConnection = null;
         }
         activationFailures = null;
@@ -485,7 +527,8 @@ public final class OpenYsmModelSyncClient {
     public static boolean isRemoteModel(ResourceLocation modelId) {
         if (modelId == null) return false;
         RemoteModelDescriptor descriptor = remoteDescriptor(modelId);
-        return descriptor != null && descriptor.generation == ClientModelManager.currentGeneration()
+        return descriptor != null && (descriptor.images == null || descriptor.context.activation != Activation.FAILED)
+            && descriptor.generation == ClientModelManager.currentGeneration()
             && descriptor.connection == currentConnection
             && acceptsDemand(descriptor.connection);
     }
@@ -493,18 +536,32 @@ public final class OpenYsmModelSyncClient {
     /**
      * Starts or keeps waiting for one cache transfer. Called from the shared geometry request point, so repeated frame
      * requests collapse to one transfer and never block the render thread.
-     * ClientAssetTransfer.java:161-184 is the upstream model-file demand point; this port's cache is one encrypted
-     * model blob, so it requests that blob as bounded fragments.
+     * ClientAssetTransfer.java:161-184 is the upstream model-file demand point. Direct MXC sources fetch
+     * missing chunks by page. Other sources still use bounded fragments of an encrypted model cache.
      *
      * @return true while the caller should keep waiting for this connection-owned model
      */
     public static boolean requestModelCache(ResourceLocation modelId) {
+        return requestModelCache(modelId, false);
+    }
+
+    /**
+     * ModelRenderTargetCache.java:220-247,416-443. The 1.7 target owner counts bound interests for
+     * all parts of one catalog id. A direct request has no lease to release and shares the same flight
+     * through delivery, even if the last entity or preview goes away.
+     */
+    public static boolean requestModelCache(ResourceLocation modelId, boolean bound) {
         if (modelId == null) return false;
+        PendingOnDemandDownload pending;
         synchronized (ON_DEMAND_STATE_LOCK) {
             RemoteModelDescriptor descriptor = remoteDescriptor(modelId);
             if (!isCurrentRemoteDescriptor(descriptor)) return false;
             ResourceLocation mainId = descriptor.modelId;
             if (!ClientModelAccess.permitsRuntimeContent(mainId)) return false;
+            // ActivationSnapshot.java:56-68. A selected model may be requested while packet 03 is
+            // activating its manifest. Wait without occupying a runtime slot or requesting it twice.
+            Activation activation = descriptor.context.activation;
+            if (descriptor.images != null && activation != Activation.READY) return activation == Activation.PENDING;
 
             long now = System.currentTimeMillis();
             Long currentId = ON_DEMAND_BY_MODEL.get(mainId);
@@ -512,10 +569,9 @@ public final class OpenYsmModelSyncClient {
                 PendingOnDemandDownload current = ON_DEMAND_DOWNLOADS.get(currentId);
                 if (current == null) {
                     ON_DEMAND_BY_MODEL.remove(mainId, currentId);
-                } else if (now - current.lastProgressAt < ON_DEMAND_IDLE_TIMEOUT_MILLIS) {
+                } else if (!expireOnDemand(current, now)) {
+                    if (!bound) current.boundOnly = false;
                     return true;
-                } else {
-                    failOnDemand(current, "timed out");
                 }
             }
             DemandBackoff backoff = ON_DEMAND_BACKOFF.get(mainId);
@@ -529,24 +585,37 @@ public final class OpenYsmModelSyncClient {
             do {
                 transferId = RANDOM.nextLong();
             } while (transferId == 0L || ON_DEMAND_DOWNLOADS.containsKey(transferId));
-            PendingOnDemandDownload pending = new PendingOnDemandDownload(transferId, descriptor, now);
+            pending = new PendingOnDemandDownload(transferId, descriptor, bound);
             ON_DEMAND_DOWNLOADS.put(transferId, pending);
             ON_DEMAND_BY_MODEL.put(mainId, transferId);
             try {
-                var request = new C2SOpenYsmCacheRequest(
-                    transferId,
-                    descriptor.context.modelId,
-                    descriptor.context.hash1,
-                    descriptor.context.hash2);
-                var sink = demandSink;
-                if (descriptor.connection == null && sink != null) sink.accept(request);
-                else NetworkHandler.CHANNEL.sendToServer(request);
+                if (descriptor.context.mxc != null) {
+                    var owner = mxcTransfers(descriptor.connection);
+                    if (owner == null) throw new IllegalStateException("MXC request outside the published catalog");
+                    pending.mxc = owner.new Fetch(descriptor.images.key, descriptor.context.mxc,
+                        () -> isCurrentOnDemand(pending), DOWNLOAD_PARSE_EXECUTOR);
+                    pending.processing = true;
+                } else {
+                    var request = new C2SOpenYsmCacheRequest(
+                        transferId,
+                        descriptor.context.modelId,
+                        descriptor.context.hash1,
+                        descriptor.context.hash2);
+                    var sink = demandSink;
+                    if (descriptor.connection == null && sink != null) sink.accept(request);
+                    else NetworkHandler.CHANNEL.sendToServer(request);
+                    return true;
+                }
             } catch (RuntimeException sendFailure) {
                 failOnDemand(pending, "request could not be sent");
                 ysmu.LOG.warn("Could not request OpenYSM cache for {}", mainId, sendFailure);
+                return true;
             }
-            return true;
         }
+        // A failed prefix can invoke its completion inline. The permit already belongs to this Fetch,
+        // including if cancellation wins between admission and start.
+        startMxcDownload(pending);
+        return true;
     }
 
     public static void handleOnDemandFragment(NetworkManager connection, S2COpenYsmCacheFragment message) {
@@ -565,21 +634,69 @@ public final class OpenYsmModelSyncClient {
 
     /** Client-tick timeout cleanup also covers a model that stopped being visible during its transfer. */
     public static void tickOnDemandDownloads() {
-        long now = System.currentTimeMillis();
+        tickOnDemandDownloads(System.currentTimeMillis());
+    }
+
+    static void tickOnDemandDownloads(long now) {
+        var owner = remoteTransfers;
+        if (owner != null && !owner.matches(currentConnection)) retireSupersededCatalog(owner);
+        // ModelRenderTargetCache.java:316-342,407-443. Release interests before processing results.
+        // A withdrawn request must not be charged as a stalled transfer, even after its first range.
         for (PendingOnDemandDownload pending : ON_DEMAND_DOWNLOADS.values()) {
-            synchronized (pending) {
-                if (ON_DEMAND_DOWNLOADS.get(pending.transferId) == pending
-                    && now - pending.lastProgressAt >= ON_DEMAND_IDLE_TIMEOUT_MILLIS) {
-                    failOnDemand(pending, "timed out");
-                }
-            }
+            if (!retainOnDemand(pending)) continue;
+            if (pending.descriptor.generation != ClientModelManager.currentGeneration()) {
+                failOnDemand(pending, "catalog superseded");
+            } else expireOnDemand(pending, now);
+        }
+        if (owner != null && owner.matches(currentConnection)) owner.expire(now, ON_DEMAND_IDLE_TIMEOUT_MILLIS);
+    }
+
+    private static boolean retainOnDemand(PendingOnDemandDownload pending) {
+        if (ON_DEMAND_DOWNLOADS.get(pending.transferId) != pending) return false;
+        var id = pending.descriptor.modelId;
+        boolean permitted = ClientModelAccess.permitsRuntimeContent(id);
+        // Ask the actual target owner outside the network locks. A direct caller may meanwhile have
+        // joined this request, so check that interest again under the same lock as admission.
+        if (permitted && (!pending.boundOnly || ClientModelManager.hasModelTargetInterest(id))) return true;
+        synchronized (ON_DEMAND_STATE_LOCK) {
+            if (permitted && !pending.boundOnly) return ON_DEMAND_DOWNLOADS.get(pending.transferId) == pending;
+            if (!removeOnDemand(pending)) return false;
+        }
+        // Whole-cache fragments carry no wire cancellation on 1.7. Unlink their id before releasing
+        // the permit. A running parser or MXC worker returns its own permit when it exits.
+        ClientMxcTransfers.Fetch transfer;
+        synchronized (pending) {
+            transfer = pending.mxc;
+            if (!pending.processing) pending.releaseSlot();
+        }
+        if (transfer != null) transfer.cancel();
+        return false;
+    }
+
+    // ClientAssetTransfer.java:414-432. A legacy publication can advance the shared 1.7 generation
+    // without closing the connection. Its predecessor can no longer receive even a first range.
+    private static synchronized void retireSupersededCatalog(ClientMxcTransfers owner) {
+        if (owner != remoteTransfers || owner.matches(currentConnection)) return;
+        if (currentProgress != null && syncStep >= 3) resetConnectionState();
+        else replaceRemoteCatalog(Map.of(), ClientModelManager.currentGeneration());
+    }
+
+    // ResourceDispatchWorker.java:244-268,315-327. A whole-file transfer also waits in the FIFO.
+    // MXC owns an idle clock per page, including a prefix shared with independent image readers.
+    private static boolean expireOnDemand(PendingOnDemandDownload pending, long now) {
+        synchronized (pending) {
+            if (pending.processing || pending.fragments.received == 0
+                || now - pending.lastProgressAt < ON_DEMAND_IDLE_TIMEOUT_MILLIS) return false;
+            failOnDemand(pending, "timed out");
+            return true;
         }
     }
 
     private static void acceptOnDemandFragment(NetworkManager connection, S2COpenYsmCacheFragment message) {
         if (connection != currentConnection || !acceptsDemand(connection)) return;
         PendingOnDemandDownload pending = ON_DEMAND_DOWNLOADS.get(message.transferId());
-        if (pending == null || pending.processing) return;
+        if (pending == null || pending.processing || pending.descriptor.context.mxc != null) return;
+        if (!retainOnDemand(pending)) return;
         RemoteModelDescriptor descriptor = pending.descriptor;
         if (descriptor.connection != connection || descriptor.generation != ClientModelManager.currentGeneration()
             || descriptor.context.hash1 != message.hash1()
@@ -620,7 +737,7 @@ public final class OpenYsmModelSyncClient {
             pending.fragments.payload = null;
         }
         try {
-            DOWNLOAD_PARSE_EXECUTOR.execute(() -> processOnDemandCache(pending, encryptedCache));
+            DOWNLOAD_PARSE_EXECUTOR.execute(() -> processOnDemandCache(pending, encryptedCache, null));
         } catch (RejectedExecutionException rejected) {
             // A concurrent disconnect already removed this transfer. No parser will run to return its permit.
             pending.releaseSlot();
@@ -629,35 +746,78 @@ public final class OpenYsmModelSyncClient {
         }
     }
 
-    private static void processOnDemandCache(PendingOnDemandDownload pending, byte[] serverCacheBytes) {
+    private static void startMxcDownload(PendingOnDemandDownload pending) {
+        var descriptor = pending.descriptor;
+        pending.mxc.start(descriptor.images, (prepared, failure) -> {
+            pending.mxc = null;
+            if (failure == null) {
+                processOnDemandCache(pending, null, prepared);
+                return;
+            }
+            try {
+                if (retainOnDemand(pending) && isCurrentOnDemand(pending)) {
+                    ysmu.LOG.warn("Could not prepare remote MXC for {}", descriptor.modelId, failure);
+                }
+                // An explicit cancellation already unlinked the pending download, possibly under its own lock.
+                if (ON_DEMAND_DOWNLOADS.get(pending.transferId) == pending) finishOnDemand(pending, false);
+            } finally {
+                pending.releaseSlot();
+            }
+        });
+    }
+
+    private static void processOnDemandCache(PendingOnDemandDownload pending, @Nullable byte[] serverCacheBytes,
+        @Nullable MxcContainer prepared) {
         RemoteModelDescriptor descriptor = pending.descriptor;
         boolean registrationQueued = false;
         try {
-            if (!isCurrentOnDemand(pending)) return;
-            YsmCrypt.TranscodeResult transcoded = YsmCrypt.transcodeServerDataToClientCacheWithClear(
-                serverCacheBytes,
-                descriptor.serverKey,
-                descriptor.cacheContext.contextClientKey,
-                descriptor.context.hash1,
-                descriptor.context.hash2);
+            if (!retainOnDemand(pending) || !isCurrentOnDemand(pending)) return;
+            byte[] clientCache;
+            ParsedProjection projection;
+            if (prepared != null) {
+                var raw = MxcModelReader.readRuntime(prepared);
+                raw.modelId = descriptor.context.modelId;
+                // ConvertedContainerAdmission.java:36-50. Only after verifying the container
+                // restore the published 1.7 revision for config, roaming and the reopenable v32 file.
+                if (descriptor.context.sourceRevision != null)
+                    raw.properties.sha256 = descriptor.context.sourceRevision;
+                if (!isCurrentOnDemand(pending)) return;
+                // RemoteModelContent.java:182-203. The verified chunks are already the source for this draw.
+                // 1.7.10 reopens an encrypted v32 file for sound and after eviction. Its client and server
+                // files share a codec, so encode directly for this client without a second model parse.
+                try (var serialized = YSMBinarySerializer.serialize(raw, 32, true)) {
+                    clientCache = YsmCrypt.encryptServerCacheBuffer(
+                        serialized,
+                        descriptor.cacheContext.contextClientKey,
+                        descriptor.context.hash1,
+                        descriptor.context.hash2);
+                }
+                if (clientCache.length > MAX_MODEL_CACHE_BYTES) throw new IOException("MXC client cache exceeds limit");
+                if (!isCurrentOnDemand(pending)) return;
+                projection = projectModel(raw, descriptor.context, null, pending);
+            } else {
+                var transcoded = YsmCrypt.transcodeServerDataToClientCacheWithClear(
+                    serverCacheBytes,
+                    descriptor.serverKey,
+                    descriptor.cacheContext.contextClientKey,
+                    descriptor.context.hash1,
+                    descriptor.context.hash2);
+                if (!isCurrentOnDemand(pending)) return;
+                clientCache = transcoded.clientCache();
+                projection = parseModel(transcoded.clearPayload(), descriptor.context, null, pending);
+            }
             String cacheFileName = descriptor.cacheContext
                 .cacheFileName(descriptor.context.hash1, descriptor.context.hash2);
             if (cacheFileName == null) throw new IOException("Could not derive the client cache file name");
-            if (!isCurrentOnDemand(pending)) return;
-            ParsedProjection projection = parseModel(transcoded.clearPayload(), descriptor.context);
             if (projection == null || !isCurrentOnDemand(pending)) return;
             File outFile = new File(descriptor.cacheContext.cacheDir(), cacheFileName);
-            writeCacheAtomically(outFile, transcoded.clientCache());
+            writeCacheAtomically(outFile, clientCache);
             if (!isCurrentOnDemand(pending)) return;
-            publishRemoteCache(
-                cacheFileName,
-                transcoded.clientCache(),
-                descriptor.context.hash1,
-                descriptor.context.hash2);
+            publishRemoteCache(cacheFileName, clientCache, descriptor.context.hash1, descriptor.context.hash2);
             if (!isCurrentOnDemand(pending)) return;
             cacheProjection(descriptor.sourceKey, descriptor.context, projection);
-            // RemoteModelStore.java:480-495,791-802. Keep the transfer current through delivery. A disconnect,
-            // catalog replacement or timeout can retire it while the client-thread callback is still queued.
+            // RemoteModelStore.java:480-495,791-802. Keep the transfer current through delivery. A disconnect
+            // or catalog replacement can retire it while the client-thread callback is still queued.
             registrationQueued = registerParsedProjection(
                 projection,
                 descriptor.context,
@@ -679,6 +839,7 @@ public final class OpenYsmModelSyncClient {
     }
 
     private static void finishOnDemand(PendingOnDemandDownload pending, boolean registered) {
+        if (!registered && !retainOnDemand(pending)) return;
         synchronized (ON_DEMAND_STATE_LOCK) {
             RemoteModelDescriptor descriptor = pending.descriptor;
             if (!removeOnDemand(pending) || !isCurrentRemoteDescriptor(descriptor)) return;
@@ -713,8 +874,12 @@ public final class OpenYsmModelSyncClient {
     private static void failOnDemand(PendingOnDemandDownload pending, String reason) {
         synchronized (pending) {
             if (!removeOnDemand(pending)) return;
-            if (isCurrentRemoteDescriptor(pending.descriptor)) noteOnDemandFailure(pending.descriptor.modelId);
-            // A timed-out parser may still be unwinding from transcode or disk IO. Keep its memory permit until its
+            if (isCurrentRemoteDescriptor(pending.descriptor)
+                && ClientModelAccess.permitsRuntimeContent(pending.descriptor.modelId))
+                noteOnDemandFailure(pending.descriptor.modelId);
+            var transfer = pending.mxc;
+            if (transfer != null) transfer.cancel();
+            // A cancelled parser may still be unwinding from transcode or disk IO. Keep its memory permit until its
             // finally block runs, so another download cannot exceed the parser's bounded full-payload budget.
             if (!pending.processing) pending.releaseSlot();
         }
@@ -743,6 +908,8 @@ public final class OpenYsmModelSyncClient {
                 synchronized (pending) {
                     ON_DEMAND_DOWNLOADS.remove(pending.transferId, pending);
                     ON_DEMAND_BY_MODEL.remove(pending.descriptor.modelId, pending.transferId);
+                    var transfer = pending.mxc;
+                    if (transfer != null) transfer.cancel();
                     if (!pending.processing) pending.releaseSlot();
                 }
             }
@@ -768,10 +935,78 @@ public final class OpenYsmModelSyncClient {
                 currentSourceKey));
     }
 
-    private static void replaceRemoteCatalog(Map<ResourceLocation, RemoteModelDescriptor> snapshot) {
+    static ClientMxcTransfers mxcTransfers(NetworkManager connection) {
+        var owner = remoteTransfers;
+        return owner != null && connection == currentConnection
+            && owner.matches(connection)
+            && acceptsDemand(connection) ? owner : null;
+    }
+
+    /** ClientAssetRepository.java:313-364. An image belongs to one catalog entry, including across reloads. */
+    @Nullable
+    public static Object presentationIdentity(ResourceLocation modelId) {
+        var descriptor = modelId == null ? null : remoteDescriptor(modelId);
+        return isCurrentRemoteDescriptor(descriptor) && descriptor.images != null
+            && descriptor.context.activation == Activation.READY
+            && ClientModelAccess.permitsRuntimeContent(descriptor.modelId) ? descriptor : null;
+    }
+
+    @Nullable
+    public static CompletableFuture<RawYsmModel.RawImage> requestPresentation(ResourceLocation modelId,
+        MxcPresentation.Kind kind, int index) {
+        var descriptor = modelId == null ? null : remoteDescriptor(modelId);
+        if (!isCurrentRemoteDescriptor(descriptor) || descriptor.images == null
+            || descriptor.context.activation != Activation.READY
+            || !ClientModelAccess.permitsRuntimeContent(descriptor.modelId)) return null;
+        var owner = mxcTransfers(descriptor.connection);
+        if (owner == null) return null;
+        var test = testPresentationRequest;
+        return descriptor.images
+            .request(owner, kind, index, isTestTransport() && test != null ? test : ClientPreviews.INSTANCE::icon);
+    }
+
+    @Nullable
+    private static RemoteModelDescriptor thumbnailDescriptor(PreviewKey key) {
+        if (key == null) return null;
+        var entry = REMOTE_MODELS.get(new ResourceLocation(ysmu.MODID, key.model()));
+        return isCurrentRemoteDescriptor(entry) && entry.images != null && key.equals(entry.images.key) ? entry : null;
+    }
+
+    public static boolean pendingLocalThumbnail(PreviewKey key) {
+        var entry = thumbnailDescriptor(key);
+        return entry != null && entry.context.activation == Activation.PENDING
+            && ClientModelAccess.permitsRuntimeContent(entry.modelId);
+    }
+
+    /** ClientPreviewGenerator.java:256-284. Read the bound container's own thumbnail on the preview worker. */
+    @Nullable
+    public static PreviewStore.Embedded localThumbnail(PreviewKey key) throws IOException {
+        var entry = thumbnailDescriptor(key);
+        if (entry == null) return null;
+        if (entry.context.activation != Activation.READY || !ClientModelAccess.permitsRuntimeContent(entry.modelId))
+            throw new IOException("MXC thumbnail is unavailable");
+        var source = entry.images.localSource();
+        if (source == null || !source.hasThumbnail()) return null;
+        return () -> source.readThumbnail(
+            () -> !isCurrentRemoteDescriptor(entry) || !ClientModelAccess.permitsRuntimeContent(entry.modelId)
+                || !source.allowedForTransfer());
+    }
+
+    private static void replaceRemoteCatalog(Map<ResourceLocation, RemoteModelDescriptor> snapshot, long generation) {
+        var transfers = snapshot.values()
+            .stream()
+            .anyMatch(entry -> entry.context.mxc != null)
+                ? new ClientMxcTransfers(
+                    currentConnection,
+                    generation,
+                    new OpenYsmAssetChannel(key1),
+                    isTestTransport() ? mxcTestTransport : null)
+                : null;
         synchronized (ON_DEMAND_STATE_LOCK) {
-            REMOTE_MODELS = Collections.unmodifiableMap(new LinkedHashMap<>(snapshot));
             clearOnDemandDownloads();
+            if (remoteTransfers != null) remoteTransfers.close();
+            remoteTransfers = transfers;
+            REMOTE_MODELS = Collections.unmodifiableMap(new LinkedHashMap<>(snapshot));
         }
     }
 
@@ -901,7 +1136,7 @@ public final class OpenYsmModelSyncClient {
     }
 
     private static void handlePacket01(int sessionId, byte[] decryptedBuffer) throws Exception {
-        replaceRemoteCatalog(Map.of());
+        replaceRemoteCatalog(Map.of(), ClientModelManager.currentGeneration());
         resetConnectionState();
         if (decryptedBuffer.length < 56) {
             return;
@@ -983,6 +1218,15 @@ public final class OpenYsmModelSyncClient {
                 }
                 textureNames.add(textureName);
             }
+            int marker = buf.readVarInt();
+            MxcAssetPacket.Identity mxc = switch (marker) {
+                case 0 -> null;
+                case 1, 2 -> MxcAssetPacket.readIdentity(buf.getRawBuf());
+                default -> throw new IllegalStateException("Invalid OpenYSM catalog MXC marker");
+            };
+            String sourceRevision = marker == 2 ? buf.readString() : null;
+            if (marker == 2 && !ServerModelInfo.hasWellFormedCacheFileName(sourceRevision))
+                throw new IllegalStateException("Invalid converted model source revision");
             // ClientModelSession.java:71,529-539, BuiltinModelCatalog.java:57-70. The intrinsic fallback is
             // supplied locally. Consume its complete wire row and settle it without a descriptor, file or sidecar.
             if (ClientModelManager.isDefaultModelId(new ResourceLocation(ysmu.MODID, modelId))) {
@@ -1000,9 +1244,13 @@ public final class OpenYsmModelSyncClient {
                 version,
                 location,
                 catalogType,
-                textureNames);
+                textureNames,
+                mxc,
+                sourceRevision);
             ServerModelContext canonical = SERVER_MODELS.get(context.uuid);
             if (canonical != null) {
+                if (canonical.mxc != null && mxc != null && !Objects.equals(canonical.sourceRevision, sourceRevision))
+                    throw new IllegalStateException("Inconsistent converted model cache revisions");
                 // 评审 01：同一内容哈希在同一轮出现两个 ID。只下载/读取一份，登记时按每个 ID 各解析一次；
                 // 旧路径把后者覆盖进 SERVER_MODELS，先前的 context 永远等不到完成，许可也无法归还。
                 canonical.aliases.add(context);
@@ -1035,14 +1283,14 @@ public final class OpenYsmModelSyncClient {
                     currentConnection);
             }
         }
-        replaceRemoteCatalog(remoteSnapshot);
+        replaceRemoteCatalog(remoteSnapshot, generation);
         // ClientAssetTransfer.java:414-432,685-692. Publish before even an empty round can queue completion.
         // completionStarted may already be true when the client thread runs this task.
         scheduleOnClientThread(() -> {
             if (currentProgress == roundProgress && syncToken == roundProgress.sessionToken
                 && generation == ClientModelManager.currentGeneration()
                 && (isTestTransport() || ServerSwitchState.acceptsCatalog(currentConnection))) {
-                ClientPackRegistry.accept(packs);
+                ClientPackRegistry.accept(packs, currentConnection, generation);
             }
         });
         // RemoteModelStore.java:294-305,333-342,575-605. Keep index probes AND registration backpressure off the
@@ -1199,6 +1447,7 @@ public final class OpenYsmModelSyncClient {
         }
 
         int workerCount = Math.min(CACHE_WORKER_COUNT, candidates.size());
+        var activation = new RemoteCatalogActivation(progress, generation, remoteTransfers);
         AtomicInteger nextCandidate = new AtomicInteger();
         AtomicInteger remainingWorkers = new AtomicInteger(workerCount);
         for (int worker = 0; worker < workerCount; worker++) {
@@ -1212,7 +1461,7 @@ public final class OpenYsmModelSyncClient {
                             }
                             ServerModelContext candidate = candidates.get(index);
                             try {
-                                processCacheCandidate(progress, generation, candidate, cacheContext);
+                                processCacheCandidate(progress, generation, candidate, cacheContext, activation);
                             } catch (Throwable e) {
                                 if (isCurrentSync(progress.sessionId, progress.sessionToken)) {
                                     ysmu.LOG
@@ -1228,7 +1477,7 @@ public final class OpenYsmModelSyncClient {
                         }
                     } finally {
                         if (remainingWorkers.decrementAndGet() == 0) {
-                            markCacheProcessingComplete(progress);
+                            activation.start();
                         }
                     }
                 });
@@ -1250,7 +1499,7 @@ public final class OpenYsmModelSyncClient {
     }
 
     private static void processCacheCandidate(SyncProgress progress, long generation, ServerModelContext context,
-        CacheContext cacheContext) {
+        CacheContext cacheContext, RemoteCatalogActivation activation) {
         if (!isCurrentSync(progress.sessionId, progress.sessionToken)) {
             return;
         }
@@ -1272,9 +1521,13 @@ public final class OpenYsmModelSyncClient {
         if (!isCurrentSync(progress.sessionId, progress.sessionToken)) return;
         if (cachedBytes == null) {
             if (file != null && file.isFile()) discardUnreadableCacheEntry(progress, context);
-            queueRemoteCatalogGroup(context, generation, progress);
+            activation.addGroup(context);
             return;
         }
+        // The v32 runtime cache omits independent MXC images. Even a hot sidecar hit needs the
+        // selected local source for those images and for recovery if the v32 file disappears.
+        activation.bindCached(context);
+        for (var alias : context.aliases) activation.bindCached(alias);
         // 评审 16：优先使用加密目录侧车；贴图/预览/语言/作者/脚本/声音名称都在侧车里，内容留到首次展示。
         CatalogSidecar.StoredCatalog catalog = CatalogSidecar.read(context.hash1, context.hash2);
         if (!isCurrentSync(progress.sessionId, progress.sessionToken)) return;
@@ -1314,7 +1567,7 @@ public final class OpenYsmModelSyncClient {
                 context.modelId,
                 e);
             discardUnreadableCacheEntry(progress, context);
-            queueRemoteCatalogGroup(context, generation, progress);
+            activation.addGroup(context);
             return;
         }
 
@@ -1427,13 +1680,13 @@ public final class OpenYsmModelSyncClient {
 
     private static void finishModel(SyncProgress progress, ServerModelContext context, boolean loaded, boolean cacheHit,
         boolean downloaded) {
-        if (progress == null || context == null || !context.completed.compareAndSet(false, true)) {
-            return;
-        }
+        if (progress == null || context == null) return;
         synchronized (progress) {
-            if (!isCurrentSync(progress.sessionId, progress.sessionToken) || progress.pendingModels <= 0) {
+            if (context.activation != Activation.PENDING || !isCurrentSync(progress.sessionId, progress.sessionToken)
+                || progress.pendingModels <= 0) {
                 return;
             }
+            context.activation = loaded ? Activation.READY : Activation.FAILED;
             if (loaded) {
                 progress.loadedModels++;
             } else {
@@ -1521,30 +1774,260 @@ public final class OpenYsmModelSyncClient {
         return queueParsedProjection(projection, context, cacheContext, generation, progress, cacheHit, downloaded);
     }
 
-    /** Registers the minimal catalog row now and leaves its full cache transfer to the first geometry request. */
-    private static boolean queueRemoteCatalogGroup(ServerModelContext context, long generation, SyncProgress progress) {
-        if (context == null || progress == null) return false;
-        boolean anyQueued = queueRemoteCatalogSingle(context, generation, progress);
-        for (ServerModelContext alias : context.aliases) {
-            anyQueued |= queueRemoteCatalogSingle(alias, generation, progress);
+    /**
+     * RemoteCatalogActivation.java:59-169,195-247,289-330. One activation belongs to one packet 03.
+     * Only misses of both the 1.7 runtime cache and the local catalog need a remote metadata probe.
+     * Different catalog paths may share one manifest, even across OpenYSM cache hash groups.
+     */
+    private static final class RemoteCatalogActivation {
+
+        private final SyncProgress progress;
+        private final long generation;
+        private final ClientMxcTransfers owner;
+        private final LocalMxcCandidates local = new LocalMxcCandidates();
+        private final Map<String, List<RemoteModelDescriptor>> pending = new TreeMap<>();
+
+        private RemoteCatalogActivation(SyncProgress progress, long generation, ClientMxcTransfers owner) {
+            this.progress = progress;
+            this.generation = generation;
+            this.owner = owner;
         }
-        return anyQueued;
+
+        private void bindCached(ServerModelContext context) {
+            if (context.mxc == null || !current()) return;
+            var id = new ResourceLocation(ysmu.MODID, context.modelId);
+            var entry = REMOTE_MODELS.get(id);
+            if (entry == null || entry.context != context || !ClientModelAccess.permitsRuntimeContent(id)) return;
+            try {
+                var match = local.open(context.mxc);
+                if (match != null) entry.images.install(match.metadata(), match.source());
+            } catch (IOException | RuntimeException failure) {
+                fail(List.of(entry), failure);
+            }
+        }
+
+        private void addGroup(ServerModelContext context) {
+            add(context);
+            for (var alias : context.aliases) add(alias);
+        }
+
+        private void add(ServerModelContext context) {
+            if (context.activation != Activation.PENDING) return;
+            if (context.mxc == null) {
+                queueRemoteCatalogSingle(context, generation, progress, null);
+                return;
+            }
+            var id = new ResourceLocation(ysmu.MODID, context.modelId);
+            var descriptor = REMOTE_MODELS.get(id);
+            if (descriptor == null || descriptor.context != context || !ClientModelAccess.permitsRuntimeContent(id)) {
+                finishModel(progress, context, false, false, false);
+                return;
+            }
+            synchronized (pending) {
+                pending.computeIfAbsent(context.mxc.containerId(), ignored -> new ArrayList<>())
+                    .add(descriptor);
+            }
+        }
+
+        private boolean current() {
+            return isCurrentSync(progress.sessionId, progress.sessionToken) && owner != null
+                && owner == mxcTransfers(currentConnection)
+                && generation == ClientModelManager.currentGeneration();
+        }
+
+        // The last cache worker owns the map from this point. Network stages run serially and never
+        // wait on another future. Registration backpressure only applies on the cache worker.
+        private void start() {
+            if (pending.isEmpty() || !isCurrentSync(progress.sessionId, progress.sessionToken)) {
+                markCacheProcessingComplete(progress);
+                return;
+            }
+            try (var binding = StorageTrace.use(ResourceTrace.client())) {
+                List<MxcAssetPacket.Prefix> missing = new ArrayList<>();
+                var iterator = pending.values()
+                    .iterator();
+                while (iterator.hasNext()) {
+                    if (!current()) throw new IOException("MXC catalog channel is unavailable");
+                    var entries = iterator.next();
+                    entries.removeIf(entry -> {
+                        if (isCurrentRemoteDescriptor(entry) && ClientModelAccess.permitsRuntimeContent(entry.modelId))
+                            return false;
+                        finishModel(progress, entry.context, false, false, false);
+                        return true;
+                    });
+                    if (entries.isEmpty()) {
+                        iterator.remove();
+                        continue;
+                    }
+                    var source = entries.get(0).images;
+                    var identity = source.identity;
+                    try {
+                        for (var entry : entries) {
+                            if (!identity.equals(entry.images.identity))
+                                throw new IOException("Conflicting MXC catalog identities");
+                        }
+                        var match = local.open(identity);
+                        if (match != null) {
+                            publish(entries, match.metadata(), match.manifest(), match.source());
+                            iterator.remove();
+                            continue;
+                        }
+                        var cached = RemoteModelStore
+                            .probeMetadata(identity.modelId(), identity.containerId(), () -> !current());
+                        if (cached.isEmpty()) {
+                            missing.add(new MxcAssetPacket.Prefix(source.key, identity));
+                            continue;
+                        }
+                        publish(entries, cached.get());
+                    } catch (IOException | RuntimeException failure) {
+                        fail(entries, failure);
+                    }
+                    iterator.remove();
+                }
+                // ClientAssetTransfer.java:75-81,148-160,917-945. The 1.7 index can exceed a single
+                // action. Admit the next one only after all pages of the preceding action have drained.
+                CompletableFuture<Void> transfer = CompletableFuture.completedFuture(null);
+                for (int i = 0; i < missing.size(); i += MxcAssetPacket.MAX_METADATA_MEMBERS) {
+                    var action = missing.subList(i, Math.min(missing.size(), i + MxcAssetPacket.MAX_METADATA_MEMBERS));
+                    transfer = transfer.thenCompose(
+                        ignored -> owner.fetchPrefixes(action, this::current, CACHE_LOAD_EXECUTOR, this::receive));
+                }
+                transfer.whenComplete((ignored, failure) -> {
+                    if (failure == null) markCacheProcessingComplete(progress);
+                    else if (isCurrentSync(progress.sessionId, progress.sessionToken)) {
+                        // A refusal can arrive on the packet thread. Settle the remaining rows off that thread.
+                        try {
+                            CACHE_LOAD_EXECUTOR.execute(() -> failPending(failure));
+                        } catch (RejectedExecutionException rejected) {
+                            sendComplete(progress, C2SCompleteFeedback17.STATUS_FAILED, "MXC activation unavailable");
+                        }
+                    }
+                });
+            } catch (IOException | RuntimeException failure) {
+                failPending(failure);
+            } catch (Error fatal) {
+                sendComplete(progress, C2SCompleteFeedback17.STATUS_FAILED, "MXC activation unavailable");
+                throw fatal;
+            }
+        }
+
+        private void receive(MxcAssetPacket.Prefix prefix, byte[] bytes) throws IOException {
+            var identity = prefix.identity();
+            List<RemoteModelDescriptor> entries;
+            synchronized (pending) {
+                // Claim all aliases before doing I/O. A concurrent cancellation cannot settle their
+                // queued client registrations, even if it completes the transfer future immediately.
+                entries = pending.remove(identity.containerId());
+            }
+            if (entries == null) throw new IOException("Unexpected MXC catalog member");
+            try {
+                var metadata = RemoteModelStore
+                    .commitMetadataPrefix(identity.modelId(), identity.containerId(), bytes, () -> !current());
+                publish(entries, metadata);
+            } catch (IOException | RuntimeException failure) {
+                fail(entries, failure);
+            }
+        }
+
+        private void publish(List<RemoteModelDescriptor> entries, MxcContainer metadata) throws IOException {
+            publish(entries, metadata, MxcModelReader.readCatalog(metadata), null);
+        }
+
+        private void publish(List<RemoteModelDescriptor> entries, MxcContainer metadata, RawYsmModel raw,
+            @Nullable MxcCatalogSource source) throws IOException {
+            if (metadata.metadataPrefixLength() != entries.get(0).images.identity.prefixLength())
+                throw new IOException("MXC metadata length differs from catalog");
+            for (var descriptor : entries) {
+                if (!current() || !isCurrentRemoteDescriptor(descriptor)
+                    || !ClientModelAccess.permitsRuntimeContent(descriptor.modelId)) {
+                    finishModel(progress, descriptor.context, false, false, false);
+                    continue;
+                }
+                descriptor.images.install(metadata, source);
+                queueRemoteCatalogSingle(descriptor.context, generation, progress, raw);
+            }
+        }
+
+        private void fail(List<RemoteModelDescriptor> entries, Throwable failure) {
+            ysmu.LOG.warn("Could not activate MXC catalog member {}", entries.get(0).modelId, failure);
+            settleFailure(entries, failure);
+        }
+
+        private void settleFailure(List<RemoteModelDescriptor> entries, Throwable failure) {
+            String error = ClientFailedCatalogEntry.message(failure);
+            for (var entry : entries) {
+                entry.context.activationError = error;
+                finishModel(progress, entry.context, false, false, false);
+            }
+        }
+
+        private void failPending(Throwable failure) {
+            if (!isCurrentSync(progress.sessionId, progress.sessionToken)) return;
+            // RemoteCatalogActivation.java:267-276. Transport futures wrap the original cause.
+            while (failure instanceof CompletionException && failure.getCause() != null) failure = failure.getCause();
+            if (failure instanceof Error fatal) {
+                sendComplete(progress, C2SCompleteFeedback17.STATUS_FAILED, "MXC activation unavailable");
+                throw fatal;
+            }
+            List<List<RemoteModelDescriptor>> remaining;
+            synchronized (pending) {
+                remaining = List.copyOf(pending.values());
+                pending.clear();
+            }
+            ysmu.LOG.warn("Could not finish MXC catalog activation for {} containers", remaining.size(), failure);
+            for (var entries : remaining) settleFailure(entries, failure);
+            markCacheProcessingComplete(progress);
+        }
     }
 
-    private static boolean queueRemoteCatalogSingle(ServerModelContext context, long generation,
-        SyncProgress progress) {
+    // ClientCatalogProjection.java:79-91. The 1.7 renderer indexes by the original match spelling.
+    // Keep declaration order and give each alias its own mutable list for animation-domain withdrawal.
+    private static List<String> catalogMatches(Map<String, RawYsmModel.RawSubEntity> targets) {
+        if (targets.isEmpty()) return List.of();
+        var matches = new LinkedHashSet<String>();
+        for (var target : targets.values()) {
+            for (String match : target.matchIds) {
+                if (!match.isBlank()) matches.add(match);
+            }
+        }
+        return new ArrayList<>(matches);
+    }
+
+    /** A catalog prefix has no runtime bytes. Keep its identity distinct from a later full cache registration. */
+    private static void queueRemoteCatalogSingle(ServerModelContext context, long generation, SyncProgress progress,
+        @Nullable RawYsmModel manifest) {
         if (!acquireRegistrationSlot(progress)) {
             finishModel(progress, context, false, false, false);
-            return false;
+            return;
         }
         if (!isCurrentSync(progress.sessionId, progress.sessionToken)) {
             progress.registrationSlots.release();
             finishModel(progress, context, false, false, false);
-            return false;
+            return;
         }
         progress.pendingRegistrations.incrementAndGet();
         boolean queued = false;
         try {
+            ModelData catalogRow;
+            if (manifest == null) {
+                Map<String, byte[]> textureNames = new LinkedHashMap<>();
+                for (String textureName : context.textureNames) textureNames.put(textureName, new byte[0]);
+                catalogRow = new ModelData(
+                    context.modelId,
+                    context.catalogType,
+                    Collections.emptyMap(),
+                    textureNames,
+                    Collections.emptyMap());
+            } else {
+                catalogRow = RawYsmModelAdapter.toCatalogModelData(
+                    manifest,
+                    context.modelId,
+                    context.catalogType,
+                    context.textureNames,
+                    context.sourceRevision);
+            }
+            var projectiles = manifest == null ? List.<String>of() : catalogMatches(manifest.projectiles);
+            var vehicles = manifest == null ? List.<String>of() : catalogMatches(manifest.vehicles);
             scheduleOnClientThread(() -> {
                 boolean registered = false;
                 try {
@@ -1552,20 +2035,20 @@ public final class OpenYsmModelSyncClient {
                         || !isCurrentSync(progress.sessionId, progress.sessionToken)) return;
                     ResourceLocation modelId = new ResourceLocation(ysmu.MODID, context.modelId);
                     if (!ClientModelAccess.permitsRuntimeContent(modelId)) return;
-                    Map<String, byte[]> textureNames = new LinkedHashMap<>();
-                    for (String textureName : context.textureNames) textureNames.put(textureName, new byte[0]);
-                    ModelData catalogRow = new ModelData(
-                        context.modelId,
-                        context.catalogType,
-                        Collections.emptyMap(),
-                        textureNames,
-                        Collections.emptyMap());
-                    ClientModelManager.registerAll(
+                    boolean indexed = ClientModelManager.registerCatalogRow(
                         catalogRow,
                         "op:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2),
                         false,
                         true,
                         context.location);
+                    if (manifest != null) {
+                        // registerAll clears both indices for an empty geometry map, as for a catalog sidecar.
+                        // Only the subsequent full registration owns texture ids and geometry.
+                        if (indexed && !projectiles.isEmpty())
+                            ClientModelManager.PROJECTILE_MODEL_IDS.put(modelId, projectiles);
+                        if (indexed && !vehicles.isEmpty()) ClientModelManager.VEHICLE_MODEL_IDS.put(modelId, vehicles);
+                        ClientModelMetadataRegistry.acceptStructuredAuthors(modelId, manifest.metadata.authors);
+                    }
                     // A miss has no verified file to bind. ensureGeometry must go directly to requestModelCache,
                     // never let the lazy audio/geometry reader open a file that failed this round's verification.
                     registered = true;
@@ -1580,10 +2063,9 @@ public final class OpenYsmModelSyncClient {
                 }
             });
             queued = true;
-            return true;
         } catch (RuntimeException rejected) {
-            ysmu.LOG.warn("On-demand catalog registration queue rejected {}", context.modelId, rejected);
-            return false;
+            context.activationError = ClientFailedCatalogEntry.message(rejected);
+            ysmu.LOG.warn("Could not prepare or queue on-demand catalog row {}", context.modelId, rejected);
         } finally {
             if (!queued) {
                 progress.pendingRegistrations.decrementAndGet();
@@ -1621,6 +2103,7 @@ public final class OpenYsmModelSyncClient {
     /** Catalog-only registration for one logical ID: bounded permit, client-thread publish, per-ID terminal state. */
     private static boolean queueCatalogSingle(CatalogSidecar.StoredCatalog catalog, ServerModelContext context,
         CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
+        if (context.activation != Activation.PENDING) return false;
         boolean acquired = acquireRegistrationSlot(progress);
         if (!acquired) {
             finishModel(progress, context, false, false, downloaded);
@@ -1678,13 +2161,13 @@ public final class OpenYsmModelSyncClient {
                     if (!ClientModelAccess.permitsRuntimeContent(modelId)) return;
                     ModelData data = catalog.toCatalogData()
                         .withModelId(context.modelId);
-                    ClientModelManager.registerAll(
+                    boolean indexed = ClientModelManager.registerCatalogRow(
                         data,
                         "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2),
                         false,
                         true,
                         context.location);
-                    catalog.applyAuxiliary(context.modelId);
+                    catalog.applyAuxiliary(context.modelId, indexed, data);
                     String cacheFileName = YSMClientCache
                         .generateCacheFileName(context.hash1, context.hash2, cacheContext.contextClientKey);
                     if (cacheFileName != null) {
@@ -1732,7 +2215,7 @@ public final class OpenYsmModelSyncClient {
 
     private static boolean queueProjectionSingle(ParsedProjection projection, ServerModelContext context,
         CacheContext cacheContext, long generation, SyncProgress progress, boolean cacheHit, boolean downloaded) {
-        if (progress == null) return false;
+        if (progress == null || context.activation != Activation.PENDING) return false;
         boolean acquired = acquireRegistrationSlot(progress);
         if (!acquired) {
             // When this ID cannot enter the gate it settles alone; other IDs already queued wait for their own
@@ -1836,10 +2319,23 @@ public final class OpenYsmModelSyncClient {
         final List<RawYsmModel.RawMetadata.Author> authors;
         final Map<String, Integer> soundNamesAndSizes;
         final Map<String, RawYsmModel.RawDataFile> functionFiles;
+        @Nullable
+        final CatalogSidecar.StoredCatalog catalog;
         final long estimatedBytes;
+
+        /** Local directory-only registration. Geometry keys are absent, so restore the saved sub-entity indexes. */
+        ParsedProjection(CatalogSidecar.StoredCatalog catalog) {
+            this.catalog = catalog;
+            data = catalog.toCatalogData();
+            authors = catalog.authors;
+            soundNamesAndSizes = catalog.soundNames;
+            functionFiles = catalog.functionFiles;
+            estimatedBytes = 0L; // Never admitted to the remote projection cache.
+        }
 
         ParsedProjection(ModelData data, List<RawYsmModel.RawMetadata.Author> authors,
             Map<String, Integer> soundNamesAndSizes, Map<String, RawYsmModel.RawDataFile> functionFiles) {
+            this.catalog = null;
             this.data = data;
             this.authors = authors;
             this.soundNamesAndSizes = soundNamesAndSizes;
@@ -2074,7 +2570,7 @@ public final class OpenYsmModelSyncClient {
             if (progress.downloadRequestKey == null)
                 progress.downloadRequestKey = Arrays.copyOf(requestKey, requestKey.length);
             for (ServerModelContext context : requests) {
-                if (context != null && !context.completed.get()
+                if (context != null && context.activation == Activation.PENDING
                     && context.downloadRequestQueued.compareAndSet(false, true)) {
                     progress.downloadRequests.addLast(context);
                 }
@@ -2103,7 +2599,8 @@ public final class OpenYsmModelSyncClient {
                 progress.downloadPumpRequested = false;
                 while (!progress.downloadRequests.isEmpty() && DOWNLOAD_PARSE_SLOTS.tryAcquire()) {
                     ServerModelContext context = progress.downloadRequests.removeFirst();
-                    if (context.completed.get() || !context.downloadSlotReserved.compareAndSet(false, true)) {
+                    if (context.activation != Activation.PENDING
+                        || !context.downloadSlotReserved.compareAndSet(false, true)) {
                         DOWNLOAD_PARSE_SLOTS.release();
                         continue;
                     }
@@ -2216,7 +2713,10 @@ public final class OpenYsmModelSyncClient {
         if (projection == null) {
             return false;
         }
-        cacheProjection(sourceKey, context, projection);
+        // Only a remote sync ever looks up a parsed projection. A local catalog can reopen its verified client
+        // file on demand, so retaining the full parsed geometry in this LRU defeats catalog-only registration.
+        boolean local = LOCAL_SOURCE_KEY.equals(sourceKey);
+        if (!local) cacheProjection(sourceKey, context, projection);
         return registerParsedProjection(
             projection,
             context,
@@ -2224,7 +2724,7 @@ public final class OpenYsmModelSyncClient {
             generation,
             onRegistered,
             publicationProgress,
-            LOCAL_SOURCE_KEY.equals(sourceKey),
+            local,
             trace);
     }
 
@@ -2241,6 +2741,12 @@ public final class OpenYsmModelSyncClient {
     @Nullable
     private static ParsedProjection parseModel(byte[] clearBytes, ServerModelContext context,
         @Nullable ClientPerfTimeline.RegistrationTrace trace) {
+        return parseModel(clearBytes, context, trace, null);
+    }
+
+    @Nullable
+    private static ParsedProjection parseModel(byte[] clearBytes, ServerModelContext context,
+        @Nullable ClientPerfTimeline.RegistrationTrace trace, @Nullable PendingOnDemandDownload demand) {
         long openStart = trace == null ? 0L : System.nanoTime();
         try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(clearBytes, 32)) {
             if (trace != null) {
@@ -2256,47 +2762,56 @@ public final class OpenYsmModelSyncClient {
             if (trace != null) {
                 trace.footerNanos = System.nanoTime() - footerStart;
             }
-            raw.modelId = context.modelId;
-            long bridgeStart = trace == null ? 0L : System.nanoTime();
-            if (!RawYsmModelAdapter.isBridgeable(raw)) {
-                if (trace != null) {
-                    trace.bridgeNanos = System.nanoTime() - bridgeStart;
-                    trace.outcome = "not-bridgeable";
-                }
-                ysmu.LOG.warn("OpenYSM synced model {} is not bridgeable to legacy ModelData", context.modelId);
-                return null;
-            }
-            // structured=true: this payload is the binary form, so its geometry is handed to the client as engine
-            // POJOs instead of being flattened to pretty-printed JSON and parsed back (see
-            // RawYsmModelAdapter.toLegacyModelData's three-argument overload). The legacy container and the folder
-            // reader keep the two-argument call, because their payload really is JSON.
-            ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, context.modelId, true);
-            List<RawYsmModel.RawMetadata.Author> authors = raw.metadata == null ? Collections.emptyList()
-                : new ArrayList<>(raw.metadata.authors);
-            Map<String, Integer> soundNamesAndSizes = new LinkedHashMap<>();
-            if (raw.soundFiles != null) {
-                for (Map.Entry<String, RawYsmModel.RawDataFile> sound : raw.soundFiles.entrySet()) {
-                    RawYsmModel.RawDataFile soundFile = sound.getValue();
-                    if (soundFile != null && soundFile.data != null && soundFile.data.length > 0) {
-                        soundNamesAndSizes.put(sound.getKey(), soundFile.data.length);
-                    }
-                }
-            }
-            Map<String, RawYsmModel.RawDataFile> functionFiles = new LinkedHashMap<>(raw.functionFiles);
-            if (trace != null) {
-                trace.bridgeNanos = System.nanoTime() - bridgeStart;
-            }
-            long sidecarStart = trace == null ? 0L : System.nanoTime();
-            CatalogSidecar.write(context.hash1, context.hash2, data, authors, soundNamesAndSizes, functionFiles);
-            if (trace != null) {
-                trace.sidecarNanos = System.nanoTime() - sidecarStart;
-            }
-            return new ParsedProjection(data, authors, soundNamesAndSizes, functionFiles);
+            return projectModel(raw, context, trace, demand);
         } catch (Exception | LinkageError failure) {
             context.activationError = ClientFailedCatalogEntry.message(failure);
             ysmu.LOG.warn("Failed to parse OpenYSM synced model " + context.modelId, failure);
             return null;
         }
+    }
+
+    private static ParsedProjection projectModel(RawYsmModel raw, ServerModelContext context,
+        @Nullable ClientPerfTimeline.RegistrationTrace trace, @Nullable PendingOnDemandDownload demand)
+        throws Exception {
+        raw.modelId = context.modelId;
+        long bridgeStart = trace == null ? 0L : System.nanoTime();
+        if (!RawYsmModelAdapter.isBridgeable(raw)) {
+            if (trace != null) {
+                trace.bridgeNanos = System.nanoTime() - bridgeStart;
+                trace.outcome = "not-bridgeable";
+            }
+            ysmu.LOG.warn("OpenYSM synced model {} is not bridgeable to legacy ModelData", context.modelId);
+            return null;
+        }
+        // structured=true: this payload is the binary form, so its geometry is handed to the client as engine
+        // POJOs instead of being flattened to pretty-printed JSON and parsed back (see
+        // RawYsmModelAdapter.toLegacyModelData's three-argument overload). The legacy container and the folder
+        // reader keep the two-argument call, because their payload really is JSON.
+        ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, context.modelId, true);
+        List<RawYsmModel.RawMetadata.Author> authors = raw.metadata == null ? Collections.emptyList()
+            : new ArrayList<>(raw.metadata.authors);
+        Map<String, Integer> soundNamesAndSizes = new LinkedHashMap<>();
+        if (raw.soundFiles != null) {
+            for (Map.Entry<String, RawYsmModel.RawDataFile> sound : raw.soundFiles.entrySet()) {
+                RawYsmModel.RawDataFile soundFile = sound.getValue();
+                if (soundFile != null && soundFile.data != null && soundFile.data.length > 0) {
+                    soundNamesAndSizes.put(sound.getKey(), soundFile.data.length);
+                }
+            }
+        }
+        // ModelRenderTargetLoader.java:442-446,561-564. Only a requested target takes the already
+        // decoded sounds. Catalog-only registration and the shared projection keep names and sizes.
+        if (demand != null && !soundNamesAndSizes.isEmpty()) demand.sounds = new YSMSoundManager.TargetSounds(raw);
+        Map<String, RawYsmModel.RawDataFile> functionFiles = new LinkedHashMap<>(raw.functionFiles);
+        if (trace != null) {
+            trace.bridgeNanos = System.nanoTime() - bridgeStart;
+        }
+        long sidecarStart = trace == null ? 0L : System.nanoTime();
+        CatalogSidecar.write(context.hash1, context.hash2, data, authors, soundNamesAndSizes, functionFiles);
+        if (trace != null) {
+            trace.sidecarNanos = Math.max(0L, trace.sidecarNanos) + (System.nanoTime() - sidecarStart);
+        }
+        return new ParsedProjection(data, authors, soundNamesAndSizes, functionFiles);
     }
 
     /**
@@ -2353,6 +2868,7 @@ public final class OpenYsmModelSyncClient {
         List<RawYsmModel.RawMetadata.Author> authors = projection.authors;
         Map<String, Integer> soundNamesAndSizes = projection.soundNamesAndSizes;
         Map<String, RawYsmModel.RawDataFile> functionFiles = projection.functionFiles;
+        CatalogSidecar.StoredCatalog catalog = projection.catalog;
         ResourceLocation modelId = new ResourceLocation(ysmu.MODID, context.modelId);
         ResourceLocation mainModelId = ModelIdUtil.getMainId(modelId);
         final long queuedAt = trace == null ? 0L : System.nanoTime();
@@ -2369,7 +2885,7 @@ public final class OpenYsmModelSyncClient {
                 if (generation != ClientModelManager.currentGeneration()
                     || publicationProgress != null
                         && !isCurrentSync(publicationProgress.sessionId, publicationProgress.sessionToken)
-                    || demand != null && !isCurrentOnDemand(demand)) {
+                    || demand != null && (!retainOnDemand(demand) || !isCurrentOnDemand(demand))) {
                     if (trace != null) {
                         trace.generationStale = true;
                         trace.publishGeneration = ClientModelManager.currentGeneration();
@@ -2395,24 +2911,20 @@ public final class OpenYsmModelSyncClient {
                 // The server-derived hash pair is this payload's content identity: a hash of the model itself
                 // plus the bake version. It replaces the whole-payload MD5 this funnel used to compute on the
                 // client thread, and it keys the client's baked-geometry cache.
-                ClientModelManager.registerAll(
+                boolean indexed = ClientModelManager.registerCatalogRow(
                     data,
                     "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2),
                     false,
                     !clientLocal,
                     context.location);
+                if (indexed && catalog != null) catalog.applySubEntityIndices(context.modelId, data);
                 if (trace != null) {
                     trace.registerAllNanos = System.nanoTime() - publishStart;
                 }
                 YSMSoundManager.registerModelSoundNames(mainModelId, soundNamesAndSizes);
                 ClientModelMetadataRegistry.acceptStructuredAuthors(modelId, authors);
-                // Record the encrypted client cache file this payload was parsed from (relative to
-                // CACHE_CLIENT), so the model's sound bytes stay reachable after `raw` is gone:
-                // YSMSoundManager re-decrypts them from it on first play
-                // (ClientModelManager.loadRawModelFromCache). The name is the one handlePacket03/
-                // handlePacket05 wrote this payload's file under. The reference branch keeps the same
-                // record (rememberOpenYsmModelCache) for its lazy geo/anim/texture reload; here it is
-                // what makes the sound path work at all.
+                // A direct sound request can precede any render target. Keep the same encrypted file
+                // available for that case and for later target reloads after eviction.
                 String cacheFileName = YSMClientCache
                     .generateCacheFileName(context.hash1, context.hash2, cacheContext.contextClientKey);
                 if (cacheFileName != null) {
@@ -2472,6 +2984,11 @@ public final class OpenYsmModelSyncClient {
                     }
                 }
                 MolangScriptRegistry.register(mainModelId, scriptFunctions, scriptEvents, scriptControls);
+                // RemoteModelContent.java:182-203. Keep the just-projected input for a target still
+                // waiting on this demand. It can reopen the normal encrypted file after eviction.
+                if (demand != null && isCurrentOnDemand(demand)) {
+                    ClientModelManager.acceptDemandedCatalogContent(modelId, data, demand.sounds);
+                }
                 if (trace != null) {
                     trace.publishNanos = System.nanoTime() - publishStart;
                 }
@@ -2504,14 +3021,7 @@ public final class OpenYsmModelSyncClient {
         return true;
     }
 
-    /**
-     * Parses the model pack list that follows the model index: folder hierarchy, optional cover, optional
-     * name/description, then the locale table. The layout is the one upstream's {@code ModelPackData} uses; the port
-     * used to skip these bytes, which is why folder tiles could only show their directory name.
-     * <p>
-     * The peer's sizes are treated as untrusted (N-06): the pack count is bounded, and a cover larger than any
-     * sensible tile is dropped rather than allocated.
-     */
+    /** ModelPackDescriptor.java:7-22. No images are allocated when admitting a catalog. */
     private static List<ClientPackInfo> readPackData(YSMByteBuf buf) {
         int packCount = buf.readVarInt();
         if (packCount < 0 || packCount > MAX_SERVER_PACKS) {
@@ -2521,23 +3031,10 @@ public final class OpenYsmModelSyncClient {
         for (int i = 0; i < packCount; i++) {
             String hierarchy = buf.readString();
 
-            byte[] icon = null;
-            if (buf.readVarInt() != 0) {
-                byte[] iconBytes = buf.readByteArray();
-                // width, height, image format and one unknown flag; the client only needs the bytes.
-                buf.readVarInt();
-                buf.readVarInt();
-                buf.readVarInt();
-                buf.readVarInt();
-                if (iconBytes != null && iconBytes.length <= MAX_PACK_ICON_BYTES) {
-                    icon = iconBytes;
-                } else {
-                    ysmu.LOG.warn(
-                        "Ignoring oversized cover of model pack {} ({} bytes)",
-                        hierarchy,
-                        iconBytes == null ? -1 : iconBytes.length);
-                }
-            }
+            int present = buf.readVarInt();
+            if (present != 0 && present != 1) throw new IllegalStateException("Invalid pack cover flag");
+            PackCover cover = present == 0 ? null
+                : new PackCover(hierarchy, buf.readString(), buf.readVarInt(), buf.readString());
 
             String name = "";
             String description = "";
@@ -2563,7 +3060,7 @@ public final class OpenYsmModelSyncClient {
                 }
                 lang.put(locale, translations);
             }
-            packs.add(new ClientPackInfo(hierarchy, name, description, lang, icon));
+            packs.add(new ClientPackInfo(hierarchy, name, description, lang, null, cover));
         }
         if (buf.getRawBuf()
             .readableBytes() > 0) {
@@ -2631,7 +3128,8 @@ public final class OpenYsmModelSyncClient {
     /**
      * 评审 06a：本地注册先尝试已验证的 {@code cache/client/0} 命中。
      * <p>
-     * 命中时零服务端缓存读取、零转码、零重写，直接从客户端密文解密并解析；只有缓存缺失/签名不符/解密失败才返回
+     * 命中时零服务端缓存读取、零转码、零重写。先复用目录，目录缺失或无效时才解密并解析已校验的同一份字节。
+     * 客户端缓存缺失、校验不符或解析失败时返回
      * {@code false}，调用方再走原来的"读服务端缓存 → 转码 → 写客户端缓存"路径。方法故意不加类锁：它不读写任何
      * 同步会话字段，真实同步的 packet 03/reset 不必等本地注册，本地注册也不必等握手。
      * </p>
@@ -2673,8 +3171,8 @@ public final class OpenYsmModelSyncClient {
             return false;
         }
         CacheContext ctx = new CacheContext("0", localKey);
-        byte[] clearBytes = readVerifiedLocalClientCache(info, localKey, ctx.cacheDir(), trace);
-        if (clearBytes == null) {
+        byte[] packet = readVerifiedLocalPacket(info, localKey, ctx.cacheDir(), trace);
+        if (packet == null) {
             if (trace != null && trace.outcome.equals("pending")) {
                 trace.outcome = "cache-unusable";
             }
@@ -2690,15 +3188,37 @@ public final class OpenYsmModelSyncClient {
                 info.getModelId(),
                 info.isCustomSkinModel() ? 1 : 0,
                 info.getFormat());
-            boolean registered = parseAndRegisterModel(
-                clearBytes,
-                context,
-                ctx,
-                generation,
-                registeredModel -> {},
-                null,
-                LOCAL_SOURCE_KEY,
-                trace);
+            // ClientCatalogProjection.java:146-166 reuses a published local member with unchanged content.
+            // 1.7 persists the directory separately. Verify its backing file first (RemoteModelStore.java:695-718)
+            // and use the same local publication fence as the complete payload, including connection ownership.
+            long sidecarStart = trace == null ? 0L : System.nanoTime();
+            CatalogSidecar.StoredCatalog catalog = CatalogSidecar.read(context.hash1, context.hash2);
+            if (trace != null) trace.sidecarNanos = System.nanoTime() - sidecarStart;
+            boolean registered;
+            if (catalog != null) {
+                if (trace != null) trace.path = "cache-sidecar";
+                registered = registerParsedProjection(
+                    new ParsedProjection(catalog),
+                    context,
+                    ctx,
+                    generation,
+                    registeredModel -> {},
+                    null,
+                    true,
+                    trace);
+            } else {
+                byte[] clearBytes = decryptLocalPacket(packet, localKey, info, trace);
+                if (clearBytes == null) return false;
+                registered = parseAndRegisterModel(
+                    clearBytes,
+                    context,
+                    ctx,
+                    generation,
+                    registeredModel -> {},
+                    null,
+                    LOCAL_SOURCE_KEY,
+                    trace);
+            }
             if (registered) {
                 ysmu.LOG.info(
                     "[YSMU-LOCAL] Reused verified client cache for {} ({})",
@@ -2726,6 +3246,13 @@ public final class OpenYsmModelSyncClient {
     /** Instrumented overload: records the verify and decrypt halves when {@code trace} is non-null. */
     public static byte[] readVerifiedLocalClientCache(OpenYsmSyncInfo info, byte[] localKey, File cacheDir,
         @Nullable ClientPerfTimeline.RegistrationTrace trace) {
+        byte[] packet = readVerifiedLocalPacket(info, localKey, cacheDir, trace);
+        return packet == null ? null : decryptLocalPacket(packet, localKey, info, trace);
+    }
+
+    @Nullable
+    private static byte[] readVerifiedLocalPacket(OpenYsmSyncInfo info, byte[] localKey, File cacheDir,
+        @Nullable ClientPerfTimeline.RegistrationTrace trace) {
         if (info == null || localKey == null || localKey.length != 56 || cacheDir == null) {
             return null;
         }
@@ -2739,16 +3266,19 @@ public final class OpenYsmModelSyncClient {
         if (trace != null) {
             trace.cacheVerifyNanos = System.nanoTime() - verifyStart;
         }
-        if (cachedBytes == null) {
-            return null;
-        }
+        return cachedBytes;
+    }
+
+    @Nullable
+    private static byte[] decryptLocalPacket(byte[] cachedBytes, byte[] localKey, OpenYsmSyncInfo info,
+        @Nullable ClientPerfTimeline.RegistrationTrace trace) {
         long decryptStart = trace == null ? 0L : System.nanoTime();
         try {
             return YsmCrypt.read(cachedBytes, localKey);
         } catch (Exception unreadable) {
             ysmu.LOG.warn(
                 "[YSMU-LOCAL] Verified client cache {} could not be decrypted: {}",
-                cacheFileName,
+                info.getModelId(),
                 unreadable.getMessage());
             return null;
         } finally {
@@ -3027,7 +3557,7 @@ public final class OpenYsmModelSyncClient {
                 ? new ActivationFailures(progress.catalogGeneration, List.copyOf(progress.failures))
                 : null;
             lastCompletedSessionId = finishedSession;
-            resetConnectionState();
+            resetConnectionState(status == C2SCompleteFeedback17.STATUS_SUCCESS);
         }
     }
 
@@ -3088,6 +3618,7 @@ public final class OpenYsmModelSyncClient {
         private final CacheContext cacheContext;
         private final NetworkManager connection;
         private final String sourceKey;
+        private final RemoteModelImages images;
 
         private RemoteModelDescriptor(ResourceLocation modelId, ServerModelContext context, long generation,
             byte[] serverKey, CacheContext cacheContext, NetworkManager connection, String sourceKey) {
@@ -3098,6 +3629,13 @@ public final class OpenYsmModelSyncClient {
             this.cacheContext = cacheContext;
             this.connection = connection;
             this.sourceKey = sourceKey;
+            this.images = context.mxc == null ? null
+                : new RemoteModelImages(
+                    new PreviewKey(
+                        context.modelId,
+                        "o:" + Long.toHexString(context.hash1) + ":" + Long.toHexString(context.hash2)),
+                    context.mxc,
+                    () -> isCurrentRemoteDescriptor(this) && ClientModelAccess.permitsRuntimeContent(modelId));
         }
     }
 
@@ -3109,13 +3647,17 @@ public final class OpenYsmModelSyncClient {
         private final RemoteModelDescriptor descriptor;
         private final ModelFragments fragments = new ModelFragments();
         private final AtomicBoolean slotReleased = new AtomicBoolean();
-        private volatile long lastProgressAt;
+        private volatile boolean boundOnly;
+        private long lastProgressAt;
         private volatile boolean processing;
+        private volatile ClientMxcTransfers.Fetch mxc;
+        @Nullable
+        private YSMSoundManager.TargetSounds sounds;
 
-        private PendingOnDemandDownload(long transferId, RemoteModelDescriptor descriptor, long startedAt) {
+        private PendingOnDemandDownload(long transferId, RemoteModelDescriptor descriptor, boolean boundOnly) {
             this.transferId = transferId;
             this.descriptor = descriptor;
-            this.lastProgressAt = startedAt;
+            this.boundOnly = boundOnly;
         }
 
         private void releaseSlot() {
@@ -3183,6 +3725,14 @@ public final class OpenYsmModelSyncClient {
         }
     }
 
+    // RemoteCatalogActivation.java:156-169, state/ActivationSnapshot.java:56-94. One terminal state
+    // per published id, including aliases. Only finishModel transitions it, under the round monitor.
+    private enum Activation {
+        PENDING,
+        READY,
+        FAILED
+    }
+
     private static final class ServerModelContext {
 
         private final long hash1;
@@ -3192,11 +3742,14 @@ public final class OpenYsmModelSyncClient {
         private final CatalogLocation location;
         private final Type catalogType;
         private final List<String> textureNames;
+        private final MxcAssetPacket.Identity mxc;
+        @Nullable
+        private final String sourceRevision;
         @SuppressWarnings("unused")
         private final int customSkinModel;
         @SuppressWarnings("unused")
         private final int version;
-        private final AtomicBoolean completed = new AtomicBoolean();
+        private volatile Activation activation = Activation.PENDING;
         private final AtomicBoolean downloadRequestQueued = new AtomicBoolean();
         private final AtomicBoolean downloadSlotReserved = new AtomicBoolean();
         /** Same content hash, different advertised model IDs (评审 01); completed from the canonical payload. */
@@ -3217,6 +3770,18 @@ public final class OpenYsmModelSyncClient {
 
         private ServerModelContext(long hash1, long hash2, String modelId, int customSkinModel, int version,
             @Nullable CatalogLocation location, Type catalogType, List<String> textureNames) {
+            this(hash1, hash2, modelId, customSkinModel, version, location, catalogType, textureNames, null);
+        }
+
+        private ServerModelContext(long hash1, long hash2, String modelId, int customSkinModel, int version,
+            @Nullable CatalogLocation location, Type catalogType, List<String> textureNames,
+            @Nullable MxcAssetPacket.Identity mxc) {
+            this(hash1, hash2, modelId, customSkinModel, version, location, catalogType, textureNames, mxc, null);
+        }
+
+        private ServerModelContext(long hash1, long hash2, String modelId, int customSkinModel, int version,
+            @Nullable CatalogLocation location, Type catalogType, List<String> textureNames,
+            @Nullable MxcAssetPacket.Identity mxc, @Nullable String sourceRevision) {
             this.hash1 = hash1;
             this.hash2 = hash2;
             this.uuid = new UUID(hash1, hash2);
@@ -3224,6 +3789,8 @@ public final class OpenYsmModelSyncClient {
             this.location = location;
             this.catalogType = catalogType == null ? Type.UNKNOWN : catalogType;
             this.textureNames = textureNames == null ? List.of() : List.copyOf(textureNames);
+            this.mxc = mxc;
+            this.sourceRevision = sourceRevision;
             this.customSkinModel = customSkinModel;
             this.version = version;
         }

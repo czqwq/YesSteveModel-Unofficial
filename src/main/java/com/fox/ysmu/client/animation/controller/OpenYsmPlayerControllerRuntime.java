@@ -109,16 +109,11 @@ public final class OpenYsmPlayerControllerRuntime {
         // so reading the registry first would apply the *default's* controller definitions to this model.
         ClientModelManager.ensureAnimations(animatable.getMainModel());
         ResourceLocation animationId = animatable.getAnimation();
-        // Upstream keeps ONE controller map per render target and hands it to both its player entity and its
-        // first-person arm entity (`PlayerModelResources.animationControllers()`, read by `PlayerControllerCollection`
-        // and `FPArmControllerCollection` through the same `ResourceAdapter.INSTANCE`:
-        // `client/controller/collections/FPArmControllerCollection.java:74-76`). The port keys this registry by
-        // animation id, and the arm's animation id is the model's `arm` id, so the arm has to be routed back to the
-        // same model's controller map - otherwise a pack's declared `fp.arm.misc` / `fp.arm.parallel_<i>` /
-        // `fp.arm.armor_<slot>` definition could never be found and the arm would only ever fall back to the coded
-        // `parallel<i>` clip. `animationId` stays the arm's own id below, which is what keeps the arm's per-controller
-        // runtime state and its animation lookups in the first-person domain.
-        ControllerSet set = OpenYsmAnimationControllerRegistry.get(AnimationDomain.controllerSetId(animationId));
+        // ExpressionSet.java:19-27 gives both stores the same declarations, each bound to its own clips
+        // (PlayerModelResources.java:63-69, FPArmControllerCollection.java:37-39,84-91). This registry holds
+        // unbound declarations under the main id. Keep animationId for all playback and child state below.
+        ControllerSet set = OpenYsmAnimationControllerRegistry
+            .get(AnimationDomain.controllerSetId(animationId, animatable.getRequestedMainModel()));
         if (set == null) {
             event.getController()
                 .setAuthoredCodedTransition(null);

@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Set;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 
 import org.joml.Matrix3f;
@@ -59,7 +60,7 @@ public final class PlayerPhysicsSession {
     private static final List<EntityPlayer> REMOTE = new ArrayList<>();
     private static final List<Candidate> CANDIDATES = new ArrayList<>();
     private static final List<Mode> MODES = new ArrayList<>();
-    private static Settings frameConfig;
+    private static FrameCamera frameCamera;
     private static long frame;
     private final PlayerSession owner;
     private final Prepared plan;
@@ -165,6 +166,63 @@ public final class PlayerPhysicsSession {
         return frame;
     }
 
+    /**
+     * RenderBuiltins.java:70-84 always reads the main camera, including in the HUD and GUI previews.
+     * World scheduling captures it before the first local sample. beginFrame and endFrame discard the view.
+     */
+    public static FrameCamera mainCamera() {
+        var current = frameCamera;
+        if (current == null || current.pose == null) return null;
+        var mc = Minecraft.getMinecraft();
+        return mc != null && mc.theWorld != null
+            && mc.renderViewEntity == current.view
+            && current.view.worldObj == mc.theWorld ? current : null;
+    }
+
+    public static final class FrameCamera {
+
+        private final Entity view;
+        private final Camera pose;
+        private final float pitch;
+        private final float yaw;
+
+        FrameCamera(Entity view, Camera pose, float pitch, float yaw, boolean front) {
+            this.view = view;
+            this.pose = pose;
+            this.pitch = front ? -pitch : pitch;
+            this.yaw = front ? yaw + 180f : yaw;
+        }
+
+        // 1.7 EntityRenderer.java:592-599,622-645. The inverse view contains the collision-clipped position.
+        // Euler angles retain whole turns and yaw at vertical pitch. Inferring them from the look vector
+        // would lose both and include view bobbing and hurt effects.
+        static FrameCamera capture(Minecraft mc, FloatBuffer modelView, float partial) {
+            var view = mc.renderViewEntity;
+            var pose = Camera.fromView(
+                modelView,
+                lerp(view.lastTickPosX, view.posX, partial),
+                lerp(view.lastTickPosY, view.posY, partial),
+                lerp(view.lastTickPosZ, view.posZ, partial));
+            float pitch = view.prevRotationPitch + (view.rotationPitch - view.prevRotationPitch) * partial;
+            float yaw = view.prevRotationYaw + (view.rotationYaw - view.prevRotationYaw) * partial;
+            boolean front = mc.gameSettings.thirdPersonView == 2 && !view.isPlayerSleeping();
+            return new FrameCamera(view, pose, pitch, yaw, front);
+        }
+
+        public float distanceTo(double x, double y, double z) {
+            double dx = pose.x() - x;
+            double dy = pose.y() - y;
+            double dz = pose.z() - z;
+            float distance = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+            return Float.isFinite(distance) ? distance : 0;
+        }
+
+        public float rotationToCamera(int axis) {
+            float result = axis == 0 ? -pitch : axis == 1 ? 180f + yaw : 0;
+            return Float.isFinite(result) ? result : 0;
+        }
+    }
+
     public Prepared definition() {
         return plan;
     }
@@ -225,7 +283,7 @@ public final class PlayerPhysicsSession {
     // GameRendererMixin.java:17-20. Revoke disabled and removed owners even when no level is drawn.
     public static synchronized void beginFrame(Minecraft mc) {
         frame++;
-        frameConfig = null;
+        frameCamera = null;
         if (!Config.PHYSICS_ENABLED || mc.theWorld == null || ACTIVE.isEmpty()) LOD.clear();
         var it = ACTIVE.entrySet()
             .iterator();
@@ -263,27 +321,24 @@ public final class PlayerPhysicsSession {
      * parser and bones are shared and mutable, so the pose work stays on the client thread.
      */
     public static void scheduleWorld(Minecraft mc, FloatBuffer modelView) {
-        if (frameConfig != null || mc == null
+        if (frameCamera != null || mc == null
+            || modelView == null
             || mc.theWorld == null
             || mc.thePlayer == null
             || mc.renderViewEntity == null
             || CustomPlayerRenderer.isPreviewRendering()
             || AngelicaCompat.isRenderingShadow()) return;
+        float partial = mc.timer.renderPartialTicks;
+        frameCamera = FrameCamera.capture(mc, modelView, partial);
+        var camera = frameCamera.pose;
         var renderer = ClientProxy.getInstance();
         if (renderer == null) return;
-        float partial = mc.timer.renderPartialTicks;
-        frameConfig = Settings.current();
+        var frameConfig = Settings.current();
         // WorldEntityUpdates.java:248-278,343-364. Presentation and physics gates cannot stop the
         // local producer. Publish its WORLD pose once, even without a native physics binding.
         if (!mc.thePlayer.isDead && mc.thePlayer.worldObj == mc.theWorld && !mc.isGamePaused()) {
             sample(renderer, mc.thePlayer, partial);
         }
-        var view = mc.renderViewEntity;
-        var camera = frameConfig.enabled() ? Camera.fromView(
-            modelView,
-            lerp(view.lastTickPosX, view.posX, partial),
-            lerp(view.lastTickPosY, view.posY, partial),
-            lerp(view.lastTickPosZ, view.posZ, partial)) : null;
         double ticks = mc.theWorld.getTotalWorldTime() + (double) partial;
         try {
             // WorldEntityUpdates.java:127-133,248-278. Resolve only selected world players, never GUI tiles.
@@ -304,7 +359,7 @@ public final class PlayerPhysicsSession {
                 }
             }
 
-            if (camera != null) {
+            if (frameConfig.enabled() && camera != null) {
                 // Preserve registration order for tied distances, without holding the registry during callbacks.
                 synchronized (PlayerPhysicsSession.class) {
                     for (var entry : ACTIVE.entrySet()) {
@@ -384,7 +439,7 @@ public final class PlayerPhysicsSession {
     }
 
     public static void endFrame() {
-        frameConfig = null;
+        frameCamera = null;
     }
 
     public static synchronized PhysicsBonePose draw(PlayerSession owner, EntityPlayer player, GeoModel model,
@@ -407,7 +462,7 @@ public final class PlayerPhysicsSession {
             ACTIVE.put(player, session);
         }
         if (session.binding == null) return null;
-        if (source == Source.WORLD && frameConfig != null
+        if (source == Source.WORLD && frameCamera != null
             && session.mode == Mode.SUSPENDED
             && player != Minecraft.getMinecraft().thePlayer
             && !PhysicsDebug.selected(session)) return null;

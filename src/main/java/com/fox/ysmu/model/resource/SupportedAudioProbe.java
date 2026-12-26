@@ -1,11 +1,14 @@
 package com.fox.ysmu.model.resource;
 
-import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Objects;
 import java.util.Optional;
 
 import org.jetbrains.annotations.Nullable;
+
+import com.fox.ysmu.format.AssetLoadException;
 
 /** Port of upstream format/media/SupportedAudioProbe.java:10-444, preserving Ogg admission and timeline rules. */
 public final class SupportedAudioProbe {
@@ -16,9 +19,74 @@ public final class SupportedAudioProbe {
     private static final byte[] VORBIS_IDENTIFICATION = { 1, 'v', 'o', 'r', 'b', 'i', 's' };
     private static final byte[] VORBIS_COMMENT = { 3, 'v', 'o', 'r', 'b', 'i', 's' };
     private static final byte[] VORBIS_SETUP = { 5, 'v', 'o', 'r', 'b', 'i', 's' };
+    private static final int[] SILK_FRAME_SAMPLES = { 480, 960, 1920, 2880 };
+    private static final int[] HYBRID_FRAME_SAMPLES = { 480, 960 };
+    private static final int[] CELT_FRAME_SAMPLES = { 120, 240, 480, 960 };
     private static final int[] OGG_CRC_TABLE = createCrcTable();
 
     private SupportedAudioProbe() {}
+
+    /** SoundMedia.java:45-65,234-251. MXC requires a canonical, standalone version-one OpusHead. */
+    public static void validateOpusHead(byte[] head, int channels) throws IOException {
+        parseOpusHead(head, channels);
+    }
+
+    private static Parser parseOpusHead(byte[] head, int channels) throws IOException {
+        if (head == null || head.length != RawSoundFile.HEAD_SIZE
+            || head[5] != 2
+            || head[26] != 1
+            || head[27] != 19
+            || head[36] != 1
+            || (head[37] & 255) != channels) throw AssetLoadException.content("Invalid model OpusHead page");
+        var parser = new Parser(ByteBuffer.wrap(head));
+        try {
+            parser.parsePage(false);
+            require(parser.timeline instanceof OpusTimeline && parser.littleLong(6) == 0, "Invalid model OpusHead");
+            return parser;
+        } catch (InvalidMedia | UnknownMedia failure) {
+            throw AssetLoadException.content("Invalid model OpusHead: " + failure.getMessage(), failure);
+        }
+    }
+
+    /** A decode plan ending at the last complete audio packet on the first page with effective PCM. */
+    public record OpusPrefix(MediaInfo media, int packetCount) {}
+
+    /**
+     * SoundMedia.java:107-122,157-182 and native codec/opus.cc:176-188,491-523 stop after the first page
+     * producing output. The descriptor bounds its frame count. A prefix need not contain the EOS page.
+     */
+    public static OpusPrefix inspectOpusPrefix(byte[] head, byte[] firstChunk, int channels, long frames)
+        throws IOException {
+        var header = parseOpusHead(head, channels);
+        if (firstChunk == null || frames <= 0) throw AssetLoadException.content("Invalid model Opus prefix");
+        var parser = new Parser(ByteBuffer.wrap(firstChunk));
+        parser.firstPage = false;
+        parser.serial = header.serial;
+        parser.expectedSequence = header.expectedSequence;
+        parser.timeline = header.timeline;
+        var audio = (OpusTimeline) parser.timeline;
+        try {
+            while (parser.source.hasRemaining()) {
+                parser.parsePage(true);
+                long end = parser.sawEos ? audio.finalGranule - audio.origin : audio.decodedFrames;
+                long produced = end - audio.preSkip;
+                require(produced <= frames, "Opus output exceeds descriptor frame count");
+                if (produced > 0) {
+                    var media = new MediaInfo(
+                        Encoding.OGG_OPUS,
+                        channels,
+                        48_000,
+                        produced,
+                        audio.preSkip,
+                        audio.outputGain);
+                    return new OpusPrefix(media, audio.packetIndex - 2);
+                }
+            }
+        } catch (InvalidMedia | UnknownMedia | ArithmeticException failure) {
+            throw AssetLoadException.content("Invalid model Opus prefix: " + failure.getMessage(), failure);
+        }
+        throw AssetLoadException.content("Sound prefix produced no effective PCM");
+    }
 
     public static Inspection inspect(ByteBuffer source) {
         Objects.requireNonNull(source, "source");
@@ -113,7 +181,7 @@ public final class SupportedAudioProbe {
     private static final class Parser {
 
         private final ByteBuffer source;
-        private final ByteArrayOutputStream packet = new ByteArrayOutputStream();
+        private final ByteBuffer packetPrefix;
         private @Nullable Timeline timeline;
         private @Nullable Encoding encoding;
         private long serial;
@@ -123,22 +191,25 @@ public final class SupportedAudioProbe {
 
         private Parser(ByteBuffer source) {
             this.source = source;
+            packetPrefix = source.duplicate()
+                .order(ByteOrder.LITTLE_ENDIAN);
+            packetPrefix.limit(packetPrefix.position());
         }
 
         private MediaInfo parse() throws InvalidMedia, UnknownMedia {
             while (source.hasRemaining()) {
-                parsePage();
+                parsePage(false);
             }
             require(!firstPage, "empty Ogg stream");
             require(sawEos, "Ogg stream has no EOS page");
-            require(packet.size() == 0, "Ogg stream ends in a partial packet");
+            require(!packetPrefix.hasRemaining(), "Ogg stream ends in a partial packet");
             if (timeline == null) {
                 throw new UnknownMedia("Ogg stream has no supported identification packet");
             }
             return timeline.finish();
         }
 
-        private void parsePage() throws InvalidMedia, UnknownMedia {
+        private void parsePage(boolean opusPrefix) throws InvalidMedia, UnknownMedia {
             int pageOffset = source.position();
             require(source.remaining() >= 27, "truncated Ogg page header");
             require(matches(source, pageOffset, OGG), "invalid Ogg capture pattern");
@@ -174,7 +245,7 @@ public final class SupportedAudioProbe {
                 require(!bos, "multiple Ogg logical streams are not supported");
                 require(pageSerial == serial, "multiple Ogg serial numbers are not supported");
                 require(sequence == expectedSequence, "non-contiguous Ogg page sequence");
-                require(continued == (packet.size() != 0), "invalid Ogg packet continuation");
+                require(continued == packetPrefix.hasRemaining(), "invalid Ogg packet continuation");
             }
             require(!sawEos, "bytes follow the Ogg EOS page");
             expectedSequence = (sequence + 1) & 0xffff_ffffL;
@@ -182,17 +253,27 @@ public final class SupportedAudioProbe {
             int cursor = pageOffset + 27 + segmentCount;
             for (int index = 0; index < segmentCount; index++) {
                 int size = unsignedByte(pageOffset + 27 + index);
-                for (int byteIndex = 0; byteIndex < size; byteIndex++) {
-                    packet.write(source.get(cursor + byteIndex));
+                // Native codec/opus.cc:325-365 borrows a packet view. The Java metadata probe reads at
+                // most 30 bytes (Vorbis identification), and its only exact size check is OpusHead == 19
+                // (SupportedAudioProbe.java:249-315,354-376). Every continued packet starts with a full
+                // 255-byte lace, so even across pages its first lace contains everything the probe needs.
+                if (!packetPrefix.hasRemaining()) {
+                    packetPrefix.limit(cursor + size);
+                    packetPrefix.position(cursor);
                 }
                 cursor += size;
                 if (size < 255) {
-                    acceptPacket(packet.toByteArray());
-                    packet.reset();
+                    acceptPacket(packetPrefix);
+                    packetPrefix.position(packetPrefix.limit());
                 }
             }
-            require(!eos || packet.size() == 0, "EOS page ends in a partial packet");
-            if (timeline != null) {
+            require(!eos || !packetPrefix.hasRemaining(), "EOS page ends in a partial packet");
+            // Native codec/opus.cc:426-433,463-465 checks audio granules while feeding the decoder.
+            // The general Java metadata inspector retains its own permissive endPage rules.
+            if (opusPrefix && timeline instanceof OpusTimeline opus && opus.pageFrames == 0) {
+                require(!eos, "Opus EOS page has no audio packet");
+            } else if (timeline != null) {
+                if (opusPrefix) require(granule >= 0, "Opus audio page lacks a granule");
                 timeline.endPage(granule, eos);
             }
             sawEos = eos;
@@ -207,7 +288,7 @@ public final class SupportedAudioProbe {
             }
         }
 
-        private void acceptPacket(byte[] bytes) throws InvalidMedia, UnknownMedia {
+        private void acceptPacket(ByteBuffer bytes) throws InvalidMedia, UnknownMedia {
             if (timeline == null) {
                 if (matches(bytes, OPUS_HEAD)) {
                     encoding = Encoding.OGG_OPUS;
@@ -253,7 +334,7 @@ public final class SupportedAudioProbe {
 
     private interface Timeline {
 
-        void acceptPacket(byte[] packet) throws InvalidMedia;
+        void acceptPacket(ByteBuffer packet) throws InvalidMedia;
 
         void endPage(long granule, boolean eos) throws InvalidMedia;
 
@@ -268,17 +349,18 @@ public final class SupportedAudioProbe {
         private long finalGranule = -1;
 
         @Override
-        public void acceptPacket(byte[] packet) throws InvalidMedia {
+        public void acceptPacket(ByteBuffer packet) throws InvalidMedia {
             if (packetIndex == 0) {
                 require(
-                    packet.length >= 30 && matches(packet, VORBIS_IDENTIFICATION),
+                    packet.remaining() >= 30 && matches(packet, VORBIS_IDENTIFICATION),
                     "invalid Vorbis identification header");
-                require(littleUnsignedInt(packet, 7) == 0, "unsupported Vorbis version");
-                channels = Byte.toUnsignedInt(packet[11]);
+                int start = packet.position();
+                require(packet.getInt(start + 7) == 0, "unsupported Vorbis version");
+                channels = Byte.toUnsignedInt(packet.get(start + 11));
                 require(channels == 1 || channels == 2, "unsupported Vorbis channel count");
-                sampleRate = littleUnsignedInt(packet, 12);
+                sampleRate = Integer.toUnsignedLong(packet.getInt(start + 12));
                 require(sampleRate != 0, "invalid Vorbis sample rate");
-                require((packet[29] & 1) != 0, "invalid Vorbis identification framing bit");
+                require((packet.get(start + 29) & 1) != 0, "invalid Vorbis identification framing bit");
             } else if (packetIndex == 1) {
                 require(matches(packet, VORBIS_COMMENT), "invalid Vorbis comment header");
             } else if (packetIndex == 2) {
@@ -315,16 +397,17 @@ public final class SupportedAudioProbe {
         private long finalGranule = -1;
 
         @Override
-        public void acceptPacket(byte[] packet) throws InvalidMedia {
+        public void acceptPacket(ByteBuffer packet) throws InvalidMedia {
             if (packetIndex == 0) {
-                require(packet.length == 19 && matches(packet, OPUS_HEAD), "invalid Opus identification header");
-                int version = Byte.toUnsignedInt(packet[8]);
+                require(packet.remaining() == 19 && matches(packet, OPUS_HEAD), "invalid Opus identification header");
+                int start = packet.position();
+                int version = Byte.toUnsignedInt(packet.get(start + 8));
                 require(version <= 15, "unsupported Opus version");
-                channels = Byte.toUnsignedInt(packet[9]);
+                channels = Byte.toUnsignedInt(packet.get(start + 9));
                 require(channels == 1 || channels == 2, "unsupported Opus channel count");
-                preSkip = littleUnsignedShort(packet, 10);
-                outputGain = (short) littleUnsignedShort(packet, 16);
-                require(Byte.toUnsignedInt(packet[18]) == 0, "unsupported Opus channel mapping family");
+                preSkip = Short.toUnsignedInt(packet.getShort(start + 10));
+                outputGain = packet.getShort(start + 16);
+                require(packet.get(start + 18) == 0, "unsupported Opus channel mapping family");
             } else if (packetIndex == 1) {
                 require(matches(packet, OPUS_TAGS), "invalid Opus tags header");
             } else {
@@ -371,40 +454,38 @@ public final class SupportedAudioProbe {
         }
     }
 
-    private static long opusPacketFrames(byte[] packet) throws InvalidMedia {
-        require(packet.length > 0, "empty Opus packet");
-        int toc = Byte.toUnsignedInt(packet[0]);
+    /** The same packet duration used by the full Opus timeline during admission. */
+    static long admittedPacketFrames(byte[] packet) throws IOException {
+        try {
+            return opusPacketFrames(ByteBuffer.wrap(packet));
+        } catch (InvalidMedia failure) {
+            throw new IOException(failure);
+        }
+    }
+
+    private static long opusPacketFrames(ByteBuffer packet) throws InvalidMedia {
+        require(packet.hasRemaining(), "empty Opus packet");
+        int toc = Byte.toUnsignedInt(packet.get(packet.position()));
         int config = toc >>> 3;
         int samplesPerFrame;
         if (config < 12) {
-            samplesPerFrame = new int[] { 480, 960, 1920, 2880 }[config & 3];
+            samplesPerFrame = SILK_FRAME_SAMPLES[config & 3];
         } else if (config < 16) {
-            samplesPerFrame = new int[] { 480, 960 }[config & 1];
+            samplesPerFrame = HYBRID_FRAME_SAMPLES[config & 1];
         } else {
-            samplesPerFrame = new int[] { 120, 240, 480, 960 }[config & 3];
+            samplesPerFrame = CELT_FRAME_SAMPLES[config & 3];
         }
         int frameCount = switch (toc & 3) {
             case 0 -> 1;
             case 1, 2 -> 2;
             case 3 -> {
-                require(packet.length >= 2, "truncated Opus frame-count byte");
-                yield Byte.toUnsignedInt(packet[1]) & 0x3f;
+                require(packet.remaining() >= 2, "truncated Opus frame-count byte");
+                yield Byte.toUnsignedInt(packet.get(packet.position() + 1)) & 0x3f;
             }
             default -> throw new AssertionError();
         };
         require(frameCount > 0 && (long) samplesPerFrame * frameCount <= 5_760, "invalid Opus packet duration");
         return (long) samplesPerFrame * frameCount;
-    }
-
-    private static int littleUnsignedShort(byte[] bytes, int offset) {
-        return Byte.toUnsignedInt(bytes[offset]) | Byte.toUnsignedInt(bytes[offset + 1]) << 8;
-    }
-
-    private static long littleUnsignedInt(byte[] bytes, int offset) {
-        return Integer.toUnsignedLong(
-            Byte.toUnsignedInt(bytes[offset]) | Byte.toUnsignedInt(bytes[offset + 1]) << 8
-                | Byte.toUnsignedInt(bytes[offset + 2]) << 16
-                | Byte.toUnsignedInt(bytes[offset + 3]) << 24);
     }
 
     private static boolean matches(ByteBuffer bytes, int offset, byte[] expected) {
@@ -419,16 +500,8 @@ public final class SupportedAudioProbe {
         return true;
     }
 
-    private static boolean matches(byte[] bytes, byte[] expected) {
-        if (bytes.length < expected.length) {
-            return false;
-        }
-        for (int index = 0; index < expected.length; index++) {
-            if (bytes[index] != expected[index]) {
-                return false;
-            }
-        }
-        return true;
+    private static boolean matches(ByteBuffer bytes, byte[] expected) {
+        return matches(bytes, bytes.position(), expected);
     }
 
     private static int[] createCrcTable() {

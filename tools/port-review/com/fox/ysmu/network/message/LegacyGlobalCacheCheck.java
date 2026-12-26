@@ -27,16 +27,19 @@ import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.data.WheelDeclarations;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.CatalogLocation;
+import com.fox.ysmu.model.catalog.CatalogRoot;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
+import com.fox.ysmu.network.message.SyncModelFiles.Handler.LegacyFrames;
 import com.fox.ysmu.util.DeflateUtil;
 import com.fox.ysmu.util.DirectoryAccess;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.util.UuidUtils;
 
+import cpw.mods.fml.common.network.simpleimpl.IMessage;
 import io.netty.buffer.Unpooled;
 
 /** Protocol 19. Only the server's allowed legacy identities may be tested in either client cache. */
@@ -60,6 +63,7 @@ public final class LegacyGlobalCacheCheck {
         check(GlobalCache.enabled(), "shared SQLite index enabled");
         wire();
         LegacyFrameBudgetCheck.check(base);
+        frameEstimates(base);
         authorization();
         long generation = ClientModelManager.currentGeneration();
         Path first = Files.createDirectories(base.resolve("legacy-first"));
@@ -432,6 +436,46 @@ public final class LegacyGlobalCacheCheck {
         oversized.setMd5("e".repeat(32), ServerModelInfo.MAX_CACHE_FILE_BYTES + 1L);
         var limits = SyncModelFiles.authorizedCatalog(Map.of("fits", bounded, "too_big", oversized), Set.of(), n -> true);
         check(limits.keySet().equals(Set.of("D".repeat(32))), "offer only transferable legacy cache lengths");
+    }
+
+    // ResourceDispatchWorker.java:279-324. The first estimate cannot require the file to exist.
+    // Once opened, both direct and chunk retries must use the exact remaining wire size.
+    private static void frameEstimates(Path base) throws Exception {
+        var root = Files.createTempDirectory(base, "legacy-preflight-");
+        var entry = new LegacyCatalogEntry("A".repeat(32), new CatalogLocation(CatalogRoot.GLOBAL, "模型".repeat(24)));
+        var file = root.resolve(entry.fileName());
+        var sent = new ArrayList<IMessage>();
+        var wire = Unpooled.buffer();
+        int high = 65536;
+        try (var frames = new LegacyFrames(root, sent::add, List.of(entry), List.of(entry))) {
+            new RequestLoadModel(entry.fileName(), entry.location()).toBytes(wire);
+            int hit = wire.readableBytes() + 1;
+            check(frames.estimateFrameBytes(high) == hit && frames.estimateFrameBytes(high) == hit && sent.isEmpty(),
+                "cache hit estimate includes the two-byte UTF-8 length without consuming the hit");
+            check(frames.buildFragment(high).submission().submit() && sent.size() == 1, "cache hit submission");
+            check(frames.estimateFrameBytes(high) == high && frames.estimateFrameBytes(high * 2) == high * 2
+                && !Files.exists(file) && sent.size() == 1, "unopened file preflight follows the channel budget");
+            Files.write(file, new byte[128]);
+            var direct = frames.buildFragment(high);
+            check(frames.estimateFrameBytes(high) == direct.bytes() && sent.size() == 1,
+                "opened direct frame exact on retry");
+            int smaller = direct.bytes() - 1;
+            var first = frames.buildFragment(smaller);
+            check(frames.estimateFrameBytes(smaller) == first.bytes() && first.bytes() == smaller
+                && first.submission().submit(), "a smaller watermark switches to the actual chunk header");
+            sent.get(1).toBytes(wire.clear());
+            check(first.bytes() == wire.readableBytes() + 1, "actual first legacy chunk length");
+            int tail = frames.estimateFrameBytes(high);
+            var last = frames.buildFragment(high);
+            check(last.bytes() == tail && tail < high && last.submission().submit(), "opened file short tail");
+            sent.get(2).toBytes(wire.clear());
+            check(tail == wire.readableBytes() + 1 && frames.estimateFrameBytes(high) == 0
+                && frames.buildFragment(high) == null, "charged tail ends the batch without a phantom record");
+        } finally {
+            wire.release();
+            Files.deleteIfExists(file);
+            Files.delete(root);
+        }
     }
 
     private static void wire() {

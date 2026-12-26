@@ -328,7 +328,7 @@ public final class ZipModelFormat {
         try (Archive materialized = materialize(archive)) {
             switch (materialized.layout()) {
                 case MODERN:
-                    OpenYsmFormat.cacheExtractedFolderModel(rootPath, materialized.root(), modelId, source, archive);
+                    OpenYsmFormat.cacheExtractedFolderModel(rootPath, archive, modelId, source, materialized);
                     break;
                 case LEGACY_FLAT: {
                     BakedModel baked = FolderFormat
@@ -419,18 +419,20 @@ public final class ZipModelFormat {
                 "cannot create the ZIP staging directory under " + stagingRoot + ": " + e,
                 e);
         }
+        final boolean zip;
         try {
             byte[] signature;
             try (InputStream input = Files.newInputStream(archive)) {
                 signature = input.readNBytes(6);
             }
-            if (isSevenZArchive(signature)) {
-                extractSevenZ(archive, destination);
-            } else {
+            zip = !isSevenZArchive(signature);
+            if (zip) {
                 // Upstream codec/zip.cc opens the central directory once and reads members on demand. Prefer that
                 // path when the native descriptor can represent the complete archive; the existing Java reader stays
                 // the compatibility path for legacy names, directory markers, or unsupported compression.
                 if (!extractNative(archive, destination)) extract(archive, destination);
+            } else {
+                extractSevenZ(archive, destination);
             }
         } catch (RejectedException e) {
             deleteTree(destination);
@@ -439,7 +441,7 @@ public final class ZipModelFormat {
             deleteTree(destination);
             throw new RejectedException(RejectKind.IO_FAILURE, "cannot read the archive: " + e, e);
         }
-        return new Archive(archive, destination, deleteArchiveOnClose);
+        return new Archive(archive, destination, deleteArchiveOnClose, zip);
     }
 
     /**
@@ -514,12 +516,19 @@ public final class ZipModelFormat {
         private final Path archive;
         private final Path root;
         private final boolean deleteArchiveOnClose;
+        private final boolean zip;
         private Layout layout;
 
-        private Archive(Path archive, Path root, boolean deleteArchiveOnClose) {
+        private Archive(Path archive, Path root, boolean deleteArchiveOnClose, boolean zip) {
             this.archive = archive;
             this.root = root;
             this.deleteArchiveOnClose = deleteArchiveOnClose;
+            this.zip = zip;
+        }
+
+        /** The decoder that actually materialized this private root, independent of the file extension. */
+        public boolean isZip() {
+            return zip;
         }
 
         /** The staging directory that is the model root (single-top-level-directory already stripped). */

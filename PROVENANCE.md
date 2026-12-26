@@ -52,6 +52,16 @@ paths byte-for-byte unchanged:
 The bounded overloads exist for the upload validator only; the ordinary model scan, cache and sync paths still call
 the unbounded methods. Recorded with the feature in `.agent/phase55-model-upload-command.md`.
 
+**OpenYSM allocation changes in phases 94–95.** The server cache writer can compress a readable range
+of a heap buffer. `rip/ysm/algorithms/YsmZstd` and `security/YsmCrypt` retain the array fallback and the
+existing frame format. The upstream references are `buffer/ArrayBuffer.java` lines 61–71 and
+`natives/Zstd.java` lines 18–29. In `algorithms/CityHash` the two working pairs are reused within one
+64-bit computation. See `modified_city_hash.cc` lines 126–141 and 165–225 and
+`legacy_city_hash_test.cc` lines 17–51. The Java zstd decoder reuses a local bit loader per input
+stream in `BitInputStream`, `FiniteStateEntropy`, `Huffman` and `ZstdFrameDecompressor`.
+Each refill resets the cursor, bits, consumption and overflow. No decoder state is shared between calls.
+The CityHash and bit-loader changes are pending compilation and runtime validation.
+
 The `@Mod` annotation and its `preInit` handler were removed from
 `software/bernie/geckolib3/GeckoLib.java`, which stays as a plain class carrying `LOG` and the
 `geoStatsEnabled` switch (17 read sites in 11 engine files, plus `Config.java:294`). That was the only
@@ -788,3 +798,14 @@ The embedded engine changes below use the Java reference at 9f11443 and the nati
 * GeoReplacedEntityRenderer passes the chosen texture, layer order, render context and material information to both rendering events. It restores the body texture after callbacks. Equipment layers share the active locator test. See geckolib3/geo/GeoReplacedEntityRenderer.java lines 139–170 and 282–291, IGeoRenderer.java lines 42–50 and GeoModelState.java lines 77–90 and 164–189. See .agent/phase91-bones.md.
 * GeoBone and IGeoRenderer preserve the ysmGlow default and select the correct lightmap values for each draw. See upstream geckolib3/geo/render/built/GeoBone.java line 26, geckolib3/model/AnimatedGeoBone.java line 47 and modules/gfx/src/renderer/render_state_impl.inc lines 248–253. See .agent/phase91-gfx.md and .agent/phase91-entities.md.
 * The mclib MathBuilder, Group and Ternary and embedded GeckoLib MolangParser and MolangStringPool preserve the difference between numeric and quoted sound identifiers. See expression/host/builtin/EffectBuiltins.java lines 54–87 and ModelSoundId.java lines 20–35. See .agent/phase91-media.md for the cache change and limits of scalar-only inputs. Query changes and dynamic controller registration are recorded in .agent/phase91-molang.md and .agent/phase91-controllers.md.
+
+### Phase 94 camera queries and native geometry ownership
+
+The embedded GeckoLib changes use YesSteveModel dev-1.20.1 `9f11443f`.
+
+* `molang/builtin/QueryBinding.java` and `molang/builtin/query/Rot2Camera.java` share the current main view with the keyframe and controller paths. The upstream calls are in `expression/host/builtin/RenderBuiltins.java` lines 70–84. Forge 1.7.10 supplies the camera through the render view and its model-view matrix.
+* The ownership comment on `geo/render/built/GeoModel.java` now describes the per-candidate lifetime of `nativeHandle`. There is no serialized format change. The port's manager and providers release individual candidates and installed models, following `natives/NativeObject.java` lines 11–18 and 80–88 and `model/resource/client/render/ModelRenderTargetCache.java` lines 296–314 and 504–530. See `.agent/phase94-resource-delivery-and-loading.md`.
+* `geo/YsmRenderType.layeredSkin` carries a fixed-function alpha test alongside blending for the platform skin supplied by SimpleSkinBackport. Upstream `client/event/VanillaPlayerRenderEvent.java` lines 19–24 and 31–53 and `client/renderer/CustomPlayerRenderer.java` lines 81–86 scope a skin override to the selected Steve or Alex draw. With no CPU copy of the external texture or entity shader on 1.7.10, discarding zero-alpha texels prevents the jacket from occluding the body while preserving nonzero overlay opacity. The mod supplies its own skins at runtime. No SimpleSkinBackport code or assets are bundled.
+* `geo/IGeoRenderer.render` restores the host blend, alpha and culling state in a finally block on exceptional exits. Upstream `geckolib3/geo/IGeoRenderer.java` lines 19–27 and 35–50 relies on the host's RenderType and propagates draw failures. Forge 1.7.10 needs an explicit fixed-function reset before equipment and GUI draws.
+* `geo/GeoReplacedEntityRenderer` asks the owner to revalidate prepared geometry after body and layer listeners, texture binding and vertex submission. See upstream `geckolib3/geo/GeoReplacedEntityRenderer.java` lines 144–179 and 282–291, and `IGeoRenderer.java` lines 42–50. The 1.7.10 shared player renderer checks the current entity and the installed geometry by object identity. Standalone renderers retain their own input.
+* `core/processor/AnimationProcessor` uses indexed traversal of the controller's existing active bone queue list. It keeps the order of upstream `geckolib3/core/processor/AnimationProcessor.java` lines 102–120 and `geckolib3/core/controller/CodedAnimationController.java` lines 183–188. The 1.7.10 implementation owns an array-backed list per controller and consumes each active queue without allocating an iterator.

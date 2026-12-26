@@ -9,17 +9,30 @@ notice in `META-INF/licenses/concentus.txt`.
 
 - SupportedAudioProbe is ported from `tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/format/media/SupportedAudioProbe.java:10-444`.
   It validates complete Ogg pages, checksums, serial/sequence/continuation and the exact playable timeline.
+  The probe borrows the first segment of each packet. A continued packet always starts with 255 bytes,
+  enough for the longest metadata read (30 bytes for Vorbis) and the exact 19-byte OpusHead size check.
+  The checksum still covers the full page, including every skipped payload byte.
 - OpusPcmStream follows `client/sound/stream/OpusAudioStream.java:16-117` and native
   `tmp/YesSteveModel-Native-dev/modules/codec/src/codec/opus.cc:408-557`: 48 kHz mono signed 16-bit little-endian,
   header gain, pre-skip, EOS trimming, and stereo downmix rounded to nearest with ties-to-even.
-  The encoded bytes remain in memory; decoded PCM is retained only for the current packet.
+  Following native `codec/opus.cc:325-365,426-465,491-523`, it reads contiguous packets directly from the
+  model bytes, assembles packets spanning pages, and checks the decoded sample count even on trimmed packets.
+  Each decoder keeps one packet of PCM scratch space.
 - CodecOpus adapts that stream to Minecraft 1.7.10's SoundSystem ICodec. Reinitialize rewinds loops, and cleanup releases
   encoded bytes and decoder state. ModelAudio selects a dedicated logical ysmuopus filename for Opus, preserving
   the host's global .ogg mapping for Vorbis. Local assets use the same route, with no renamed asset copy.
 - YSMSoundManager and MolangSoundPlayback both consume ModelAudio. Existing owner, id, replacement, attenuation,
   volume/pitch and cleanup paths remain responsible for the sources.
-- MXC audio admission follows `format/schema/model/views/SoundMedia.java:43-90`, comparing the declared encoding,
-  channels, sample rate and exact playable frames against the assembled bytes before registering the sound.
+- MXC audio admission follows `format/schema/model/views/SoundMedia.java:45-90,107-122,157-182,234-251`.
+  The descriptor requires a standalone version-one OpusHead with matching channels and checksum.
+  Target preparation decodes the complete first page that yields samples after pre-skip and EOS trimming.
+  That page must fit within the declared frame count. Subsequent pages can remain unread. Complete stream
+  admission still compares the assembled bytes against the descriptor and requires a valid EOS.
+- Upstream `model/resource/client/audio/PlaybackAudioStream.java:367-386,419-422,446-459,560-573` reuses a
+  multi-chunk PCM prefix together with the decoder checkpoint from native `codec/opus.cc:102-135`.
+  Concentus 1.0.2 has no public decoder snapshot API. The 1.7.10 codec keeps one decoder across successive
+  chunks and starts a fresh decoder on rewind. It retains complete PCM only for eligible single-chunk MXC
+  sounds. A successful first-chunk validation creates no retained prefix and no decoder checkpoint.
 
 The supported profile is the same mono/stereo mapping-family-0 profile as current upstream. Additional channel
 mappings, chained/multiplexed Ogg streams and other codecs are rejected, not guessed.
@@ -33,9 +46,12 @@ From the repository root:
 .\gradlew.bat --offline opusCheck portReviewCheck
 ```
 
-Submit automatic tool authorization for the Gradle command, as required by AGENTS.md. Use only the repository
-wrapper and existing local caches. The fixture script invokes FFmpeg/libopus to encode independent generated sine
-signals and decode reference PCM; no third-party recording is used.
+The fixture script invokes FFmpeg/libopus to encode generated sine signals and decode reference PCM.
+The current `opusCheck` also covers a stereo packet split across pages and MXC chunks, read-only buffers at
+nonzero offsets, malformed continuation and EOS pages, a prefix consumed entirely by pre-skip, a damaged
+packet later on the first productive page, and a damaged subsequent page that remains unread.
+
+## Original G09 regression snapshot
 
 Final source regression log: `tmp/opus-final-check-console.log`.
 Opus checks: **29 PASS / 0 FAIL**. Existing port review checks: **58 PASS / 0 FAIL**. Gradle: **BUILD SUCCESSFUL**.
@@ -51,7 +67,7 @@ The checks cover:
 - Actual SoundSystem codec selection, mono 48 kHz AudioFormat, EOF, initialization failure and idempotent cleanup.
 - Vorbis retains its route and the global .ogg codec is not replaced.
 
-## Real-client validation
+## Original G09 real-client validation
 
 The first run, `tmp/capture-opus-20261206-console.log`, recorded 4 PASS / 1 FAIL, so it is not an acceptance result.
 It exposed an existing host adaptation problem: reflective `getClass().getMethod("playing")` resolves an override

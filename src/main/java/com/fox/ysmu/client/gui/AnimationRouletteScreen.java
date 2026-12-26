@@ -47,35 +47,26 @@ import com.fox.ysmu.ysmu;
  * name or a {@code '#'} marker, its <em>value</em> is the label or a {@code '#'} reference to a settings button), which
  * the sync path files in {@link ModelConfigRegistry#wheelEntriesFor}. A click dispatches on both halves, exactly as
  * upstream does in its {@code mouseClicked} ({@code tmp/YesSteveModel-dev-1.20/.../client/gui/
- * AnimationRouletteScreen.java:582-608}):
+ * AnimationRouletteScreen.java:541-578}):
  * <ul>
  * <li><b>key {@code "#return"}</b> - leave the current sub-page (right-click and ESC do the same here; upstream
- * needs its own entry or its Return button, {@code :686-694}).</li>
+ * needs its own entry or its Return button, {@code :646-655}).</li>
  * <li><b>key starts with {@code '#'}</b> - descend into the sub-page of that {@code extra_animation_classify} id
- * ({@code clickClassify}, {@code :669-684}; nesting is capped at {@link #MAX_SUBMENU_DEPTH}, upstream's own
+ * ({@code clickClassify}, {@code :628-644}; nesting is capped at {@link #MAX_SUBMENU_DEPTH}, upstream's own
  * "最多让你套 5 层"). A marker is not an animation and is never sent as a play request.</li>
  * <li><b>value starts with {@code '#'}</b> - the entry points at a settings button, and the <em>inner</em> ring opens
- * that button's panel ({@code clickConfig}, {@code :638-643}). Upstream draws the panel as a column of the same
+ * that button's panel ({@code clickConfig}, {@code :610-615}). Upstream draws the panel as a column of the same
  * screen; this port's settings panel is its own screen, so the route lands on {@link ModelConfigScreen} opened at
  * that button. The outer ring still plays the key, which is why LaPluma's {@code Bird} can both be played and
  * open {@code #鸦之配置}.</li>
- * <li><b>anything else</b> - play the key by name ({@code clickDefault}, {@code :645-667}).</li>
+ * <li><b>anything else</b> - play the key by name ({@code clickDefault}, {@code :617-626}).</li>
  * </ul>
  *
  * <h3>What this port does differently</h3>
  * <ul>
- * <li><b>Paging.</b> Upstream pages eight entries at a time ({@code MAX_ROULETTE_COUNT}, {@code pageUp/pageDown},
- * {@code :562-571}); so does this wheel (scroll wheel, page indicator), because a sub-page may declare more than
- * eight entries (LaPluma's {@code §5默认动作} declares 22) and the rest would be unreachable otherwise.</li>
- * <li><b>The movement lock is here; the stop / Return buttons and the config column are not.</b> Upstream's
- * {@code init} adds a movement-lock button, a stop button, a Return button and a scrolling config column
- * ({@code :175-235}); the lock button is the one this port now has (see {@link #initGui}), because the lock
- * itself exists upstream and in the reference branch while this port had only the "moving stops the animation"
- * half. The other two have no feature behind them here: the port's stop path is the existing "move key" handler
- * plus the {@code #return} entry ({@link #activateRootSlot}), and its settings panel is {@link ModelConfigScreen},
- * a screen of its own. Upstream's lock button sits in the {@code else} of "is the animatable a player", whose
- * other branch is the maid stop button ({@code :189-194}); this wheel is always the local player's, so there is
- * no maid half to pair the lock with and the button is unconditional.</li>
+ * <li>As in upstream {@code AnimationRouletteScreen.java:199-208,443-445,491-529}, navigation shows the
+ * category path, eight entries per page and a Return button. The wheel stays centred here because the form
+ * column is a separate {@link ModelConfigScreen}. Scrolling anywhere on the wheel changes the page.</li>
  * <li><b>The label.</b> Element {@code i} of the baked flat array
  * ({@code ClientModelManager.EXTRA_ANIMATION_NAME}, written by {@code RawYsmModelAdapter.getExtraAnimationNames})
  * is the language-resolved label of entry {@code i} - both are in declaration order - so it wins when present;
@@ -90,14 +81,13 @@ public class AnimationRouletteScreen extends GuiScreen {
     private static final String SPEC_PREFIX = "#";
     /** The entry that leaves the current sub-page (upstream's {@code SPEC_RETURN}). */
     private static final String SPEC_RETURN = "#return";
-    /** How deep sub-pages may nest (upstream {@code :669-671}). */
+    /** How deep sub-pages may nest (upstream {@code :628-636}). */
     private static final int MAX_SUBMENU_DEPTH = 5;
     /** Outer ring hit box (play / descend / return) and inner ring hit box (open a settings panel). */
     private static final int OUTER_MIN_RADIUS = 50;
     private static final int OUTER_MAX_RADIUS = 100;
     private static final int INNER_MIN_RADIUS = 20;
     private static final int INNER_MAX_RADIUS = 50;
-    /** The movement-lock button's widget id; the only button this screen owns. */
     private static final int LOCK_BUTTON_ID = 0;
 
     private int x;
@@ -113,6 +103,7 @@ public class AnimationRouletteScreen extends GuiScreen {
      */
     private FlatColorButton lockButton;
     private FlatColorButton resetButton;
+    private NavigationButtons navigationButtons;
     private ModelActionSource source;
 
     ModelActionSource actionSource() {
@@ -144,8 +135,36 @@ public class AnimationRouletteScreen extends GuiScreen {
     /** The sub-page ids the user descended through, outermost first; empty at the root. */
     private final List<Level> navigation = new ArrayList<>();
 
-    // AnimationRouletteScreen.java:628-659 keeps a page number with each classification.
-    private record Level(String classifyId, int parentPage) {}
+    // Upstream AnimationRouletteScreen.java:145-155,443-445,628-659 includes an empty root in its path.
+    record Level(String classifyId, int parentPage) {
+
+        static String pathSuffix(List<Level> levels) {
+            StringBuilder path = new StringBuilder();
+            for (Level level : levels) path.append(" > ")
+                .append(level.classifyId());
+            return path.toString();
+        }
+    }
+
+    record NavigationButtons(FlatColorButton previous, FlatColorButton next, FlatColorButton back) {
+
+        // AnimationRouletteScreen.java:199-208. Scale the column to fit beside the centred 1.7 wheel at 320px.
+        // Leave the upper line clear for the path and the area below the ring for Apply & Reset.
+        static NavigationButtons create(int screenWidth, int x, int y, String backLabel) {
+            int width = Math.max(60, Math.min(145, screenWidth - 4 - (x + 96)));
+            int left = Math.min(x + 125, screenWidth - 4 - width);
+            int arrow = Math.min(30, (width - 32) / 2);
+            return new NavigationButtons(
+                new FlatColorButton(2, left, y - 90, arrow, 20, "<"),
+                new FlatColorButton(3, left + width - arrow, y - 90, arrow, 20, ">"),
+                new FlatColorButton(4, left, y - 68, width, 20, backLabel));
+        }
+
+        boolean hit(Minecraft mc, int mouseX, int mouseY) {
+            return previous.mousePressed(mc, mouseX, mouseY) || next.mousePressed(mc, mouseX, mouseY)
+                || back.mousePressed(mc, mouseX, mouseY);
+        }
+    }
 
     /** Which page of {@link #entryList} is shown; eight entries per page. */
     private int page;
@@ -173,6 +192,7 @@ public class AnimationRouletteScreen extends GuiScreen {
         this.buttonList.clear();
         this.lockButton = null;
         this.resetButton = null;
+        this.navigationButtons = null;
 
         if (mc != null && mc.thePlayer != null) {
             this.addLockButton();
@@ -192,13 +212,17 @@ public class AnimationRouletteScreen extends GuiScreen {
                 I18n.format("gui.yes_steve_model.roulette.apply_reset"));
             resetButton.visible = source.resetRequested();
             buttonList.add(resetButton);
+            navigationButtons = NavigationButtons.create(width, x, y, I18n.format("gui.yes_steve_model.model.return"));
+            buttonList.add(navigationButtons.previous());
+            buttonList.add(navigationButtons.next());
+            buttonList.add(navigationButtons.back());
             if (eep != null) {
                 ResourceLocation modelId = eep.getModelId();
                 // Ask for the model's geometry. This only *queues* the build - the table the labels come from is
                 // filled when the build is published on a later tick - which is why the labels are re-resolved while
                 // the screen is open rather than captured once here; see resolveNames.
                 binding.bind(modelId);
-                ClientModelManager.ensureGeometry(modelId);
+                ClientModelManager.ensureBoundGeometry(modelId);
                 this.modelId = modelId;
                 resolveNames();
                 int previousPage = page;
@@ -437,23 +461,7 @@ public class AnimationRouletteScreen extends GuiScreen {
         }
     }
 
-    /**
-     * Upstream's movement-lock button ({@code tmp/YesSteveModel-dev-1.20/.../client/gui/AnimationRouletteScreen.java:
-     * 177-186}): a 40x20 widget whose label follows the lock's own state between
-     * {@code gui.yes_steve_model.roulette.lock_on} and {@code ...lock_off}, and whose click calls upstream's
-     * {@code PlayerMoveEvent.switchLock()}. Here that is {@link WheelAnimationLock#switchLock()}, because the port's
-     * move-stop handler is {@code ClientEventHandler.onKeyboardInput} rather than upstream's {@code PlayerMoveEvent}
-     * (see that class for why the state cannot live beside the handler).
-     * <p>
-     * Upstream shows the button only when the animatable's entity is a player and otherwise shows the maid stop button
-     * ({@code :187-195}). This wheel is always the local player's, so the lock is unconditional here.
-     * <p>
-     * Placement is the one thing that cannot follow upstream literally. Upstream's wheel is drawn around
-     * {@code x = width / 2 - 70} and its button sits 90px left of that centre, i.e. inside the fan's own outer hit box
-     * (50..100), so there a sector click wins over the button. This wheel is centred and its widest drawn sector
-     * reaches radius 105, so the button is placed wholly outside the fan at {@code x - 150} and
-     * {@link #mouseClicked} offers the click to the button before the rings.
-     */
+    /** Upstream AnimationRouletteScreen.java:184-197. Keep the 1.7 lock outside the centred ring. */
     private void addLockButton() {
         this.lockOnText = I18n.format("gui.yes_steve_model.roulette.lock_on");
         this.lockOffText = I18n.format("gui.yes_steve_model.roulette.lock_off");
@@ -468,16 +476,18 @@ public class AnimationRouletteScreen extends GuiScreen {
             source.confirmReset(this);
             return;
         }
-        if (button == this.lockButton && canInteract()) {
+        if (!canInteract()) return;
+        if (button == lockButton) {
             WheelAnimationLock.switchLock();
+        } else if (button == navigationButtons.previous()) {
+            pageUp();
+        } else if (button == navigationButtons.next()) {
+            pageDown();
+        } else if (button == navigationButtons.back()) {
+            goBack();
         }
     }
 
-    /**
-     * The wheel's own drawing is not a widget, so the lock button has to be drawn on top of it by hand: this screen
-     * never called {@code super.drawScreen} before, and without it the button would exist, be clickable and be
-     * invisible.
-     */
     @Override
     public void drawScreen(int pMouseX, int pMouseY, float pPartialTick) {
         // The labels arrive with the model's publish, which can happen while this screen is open; asking again here
@@ -485,7 +495,6 @@ public class AnimationRouletteScreen extends GuiScreen {
         resolveNames();
         drawRoulette(pMouseX, pMouseY);
         drawRouletteText();
-        drawPageText();
         if (this.lockButton != null) {
             // Upstream re-reads the state in the button's own getMessage() on every draw (:177-186), so a toggle from
             // the key binding shows up without the button being rebuilt.
@@ -495,6 +504,7 @@ public class AnimationRouletteScreen extends GuiScreen {
             resetButton.visible = source.resetRequested();
         }
         super.drawScreen(pMouseX, pMouseY, pPartialTick);
+        if (navigationButtons != null) drawNavigation(pMouseX, pMouseY);
         if (resetButton != null && resetButton.mousePressed(mc, pMouseX, pMouseY)) {
             func_146283_a(
                 fontRendererObj
@@ -511,17 +521,14 @@ public class AnimationRouletteScreen extends GuiScreen {
             return;
         }
         if (!canInteract()) return;
-        // Right-click is the port's "back" idiom (PlayerModelScreen uses it to leave a folder): it leaves a sub-page
-        // and closes the wheel at the root. Upstream needs a "#return" entry or its Return button for the same thing
-        // (AnimationRouletteScreen.java:686-694), and LaPluma ships neither - only a hint entry.
+        // Keep the 1.7 right-click shortcut for the same action as the Return button.
         if (pButton == 1) {
             this.goBack();
             return;
         }
-        // The lock button gets the click first: it is drawn outside the fan (see addLockButton), but a click that
-        // lands on a widget must never be turned into "play this sector" by the ring hit test below. Delegating to
-        // GuiScreen keeps its own dispatch (click sound, ActionPerformedEvent, actionPerformed) intact.
-        if (this.lockButton != null && this.lockButton.mousePressed(this.mc, pMouseX, pMouseY)) {
+        // A widget click must not activate a sector under the previous frame's cursor. Keep Forge's dispatch.
+        if ((lockButton != null && lockButton.mousePressed(mc, pMouseX, pMouseY))
+            || (navigationButtons != null && navigationButtons.hit(mc, pMouseX, pMouseY))) {
             super.mouseClicked(pMouseX, pMouseY, pButton);
             return;
         }
@@ -745,13 +752,27 @@ public class AnimationRouletteScreen extends GuiScreen {
         }
     }
 
-    /** Page indicator below the wheel; upstream draws its own above it ({@code :533-537}). */
-    private void drawPageText() {
-        int pages = pageCount();
-        if (pages <= 1) {
-            return;
+    /** Upstream AnimationRouletteScreen.java:443-445,491-496 displays the root path and even a single page. */
+    private void drawNavigation(int mouseX, int mouseY) {
+        FlatColorButton previous = navigationButtons.previous();
+        int left = previous.xPosition + previous.width;
+        int right = navigationButtons.next().xPosition;
+        int center = (left + right) / 2;
+        drawRect(left, y - 90, right, y - 70, 0xCF000000);
+        drawCenteredString(fontRendererObj, (page + 1) + "/" + pageCount(), center, y - 84, 0x55FFFF);
+
+        String path = I18n.format("gui.yes_steve_model.roulette.path", Level.pathSuffix(navigation));
+        int available = width - 4 - (x + 60);
+        boolean clipped = fontRendererObj.getStringWidth(path) > available;
+        String label = clipped
+            ? "..." + fontRendererObj.trimStringToWidth(path, available - fontRendererObj.getStringWidth("..."), true)
+            : path;
+        int half = (fontRendererObj.getStringWidth(label) + 1) / 2;
+        int labelX = Math.min(center, width - 4 - half);
+        drawCenteredString(fontRendererObj, label, labelX, y - 102, 0xFFFFFF);
+        if (clipped && Math.abs(mouseX - labelX) <= half && mouseY >= y - 102 && mouseY < y - 90) {
+            func_146283_a(fontRendererObj.listFormattedStringToWidth(path, 180), mouseX, mouseY);
         }
-        this.drawCenteredString(this.fontRendererObj, (this.page + 1) + "/" + pages, x, y + 112, 0xAAAAAA);
     }
 
     private void drawRouletteText() {

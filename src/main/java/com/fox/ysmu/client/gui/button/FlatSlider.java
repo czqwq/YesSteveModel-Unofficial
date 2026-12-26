@@ -10,7 +10,7 @@ import org.lwjgl.opengl.GL11;
 /**
  * A flat horizontal slider for a pack-declared numeric setting, in the style of the other widgets in this package.
  * <p>
- * Upstream uses Forge's slider for a {@code range} config form ({@code client/gui/AnimationRouletteScreen.java:369-386}
+ * Upstream uses Forge's slider for a {@code range} config form ({@code client/gui/AnimationRouletteScreen.java:361-373}
  * builds a {@code FlatSlider extends ForgeSlider}); 1.7.10 has no equivalent, so this class reproduces the parts of
  * {@code ForgeSlider} the form depends on:
  * <ul>
@@ -20,14 +20,10 @@ import org.lwjgl.opengl.GL11;
  * range does not start on a step multiple therefore lands on the same values upstream would use.</li>
  * <li><b>Reverse ranges work.</b> A pack may declare a reverse range - LaPluma 2.5.3's
  * {@code 自定义动作手臂/左小臂_Rx} is {@code min: 0, max: -180} - and upstream hands those straight to the slider
- * ({@code AnimationRouletteScreen.java:379}); {@code ForgeSlider} handles them by clamping into
- * {@code [maxValue, minValue]} and mapping the normalised position back through both ends ({@code :174-179}). Both the
- * drag handling and the knob drawing here use the sorted pair, so the knob position is right for either order.</li>
- * <li><b>The displayed number follows the step's precision.</b> {@code ForgeSlider:58-74,115-117} formats the value
- * with
- * a {@code DecimalFormat} derived from the step: {@code "0"} for an integral step, otherwise the step's own decimal
- * places ({@code step 0.1} -> one decimal, {@code 0.05} -> two). The old display was always {@code %.2f}, so an
- * integral step read "2.00" where upstream reads "2".</li>
+ * ({@code client/gui/button/FlatSlider.java:21-24,46-53}). Only clamping sorts the endpoints. Dragging and
+ * drawing use the declared order.</li>
+ * <li>{@code client/gui/button/FlatSlider.java:18,36-39} overrides the Forge formatter to show up to two
+ * decimal places independently of the step.</li>
  * </ul>
  * The callback fires once on release, and only if the quantised value actually changed - the same commit point as
  * upstream's {@code ForgeSlider#applyValue} reached from {@code AbstractSliderButton#onRelease} - so dragging the knob
@@ -36,12 +32,13 @@ import org.lwjgl.opengl.GL11;
  */
 public class FlatSlider extends GuiButton {
 
+    private static final DecimalFormat DECIMAL_FORMAT = new DecimalFormat("#.##");
+
     private final float min;
     private final float max;
     private final float step;
     private final String label;
     private final SliderCallback callback;
-    private final DecimalFormat format;
 
     private float value;
     private boolean dragging;
@@ -73,28 +70,8 @@ public class FlatSlider extends GuiButton {
         this.step = step;
         this.label = label == null ? "" : label;
         this.callback = callback;
-        this.format = displayFormat(step);
         this.value = clamp(value);
         updateDisplayString();
-    }
-
-    /**
-     * The formatter upstream derives from the step ({@code ForgeSlider:58-74}): an integral step shows no decimals, a
-     * fractional step shows as many decimals as the step itself has, and a step of 0 (continuous) uses the
-     * {@code precision = 0} the form passes, i.e. no decimals either. The locale is the JVM default, exactly like
-     * upstream's {@code new DecimalFormat(pattern)}.
-     */
-    private static DecimalFormat displayFormat(float step) {
-        float magnitude = Math.abs(step);
-        if (!Float.isFinite(magnitude) || magnitude <= 0f) {
-            return new DecimalFormat("0");
-        }
-        if (magnitude == (float) Math.floor(magnitude)) {
-            return new DecimalFormat("0");
-        }
-        return new DecimalFormat(
-            Float.toString(magnitude)
-                .replaceAll("\\d", "0"));
     }
 
     public float getValue() {
@@ -174,7 +151,13 @@ public class FlatSlider extends GuiButton {
     }
 
     private void updateDisplayString() {
-        this.displayString = this.label + ": " + this.format.format(this.value);
+        this.displayString = this.label + ": " + DECIMAL_FORMAT.format(this.value);
+    }
+
+    /** Inverse of applyMouse, including when the declared range runs from a larger value to a smaller one. */
+    int knobOffset() {
+        float ratio = this.max == this.min ? 0f : (this.value - this.min) / (this.max - this.min);
+        return Math.round((this.width - 8) * Math.max(0f, Math.min(1f, ratio)));
     }
 
     @Override
@@ -188,14 +171,7 @@ public class FlatSlider extends GuiButton {
         // Track.
         drawRect(this.xPosition, this.yPosition + 8, this.xPosition + this.width, this.yPosition + 12, 0xFF000000);
         int trackLeft = this.xPosition + 4;
-        int trackWidth = this.width - 8;
-        // Normalised against the sorted pair: a reverse range (min > max) has a negative span, which used to make the
-        // knob and the filled part sit at the left edge whatever the value was.
-        float low = Math.min(this.min, this.max);
-        float high = Math.max(this.min, this.max);
-        float ratio = high > low ? (this.value - low) / (high - low) : 0f;
-        ratio = Math.max(0f, Math.min(1f, ratio));
-        int filled = Math.round(trackWidth * ratio);
+        int filled = knobOffset();
         drawRect(trackLeft, this.yPosition + 8, trackLeft + filled, this.yPosition + 12, 0xFF9E9E9E);
         // Knob.
         int knobX = trackLeft + filled - 2;

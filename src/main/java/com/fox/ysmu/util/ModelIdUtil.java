@@ -24,6 +24,23 @@ public final class ModelIdUtil {
         return getSubModelId(id, "main");
     }
 
+    /**
+     * Equivalent to {@code getMainId(getParentModelId(id))} for a sub-model handle. In 1.7 the
+     * player target's two geometry keys (ModelRenderTargetLoader.java:575-591) share one pending
+     * install keyed by main. Reuse an existing main key without constructing its parent each frame.
+     * Callers accepting model names must resolve exact registrations first.
+     */
+    public static ResourceLocation getMainIdFromSubId(ResourceLocation id) {
+        String path = id.getResourcePath();
+        if (path.endsWith("/main")) return id;
+        int separator = path.lastIndexOf('/');
+        if (separator < 0) return getMainId(id);
+        String main = new StringBuilder(separator + 5).append(path, 0, separator)
+            .append("/main")
+            .toString();
+        return new ResourceLocation(id.getResourceDomain(), main);
+    }
+
     public static ResourceLocation getArmId(ResourceLocation id) {
         return getSubModelId(id, "arm");
     }

@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -19,6 +20,7 @@ import com.fox.ysmu.client.animation.store.AnimationStore;
 import com.fox.ysmu.client.animation.store.JsonAnimationBinder;
 import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.catalog.ModelScanReport.Diagnostic;
 import com.fox.ysmu.model.format.ModelIndexCache.Scanner;
 import com.fox.ysmu.model.format.ModelIndexCache.Source;
 import com.fox.ysmu.model.resource.ModelHashCanonicalizer;
@@ -191,6 +193,73 @@ public final class LegacyAnimationFallbackCheck {
             check(data.getWheelDeclarations().values().roamingFields.equals(List.of("owned", "rate")),
                 "OpenYSM MAIN declaration follows the same filtered programs");
         }
+        checkParsedFolder(dir);
+    }
+
+    // RawModelAssembler.java:256-272,471-478. Compare the scanner's structured filter with the
+    // eager JSON contract on the same fresh directory, including an optional first-person set.
+    private static void checkParsedFolder(Path dir) throws Exception {
+        byte[] source = """
+            {"author":"preserved","animations":{
+              "parallel0":{"loop":true},
+              "parallel1":{"loop":true,"particle_effects":{"0.5":{"effect":"spark"}}},
+              "parallel2":{"loop":true,"anim_time_update":"q.anim_time + 1"},
+              "parallel3":{"loop":true,"anim_speed":2},
+              "parallel4":{"loop":true,"blend_weight":"4; math.sin(1)); 1"},
+              "owned":{"custom":"kept","timeline":{"0.1":["v.a=1;","v.b=2;"]}}}}
+            """.getBytes(StandardCharsets.UTF_8);
+        Files.write(dir.resolve("fp.json"), source);
+        var diagnostics = new ArrayList<Diagnostic>();
+        RawYsmModel fresh;
+        try (var reader = new YSMFolderDeserializer(dir)) {
+            fresh = reader.deserialize();
+            var files = fresh.mainEntity.animationFiles;
+            var original = files.get("fp_arm").sourceJson;
+            var inherited = files.get("extra");
+            var borrowed = inherited.sourceJson;
+            var unchanged = files.get("main").sourceJson;
+            diagnostics.addAll(reader.diagnostics());
+            DefaultAnimationProfile.filterParsedFolder(fresh, "scan", diagnostics::add);
+            check(files.get("fp_arm").sourceJson == original && Arrays.equals(source, original)
+                && files.get("main").sourceJson == unchanged, "scan keeps original mixed and untouched byte arrays");
+            check(!files.containsKey("extra") && inherited.sourceJson == borrowed,
+                "fully inherited set omitted without rewriting its source");
+            check(files.get("fp_arm").animations.keySet()
+                .equals(Set.of("parallel1", "parallel2", "parallel3", "parallel4", "owned")),
+                "particle, custom clock, rate, edited and local clips stay in the structured set");
+        }
+        RawYsmModel eager;
+        try (var reader = new YSMFolderDeserializer(dir)) {
+            eager = OpenYsmFormat.importFolder(reader, CUSTOM, "scan");
+            check(diagnostics.equals(reader.diagnostics()) && diagnostics.size() == 1
+                && diagnostics.get(0).field().equals("fp.json#animation/parallel4/blend-weight"),
+                "scan reports each recovered expression once under the original source path");
+        }
+        check(eager.properties.sha256.equals(fresh.properties.sha256)
+            && eager.properties.stableModelId.equals(fresh.properties.stableModelId), "scan retains source identity");
+        var expected = RawYsmModelAdapter.toLegacyModelData(eager, "scan").getAnimation();
+        var actual = RawYsmModelAdapter.toLegacyFolderData(fresh, "scan").getAnimation();
+        check(actual.keySet().equals(expected.keySet())
+            && expected.entrySet().stream().allMatch(entry -> Arrays.equals(actual.get(entry.getKey()), entry.getValue())),
+            "legacy fallback after structured filtering produces identical animation bytes");
+        var output = new JsonParser().parse(new String(actual.get("fp_arm"), StandardCharsets.UTF_8)).getAsJsonObject();
+        var retained = output.getAsJsonObject("animations");
+        check(output.get("author").getAsString().equals("preserved") && !retained.has("parallel0")
+            && retained.getAsJsonObject("parallel1").has("particle_effects")
+            && retained.getAsJsonObject("parallel2").has("anim_time_update")
+            && retained.getAsJsonObject("parallel3").has("anim_speed")
+            && retained.getAsJsonObject("owned").has("custom"), "mixed output retains metadata and extensions");
+        check(clips(RawYsmModelAdapter.toLegacyModelData(fresh, "scan").getAnimation().get("fp_arm")).has("parallel0"),
+            "generic bridge preserves independently supplied source clips");
+
+        var flat = DefaultAnimationProfile.filterLegacyAnimation("fp_arm", null, source);
+        check(!clips(flat).has("parallel0") && clips(flat).has("parallel1") && clips(flat).has("parallel2"),
+            "flat file reader still returns eagerly filtered mixed JSON");
+        byte[] damaged = "{".getBytes(StandardCharsets.UTF_8);
+        byte[] untouched = AUTHORED.getBytes(StandardCharsets.UTF_8);
+        check(DefaultAnimationProfile.filterLegacyAnimation("arm", null, damaged) == damaged
+            && DefaultAnimationProfile.filterLegacyAnimation("arm", null, untouched) == untouched,
+            "flat reader returns original malformed and unmatched bytes");
     }
 
     private static void emptySlots(ModelData data) {

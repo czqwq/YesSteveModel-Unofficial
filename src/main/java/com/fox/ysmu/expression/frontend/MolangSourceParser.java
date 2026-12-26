@@ -54,11 +54,17 @@ final class MolangSourceParser {
         if (roots.isEmpty()) {
             roots.add(node(new ProgramNode.Unset()));
         }
-        var localCount = (int) references.stream()
-            .filter(value -> value.domain() == ProgramNode.SymbolDomain.LOCAL)
-            .map(MolangFrontend.ReferencedSymbol::name)
-            .distinct()
-            .count();
+        // MolangSourceParser.java:55-58 counts distinct local names. ReferencedSymbol.ORDER
+        // (MolangFrontend.java:176-180) already groups all access forms of each local together.
+        int localCount = 0;
+        String previousLocal = null;
+        for (var reference : references) {
+            if (reference.domain() == ProgramNode.SymbolDomain.LOCAL && !reference.name()
+                .equals(previousLocal)) {
+                previousLocal = reference.name();
+                localCount++;
+            }
+        }
         return new Result(
             List.copyOf(roots),
             List.copyOf(references),
@@ -90,11 +96,17 @@ final class MolangSourceParser {
         private List<String> parts;
         private Token name;
         private int closeIndex = -1;
-        private final ArrayList<ProgramNode> nodes = new ArrayList<>();
+        private final ArrayList<ProgramNode> nodes;
 
         private ParseFrame(ParseKind kind, int minimum) {
             this.kind = kind;
             this.minimum = minimum;
+            // MolangSourceParser.java:302-358,403. Only lists of arguments or statements own
+            // nodes, including an UNSET appended to the owning statement list during recovery.
+            this.nodes = switch (kind) {
+                case ARGUMENTS, ROOTS, BLOCK -> new ArrayList<>();
+                case EXPRESSION, PREFIX, POSTFIX -> null;
+            };
         }
     }
 

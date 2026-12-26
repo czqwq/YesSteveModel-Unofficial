@@ -12,10 +12,8 @@ import com.fox.ysmu.util.ModelIdUtil;
  * <p>
  * Upstream makes an animation set a first-class identity rather than one entry in a per-model namespace: a
  * {@code player} render target's sets are keyed {@code player/main} - except {@code fp_arm}, which is keyed
- * {@code player/first-person} ({@code model/catalog/content/DefaultAnimationKey.java:36-38}), and the loader sorts the
- * files into exactly those two groups before baking one animation store per group
- * ({@code model/resource/client/render/ModelRenderTargetLoader.java:243-253}), with one condition manager and one
- * controller set per store ({@code ModelRenderTargetAssembler.java:53-60}).
+ * {@code player/first-person} ({@code model/catalog/content/DefaultAnimationKey.java:31-34}). The loader hands both
+ * stores to the player target ({@code model/resource/client/render/ModelRenderTargetLoader.java:575-591}).
  *
  * <p>
  * The port flattens every set of a model into one {@link software.bernie.geckolib3.file.AnimationFile} under one id,
@@ -41,7 +39,7 @@ public final class AnimationDomain {
     /**
      * The animation-set key that names the first-person domain. It is a key of the pack's own
      * {@code files.player.animation} map, and it is the same literal upstream compares against
-     * ({@code ModelRenderTargetLoader.java:246}).
+     * ({@code DefaultAnimationKey.java:31-34}).
      */
     private static final String FIRST_PERSON_SET = "fp_arm";
 
@@ -76,28 +74,46 @@ public final class AnimationDomain {
      *                        ({@code CustomPlayerEntity#getAnimation})
      */
     public static boolean isFirstPersonId(ResourceLocation animationFileId) {
-        return animationFileId != null && "arm".equals(ModelIdUtil.getSubNameFromId(animationFileId));
+        // Match the exact 1.7 arm segment without allocating its substring. Bare "arm" is a model name.
+        return animationFileId != null && animationFileId.getResourcePath()
+            .endsWith("/arm");
     }
 
     /**
      * The id a model's controller set is registered under, for whatever animation-file id an animatable reads.
      *
      * <p>
-     * Upstream keeps <em>one</em> controller map per {@code player} render target and hands it to both its player
-     * entity and its first-person arm entity: {@code PlayerControllerCollection} and {@code FPArmControllerCollection}
-     * are built from the same {@code PlayerModelResources.animationControllers()} through the collections' own
-     * {@code ResourceAdapter} ({@code client/controller/collections/FPArmControllerCollection.java:74-76}). The port
-     * keys {@code OpenYsmAnimationControllerRegistry} by animation id instead, and the arm's animation id is the
-     * model's {@code arm} id - so the arm has to be routed back to the model's {@code main} id to reach the same
-     * controller map. Without this the arm's declared {@code fp.arm.*} controllers could never be found.
+     * Upstream reads controllers from each animation store ({@code PlayerModelResources.java:63-69},
+     * {@code FPArmControllerCollection.java:84-91}). The 1.7 registry currently registers the model's
+     * controller definitions under its main id, including the {@code fp.arm.*} definitions. Only
+     * the registry lookup uses this key. Animation playback still uses the arm's own file id.
      *
      * @param animationFileId an animatable's animation-file id; the model proper's id is returned unchanged
      */
     public static ResourceLocation controllerSetId(ResourceLocation animationFileId) {
+        return controllerSetId(animationFileId, null);
+    }
+
+    /**
+     * The paired player resources already own both keys (ModelRenderTargetLoader.java:575-591).
+     * Only reuse the supplied key when it equals the 1.7 registry key for this exact arm. A fallback
+     * animation or a different model must still resolve its own controller set.
+     */
+    public static ResourceLocation controllerSetId(ResourceLocation animationFileId, ResourceLocation requestedMain) {
         if (!isFirstPersonId(animationFileId)) {
             return animationFileId;
         }
-        return ModelIdUtil.getMainId(ModelIdUtil.getParentModelId(animationFileId));
+        if (requestedMain != null && requestedMain.getResourceDomain()
+            .equals(animationFileId.getResourceDomain())) {
+            String arm = animationFileId.getResourcePath();
+            String main = requestedMain.getResourcePath();
+            int rootLength = arm.length() - "/arm".length();
+            if (main.length() == rootLength + "/main".length() && main.endsWith("/main")
+                && main.regionMatches(0, arm, 0, rootLength)) {
+                return requestedMain;
+            }
+        }
+        return ModelIdUtil.getMainIdFromSubId(animationFileId);
     }
 
     /**

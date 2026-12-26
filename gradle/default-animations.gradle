@@ -1,0 +1,73 @@
+// 9f11443 gradle/builtin-index.gradle:43-82. The port's builtin-index.json already describes
+// folder identities. Generate the MXC animation section separately with the actual mod encoder.
+// Refer to compileJava's output directly: main.output and main.runtimeClasspath depend on resources.
+def compiledMain = tasks.named('compileJava', JavaCompile).flatMap { it.destinationDirectory }
+def toolClasses = layout.buildDirectory.dir('default-animation-tool/classes')
+def toolClasspath = files(compiledMain, sourceSets.main.compileClasspath)
+def compileTool = tasks.register('compileDefaultAnimationIndexTool', JavaCompile) {
+    source = fileTree('src/buildTool/java') {
+        include '**/DefaultAnimationIndexTool.java', '**/BuiltinSoundTool.java', '**/BuiltinMxcTool.java'
+    }
+    destinationDirectory.set(toolClasses)
+    classpath = toolClasspath
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-proc:none']
+}
+
+// Keep unrelated assets off the task classpath. The generator and fallback both resolve resources
+// from the classpath, including an optional history file if one is shipped.
+def toolResources = tasks.register('syncDefaultAnimationInputs', Sync) {
+    from('src/main/resources') {
+        include 'assets/ysmu/builtin/default/**', 'assets/ysmu/default-animation-history.json'
+    }
+    into layout.buildDirectory.dir('default-animation-tool/resources')
+}
+def indexFile = layout.buildDirectory.file('generated/resources/builtinIndex/assets/ysmu/default-animation-index.json')
+def generateContract = tasks.register('generateBuiltinDefaultContract', JavaExec) {
+    group = 'build'
+    description = 'Generates the default animation hashes for session negotiation and MXC deduplication.'
+    dependsOn compileTool
+    classpath = files(toolClasses, toolResources, toolClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.mxc.DefaultAnimationIndexTool')
+    args indexFile.get().asFile.absolutePath
+    outputs.file(indexFile)
+}
+
+// RawModelAssembler.java:576-618. Only generated data goes in the output. The folder sources remain editable.
+def builtinSources = layout.projectDirectory.dir('src/main/resources/assets/ysmu/builtin')
+def compiledSounds = layout.buildDirectory.dir('generated/resources/builtinSounds')
+def generateSounds = tasks.register('generateBuiltinSoundCandidates', JavaExec) {
+    dependsOn compileTool
+    classpath = files(toolClasses, toolResources, toolClasspath)
+    mainClass.set('com.fox.ysmu.model.resource.BuiltinSoundTool')
+    inputs.dir(builtinSources).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(compiledSounds)
+    args builtinSources.asFile.absolutePath, compiledSounds.get().asFile.absolutePath
+    maxHeapSize = '768m'
+    doFirst { project.delete(compiledSounds) }
+}
+
+// BuiltinModelIndexTool.java:193-235. On 1.7 keep the verified result for a cold, byte-identical
+// folder. Do not copy the staging file itself or replace the editable assets.
+def compiledModels = layout.buildDirectory.dir('generated/resources/builtinModels')
+def generateModels = tasks.register('generateBuiltinModels', JavaExec) {
+    group = 'build'
+    description = 'Compiles and reopens eligible bundled folder conversions with the runtime MXC writer.'
+    dependsOn compileTool, generateContract, generateSounds
+    classpath = files(toolClasses, toolResources, toolClasspath, compiledSounds,
+        layout.buildDirectory.dir('generated/resources/builtinIndex'))
+    mainClass.set('com.fox.ysmu.model.format.BuiltinMxcTool')
+    inputs.dir(builtinSources).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(compiledModels)
+    args builtinSources.asFile.absolutePath, compiledSounds.get().asFile.absolutePath,
+        compiledModels.get().asFile.absolutePath, temporaryDir.absolutePath
+    maxHeapSize = '768m'
+    doFirst { project.delete(compiledModels) }
+}
+
+tasks.named('processResources') {
+    from(generateSounds)
+    from(generateModels)
+    dependsOn generateContract
+    from(indexFile) { into 'assets/ysmu' }
+}

@@ -35,6 +35,7 @@ import com.fox.ysmu.diagnostics.ResourceTraceCheck;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.format.ModelIndexCache;
 import com.fox.ysmu.model.preview.GlobalPreviewCheck;
+import com.fox.ysmu.model.resource.mxc.RemoteModelStoreCheck;
 import com.fox.ysmu.model.storage.CacheMaintenance.Status;
 import com.fox.ysmu.nativebridge.AssetDirectoryCheck;
 import com.fox.ysmu.nativebridge.NativeCacheCoordinator;
@@ -52,8 +53,8 @@ import com.fox.ysmu.util.ThreadTools;
 /**
  * AtomicSharedCache.java:142-158,206-241 and CacheRootCoordinator.java:89-120,188-224. Run the actual JNI
  * owners in two independent game directories. No user cache, extracted native or singleton survives a check.
- * The default run requires the new library. Pass --legacy and the path to the previous ABI 3 library to
- * exercise its missing optional entry points in a fresh JVM.
+ * The default run requires the new library. Pass --legacy for an ABI 3 fixture without cache indexes or
+ * --previous-chunks for one with the indexes but without chunk pages. Both run in fresh JVMs.
  */
 public final class GlobalCacheCheck {
 
@@ -68,11 +69,19 @@ public final class GlobalCacheCheck {
     private static int passed;
 
     public static void main(String[] args) throws Exception {
-        if (args.length == 0 || args.length == 2 && args[0].equals("--legacy")) {
-            runIsolated(args.length == 0 ? null : Path.of(args[1]));
+        if (args.length == 0) {
+            runIsolated("current", null);
             return;
         }
-        if (args.length != 2) throw new IllegalArgumentException("Expected no arguments or --legacy <library>");
+        if (args.length != 2) throw new IllegalArgumentException(
+            "Expected no arguments, --legacy <library> or --previous-chunks <absolute library path>");
+        if (args[0].equals("--legacy") || args[0].equals("--previous-chunks")) {
+            Path library = Path.of(args[1]);
+            if (args[0].equals("--previous-chunks") && !library.isAbsolute())
+                throw new IllegalArgumentException("Expected an absolute path to the previous ABI 3 library");
+            runIsolated(args[0].substring(2), library.toRealPath());
+            return;
+        }
         Path base = Path.of(args[1]).toRealPath();
         if (!Path.of("").toRealPath().equals(base.resolve(args[0]))
             || !Files.isRegularFile(base.resolve("runtime.jar")))
@@ -84,9 +93,16 @@ public final class GlobalCacheCheck {
             switch (args[0]) {
                 case "legacy" -> legacy(root);
                 case "legacy-index" -> legacyIndex(root);
+                case "previous-chunks" -> {
+                    ChunkIndexCheck.run(base, true);
+                    GlobalCache.initialize(root);
+                    check(GlobalCache.enabled(), "previous ABI 3 retains the global cache after chunk fallback");
+                    RemoteModelStoreCheck.runShared(root.label());
+                }
                 case "peer" -> peer(base, root);
                 case "preferences-exit" -> pendingPreferences(base);
                 case "current" -> {
+                    ChunkIndexCheck.run(base, false);
                     preferenceShutdown(base);
                     PreferenceOverlayCheck.run(base);
                     interruptedAdmission(DirectoryAccess.ensureDirectory(base.resolve("coordination")));
@@ -96,6 +112,7 @@ public final class GlobalCacheCheck {
                     bakeReferences(base);
                     corruption(root);
                     GlobalPreviewCheck.run(root);
+                    RemoteModelStoreCheck.runShared(root.label());
                     GlobalBakeCheck.checkGlobal();
                     RemoteUsageCheck.run(root);
                 }
@@ -109,19 +126,19 @@ public final class GlobalCacheCheck {
 
     // Keep the Gradle-provided runtime classpath, even when it exceeds the Windows command line limit.
     // Each child extracts into its own working directory. The launcher can delete both after DLL unload.
-    private static void runIsolated(Path legacy) throws Exception {
+    private static void runIsolated(String mode, Path fixtureLibrary) throws Exception {
         Path base = Files.createTempDirectory(Files.createDirectories(Path.of("build")), "global-cache-")
             .toRealPath();
         try {
             var paths = new StringJoiner(" ");
-            if (legacy != null) {
+            if (fixtureLibrary != null) {
                 String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
                 String platform = os.startsWith("windows") ? "windows" : os.startsWith("linux") ? "linux" : "macos";
                 String arch = System.getProperty("os.arch").toLowerCase(Locale.ROOT);
                 String cpu = arch.equals("aarch64") || arch.equals("arm64") ? "aarch64" : "x86_64";
                 Path fixture = base.resolve("fixture");
                 Path folder = Files.createDirectories(fixture.resolve("assets/ysmu/native/" + platform + "-" + cpu));
-                Files.copy(legacy, folder.resolve(System.mapLibraryName("ysmu_native")));
+                Files.copy(fixtureLibrary, folder.resolve(System.mapLibraryName("ysmu_native")));
                 paths.add(fixture.toUri().toASCIIString());
             }
             for (String entry : System.getProperty("java.class.path").split(Pattern.quote(File.pathSeparator))) {
@@ -134,13 +151,13 @@ public final class GlobalCacheCheck {
                 // This jar only forwards the classpath.
             }
             // Coordinator and index share a failure flag. Test both missing exports on a fresh module.
-            if (legacy != null) await(start(base, "legacy-index"), 60);
-            await(start(base, legacy == null ? "current" : "legacy"), 240);
-            if (legacy != null) {
-                try (var extracted = Files.walk(base.resolve("legacy/config/ysmu/native"))) {
+            if (mode.equals("legacy")) await(start(base, "legacy-index"), 60);
+            await(start(base, mode), 240);
+            if (fixtureLibrary != null) {
+                try (var extracted = Files.walk(base.resolve(mode).resolve("config/ysmu/native"))) {
                     Path library = extracted.filter(path -> path.getFileName().toString()
                         .equals(System.mapLibraryName("ysmu_native"))).findFirst().orElseThrow();
-                    check(Files.mismatch(legacy, library) == -1, "loaded requested ABI 3 fixture");
+                    check(Files.mismatch(fixtureLibrary, library) == -1, "loaded requested ABI 3 fixture");
                 }
             }
         } finally {

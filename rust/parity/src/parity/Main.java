@@ -12,16 +12,18 @@ import java.util.List;
  * Entry point of the headless parity + benchmark harness.
  *
  * <p>
- * Run through {@code rust/parity/run.ps1}, which compiles this source tree with {@code javac}, builds
- * the classpath (mod classes + Minecraft + the Gradle dependency jars) and starts the JVM from the
- * repository root. Running from the repository root matters: {@code NativeLoader} extracts the
+ * Run through {@code gradlew nativeParity}. Gradle uses the project's classpath, including the same
+ * Commons Codec as the mod. Running from the repository root matters because {@code NativeLoader} extracts the
  * library into {@code config/ysmu/native/...} relative to the working directory, exactly like in game.
  *
  * <p>
  * Arguments: {@code --direct} skips the {@code NativeLoader} path and loads the newest DLL directly;
- * {@code --modules=zstd,png,webp,geometry,render} runs a subset.
+ * {@code --modules=blake3,zstd} runs a subset.
  */
 public final class Main {
+
+    private static final List<String> DEFAULT_MODULES =
+        Arrays.asList("zstd", "png", "webp", "geometry", "render", "blake3");
 
     private Main() {}
 
@@ -67,7 +69,7 @@ public final class Main {
             report.meta(
                 "warning",
                 "build/resources/main carries an older DLL than " + NativeBootstrap.freshestLibrary()
-                    + "; the run used the newest file directly. Run run.ps1 -Gradle for a packaged-artifact run.");
+                    + ". Loaded the newest file directly. Run nativeParity -PysmuNative=build to stage a fresh build.");
         }
 
         List<String> modules = selectedModules(modulesArgument);
@@ -99,6 +101,9 @@ public final class Main {
                         break;
                     case "render":
                         ParityRender.run(repo, report);
+                        break;
+                    case "blake3":
+                        ParityBlake3.run(repo, report);
                         break;
                     default:
                         report.fail(module, "unknown module", "", "", "", "not a harness module");
@@ -132,22 +137,19 @@ public final class Main {
     }
 
     private static String buildCommand(Path repo, List<String> modules, boolean direct) {
-        StringBuilder command = new StringBuilder("cd \"").append(repo)
-            .append("\"\n.\\rust\\parity\\run.ps1");
-        if (!modules.equals(Arrays.asList("zstd", "png", "webp", "geometry", "render"))) {
-            command.append(" -Modules ")
-                .append(String.join(",", modules));
-        }
-        if (direct) {
-            command.append(" -DirectLoad");
-        }
+        StringBuilder command = new StringBuilder("Set-Location -LiteralPath \"").append(repo)
+            .append("\"\n.\\gradlew.bat --offline --max-workers=2 --console=plain nativeParity");
+        List<String> args = new ArrayList<>();
+        if (!modules.equals(DEFAULT_MODULES)) args.add("--modules=" + String.join(",", modules));
+        if (direct) args.add("--direct");
+        if (!args.isEmpty()) command.append(" \"-PparityArgs=").append(String.join(" ", args)).append('"');
         return command.toString();
     }
 
     private static List<String> selectedModules(String argument) {
         List<String> requested;
         if (argument == null || argument.isEmpty()) {
-            requested = Arrays.asList("zstd", "png", "webp", "geometry", "render");
+            requested = DEFAULT_MODULES;
         } else {
             requested = new ArrayList<>();
             for (String part : argument.split(",")) {

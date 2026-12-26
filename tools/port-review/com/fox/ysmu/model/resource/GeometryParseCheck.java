@@ -1,6 +1,8 @@
 package com.fox.ysmu.model.resource;
 
 import com.fox.ysmu.nativebridge.NativePhysics;
+import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.resource.mxc.RecordingCheck;
 import com.fox.ysmu.client.render.PhysicsBonePose;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
@@ -216,8 +218,17 @@ public final class GeometryParseCheck {
         var variant = new RawYsmModel.RawTexture();
         variant.name = "alternate";
         variant.sourceFileName = "unrelated.png";
+        variant.width = variant.height = 8;
         variant.imageFormat = 2;
-        variant.data = pngBytes();
+        variant.data = pngBytes(0xffcc2200);
+        for (int role : new int[] { 1, 2 }) {
+            var component = new RawYsmModel.RawTexture.SubTexture();
+            component.specularType = role;
+            component.width = component.height = 8;
+            component.imageFormat = 2;
+            component.data = pngBytes(role == 1 ? 0xff8080ff : 0xff22bb44);
+            variant.subTextures.add(component);
+        }
         projectile.textures.put(variant.name, variant);
         for (boolean direct : new boolean[] { true, false }) {
             var model = RawYsmModelAdapter.toLegacyModelData(raw, "display", direct);
@@ -228,10 +239,167 @@ public final class GeometryParseCheck {
                 var expected = part.equals("projectile_arrow") ? "alternate.png" : "skin.png";
                 check(expected.equals(props.getDefaultTexture()), "target texture " + part + " direct=" + direct);
                 check(model.getTexture().containsKey(part + "_" + expected), "published texture " + part);
+                if (part.equals("projectile_arrow")) {
+                    var key = part + "_" + expected;
+                    check(Arrays.equals(model.getTexture().get(key), variant.data), "live projectile UV");
+                    for (var component : variant.subTextures) {
+                        check(Arrays.equals(model.getPbrComponents().get(key).get(component.specularType), component.data),
+                            "live projectile component " + component.specularType);
+                    }
+                }
                 check(Boolean.TRUE.equals(props.getForceCulling())
                     && props.getOriginVersion() == ModelOriginVersion.fromModVersion(raw.properties.originVer),
                     "target material settings " + part + " direct=" + direct);
             }
+        }
+        var firstProjectile = projectile.textures.values().iterator().next();
+        var firstVehicle = vehicle.textures.values().iterator().next();
+        check(!Arrays.equals(firstProjectile.data, variant.data) && !Arrays.equals(firstVehicle.data, variant.data),
+            "replacement texture pixels differ from the first entries");
+        checkReopenedMaterials(raw, variant, firstVehicle);
+        vehicle.textures.put(variant.name, variant);
+        checkReopenedMaterials(raw, variant, variant);
+        raw.properties.defaultTexture = "missing";
+        checkReopenedMaterials(raw, firstProjectile, firstVehicle);
+        checkReplacementSelection(raw, projectile.model, vehicle.model, variant, firstVehicle);
+    }
+
+    // ClientCatalogProjection.java:79-91. The first matching textured target owns all its resources.
+    // decoder.cc:1184-1197. A repeated single match in the v32 vector must survive both decoders.
+    private static void checkReplacementSelection(RawYsmModel raw, RawYsmModel.RawGeometry arrow,
+        RawYsmModel.RawGeometry boat, RawYsmModel.RawTexture variant, RawYsmModel.RawTexture skin) throws Exception {
+        var first = replacement(arrow, variant, "first", "minecraft:arrow");
+        var duplicate = replacement(boat, skin, "duplicate", "minecraft:arrow");
+        var later = replacement(boat, skin, "later", "arrow", "minecraft:arrow", "egg", "other:arrow", "egg");
+        var boatOnly = replacement(boat, skin, null, "boat", "#minecraft:boat");
+        var cart = replacement(arrow, variant, "cart", "boat", "minecraft:boat", "minecart");
+        var empty = replacement(boat, null, "empty", "minecraft:arrow");
+        raw.projectiles.clear();
+        raw.projectiles.put("empty", empty);
+        raw.projectiles.put("first", first);
+        raw.projectiles.put("duplicate", duplicate);
+        raw.projectiles.put("later", later);
+        raw.vehicles.clear();
+        raw.vehicles.put("boat", boatOnly);
+        raw.vehicles.put("cart", cart);
+        for (boolean direct : new boolean[] { false, true }) {
+            checkWinners(RawYsmModelAdapter.toLegacyModelData(raw, "display", direct), direct, first, later, boatOnly, cart);
+        }
+        raw.projectiles.remove("empty"); // The v32 replacement slot always contains a texture.
+        boolean saved = Config.ENABLE_RUST_NATIVE;
+        try (var payload = YSMBinarySerializer.serialize(raw, 32, true)) {
+            byte[] bytes = payload.toArray();
+            for (boolean nativeMode : new boolean[] { false, true }) {
+                Config.ENABLE_RUST_NATIVE = nativeMode;
+                try (var reader = new YSMBinaryDeserializer(bytes, 32)) {
+                    var copy = reader.deserializeKeepOpen();
+                    reader.parseYSMFooter(copy);
+                    check(copy.projectiles.size() == 3 && copy.vehicles.size() == 2,
+                        "preserve repeated v32 match native=" + nativeMode);
+                    checkWinners(RawYsmModelAdapter.toLegacyModelData(copy, "display", true), true,
+                        first, later, boatOnly, cart);
+                }
+            }
+        } finally {
+            Config.ENABLE_RUST_NATIVE = saved;
+        }
+        first.identifier = "minecraft:arrow";
+        first.matchIds = null;
+        var legacy = RawYsmModelAdapter.toLegacyFolderData(raw, "display");
+        check(legacy.getModel().containsKey("projectile_minecraft:arrow")
+            && !legacy.getReplacementDomains().containsKey("projectile_minecraft:arrow"),
+            "legacy identifier wins without borrowing a shadowed domain");
+    }
+
+    private static RawYsmModel.RawSubEntity replacement(RawYsmModel.RawGeometry geometry,
+        RawYsmModel.RawTexture texture, String clip, String... matches) {
+        var target = new RawYsmModel.RawSubEntity();
+        target.matchIds = matches;
+        target.model = geometry;
+        if (texture != null) target.textures.put(texture.name, texture);
+        if (clip != null) {
+            target.animationFiles.put("main", YSMFolderDeserializer.parseAnimations(
+                utf8("{\"animations\":{\"" + clip + "\":{\"loop\":true}}}"), false));
+            var file = new RawYsmModel.RawAnimationControllerFile();
+            YSMFolderDeserializer.parseAnimationControllers(
+                utf8("{\"animation_controllers\":{\"" + clip + "\":{\"states\":{\"default\":{}}}}}"), file.controllers);
+            target.animationControllerFiles.add(file);
+        }
+        return target;
+    }
+
+    private static void checkWinners(ModelData data, boolean direct, RawYsmModel.RawSubEntity first,
+        RawYsmModel.RawSubEntity later, RawYsmModel.RawSubEntity boat, RawYsmModel.RawSubEntity cart) throws Exception {
+        var keys = (direct ? data.getPreParsedGeometry().keySet() : data.getModel().keySet()).stream()
+            .filter(key -> key.startsWith("projectile_") || key.startsWith("vehicle_")).toList();
+        check(keys.equals(List.of("projectile_minecraft:arrow", "projectile_egg", "projectile_other:arrow",
+            "vehicle_boat", "vehicle_#minecraft:boat", "vehicle_minecart")), "winning replacement order " + keys);
+        check(data.getTexture().size() == keys.size() + 1, "one skin and no textures from shadowed targets");
+        var expected = List.of(first, later, later, boat, boat, cart);
+        for (int i = 0; i < keys.size(); i++) {
+            var key = keys.get(i);
+            var owner = expected.get(i);
+            var geometry = direct ? data.getPreParsedGeometry().get(key)
+                : Converter.fromJsonString(new String(data.getModel().get(key), StandardCharsets.UTF_8));
+            var properties = geometry.getMinecraftGeometry()[0].getProperties();
+            check(owner.model.identifier.equals(properties.getIdentifier()), "geometry owner " + key);
+            var kind = key.substring(0, key.indexOf('_'));
+            var domain = DefaultAnimationProfile.replacementDomain(kind, Arrays.asList(owner.matchIds));
+            check(domain.equals(data.getReplacementDomains().get(key)), "complete match domain " + key);
+            var texture = owner.textures.values().iterator().next();
+            var textureKey = key + "_" + properties.getDefaultTexture();
+            check(Arrays.equals(texture.data, data.getTexture().get(textureKey)), "UV owner " + key);
+            var components = data.getPbrComponents().get(textureKey);
+            check(components.size() == texture.subTextures.size(), "PBR count " + key);
+            for (var component : texture.subTextures) {
+                check(Arrays.equals(components.get(component.specularType), component.data), "PBR owner " + key);
+            }
+            var controller = data.getAnimation().get(kind + "_ctrl_" + key.substring(kind.length() + 1));
+            if (owner.animationFiles.isEmpty()) {
+                check(controller == null && !data.getAnimation().containsKey(key)
+                    && !data.getPreParsedAnimations().containsKey(key), "empty winner inherits no sibling files " + key);
+            } else {
+                var clips = direct ? data.getPreParsedAnimations().get(key)
+                    : YSMFolderDeserializer.parseAnimations(data.getAnimation().get(key), false);
+                var names = owner.animationFiles.get("main").animations.keySet();
+                check(clips.animations.keySet().equals(names), "clip owner " + key);
+                var file = new RawYsmModel.RawAnimationControllerFile();
+                YSMFolderDeserializer.parseAnimationControllers(controller, file.controllers);
+                check(file.controllers.keySet().equals(names), "controller owner " + key);
+            }
+        }
+    }
+
+    // The v32 replacement slot has no texture name. Check the actual UV and attached components after
+    // decoding and rebuilding the renderer's lookup keys, including the native-backed path when available.
+    private static void checkReopenedMaterials(RawYsmModel raw, RawYsmModel.RawTexture arrow,
+        RawYsmModel.RawTexture boat) throws Exception {
+        boolean saved = Config.ENABLE_RUST_NATIVE;
+        try (var payload = YSMBinarySerializer.serialize(raw, 32, true)) {
+            byte[] bytes = payload.toArray();
+            for (boolean nativeMode : new boolean[] { false, true }) {
+                Config.ENABLE_RUST_NATIVE = nativeMode;
+                try (var reader = new YSMBinaryDeserializer(bytes, 32)) {
+                    var copy = reader.deserializeKeepOpen();
+                    reader.parseYSMFooter(copy);
+                    var data = RawYsmModelAdapter.toLegacyModelData(copy, "display", true);
+                    for (String part : List.of("projectile_arrow", "vehicle_boat")) {
+                        var expected = part.equals("projectile_arrow") ? arrow : boat;
+                        var properties = data.getPreParsedGeometry().get(part).getMinecraftGeometry()[0].getProperties();
+                        var key = part + "_" + properties.getDefaultTexture();
+                        var label = part + " default=" + raw.properties.defaultTexture + " native=" + nativeMode;
+                        check(Arrays.equals(data.getTexture().get(key), expected.data), "reopened UV " + label);
+                        var components = data.getPbrComponents().get(key);
+                        check(components.size() == expected.subTextures.size(), "reopened PBR count " + label);
+                        for (var component : expected.subTextures) {
+                            check(Arrays.equals(components.get(component.specularType), component.data),
+                                "reopened PBR " + component.specularType + " " + label);
+                        }
+                    }
+                }
+            }
+        } finally {
+            Config.ENABLE_RUST_NATIVE = saved;
         }
     }
 
@@ -995,7 +1163,12 @@ public final class GeometryParseCheck {
     }
 
     private static byte[] pngBytes() throws IOException {
+        return pngBytes(0);
+    }
+
+    private static byte[] pngBytes(int pixel) throws IOException {
         BufferedImage image = new BufferedImage(8, 8, BufferedImage.TYPE_INT_ARGB);
+        image.setRGB(0, 0, pixel);
         try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             ImageIO.write(image, "png", out);
             return out.toByteArray();

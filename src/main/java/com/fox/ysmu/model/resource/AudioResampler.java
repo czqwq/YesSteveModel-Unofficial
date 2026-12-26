@@ -79,12 +79,17 @@ final class AudioResampler {
                 output = dot(filters[base]);
             } else {
                 double part = (double) (scaled % RATE) / RATE;
-                output = (float) cubic(
-                    dot(filters[base]),
-                    dot(filters[base + 1]),
-                    dot(filters[base + 2]),
-                    dot(filters[base + 3]),
-                    part);
+                output = interpolate(base, part);
+                // Java 8 HotSpot can choose a different NaN sign when the four sums are interleaved.
+                // Preserve the original scalar evaluation for non-finite PCM, including overflow.
+                if (!Float.isFinite(output)) {
+                    output = (float) cubic(
+                        dot(filters[base]),
+                        dot(filters[base + 1]),
+                        dot(filters[base + 2]),
+                        dot(filters[base + 3]),
+                        part);
+                }
             }
             encoder.accept(output);
             produced++;
@@ -102,6 +107,33 @@ final class AudioResampler {
             if (cursor == history.length) cursor = 0;
         }
         return sum;
+    }
+
+    // codec/audio.cc:956-968,1000-1022,1040-1067. The 1.7 Java implementation shares one
+    // traversal of the PCM window across the four phases. Split at the ring boundary to keep
+    // each float accumulation in tap order and widen only the completed sums for interpolation.
+    private float interpolate(int base, double part) {
+        float[] first = filters[base];
+        float[] second = filters[base + 1];
+        float[] third = filters[base + 2];
+        float[] fourth = filters[base + 3];
+        float a = 0, b = 0, c = 0, d = 0;
+        int split = history.length - index;
+        for (int i = 0; i < split; i++) {
+            float sample = history[index + i];
+            a += sample * first[i];
+            b += sample * second[i];
+            c += sample * third[i];
+            d += sample * fourth[i];
+        }
+        for (int i = split; i < first.length; i++) {
+            float sample = history[i - split];
+            a += sample * first[i];
+            b += sample * second[i];
+            c += sample * third[i];
+            d += sample * fourth[i];
+        }
+        return (float) cubic(a, b, c, d, part);
     }
 
     private static int gcd(int a, int b) {

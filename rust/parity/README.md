@@ -2,8 +2,7 @@
 
 This directory proves that the Rust acceleration layer (`rust/ysmu_native`, loaded through
 `com.fox.ysmu.nativebridge.*`) produces **exactly the same result** as the shipped Java implementations,
-and measures the speedup. It is a plain `javac` + `java` program because the mod has no Gradle test
-source set/task that can load the engine headlessly.
+and measures their throughput. Gradle's `nativeParity` task runs these checks without launching Minecraft.
 
 Nothing here is part of the mod jar and nothing writes outside `rust/parity/out/` (the only other writes
 are `NativeLoader`'s own `config/ysmu/native/...` extraction when the packaged-artifact path is used,
@@ -14,6 +13,7 @@ exactly as in game).
 | module | Java reference | Rust module | assertion |
 | --- | --- | --- | --- |
 | `zstd` | `rip/ysm/zstd/ZstdUtil` + `rip/ysm/algorithms/YsmZstd` | `NativeCodecs` (M1) | both cross-decode directions byte-identical, the `YsmZstd` wire frame round-trips with each implementation forced, bounded decompression declines oversized frames, every facade declines when `Config.EnableRustNative=false` |
+| `blake3` | `org.apache.commons.codec.digest.Blake3` | `NativeBlake3` | exact 32-byte digests for full arrays, slices and ordered file segments, invalid ranges, interrupt handling, configuration fallback and recovery |
 | `png` | `javax.imageio.ImageIO` | `NativeImages` (M2) | every built-in PNG decodes to the exact `ImageIO.getRGB` ARGB pixels; `encodePng` output decodes back to the same pixels |
 | `geometry` | `Converter.fromJsonString` → `RawGeometryTree.parseHierarchy` → `GeoBuilder.constructGeoModel` | `NativeGeometry.bake` → `.blob` → `NativeGeometryReader.read` (M3) | order-sensitive, field-for-field, raw-f32-bit equality of the whole `GeoModel` graph for every built-in geometry document; `NativeGeometry.info` counts/flags |
 | `render` | `IGeoRenderer.renderCube` loop driven from one `NativeGeometryReader` model | `NativeDrawGroups.emit` (M4) | raw `Tessellator` int arrays byte-identical per (bone, cube filter) draw group under a deterministic pose |
@@ -21,105 +21,52 @@ exactly as in game).
 Benchmarks for every module are printed next to the parity result (MiB/s, ms/model, vertices/ms) and the
 whole run is written to `out/report.md`.
 
-## Prerequisites
-
-- Windows with PowerShell 5.1+ (the script uses plain PowerShell, no modules).
-- A JDK: `java` and `javac` on `PATH` (tested with Zulu OpenJDK 25).
-- The project has been built once, so these exist:
-  - `build/classes/java/main` (compiled mod + engine classes)
-  - `build/resources/main` (resources; may or may not carry the native DLL)
-  - `build/rfg/recompiled_minecraft-1.7.10.jar` (deobfuscated + patched Minecraft 1.7.10)
-- The Gradle module cache at `D:\gradle_cache\caches\modules-2\files-2.1` (hard-coded at the top of
-  `run.ps1`; edit if your cache lives elsewhere).
-- Rust toolchain only if you want to rebuild the native layer (the harness can still run on the last
-  built DLL in `build/resources/main`).
-
 ## Commands
 
-From the repository root:
+Use the repository Gradle wrapper with the project's runtime classpath. The reference digest comes from
+Commons Codec 1.19.0 in `dependencies.gradle`. The legacy `run.ps1` selects older versions lacking BLAKE3.
 
 ```powershell
-# 1. First time / after Java changes: compile the mod classes and stage the native artifact.
-#    (processResources copies the pre-distributed DLL from native/ into build/resources/main; add
-#    -PysmuNative=build to rebuild the host DLL from rust/ with cargo first.)
-.\gradlew.bat compileJava processResources --console=plain --offline
+# Run all modules with the prebuilt library for this platform.
+.\gradlew.bat --offline --max-workers=2 --console=plain nativeParity
 
-# 2. Run every module: prints the ASCII table and writes out/report.md.
-.\rust\parity\run.ps1
+# Run just the digest comparison.
+.\gradlew.bat --offline --max-workers=2 --console=plain nativeParity "-PparityArgs=--modules=blake3"
 
-# Subsets while a milestone is in progress:
-.\rust\parity\run.ps1 -Modules zstd,png
-.\rust\parity\run.ps1 -Modules geometry
-.\rust\parity\run.ps1 -Modules render
+# Rebuild the host library with Cargo before running all modules.
+.\gradlew.bat --offline --max-workers=2 --console=plain -PysmuNative=build nativeParity
 
-# Rebuild the host Rust cdylib through Gradle first (packaged-artifact path, the one the jar ships):
-.\rust\parity\run.ps1 -Gradle
-
-# Load rust/target/release/ysmu_native.dll directly with System.load instead of NativeLoader:
-.\rust\parity\run.ps1 -DirectLoad
+# Run the Rust crate tests separately.
+.\gradlew.bat --offline --max-workers=2 --console=plain cargoTest
 ```
 
-Rust-side tests (unit + corpus tests of the crate) are separate:
+### Zstd range coverage
 
-```powershell
-cd rust
-cargo test --release
-```
+Upstream `natives/Zstd.java:18–29` and `modules/codec/src/codec/zstd.cc:131–141` compress the selected
+bytes. The `zstd` module compares native frames for slices and exact-size inputs. The tests cover the
+last byte, 4 KiB, 64 KiB and 128 KiB boundaries, empty and overflowing ranges and configuration changes.
+The protocol check borrows padded arrays containing real geometry, animation and texture data. It verifies
+that each implementation preserves the source and produces the same wire frame as its own full-array path,
+then decodes that frame with the other implementation.
 
-The build also exposes the harness as Gradle tasks (same sources, project runtime classpath instead of
-the cache scan, `processResources` first so the packaged DLL is the one under test; add
-`-PysmuNative=build` to test a freshly built one):
+Windows x86_64 requires the native range entry. On other platforms an older ABI 3 library can produce a
+`PENDING` row for the optional entry. The protocol check still runs with the existing full-array codec.
 
-```powershell
-.\gradlew.bat nativeParity --console=plain --offline
-# subset / direct-load, forwarded to the harness switches:
-.\gradlew.bat nativeParity -PparityArgs="--modules=zstd,png" --console=plain --offline
-```
+### BLAKE3 coverage
 
-`run.ps1` is the lower-level entry point and is the one that writes `out/classpath.txt`; both write the
-same `out/report.md`.
+Upstream `util/BufferHash.java:12–25` and `natives/Blake3.java:31–39,73–81` hash the exact requested
+bytes. The JNI copy boundary is 4096 bytes. YSMU also checks for cancellation every 64 KiB when computing
+an MXC file digest. The harness tests lengths immediately before, at and after both boundaries, including
+slices with a nonzero offset and slices ending at the last byte. The cancellation check confirms an
+already interrupted caller keeps its interrupt flag, ordinary chunk digests still work and the next
+operation succeeds after the flag is cleared. The segmented entry is checked against the exact
+concatenation, including empty pieces, rejected null segments and 16,384 JNI references.
 
-On Windows the zstd C dependency is built through the MSVC toolchain and uses `%TMP%`/`%TEMP%` for
-intermediate files; if `LNK1104` appears, point those at `rust\target\tmp`:
-
-```powershell
-$env:TMP = "$PWD\target\tmp"; $env:TEMP = $env:TMP; $env:TMPDIR = $env:TMP
-cargo build --release
-```
-
-## How the classpath is built
-
-`run.ps1` assembles the classpath itself; `out/classpath.txt` records the exact result of the last run.
-
-Fixed entries:
-
-```
-build/classes/java/main
-build/resources/main
-build/generated/rust-resources          (only if present; staged native resource dir)
-build/rfg/recompiled_minecraft-1.7.10.jar
-```
-
-Dependency jars are discovered under `D:\gradle_cache\caches\modules-2\files-2.1` by group/artifact with
-the versions the mod is built against or Minecraft 1.7.10 ships (see the `$dependencies` table in
-`run.ps1`):
-
-| group | artifact | version |
-| --- | --- | --- |
-| com.fasterxml.jackson.core | jackson-databind / jackson-core / jackson-annotations | 2.9.0 |
-| com.fasterxml.jackson.datatype | jackson-datatype-jsr310 | 2.9.0 |
-| com.google.code.gson | gson | 2.10.1 (falls back to 2.11.0 / 2.8.0 / 2.2.4) |
-| com.google.guava | guava | 17.0 |
-| org.apache.commons | commons-lang3 | 3.12.0 |
-| commons-io | commons-io | 2.4 |
-| javax.vecmath | vecmath | 1.5.2 |
-| it.unimi.dsi | fastutil | 8.5.18 |
-| org.apache.logging.log4j | log4j-api / log4j-core | 2.0-beta9-fixed |
-| commons-codec | commons-codec | 1.9 |
-| org.lwjgl.lwjgl | lwjgl / lwjgl_util | 2.9.x (classes only; no GL context is ever created) |
-
-If a jar is missing the script fails with the exact `group:artifact` so the cache can be checked. To
-change a version, edit the `Versions` array of that row.
+The Windows x86_64 build must return a native digest. An older library on other platforms can lack the
+optional ABI 3 entries. This produces a `PENDING` row for the missing capability. The throughput tests use the same
+capped 4 MiB model, texture and synthetic corpus on both paths and checks every timed result against
+the Java reference. The full-array benchmark enables cancellation checks. The segmented benchmark
+uses the source importer’s ordinary non-interruptible updates.
 
 ## Which native library is loaded
 
@@ -132,23 +79,19 @@ The harness prefers the shipping path but never proves a stale artifact:
 2. Otherwise (the usual case while a milestone is being iterated on: `cargo build` produced a newer DLL
    than Gradle copied) it `System.load`s the newest DLL directly and flips `NativeLoader`'s private
    `attempted`/`available` fields so the public facades treat the layer as available. The report marks
-   this as `direct-load (packaged artifact stale)` and warns to rerun with `-Gradle` for the packaged run.
+   this as `direct-load (packaged artifact stale)` and warns to rerun with `-PysmuNative=build` for the packaged run.
 
-Either way the ABI handshake is checked (`NativeLoader.nVersion()` vs `NativeLoader.ABI_VERSION`); an ABI
-mismatch is reported as an environment error, not as a parity failure. For the final report run
-`.\rust\parity\run.ps1 -Gradle` so the packaged-artifact path is the one being proven.
+Both paths compare `NativeLoader.nVersion()` with `NativeLoader.ABI_VERSION`. Check the reported
+library path and loading mode before interpreting the measurements.
 
 ## Output
 
 ```
 out/report.md                 the benchmark + parity table with environment, command and details
-out/run.log                   console log of the last run
-out/classpath.txt             exact classpath of the last run
 out/geometry-mismatches.txt   per-model first difference when geometry parity fails (for the M3 owner)
-out/classes/                  javac output (regenerated every run)
 ```
 
-`out/` is generated; it can be left uncommitted. `run.ps1` deletes and recreates `out/classes` each run.
+`out/` contains generated files and can be left uncommitted.
 
 Status meanings:
 

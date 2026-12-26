@@ -11,13 +11,18 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.function.Consumer;
 
+import com.fox.ysmu.diagnostics.MolangTrace;
+import com.fox.ysmu.diagnostics.RuntimeTrace;
 import com.fox.ysmu.expression.frontend.MolangFrontend;
 import com.fox.ysmu.expression.frontend.MolangFrontend.SourceFailure;
 import com.fox.ysmu.expression.frontend.MolangFrontend.SourceLocation;
 import com.fox.ysmu.expression.frontend.MolangFrontend.SourceMode;
 import com.fox.ysmu.expression.frontend.MolangFrontendException;
+import com.fox.ysmu.model.catalog.ModelScanReport.Diagnostic;
+import com.fox.ysmu.model.catalog.ModelScanReport.Kind;
 import com.fox.ysmu.model.resource.ModelOriginVersion;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimation;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationControllerFile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationFile;
@@ -25,7 +30,6 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawControllerState;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawDataFile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawKeyframe;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawProperties;
-import com.fox.ysmu.ysmu;
 
 /**
  * RawModelAssembler.java:125-131,256-285,332-367,655-665. Raw folder animation times are in seconds,
@@ -33,21 +37,56 @@ import com.fox.ysmu.ysmu;
  */
 final class MxcProgramWriter {
 
+    // AnimationBuilder.java:119-127 and MolangFrontend.java:95-117. ExpressionValue payloads
+    // depend on the exact source, not its diagnostic path. The 1.7 default-clip comparison
+    // re-encodes raw channels. Reuse only successful EXPRESSION bytes within this model writer.
+    // Bound both the entry count and retained source/payload sizes for large custom animations.
+    private static final int MAX_EXPRESSIONS = 256;
+    private static final int MAX_EXPRESSION_BYTES = 4096;
+    private final Map<String, byte[]> expressions = new LinkedHashMap<>(16, 0.75f, true) {
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
+            return size() > MAX_EXPRESSIONS;
+        }
+    };
+
     private final MolangFrontend frontend = new MolangFrontend();
     private final boolean historical;
     private final boolean mergeLines;
     private final Consumer<SourceFailure> diagnostics;
 
-    MxcProgramWriter(RawProperties properties) {
-        this(
-            properties,
-            failure -> ysmu.LOG.warn(
-                "Recovered Molang at {} segment {} offset {}: {}",
-                failure.location()
-                    .value(),
+    // CatalogReconciler.java:312-320 and MolangTrace.java:9-18. Source details belong to the
+    // global animation trace, even when re-lowering a raw model to compare default clip bytes.
+    MxcProgramWriter(RawYsmModel model) {
+        this(model.properties, model.modelId, ignored -> {});
+    }
+
+    MxcProgramWriter(RawProperties properties, String source, Consumer<Diagnostic> sink) {
+        this(properties, failure -> {
+            // RawModelDiagnostic.java:25-28 preserves the coordinates even with tracing disabled.
+            var location = failure.location()
+                .value();
+            MolangTrace.parseFailure(
+                RuntimeTrace.clientIfStarted(),
+                source,
+                location,
                 failure.segmentIndex(),
                 failure.sourceOffset(),
-                failure.detail()));
+                failure.detail());
+            sink.accept(
+                new Diagnostic(
+                    Kind.MOLANG_SYNTAX_DEGRADED,
+                    location,
+                    failure.detail(),
+                    failure.segmentIndex(),
+                    failure.sourceOffset()));
+        });
+    }
+
+    // AnimationBuilder.java:38-40 does not report standalone builds without a model source.
+    MxcProgramWriter(RawProperties properties) {
+        this(properties, ignored -> {});
     }
 
     MxcProgramWriter(RawProperties properties, Consumer<SourceFailure> diagnostics) {
@@ -71,8 +110,13 @@ final class MxcProgramWriter {
     }
 
     private MxcProto program(String source, SourceMode mode, String path) throws IOException {
+        return program(source, mode, path, diagnostics);
+    }
+
+    private MxcProto program(String source, SourceMode mode, String path, Consumer<SourceFailure> report)
+        throws IOException {
         try {
-            return encoded(frontend.compileModelSource(source, mode, new SourceLocation(path), diagnostics));
+            return encoded(frontend.compileModelSource(source, mode, new SourceLocation(path), report));
         } catch (MolangFrontendException failure) {
             throw new IOException("Cannot lower Molang source: " + failure.getMessage(), failure);
         }
@@ -100,6 +144,7 @@ final class MxcProgramWriter {
     byte[] functions(Map<String, RawDataFile> files) throws IOException {
         var strings = new MxcProto();
         for (var entry : files.entrySet()) {
+            MxcContainerWriter.checkInterrupted();
             String name = entry.getKey();
             var body = new String(entry.getValue().data, StandardCharsets.UTF_8);
             strings.entry(1, name, program(body, SourceMode.USER_FUNCTION, "functions/" + name).encode());
@@ -131,13 +176,26 @@ final class MxcProgramWriter {
         for (var file : controllers) controllerFile(definition, "main", file);
     }
 
+    // AnimationBuilder.java:49-52,63-67 and ProgramSourcePath.java:15-21,64-66. Keep the
+    // relative source verbatim and encode user-controlled names within the diagnostic path.
+    static String animationPath(RawAnimationFile file, String set, String name) {
+        return Objects.requireNonNullElse(file.sourceName, set) + "#animation/" + segment(name);
+    }
+
+    private static String segment(String name) {
+        return name.replace("%", "%25")
+            .replace("/", "%2F");
+    }
+
     // AnimationBuilder.java:43-138. Sort named records only. Keyframe and instruction order is authored data.
     private void animationFile(MxcProto definition, String name, RawAnimationFile file, String domain)
         throws IOException {
         if (file.animations.isEmpty()) return;
         var animations = new MxcProto();
         for (var animation : new TreeMap<>(file.animations).values()) {
-            byte[] payload = animation(animation, name + "#animation/" + animation.name).encode();
+            MxcContainerWriter.checkInterrupted();
+            byte[] payload = animation(animation, animationPath(file, name, animation.name)).encode();
+            MxcContainerWriter.checkInterrupted();
             // RawModelAssembler.java:264-271. Only the exact accepted payload in this domain may be inherited.
             if (!DefaultAnimationProfile.builtin()
                 .accepts(domain, animation.name, payload)) {
@@ -170,12 +228,12 @@ final class MxcProgramWriter {
         var animation = named(source.name);
         ticks(animation, 2, source.length);
         animation.number(3, loop);
-        if (source.blendWeight != null) animation.message(4, expression(source.blendWeight, path + "/blend-weight"));
+        if (source.blendWeight != null) expression(animation, 4, source.blendWeight, path + "/blend-weight");
         var bones = new ArrayList<>(source.boneAnimations);
         bones.sort(Comparator.comparing(bone -> bone.boneName));
         for (var bone : bones) {
             var channel = named(bone.boneName);
-            var bonePath = path + "/bone/" + bone.boneName;
+            var bonePath = path + "/bone/" + segment(bone.boneName);
             keyframes(channel, 2, bone.rotation, bonePath + "/rotation");
             keyframes(channel, 3, bone.position, bonePath + "/position");
             keyframes(channel, 4, bone.scale, bonePath + "/scale");
@@ -198,27 +256,50 @@ final class MxcProgramWriter {
     }
 
     private void keyframes(MxcProto channel, int field, List<RawKeyframe> frames, String path) throws IOException {
+        if (frames.isEmpty()) return;
+        var key = new MxcProto();
         for (int index = 0; index < frames.size(); index++) {
             var frame = frames.get(index);
-            var key = new MxcProto();
             ticks(key, 1, frame.timestamp);
             key.number(2, frame.interpolationMode == 2 ? 2 : 1);
             // BoneKeyFrameList.java:69-90. The port keeps single-sided values in postData. MXC uses pre.
-            vector(key, 3, frame.hasPreData ? frame.preData : frame.postData, path + "/" + index + "/pre/");
-            if (frame.hasPreData) vector(key, 4, frame.postData, path + "/" + index + "/post/");
+            vector(key, 3, frame.hasPreData ? frame.preData : frame.postData, path, index, "/pre/");
+            if (frame.hasPreData) vector(key, 4, frame.postData, path, index, "/post/");
             channel.message(field, key);
+            key.reset();
         }
     }
 
-    private void vector(MxcProto key, int tag, Object[] values, String path) throws IOException {
-        if (values.length != 1 && values.length != 3) throw new IOException("Invalid animation vector at " + path);
-        for (int i = 0; i < values.length; i++) key.message(tag, expression(values[i], path + i));
+    private void vector(MxcProto key, int tag, Object[] values, String path, int frame, String side)
+        throws IOException {
+        if (values.length != 1 && values.length != 3)
+            throw new IOException("Invalid animation vector at " + path + "/" + frame + side);
+        for (int i = 0; i < values.length; i++) {
+            // Literal keyframes need neither a source location nor a temporary ExpressionValue builder.
+            if (values[i] instanceof Number number) key.numericExpression(tag, number.floatValue());
+            else expression(key, tag, values[i], path + "/" + frame + side + i);
+        }
     }
 
-    private MxcProto expression(Object value, String path) throws IOException {
-        if (value instanceof Number number) return new MxcProto().scalar(1, number.floatValue());
-        if (value instanceof String text) return new MxcProto().message(2, program(text, SourceMode.EXPRESSION, path));
-        throw new IOException("Invalid expression value at " + path);
+    private void expression(MxcProto target, int tag, Object value, String path) throws IOException {
+        if (value instanceof Number number) {
+            target.numericExpression(tag, number.floatValue());
+            return;
+        }
+        if (!(value instanceof String text)) throw new IOException("Invalid expression value at " + path);
+        byte[] payload = expressions.get(text);
+        if (payload == null) {
+            var failures = new ArrayList<SourceFailure>();
+            payload = new MxcProto().message(2, program(text, SourceMode.EXPRESSION, path, failures::add))
+                .encode();
+            if (!failures.isEmpty()) {
+                // A recovered statement must be reported for every authored occurrence with its own path.
+                failures.forEach(diagnostics);
+            } else if ((long) text.length() * Character.BYTES + payload.length <= MAX_EXPRESSION_BYTES) {
+                expressions.put(text, payload);
+            }
+        }
+        target.bytes(tag, payload);
     }
 
     // AnimationControllerBuilder.java:45-123. Controller files are maps, animation and transition lists
@@ -226,6 +307,7 @@ final class MxcProgramWriter {
     private void controllerFile(MxcProto definition, String name, RawAnimationControllerFile file) throws IOException {
         var controllers = new MxcProto();
         for (var entry : new TreeMap<>(file.controllers).entrySet()) {
+            MxcContainerWriter.checkInterrupted();
             var source = entry.getValue();
             var controller = new MxcProto().text(1, entry.getKey())
                 .text(2, Objects.requireNonNullElse(source.initialState, "default"));

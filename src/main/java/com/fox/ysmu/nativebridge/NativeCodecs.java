@@ -20,6 +20,7 @@ package com.fox.ysmu.nativebridge;
 public final class NativeCodecs {
 
     private static final String MODULE = "codec";
+    private static volatile boolean compressRangeUnavailable;
 
     private NativeCodecs() {}
 
@@ -61,7 +62,27 @@ public final class NativeCodecs {
         }
     }
 
+    /** Upstream natives/Zstd.java:18-29 borrows a slice. Older ABI 3 libraries can still compress whole arrays. */
+    public static byte[] zstdCompressRange(byte[] source, int offset, int length, int level) {
+        if (source == null || offset < 0
+            || length <= 0
+            || offset > source.length - length
+            || compressRangeUnavailable
+            || !NativeLoader.moduleUsable(MODULE)) return null;
+        try {
+            return zstdCompressRangeNative(source, offset, length, level);
+        } catch (UnsatisfiedLinkError missingOptionalEntry) {
+            compressRangeUnavailable = true;
+            return null;
+        } catch (Throwable failure) {
+            NativeLoader.onModuleFailure(MODULE, failure);
+            return null;
+        }
+    }
+
     private static native byte[] zstdDecompressNative(byte[] source, int maxOutputBytes);
 
     private static native byte[] zstdCompressNative(byte[] source, int level);
+
+    private static native byte[] zstdCompressRangeNative(byte[] source, int offset, int length, int level);
 }

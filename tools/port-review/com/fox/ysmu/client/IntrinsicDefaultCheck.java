@@ -31,6 +31,7 @@ import com.fox.ysmu.model.catalog.CatalogLocation;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.resource.LegacyArrow;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationIndexCheck;
 import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
@@ -56,6 +57,7 @@ public final class IntrinsicDefaultCheck {
     }
 
     private static void run() throws Exception {
+        DefaultAnimationIndexCheck.run();
         var manifest = Objects.requireNonNull(IntrinsicDefaultCheck.class.getResource("/" + DIRECTORY + "ysm.json"));
         var folder = Path.of(manifest.toURI()).getParent();
         var original = ClientModelManager.readBuiltinDefault(manifest);

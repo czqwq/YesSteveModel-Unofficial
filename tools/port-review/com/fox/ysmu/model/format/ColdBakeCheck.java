@@ -46,9 +46,15 @@ public final class ColdBakeCheck {
         check(!custom.equals(original), "13 fixture has a distinct source identity");
         Files.writeString(manifest, custom);
 
+        Path notice = ServerModelManager.BUILT.resolve("notice.txt");
+        check(Files.notExists(notice), "13 first extraction starts without a notice");
         long coldStarted = System.nanoTime();
         ServerModelManager.reloadPacks();
         long coldMs = (System.nanoTime() - coldStarted) / 1_000_000L;
+        checkInventories("cold");
+        String shippedNotice = Files.readString(notice);
+        check(!shippedNotice.isEmpty(), "13 first extraction writes the notice");
+        var noticeTime = Files.getLastModifiedTime(notice);
         long coldWrites = ModelCacheWriter.legacyWrites() + ModelCacheWriter.openYsmWrites();
         long coldReuses = ModelCacheWriter.legacyReuses() + ModelCacheWriter.openYsmReuses();
         int coldFiles = cacheFileCount();
@@ -63,6 +69,8 @@ public final class ColdBakeCheck {
         long hotStarted = System.nanoTime();
         ServerModelManager.reloadPacks();
         long hotMs = (System.nanoTime() - hotStarted) / 1_000_000L;
+        checkInventories("hot");
+        check(noticeTime.equals(Files.getLastModifiedTime(notice)), "13 unchanged notice is left in place");
         long hotWrites = ModelCacheWriter.legacyWrites() + ModelCacheWriter.openYsmWrites();
         int hotFiles = cacheFileCount();
         check(hotWrites == 0, "13 hot reload does not re-bake (" + hotWrites + ")");
@@ -73,10 +81,13 @@ public final class ColdBakeCheck {
                 + " writes=" + hotWrites
                 + " cacheFiles=" + hotFiles);
 
+        Files.writeString(notice, "outdated notice");
         Files.writeString(manifest, custom.replace("Cold bake fixture", "Cold bake fixture 2"));
         long changedStarted = System.nanoTime();
         ServerModelManager.reloadPacks();
         long changedMs = (System.nanoTime() - changedStarted) / 1_000_000L;
+        checkInventories("changed");
+        check(shippedNotice.equals(Files.readString(notice)), "13 changed notice is restored before capture");
         long changedWrites = ModelCacheWriter.legacyWrites() + ModelCacheWriter.openYsmWrites();
         check(changedWrites > 0, "13 changed source invalidates and re-bakes (" + changedWrites + ")");
         check(hasModel("cold_model"), "13 changed source keeps the custom model registered");
@@ -84,6 +95,13 @@ public final class ColdBakeCheck {
             "[YSMU-PERF] cold bake changedMs=" + changedMs
                 + " writes=" + changedWrites
                 + " cacheFiles=" + cacheFileCount());
+    }
+
+    // CatalogReconciler.java:95-119. This standalone fixture has custom, auth and builtin roots.
+    private static void checkInventories(String run) {
+        long captures = ModelScanWork.treeCaptureCount();
+        check(captures == 3, "13 " + run + " reload captures one inventory per root (" + captures + ")");
+        check(ModelScanWork.fallbackWalkCount() == 0, "13 " + run + " all scanners replay their inventory");
     }
 
     private static boolean hasModel(String name) {

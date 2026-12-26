@@ -45,7 +45,8 @@ public final class PlayerPhysics {
         try {
             var result = PhysicsRawParser
                 .parse(file, MixelMessage.utf8(json), pose, geometry, new MolangFrontend(), failure -> {
-                    // CatalogReconciler.java:295-322 preserves offsets even for a recovered expression.
+                    // CatalogReconciler.java:295-322 preserves offsets for recovered expressions.
+                    // MolangTrace.java:9-18 only exposes those details in a global animation trace.
                     MolangTrace.parseFailure(
                         RuntimeTrace.clientIfStarted(),
                         model,
@@ -62,7 +63,6 @@ public final class PlayerPhysics {
                             failure.detail(),
                             failure.segmentIndex(),
                             failure.sourceOffset()));
-                    ysmu.LOG.warn("Physics expression in {}: {}", file, failure);
                 });
             for (var missing : result.unanchoredMode2Bodies()) {
                 var bone = result.definition()

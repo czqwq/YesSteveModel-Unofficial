@@ -79,7 +79,7 @@ public final class YSMSoundManager {
 
     /** 模型自定义音效注册表：modelKey::name → 主模型 id（按需解密的来源）。 */
     private static final Map<String, ResourceLocation> SOUND_SOURCES = new ConcurrentHashMap<>();
-    /** 评审 15：已为当前连接预暖音效的模型，避免每次 tick 重复整包解密。 */
+    /** Explicit prefetch requests only. Target loading and ordinary playback do not depend on this set. */
     private static final Set<ResourceLocation> PREFETCHED = ConcurrentHashMap.newKeySet();
     /** 已按需解密的模型音效字节：modelKey::name → OGG bytes（内存驻留，不落盘明文）。 */
     private static final Map<String, ModelSoundAsset> SOUND_FILES = new ConcurrentHashMap<>();
@@ -819,16 +819,17 @@ public final class YSMSoundManager {
     }
 
     /**
-     * 后台线程预暖（geo/anim 懒加载同源解密时调用）：把从加密客户端缓存解出的
-     * 模型音效字节填入内存缓存，首次播放不再走主线程解密（消除 ~0.5s 首播卡顿）。
-     */
-    /**
-     * 评审 15：只对已确认需要的模型（本地玩家当前选择）预暖音效。后台读取加密客户端缓存并解密一次，
-     * 首次播放不再在客户端线程上等待整包解密；同一连接同一模型只尝试一次，失败后下一次选择再试。
+     * Explicit prefetch for callers that need a sound before its model is drawn. Normal render requests
+     * populate the same assets from the target read, as in ModelRenderTargetLoader.java:435-446.
+     * TargetSoundResources.java:54-69 only accesses declared sounds. Do not mark an absent declaration
+     * as prefetched: its owner may still be publishing the catalog.
      */
     public static void prefetchModelSounds(ResourceLocation mainId) {
         if (mainId == null || !ClientModelAccess.permitsRuntimeContent(mainId)
             || !ClientModelManager.hasReloadableClientCache(mainId)
+            || SOUND_SOURCES.entrySet()
+                .stream()
+                .noneMatch(entry -> mainId.equals(entry.getValue()) && !SOUND_FILES.containsKey(entry.getKey()))
             || !PREFETCHED.add(mainId)) {
             return;
         }
@@ -861,20 +862,39 @@ public final class YSMSoundManager {
 
     public static void cacheModelSounds(ResourceLocation mainId, RawYsmModel raw) {
         if (raw == null || raw.soundFiles == null || raw.soundFiles.isEmpty()) return;
-        String identity = raw.properties.stableModelId;
-        if (identity == null || identity.isEmpty()) identity = raw.modelId;
-        // VerifiedChunkAccess.java:74-80. Bind the container while this verified registration still owns the
-        // sound. The later audio thread must never re-resolve it through a replacement using the same model id.
-        var remote = ClientModelManager.remoteContainer(ModelIdUtil.getParentModelId(mainId));
-        // Native projector.cc:1125-1154 uses the ordinal of each sorted sound to seed Vorbis conversion.
-        int ordinal = 0;
-        for (String name : new TreeSet<>(raw.soundFiles.keySet())) {
-            var sf = raw.soundFiles.get(name);
-            if (sf == null || sf.data == null || sf.data.length == 0) continue;
-            String key = mainId + "::" + name;
-            int serial = SoundMediaGeneration.serial(identity, ++ordinal);
-            SOUND_FILES.put(key, new ModelSoundAsset(identity, sf, serial, remote));
-            SOUND_SOURCES.put(key, mainId);
+        new TargetSounds(raw).install(mainId);
+    }
+
+    /**
+     * ModelRenderTargetLoader.java:442-446,561-564 and TargetSoundResources.java:54-69. The 1.7 cache
+     * supplies whole encoded files. Carry only those references with a pending target, never the full
+     * model or a copy of the media in the reusable catalog projection.
+     */
+    public static final class TargetSounds {
+
+        private final String identity;
+        private final Map<String, RawYsmModel.RawDataFile> files;
+
+        public TargetSounds(RawYsmModel raw) {
+            String stable = raw.properties.stableModelId;
+            identity = stable == null || stable.isEmpty() ? raw.modelId : stable;
+            files = raw.soundFiles;
+        }
+
+        public void install(ResourceLocation mainId) {
+            // VerifiedChunkAccess.java:74-80. Bind the container while this verified registration still
+            // owns the sound. A later playback must not re-resolve it through a same-id replacement.
+            var remote = ClientModelManager.remoteContainer(ModelIdUtil.getParentModelId(mainId));
+            // Native projector.cc:1125-1154 seeds Vorbis conversion by sorted sound ordinal.
+            int ordinal = 0;
+            for (String name : new TreeSet<>(files.keySet())) {
+                var sf = files.get(name);
+                if (sf == null || sf.data == null || sf.data.length == 0) continue;
+                String key = mainId + "::" + name;
+                int serial = SoundMediaGeneration.serial(identity, ++ordinal);
+                SOUND_FILES.put(key, new ModelSoundAsset(identity, sf, serial, remote));
+                SOUND_SOURCES.put(key, mainId);
+            }
         }
     }
 

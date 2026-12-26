@@ -54,6 +54,7 @@ import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.mixin.client.RenderLivingInvoker;
 import com.fox.ysmu.mixin.client.RendererLivingEntityInvoker;
+import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
@@ -224,16 +225,9 @@ public final class VehicleRenderer {
         return candidates;
     }
 
-    /** Whether a pack's declared match id names one of the candidate entity ids. */
+    /** ModelIdUtil.java:64-85. Use the same default namespace as the ordered target projection. */
     private static boolean matchNames(String declared, List<String> candidates) {
-        String normalized = declared.startsWith("#") ? declared.substring(1) : declared;
-        normalized = normalized.toLowerCase(Locale.ROOT);
-        for (String candidate : candidates) {
-            if (candidate.equals(normalized)) {
-                return true;
-            }
-        }
-        return false;
+        return candidates.contains(RawYsmModelAdapter.replacementEntityId(declared));
     }
 
     /**
@@ -355,11 +349,7 @@ public final class VehicleRenderer {
         // takes a frame or two, during which this returns false and the vehicle is drawn vanilla - which is the
         // correct fallback rather than an invisible vehicle.
         ModelTargetRetention.request(entity, modelId);
-        ClientModelManager.ensureGeometry(modelId);
-        var mainId = ModelIdUtil.getMainId(modelId);
-        ClientModelManager.ensureAnimations(mainId);
-        // ModelRenderTargetLoader.java:500-502. Installing the animation domain can withdraw this match.
-        if (ClientModelManager.animationsPending(mainId) || !declared.contains(match)) return null;
+        if (!ClientModelManager.prepareReplacement(modelId, geoId, declared, match)) return null;
         GeoModel model = GeckoLibCache.getInstance()
             .getGeoModels()
             .get(geoId);

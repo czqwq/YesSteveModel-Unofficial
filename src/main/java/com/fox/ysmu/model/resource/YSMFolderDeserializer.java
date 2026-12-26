@@ -1,7 +1,9 @@
 package com.fox.ysmu.model.resource;
 
+import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -13,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -25,6 +28,9 @@ import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.catalog.ModelScanReport.Diagnostic;
 import com.fox.ysmu.model.catalog.ModelScanReport.Kind;
 import com.fox.ysmu.model.catalog.ModelScanReport.RawSourceFailure;
+import com.fox.ysmu.model.format.ZipModelFormat.Archive;
+import com.fox.ysmu.model.format.ZipModelFormat.Layout;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.resource.mxc.PlayerPhysics;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.storage.StorageFile;
@@ -71,6 +77,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
     private static final String DEFAULT_LANGUAGE_PATH = "lang";
 
     private ModelHashCanonicalizer sources;
+    private Map<String, byte[]> capturedFiles;
     private final Map<String, String> readFilesMd5Map = new TreeMap<>();
     private final Path rootPath;
     private final boolean forExport;
@@ -90,8 +97,24 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return List.copyOf(diagnostics);
     }
 
+    // RawModelAssembler.java:256-267,466-475,667-669 retains recovered syntax even when
+    // the comparison removes the clip. Keep it with this import's audio and physics diagnostics.
+    public void filterDefaultAnimations(String source) throws IOException {
+        DefaultAnimationProfile.filterImported(model, source, diagnostics::add);
+    }
+
     public YSMFolderDeserializer(Path sourcePath) throws IOException {
         this(sourcePath, false);
+    }
+
+    /**
+     * RawModelImporter.java:41-50 and CaptureData.java:86-106. The 1.7 scanner owns the extracted ZIP
+     * until parsing finishes. A normal directory must still observe changes between repeated reads.
+     */
+    public static YSMFolderDeserializer forStagedArchive(Archive archive) throws IOException {
+        var parser = new YSMFolderDeserializer(archive.root());
+        if (archive.isZip() && archive.layout() == Layout.MODERN) parser.capturedFiles = new HashMap<>();
+        return parser;
     }
 
     /**
@@ -128,6 +151,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
         } finally {
             // Release original bytes before the 1.7 scanner bakes its JSON or encrypted binary payload.
             sources = null;
+            if (capturedFiles != null) capturedFiles.clear();
         }
     }
 
@@ -170,6 +194,15 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (relativePath == null || relativePath.isEmpty()) {
             return null;
         }
+        if (capturedFiles != null) {
+            byte[] captured = capturedFiles.get(relativePath);
+            if (captured != null) {
+                // RawModelSource.java:41-48 records every role. CaptureData.java:106 lends a read-only
+                // view. On 1.7 each sourceJson or PNG can escape as a mutable public array.
+                sources.addOwned(role, relativePath, captured);
+                return captured.clone();
+            }
+        }
         String normalizedRelative = normalizeResourcePath(relativePath);
         Path target = this.rootPath.resolve(normalizedRelative)
             .normalize();
@@ -177,10 +210,13 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return null;
         }
         byte[] data = StorageFile.readAllBytes(target, StorageFile.Target.MODEL);
-        sources.add(role, relativePath, data);
+        // Unlike Directory.java:121-145's reusable view, this fresh array belongs to this import.
+        // Parsers only read it, and deserialize() releases sources before returning the model to callers.
+        sources.addOwned(role, relativePath, data);
         if (!this.readFilesMd5Map.containsKey(normalizedRelative)) {
             this.readFilesMd5Map.put(normalizedRelative, md5Hex(data));
         }
+        if (capturedFiles != null) capturedFiles.put(relativePath, data);
         return data;
     }
 
@@ -321,7 +357,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     byte[] avatarData = forExport ? requiredResource(author.avatar, "avatar")
                         : readResource(author.avatar, "avatar");
                     if (avatarData != null) {
-                        author.avatarImage = parseImage(author.name, avatarData);
+                        author.avatarImage = parseImage(author.name, ModelImageConverter.avatarToPng(avatarData));
                     }
                 }
                 this.model.metadata.authors.add(author);
@@ -460,7 +496,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
             data = readResource("background/" + id + ".png", role);
         }
         if (data != null) {
-            this.model.properties.backgroundImages.add(parseImage(id, data));
+            this.model.properties.backgroundImages.add(parseImage(id, ModelImageConverter.toPng(data, id)));
         }
     }
 
@@ -712,6 +748,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
         JsonArray bones = findGeometryBones(root);
         if (bones != null) {
+            CubeBuilder builder = new CubeBuilder(geometry);
             for (JsonElement boneElem : bones) {
                 if (!boneElem.isJsonObject()) {
                     continue;
@@ -741,7 +778,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                         // M-02:把 JSON 立方体烘焙成二进制的 face 列表，否则 OpenYSM 二进制同步
                         // 载荷(YSMBinarySerializer.writeGeometry 只写 bones/cubes/faces)会退化成
                         // 一个没有任何几何的模型。
-                        bone.cubes.add(parseCube(geometry, cubeElem.getAsJsonObject(), boneInflate, boneMirror));
+                        bone.cubes.add(parseCube(builder, cubeElem.getAsJsonObject(), boneInflate, boneMirror));
                     }
                 }
                 geometry.bones.add(bone);
@@ -756,21 +793,21 @@ public class YSMFolderDeserializer implements AutoCloseable {
      *
      * <p>
      * {@code mirror} 在上游是<b>两个</b>不同的东西，不能合成一个布尔值
-     * （{@code tmp/YesSteveModel-dev-1.20/format/parser/GeoBuilder.java}）：
+     * （{@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/format/parser/GeoBuilder.java}）
      * <ul>
-     * <li><b>布局</b>：{@code mirroredLayout = boneMirror || cube.mirror}（{@code GeoBuilder.java:120}），决定每个方向
-     * 使用哪一组顶点序——镜像布局下 west/east 必然交换，up/down 只在逐面 uv 分支交换（{@code addPerFaceQuads:142-157}），
-     * box uv 分支不交换 up/down（{@code addBoxQuads:169-183}）；</li>
-     * <li><b>贴图与法线</b>：只跟 <b>cube 自己的</b> {@code mirror}（{@code cubeMirror}，{@code GeoBuilder.java:122,125}
-     * 传入、{@code GeoQuad} 的 {@code mirrorIn} 与 {@code CubeBuilder.addQuad:282-285} 消费），控制 u 方向是否翻转
-     * 以及法线 x 分量是否取反（{@code Direction.createNormal:251-253}）。</li>
+     * <li>{@code mirroredLayout = boneMirror || cube.mirror}（{@code GeoBuilder.java:122}）决定每个方向
+     * 使用哪一组顶点。镜像布局下 west/east 必然交换，up/down 只在逐面 uv 分支交换（{@code addPerFaceQuads:140-157}），
+     * box uv 分支不交换 up/down（{@code addBoxQuads:160-195}）。</li>
+     * <li>贴图与法线只跟随 <b>cube 自己的</b> {@code mirror}（{@code GeoBuilder.java:124,127}），
+     * 决定 u 方向是否翻转（{@code CubeBuilder.addQuad:285-290}）以及法线 x 分量是否取反
+     * （{@code Direction.createNormal:254-256}）。</li>
      * </ul>
      * 修复前这里把二者合并成一个 {@code mirror}（且是“cube 覆盖 bone”而不是上游的“或”）：bone 声明 mirror、cube
      * 未声明时，legacy 通道（原样转发 JSON，客户端引擎按上游语义渲染）与 OpenYSM 二进制通道（这里烘焙）会得到相反的
      * 东/西、上/下面 UV 方向与法线符号；逐面 uv + cube 自身 mirror 的 up/down 面也少了一次顶点组交换。
      */
-    private static RawYsmModel.RawCube parseCube(RawYsmModel.RawGeometry geometry, JsonObject cubeObj,
-        float boneInflate, boolean boneMirror) {
+    private static RawYsmModel.RawCube parseCube(CubeBuilder builder, JsonObject cubeObj, float boneInflate,
+        boolean boneMirror) {
         RawYsmModel.RawCube cube = new RawYsmModel.RawCube();
 
         float inflate = cubeObj.has("inflate") ? cubeObj.get("inflate")
@@ -800,271 +837,143 @@ public class YSMFolderDeserializer implements AutoCloseable {
         if (uvElem == null || uvElem.isJsonNull()) {
             return cube;
         }
-        JsonObject faceUvs;
-        boolean boxUv;
+        // GeoBuilder.java:111-128,290-320. Build and transform the eight corners once per cube.
+        // Each 1.7 RawFace owns mutable positions, so copy the selected coordinates into its existing arrays.
+        builder.setCorners(x / 16f, (x + width) / 16f, y / 16f, (y + height) / 16f, z / 16f, (z + depth) / 16f, bake);
         if (uvElem.isJsonArray()) {
-            JsonArray uvArray = uvElem.getAsJsonArray();
-            float uvX = uvArray.size() > 0 ? uvArray.get(0)
-                .getAsFloat() : 0f;
-            float uvY = uvArray.size() > 1 ? uvArray.get(1)
-                .getAsFloat() : 0f;
-            faceUvs = createBoxUv(
-                uvX,
-                uvY,
-                (float) Math.floor(size[0]),
-                (float) Math.floor(size[1]),
-                (float) Math.floor(size[2]));
-            boxUv = true;
+            JsonArray uv = uvElem.getAsJsonArray();
+            float u = uvComponent(uv, 0);
+            float v = uvComponent(uv, 1);
+            float dx = (float) Math.floor(size[0]);
+            float dy = (float) Math.floor(size[1]);
+            float dz = (float) Math.floor(size[2]);
+            // GeoBuilder.java:160-195 passes box UVs as numbers. Preserve the 1.7 binary face order.
+            builder.bakeFace(cube, bake, cubeMirror, CubeFace.NORTH, CubeFace.NORTH, u + dz, v + dz, dx, dy);
+            builder.bakeFace(cube, bake, cubeMirror, CubeFace.SOUTH, CubeFace.SOUTH, u + dz + dx + dz, v + dz, dx, dy);
+            builder.bakeFace(
+                cube,
+                bake,
+                cubeMirror,
+                CubeFace.EAST,
+                mirroredLayout ? CubeFace.WEST : CubeFace.EAST,
+                u,
+                v + dz,
+                dz,
+                dy);
+            builder.bakeFace(
+                cube,
+                bake,
+                cubeMirror,
+                CubeFace.WEST,
+                mirroredLayout ? CubeFace.EAST : CubeFace.WEST,
+                u + dz + dx,
+                v + dz,
+                dz,
+                dy);
+            builder.bakeFace(cube, bake, cubeMirror, CubeFace.UP, CubeFace.UP, u + dz, v, dx, dz);
+            builder.bakeFace(cube, bake, cubeMirror, CubeFace.DOWN, CubeFace.DOWN, u + dz + dx, v + dz, dx, -dz);
         } else if (uvElem.isJsonObject()) {
-            faceUvs = uvElem.getAsJsonObject();
-            boxUv = false;
-        } else {
-            return cube;
+            JsonObject faces = uvElem.getAsJsonObject();
+            for (CubeFace face : CubeFace.ORDER) {
+                if (!hasObject(faces, face.key)) continue;
+                JsonObject data = faces.getAsJsonObject(face.key);
+                JsonArray uv = hasArray(data, "uv") ? data.getAsJsonArray("uv") : null;
+                JsonArray uvSize = hasArray(data, "uv_size") ? data.getAsJsonArray("uv_size") : null;
+                builder.bakeFace(
+                    cube,
+                    bake,
+                    cubeMirror,
+                    face,
+                    mirroredLayout ? face.mirrored() : face,
+                    uvComponent(uv, 0),
+                    uvComponent(uv, 1),
+                    uvComponent(uvSize, 0),
+                    uvComponent(uvSize, 1));
+            }
         }
-
-        // Every face keeps its own uv data; the layout switch moves which corner group that direction is drawn on.
-        bakeFace(
-            cube,
-            faceUvs,
-            "north",
-            boxUv,
-            mirroredLayout,
-            cubeMirror,
-            x,
-            y,
-            z,
-            width,
-            height,
-            depth,
-            geometry,
-            bake);
-        bakeFace(
-            cube,
-            faceUvs,
-            "south",
-            boxUv,
-            mirroredLayout,
-            cubeMirror,
-            x,
-            y,
-            z,
-            width,
-            height,
-            depth,
-            geometry,
-            bake);
-        bakeFace(
-            cube,
-            faceUvs,
-            "east",
-            boxUv,
-            mirroredLayout,
-            cubeMirror,
-            x,
-            y,
-            z,
-            width,
-            height,
-            depth,
-            geometry,
-            bake);
-        bakeFace(
-            cube,
-            faceUvs,
-            "west",
-            boxUv,
-            mirroredLayout,
-            cubeMirror,
-            x,
-            y,
-            z,
-            width,
-            height,
-            depth,
-            geometry,
-            bake);
-        bakeFace(cube, faceUvs, "up", boxUv, mirroredLayout, cubeMirror, x, y, z, width, height, depth, geometry, bake);
-        bakeFace(
-            cube,
-            faceUvs,
-            "down",
-            boxUv,
-            mirroredLayout,
-            cubeMirror,
-            x,
-            y,
-            z,
-            width,
-            height,
-            depth,
-            geometry,
-            bake);
         return cube;
     }
 
-    private static void bakeFace(RawYsmModel.RawCube cube, JsonObject faceUvs, String faceType, boolean boxUv,
-        boolean mirroredLayout, boolean cubeMirror, float x, float y, float z, float width, float height, float depth,
-        RawYsmModel.RawGeometry geometry, CubeBakeTransform bake) {
-        if (!hasObject(faceUvs, faceType)) {
-            return;
-        }
-        JsonObject faceData = faceUvs.getAsJsonObject(faceType);
-        float[] uv = getFloatArray(faceData, "uv", 2);
-        float[] uvSize = getFloatArray(faceData, "uv_size", 2);
+    private static float uvComponent(JsonArray values, int index) {
+        return values != null && values.size() > index ? values.get(index)
+            .getAsFloat() : 0f;
+    }
 
-        float textureWidth = geometry.textureWidth > 0f ? geometry.textureWidth : 64f;
-        float textureHeight = geometry.textureHeight > 0f ? geometry.textureHeight : 64f;
-        float u0 = uv[0] / textureWidth;
-        float v0 = uv[1] / textureHeight;
-        float u1 = (uv[0] + uvSize[0]) / textureWidth;
-        float v1 = (uv[1] + uvSize[1]) / textureHeight;
-        // Upstream's GeoQuad: the horizontal uv order and the normal's x sign follow the cube's OWN mirror flag
-        // (GeoBuilder.java:282-285 `mirror ? {u1..} : {u2..}`, :251-253 `createNormal(boolean mirror)`), not the
-        // bone's. The layout switch below is what combines the two flags.
-        if (!cubeMirror) {
-            float swap = u0;
-            u0 = u1;
-            u1 = swap;
-        }
+    /** GeoBuilder.java:140-195,241-256. Indices into p1..p8, in this port's cached face order. */
+    private enum CubeFace {
 
-        float[] rawNormal;
-        switch (faceType) {
-            case "west":
-                rawNormal = new float[] { -1f, 0f, 0f };
-                break;
-            case "east":
-                rawNormal = new float[] { 1f, 0f, 0f };
-                break;
-            case "north":
-                rawNormal = new float[] { 0f, 0f, -1f };
-                break;
-            case "south":
-                rawNormal = new float[] { 0f, 0f, 1f };
-                break;
-            case "up":
-                rawNormal = new float[] { 0f, 1f, 0f };
-                break;
-            default:
-                rawNormal = new float[] { 0f, -1f, 0f };
-                break;
-        }
-        if (cubeMirror) {
-            // GeoQuad flips only the x component of the direction normal when its mirrorIn is true.
-            rawNormal[0] = -rawNormal[0];
+        NORTH("north", 0, 0, -1, 2, 6, 4, 0),
+        SOUTH("south", 0, 0, 1, 7, 3, 1, 5),
+        EAST("east", 1, 0, 0, 6, 7, 5, 4),
+        WEST("west", -1, 0, 0, 3, 2, 0, 1),
+        UP("up", 0, 1, 0, 3, 7, 6, 2),
+        DOWN("down", 0, -1, 0, 0, 4, 5, 1);
+
+        private static final CubeFace[] ORDER = values();
+        private final String key;
+        private final float nx, ny, nz;
+        private final int[] corners;
+
+        CubeFace(String key, float nx, float ny, float nz, int... corners) {
+            this.key = key;
+            this.nx = nx;
+            this.ny = ny;
+            this.nz = nz;
+            this.corners = corners;
         }
 
-        float x1 = x / 16f;
-        float x2 = (x + width) / 16f;
-        float y1 = y / 16f;
-        float y2 = (y + height) / 16f;
-        float z1 = z / 16f;
-        float z2 = (z + depth) / 16f;
+        // Per-face UV swaps up/down as well as east/west. Box UV only swaps east/west.
+        private CubeFace mirrored() {
+            return switch (this) {
+                case EAST -> WEST;
+                case WEST -> EAST;
+                case UP -> DOWN;
+                case DOWN -> UP;
+                default -> this;
+            };
+        }
+    }
 
-        float[] p1 = { x1, y1, z1 };
-        float[] p2 = { x1, y1, z2 };
-        float[] p3 = { x1, y2, z1 };
-        float[] p4 = { x1, y2, z2 };
-        float[] p5 = { x2, y1, z1 };
-        float[] p6 = { x2, y1, z2 };
-        float[] p7 = { x2, y2, z1 };
-        float[] p8 = { x2, y2, z2 };
+    /** Local to a single geometry, as in GeoBuilder.java:96-100,276-335. */
+    private static final class CubeBuilder {
 
-        float[][] points = new float[][] { p1, p2, p3, p4, p5, p6, p7, p8 };
-        float[][] corners = faceCorners(faceType, points, mirroredLayout, boxUv);
+        private final float textureWidth;
+        private final float textureHeight;
+        private final float[][] points = new float[8][3];
 
-        RawYsmModel.RawFace face = new RawYsmModel.RawFace();
-        if (bake == null) {
-            face.normal = rawNormal;
-            for (int i = 0; i < 4; i++) {
-                face.positions[i] = corners[i];
-            }
-        } else {
-            bake.rotateNormal(rawNormal, face.normal);
-            for (int i = 0; i < 4; i++) {
-                bake.apply(corners[i], face.positions[i]);
+        private CubeBuilder(RawYsmModel.RawGeometry geometry) {
+            textureWidth = geometry.textureWidth > 0f ? geometry.textureWidth : 64f;
+            textureHeight = geometry.textureHeight > 0f ? geometry.textureHeight : 64f;
+        }
+
+        private void setCorners(float x1, float x2, float y1, float y2, float z1, float z2, CubeBakeTransform bake) {
+            for (int i = 0; i < points.length; i++) {
+                float[] point = points[i];
+                point[0] = (i & 4) == 0 ? x1 : x2;
+                point[1] = (i & 2) == 0 ? y1 : y2;
+                point[2] = (i & 1) == 0 ? z1 : z2;
+                if (bake != null) bake.apply(point);
             }
         }
-        face.u = new float[] { u0, u1, u1, u0 };
-        face.v = new float[] { v0, v0, v1, v1 };
-        cube.faces.add(face);
-    }
 
-    /**
-     * The four corners one face direction is drawn on, in the order the engine's {@code GeoQuad} consumes them.
-     * {@code points} is the cube's p1..p8 in the engine's numbering (1/3/5/7 are the min-x plane, 5..8 the max-x one,
-     * exactly as the port engine's {@code GeoCube.createFromPojoCube:209-237} names them; the server bake uses the same
-     * order here).
-     * <p>
-     * In a mirrored layout the corner group moves to the opposite side. Upstream has <b>two</b> variants and they
-     * differ: per-face uv swaps west/east <b>and</b> up/down
-     * ({@code GeoBuilder.addPerFaceQuads:149-156}), box uv swaps only west/east
-     * ({@code addBoxQuads:176-183}) - the port engine's {@code GeoCube} carries the same split
-     * ({@code :329-396} per-face, {@code :476-531} box), so this must not be generalised into one rule.
-     */
-    private static float[][] faceCorners(String faceType, float[][] points, boolean mirroredLayout, boolean boxUv) {
-        String direction = mirroredLayout ? layoutDirection(faceType, boxUv) : faceType;
-        switch (direction) {
-            case "west":
-                return new float[][] { points[3], points[2], points[0], points[1] };
-            case "east":
-                return new float[][] { points[6], points[7], points[5], points[4] };
-            case "north":
-                return new float[][] { points[2], points[6], points[4], points[0] };
-            case "south":
-                return new float[][] { points[7], points[3], points[1], points[5] };
-            case "up":
-                return new float[][] { points[3], points[7], points[6], points[2] };
-            default:
-                return new float[][] { points[0], points[4], points[5], points[1] };
+        private void bakeFace(RawYsmModel.RawCube cube, CubeBakeTransform bake, boolean cubeMirror, CubeFace direction,
+            CubeFace layout, float u, float v, float width, float height) {
+            RawYsmModel.RawFace face = new RawYsmModel.RawFace();
+            float u0 = u / textureWidth;
+            float u1 = (u + width) / textureWidth;
+            face.u[0] = face.u[3] = cubeMirror ? u0 : u1;
+            face.u[1] = face.u[2] = cubeMirror ? u1 : u0;
+            face.v[0] = face.v[1] = v / textureHeight;
+            face.v[2] = face.v[3] = (v + height) / textureHeight;
+            face.normal[0] = cubeMirror ? -direction.nx : direction.nx;
+            face.normal[1] = direction.ny;
+            face.normal[2] = direction.nz;
+            if (bake != null) bake.rotateNormal(face.normal);
+            for (int i = 0; i < 4; i++) {
+                System.arraycopy(points[layout.corners[i]], 0, face.positions[i], 0, 3);
+            }
+            cube.faces.add(face);
         }
-    }
-
-    /**
-     * The corner group a face uses in a mirrored layout: west/east always swap; up/down swap only for per-face uv
-     * (upstream {@code addBoxQuads:176-183} keeps them in place), north/south never do.
-     */
-    private static String layoutDirection(String faceType, boolean boxUv) {
-        switch (faceType) {
-            case "west":
-                return "east";
-            case "east":
-                return "west";
-            case "up":
-                return boxUv ? "up" : "down";
-            case "down":
-                return boxUv ? "down" : "up";
-            default:
-                return faceType;
-        }
-    }
-
-    /** 把 box-uv 数组形式(uv 偏移 + 尺寸)展开成六个面的 uv 节点。 */
-    private static JsonObject createBoxUv(float uvX, float uvY, float dx, float dy, float dz) {
-        JsonObject uv = new JsonObject();
-        uv.add("north", createFaceUvNode(uvX + dz, uvY + dz, dx, dy));
-        uv.add("south", createFaceUvNode(uvX + dz + dx + dz, uvY + dz, dx, dy));
-        uv.add("east", createFaceUvNode(uvX, uvY + dz, dz, dy));
-        uv.add("west", createFaceUvNode(uvX + dz + dx, uvY + dz, dz, dy));
-        uv.add("up", createFaceUvNode(uvX + dz, uvY, dx, dz));
-        uv.add("down", createFaceUvNode(uvX + dz + dx, uvY + dz, dx, -dz));
-        return uv;
-    }
-
-    private static JsonObject createFaceUvNode(float u, float v, float width, float height) {
-        JsonObject node = new JsonObject();
-        JsonArray uv = new JsonArray();
-        // t41:JsonArray.add 只接受 JsonElement,float 不会隐式转换(dev 树曾因此 BUILD FAILED)。
-        // 这里用 box 成 Number 的 JsonPrimitive 显式构造,与仓库既有写法一致
-        // (RawYsmModelAdapter.java:650 的 new JsonPrimitive((Number) value)、:467 的
-        // new JsonPrimitive((double) value));写进去的仍是原来的四个 float 值。
-        uv.add(new JsonPrimitive(Float.valueOf(u)));
-        uv.add(new JsonPrimitive(Float.valueOf(v)));
-        JsonArray size = new JsonArray();
-        size.add(new JsonPrimitive(Float.valueOf(width)));
-        size.add(new JsonPrimitive(Float.valueOf(height)));
-        node.add("uv", uv);
-        node.add("uv_size", size);
-        return node;
     }
 
     private RawYsmModel.RawAnimationFile parseAnimations(byte[] data) {
@@ -1094,6 +1003,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 // whole OpenYSM binary channel. See RawYsmModel.RawAnimation#animSpeed.
                 animation.animSpeed = getPrimitiveText(animObj, "anim_speed");
                 animation.animTimeUpdate = getPrimitiveText(animObj, "anim_time_update");
+                animation.hasParticleEffects = animObj.has("particle_effects");
                 if (animObj.has("blend_weight") && !animObj.get("blend_weight")
                     .isJsonNull()) {
                     JsonElement blend = animObj.get("blend_weight");
@@ -1147,6 +1057,21 @@ public class YSMFolderDeserializer implements AutoCloseable {
         return duration == 0 ? Float.MAX_VALUE / 20f : duration;
     }
 
+    private record TimedKeyframe(float timestamp, Map.Entry<String, JsonElement> source) {}
+
+    private static final Float ZERO_COMPONENT = 0f;
+
+    // BoneKeyFrameList.java:33-38,57-90 and AnimationBuilder.java:106-116 only build the authored
+    // vectors. The 1.7 transport stores a single value in postData and exposes a mutable zero preData.
+    // Share only the immutable boxed zeros, never the array or the decoded source values.
+    private static RawYsmModel.RawKeyframe decodedFrame(Object[] pre, Object[] post) {
+        var frame = new RawYsmModel.RawKeyframe(
+            pre == null ? new Object[] { ZERO_COMPONENT, ZERO_COMPONENT, ZERO_COMPONENT } : pre,
+            post);
+        frame.hasPreData = pre != null;
+        return frame;
+    }
+
     /** BoneKeyFrameList.java:28-94 normalizes scalar, vector/easing and pre/post/lerp_mode keyframes. */
     private static void parseChannelToKeyframes(JsonObject boneObj, String channel,
         List<RawYsmModel.RawKeyframe> target) {
@@ -1155,27 +1080,26 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return;
         }
         if (!channelElem.isJsonObject()) {
-            RawYsmModel.RawKeyframe keyframe = new RawYsmModel.RawKeyframe();
-            keyframe.timestamp = 0f;
-            keyframe.interpolationMode = 0;
-            keyframe.hasPreData = false;
-            keyframe.postData = molangArray(channelElem);
-            target.add(keyframe);
+            target.add(decodedFrame(null, molangArray(channelElem)));
             return;
         }
 
-        List<Map.Entry<String, JsonElement>> entries = new ArrayList<>(
-            channelElem.getAsJsonObject()
-                .entrySet());
-        entries.sort((left, right) -> Float.compare(parseTimestamp(left.getKey()), parseTimestamp(right.getKey())));
-        for (Map.Entry<String, JsonElement> entry : entries) {
+        // BoneKeyFrameList.java:43-53 parses each timestamp once and sorts on its numeric value.
+        // Keep the 1.7 reader's chronological value validation, including ties in source order.
+        var source = channelElem.getAsJsonObject()
+            .entrySet();
+        List<TimedKeyframe> entries = new ArrayList<>(source.size());
+        for (var entry : source) {
             float timestamp = parseTimestamp(entry.getKey());
-            if (timestamp < 0f) {
-                continue;
-            }
-            RawYsmModel.RawKeyframe keyframe = new RawYsmModel.RawKeyframe();
-            keyframe.timestamp = timestamp;
-            keyframe.interpolationMode = 0;
+            if (timestamp < 0f) continue;
+            entries.add(new TimedKeyframe(timestamp, entry));
+        }
+        entries.sort((left, right) -> Float.compare(left.timestamp, right.timestamp));
+        if (target instanceof ArrayList<?>frames) frames.ensureCapacity(entries.size());
+        for (var timed : entries) {
+            var entry = timed.source;
+            Object[] preData = null;
+            int interpolationMode = 0;
             JsonElement value = entry.getValue();
             if (value != null && value.isJsonObject()) {
                 JsonObject valueObj = value.getAsJsonObject();
@@ -1183,23 +1107,22 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     .isJsonNull();
                 var easing = valueObj.get(vector ? "easing" : "lerp_mode");
                 if (easing != null && easing.isJsonPrimitive() && "catmullrom".equalsIgnoreCase(easing.getAsString()))
-                    keyframe.interpolationMode = 2;
+                    interpolationMode = 2;
                 if (vector) {
-                    keyframe.postData = molangArray(valueObj.get("vector"));
+                    value = valueObj.get("vector");
                 } else {
                     boolean pre = valueObj.has("pre") && !valueObj.get("pre")
                         .isJsonNull();
                     boolean post = valueObj.has("post") && !valueObj.get("post")
                         .isJsonNull();
                     if (!pre && !post) throw new IllegalArgumentException("Expected pre or post at " + entry.getKey());
-                    keyframe.hasPreData = pre && post;
-                    if (keyframe.hasPreData) keyframe.preData = molangArray(valueObj.get("pre"));
-                    keyframe.postData = molangArray(valueObj.get(post ? "post" : "pre"));
+                    if (pre && post) preData = molangArray(valueObj.get("pre"));
+                    value = valueObj.get(post ? "post" : "pre");
                 }
-            } else {
-                keyframe.hasPreData = false;
-                keyframe.postData = molangArray(value);
             }
+            var keyframe = decodedFrame(preData, molangArray(value));
+            keyframe.timestamp = timed.timestamp;
+            keyframe.interpolationMode = interpolationMode;
             target.add(keyframe);
         }
     }
@@ -1320,6 +1243,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
         byte[] data = requiredResource(path, "animation");
         try {
             var file = parseAnimations(data);
+            file.sourceName = path;
             file.sourceJson = data;
             file.fileHash = sha256Hex(data);
             return file;
@@ -1566,6 +1490,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
             byte[] arrowAnimation = readResource(LegacyArrow.ANIMATION_FILE, "animation");
             if (arrowAnimation != null) {
                 RawYsmModel.RawAnimationFile animation = parseAnimations(arrowAnimation);
+                animation.sourceName = LegacyArrow.ANIMATION_FILE;
                 animation.sourceJson = arrowAnimation;
                 animation.fileHash = sha256Hex(arrowAnimation);
                 arrow.animationFiles.put("arrow", animation);
@@ -1629,6 +1554,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return;
         }
         RawYsmModel.RawAnimationFile animationFile = parseAnimations(data);
+        animationFile.sourceName = fileName;
         animationFile.sourceJson = data;
         animationFile.fileHash = sha256Hex(data);
         animationFile.animType = getAnimTypeFromKey(key);
@@ -1654,10 +1580,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
     }
 
-    private RawYsmModel.RawImage parseImage(String name, byte[] data) throws IOException {
-        // Normalise to PNG here, where every image of an OpenYSM model is read, so both sync channels and the
-        // server cache only ever carry PNG (upstream does the same when it maps a model for the client).
-        ModelImageConverter.Result converted = ModelImageConverter.toPng(data, name);
+    private static RawYsmModel.RawImage parseImage(String name, ModelImageConverter.Result converted) {
         RawYsmModel.RawImage image = new RawYsmModel.RawImage();
         image.name = name;
         image.data = converted.data;
@@ -1814,7 +1737,10 @@ public class YSMFolderDeserializer implements AutoCloseable {
     }
 
     private static JsonObject parseObject(byte[] data, String sourceName) {
-        JsonElement element = new JsonParser().parse(new String(data, StandardCharsets.UTF_8));
+        // RawModelSource.java:63-79 and RawModelAssembler.java:448-490 stream UTF-8 from the source buffer.
+        // Keep Gson's Reader overload here so it still checks for trailing input after the root object.
+        var reader = new InputStreamReader(new ByteArrayInputStream(data), StandardCharsets.UTF_8);
+        JsonElement element = new JsonParser().parse(reader);
         if (!element.isJsonObject()) {
             throw new IllegalArgumentException("Expected JSON object in " + sourceName);
         }
@@ -2539,7 +2465,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
      * {@code T(pivot) * Rz * Ry * Rx * T(-pivot)} 把它叠加到骨骼矩阵上；JOML / vecmath 的矩阵乘法都是
      * "后乘"约定，所以作用到顶点上的实际顺序是 <b>先 X、再 Y、最后 Z</b>。上游参考实现是
      * {@code GeoBuilder.CubeBuilder#applyTransform -> rotateVector}（X→Y→Z，
-     * {@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/format/parser/GeoBuilder.java:334-347}），
+     * {@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/format/parser/GeoBuilder.java:301-355}），
      * 参考分支是 {@code translate/rotateZ/rotateY/rotateX/translate} 的 JOML 链
      * （{@code tmp/YesSteveModel-Unofficial-perf-previewUI/src/main/java/com/fox/ysmu/model/resource/YSMFolderDeserializer.java:566-577}）。
      * 只有单轴旋转的 cube 交换顺序也不变，多轴旋转的 cube（头发、衣饰、斜置的贴片）会明显错位——
@@ -2569,16 +2495,18 @@ public class YSMFolderDeserializer implements AutoCloseable {
             this.sinX = (float) Math.sin(-Math.toRadians(rotation[0]));
         }
 
-        private void apply(float[] in, float[] out) {
-            float[] rotated = new float[3];
-            rotate(new float[] { in[0] + this.pivotX, in[1] - this.pivotY, in[2] - this.pivotZ }, rotated);
-            out[0] = rotated[0] - this.pivotX;
-            out[1] = rotated[1] + this.pivotY;
-            out[2] = rotated[2] + this.pivotZ;
+        private void apply(float[] point) {
+            point[0] += this.pivotX;
+            point[1] -= this.pivotY;
+            point[2] -= this.pivotZ;
+            rotate(point);
+            point[0] -= this.pivotX;
+            point[1] += this.pivotY;
+            point[2] += this.pivotZ;
         }
 
-        private void rotateNormal(float[] in, float[] out) {
-            rotate(in, out);
+        private void rotateNormal(float[] out) {
+            rotate(out);
             float length = (float) Math.sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
             if (length > 1.0E-6f) {
                 out[0] /= length;
@@ -2587,18 +2515,18 @@ public class YSMFolderDeserializer implements AutoCloseable {
             }
         }
 
-        private void rotate(float[] in, float[] out) {
+        private void rotate(float[] point) {
             // 先 X、再 Y、最后 Z：这是 T(pivot) * Rz * Ry * Rx * T(-pivot) 作用到顶点上的实际顺序，
             // 与渲染器（MatrixStack#beginCube）和上游 GeoBuilder#rotateVector 一致。反过来的顺序
             // （先 Z 再 Y 再 X）对单轴旋转没有区别，但把多轴旋转的 cube（头发/衣饰/斜置贴片）烘到错误位置。
-            float x = in[0];
-            float y = in[1] * this.cosX - in[2] * this.sinX;
-            float z = in[1] * this.sinX + in[2] * this.cosX;
+            float x = point[0];
+            float y = point[1] * this.cosX - point[2] * this.sinX;
+            float z = point[1] * this.sinX + point[2] * this.cosX;
             float rotatedX = x * this.cosY + z * this.sinY;
             z = -x * this.sinY + z * this.cosY;
-            out[0] = rotatedX * this.cosZ - y * this.sinZ;
-            out[1] = rotatedX * this.sinZ + y * this.cosZ;
-            out[2] = z;
+            point[0] = rotatedX * this.cosZ - y * this.sinZ;
+            point[1] = rotatedX * this.sinZ + y * this.cosZ;
+            point[2] = z;
         }
     }
 }

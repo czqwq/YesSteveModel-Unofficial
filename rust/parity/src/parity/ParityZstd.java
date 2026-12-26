@@ -39,7 +39,11 @@ public final class ParityZstd {
 
     public static void run(Path repo, Report report) {
         if (!NativeBootstrap.available()) {
-            report.pending("zstd", "cross-codec parity", "native layer unavailable: " + NativeBootstrap.status());
+            if ("windows-x86_64".equals(NativeBootstrap.platformTag())) {
+                report.fail("zstd", "cross-codec parity", "", "", "", NativeBootstrap.status());
+            } else {
+                report.pending("zstd", "cross-codec parity", "native layer unavailable: " + NativeBootstrap.status());
+            }
             return;
         }
 
@@ -150,8 +154,9 @@ public final class ParityZstd {
             report.fail("zstd", "bounded output declines oversized frame", "", "", "", String.valueOf(thrown));
         }
 
-        // ── 3. YsmZstd protocol wire compatibility, both directions ────────────────────────────────
-        protocolRoundTrip(repo, report);
+        // ── 3. Borrowed ranges and YsmZstd protocol wire compatibility, both directions ───────────
+        boolean rangeAvailable = compressionRanges(report);
+        protocolRoundTrip(repo, report, rangeAvailable);
 
         // ── 4. Fallback: with the config flag off every facade must decline ────────────────────────
         fallback(report, corpus.get(0));
@@ -160,7 +165,73 @@ public final class ParityZstd {
         benchmark(repo, report);
     }
 
-    private static void protocolRoundTrip(Path repo, Report report) {
+    // Upstream natives/Zstd.java:18-29 and modules/codec/src/codec/zstd.cc:131-141 compress precisely the
+    // supplied slice. In 1.7 the caller owns the backing array, including bytes outside the payload.
+    private static boolean compressionRanges(Report report) {
+        boolean previous = NativeBootstrap.setRustEnabled(true);
+        try {
+            byte[] data = Corpus.noise(131072 + 31);
+            byte[] original = data.clone();
+            require(NativeCodecs.zstdCompressRange(null, 0, 1, LEVEL) == null, "null array accepted");
+            require(NativeCodecs.zstdCompressRange(new byte[0], 0, 0, LEVEL) == null, "empty array accepted");
+            for (int[] range : new int[][] { { 1, 0 }, { data.length, 0 }, { -1, 1 }, { 1, -1 }, { 1, data.length },
+                { data.length, 1 }, { Integer.MAX_VALUE, 2 }, { 17, Integer.MAX_VALUE } }) {
+                require(NativeCodecs.zstdCompressRange(data, range[0], range[1], LEVEL) == null,
+                    "invalid range accepted " + Arrays.toString(range));
+                if (range[1] == 0) {
+                    require(Arrays.equals(YsmZstd.compress(data, range[0], 0), YsmZstd.compress(new byte[0])),
+                        "empty wire range differs from empty full array");
+                } else {
+                    try {
+                        YsmZstd.compress(data, range[0], range[1]);
+                        throw new AssertionError("invalid wire range accepted " + Arrays.toString(range));
+                    } catch (IndexOutOfBoundsException expected) {
+                        // The wire API validates the range before the legacy array copy can pad the request.
+                    }
+                }
+            }
+            NativeBootstrap.setRustEnabled(false);
+            require(NativeCodecs.zstdCompressRange(data, 13, 4096, LEVEL) == null, "disabled codec accepted range");
+            NativeBootstrap.setRustEnabled(true);
+            byte[] frame = NativeCodecs.zstdCompressRange(data, 13, 4096, LEVEL);
+            require(!NativeBootstrap.moduleDisabled("codec"), "range call disabled the codec module");
+            require(Arrays.equals(original, data), "range probe modified the backing array");
+            if (frame == null && !"windows-x86_64".equals(NativeBootstrap.platformTag())) {
+                require(NativeCodecs.zstdCompress(data, LEVEL) != null, "missing range entry disabled compression");
+                report.pending("zstd", "optional ABI 3 range entry", "Native range compression unavailable");
+                return false;
+            }
+            require(frame != null, "native range compression unavailable after re-enabling codec");
+            for (int length : new int[] { 1, 4095, 4096, 4097, 65535, 65536, 65537, 131071, 131072, 131073 }) {
+                for (int offset : new int[] { 0, 13, data.length - length }) {
+                    byte[] slice = Arrays.copyOfRange(original, offset, offset + length);
+                    checkStandardRange(data, offset, slice);
+                }
+            }
+            require(Arrays.equals(original, data), "compression changed the backing array");
+            report.pass("zstd", "range boundaries and recovery", "", "", "",
+                "30 slices including the last byte, empty and overflowing ranges, disabled and restored codec");
+            return true;
+        } catch (AssertionError failure) {
+            report.fail("zstd", "range boundaries and recovery", "", "", "", failure.getMessage());
+            return false;
+        } finally {
+            NativeBootstrap.setRustEnabled(previous);
+        }
+    }
+
+    private static void checkStandardRange(byte[] data, int offset, byte[] payload) {
+        byte[] frame = NativeCodecs.zstdCompressRange(data, offset, payload.length, LEVEL);
+        require(frame != null && Arrays.equals(frame, NativeCodecs.zstdCompress(payload, LEVEL)),
+            "native frame mismatch at offset=" + offset + " length=" + payload.length);
+        require(Arrays.equals(payload, ZstdUtil.decompress(frame)), "Java could not decode native range frame");
+    }
+
+    private static void require(boolean valid, String detail) {
+        if (!valid) throw new AssertionError(detail);
+    }
+
+    private static void protocolRoundTrip(Path repo, Report report, boolean rangeAvailable) {
         List<byte[]> payloads;
         try {
             payloads = Corpus.protocolPayloads(repo);
@@ -174,9 +245,16 @@ public final class ParityZstd {
         boolean wasEnabled = NativeBootstrap.setRustEnabled(true);
         try {
             for (byte[] payload : payloads) {
+                int offset = 19;
+                byte[] padded = Corpus.noise(offset + payload.length + 37);
+                System.arraycopy(payload, 0, padded, offset, payload.length);
+                byte[] original = padded.clone();
                 // native compress -> Java decompress
                 NativeBootstrap.setRustEnabled(true);
-                byte[] nativeWire = YsmZstd.compress(payload);
+                if (rangeAvailable) checkStandardRange(padded, offset, payload);
+                byte[] nativeWire = YsmZstd.compress(padded, offset, payload.length);
+                require(Arrays.equals(nativeWire, YsmZstd.compress(payload)), "native wire range mismatch");
+                require(Arrays.equals(original, padded), "native path overwrote borrowed data");
                 NativeBootstrap.setRustEnabled(false);
                 byte[] javaDecoded = YsmZstd.decompress(nativeWire);
                 if (!Arrays.equals(javaDecoded, payload)) {
@@ -186,7 +264,9 @@ public final class ParityZstd {
                 }
 
                 // Java compress -> native decompress
-                byte[] javaWire = YsmZstd.compress(payload);
+                byte[] javaWire = YsmZstd.compress(padded, offset, payload.length);
+                require(Arrays.equals(javaWire, YsmZstd.compress(payload)), "Java wire range mismatch");
+                require(Arrays.equals(original, padded), "Java path overwrote borrowed data");
                 NativeBootstrap.setRustEnabled(true);
                 byte[] nativeDecoded = YsmZstd.decompress(javaWire);
                 if (!Arrays.equals(nativeDecoded, payload)) {
@@ -209,8 +289,7 @@ public final class ParityZstd {
                 cases + " payloads",
                 Corpus.humanBytes(bytes),
                 "",
-                "native wire frames decode on the Java path and Java wire frames decode on the native path"
-                    + " (both implementations forced; production always goes through wash first)");
+                "Each borrowed range produces the same wire frame as its exact-size input. Both paths cross-decode.");
         } else {
             report.fail("zstd", "YsmZstd protocol wire-compat", "", "", "", failure);
         }

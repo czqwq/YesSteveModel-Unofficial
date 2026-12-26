@@ -120,6 +120,9 @@ public class RawYsmModel {
     public static class RawAnimationFile {
 
         public transient NativeModel.Resource nativeResource;
+        // RawModelAssembler.java:466-475 passes the relative file name to AnimationBuilder.
+        // The 1.7 folder reader lowers clips after parsing. Keep the name out of synced payloads.
+        public transient String sourceName;
 
         public int animType;
         public String fileHash = "";
@@ -163,6 +166,8 @@ public class RawYsmModel {
          * {@code AnimationController} already implements.
          */
         public String animTimeUpdate;
+        /** AnimationBuilder.java:57-83 has no particle channel. Keep its presence with the source clip only. */
+        public transient boolean hasParticleEffects;
     }
 
     public static class RawBoneAnimation {
@@ -177,9 +182,19 @@ public class RawYsmModel {
 
         public float timestamp;
         public int interpolationMode;
-        public Object[] postData = new Object[] { 0f, 0f, 0f };
-        public Object[] preData = new Object[] { 0f, 0f, 0f };
+        public Object[] postData;
+        public Object[] preData;
         public boolean hasPreData;
+
+        public RawKeyframe() {
+            this(new Object[] { 0f, 0f, 0f }, new Object[] { 0f, 0f, 0f });
+        }
+
+        // AnimationBuilder.java:106-116. A fully decoded frame can adopt both vectors directly.
+        public RawKeyframe(Object[] pre, Object[] post) {
+            preData = pre;
+            postData = post;
+        }
     }
 
     public static class RawTimelineEvent {

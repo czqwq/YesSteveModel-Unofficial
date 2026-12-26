@@ -2,7 +2,6 @@ package com.fox.ysmu.model.resource.mxc;
 
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -11,6 +10,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,13 +22,20 @@ import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
 
-import com.fox.ysmu.model.catalog.ModelId;
+import org.jetbrains.annotations.Nullable;
+
+import com.fox.ysmu.client.audio.OpusPcmStream;
 import com.fox.ysmu.model.resource.ModelImageConverter;
 import com.fox.ysmu.model.resource.RawSoundFile;
 import com.fox.ysmu.model.resource.RoamingFieldsClosure;
 import com.fox.ysmu.model.resource.SupportedAudioProbe;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.ZtxImage;
+import com.fox.ysmu.model.resource.mxc.ModelManifestLookup.Image;
+import com.fox.ysmu.model.resource.mxc.ModelManifestLookup.Parsed;
+import com.fox.ysmu.model.resource.mxc.ModelManifestLookup.Sound;
+import com.fox.ysmu.model.resource.mxc.ModelManifestLookup.Target;
+import com.fox.ysmu.model.resource.mxc.ModelManifestLookup.Texture;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.ConfigForm;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.ExtraAnimationButton;
@@ -58,39 +65,103 @@ import com.fox.ysmu.model.upload.ModelFileValidator;
 public final class MxcModelReader {
 
     private final MxcContainer container;
+    private final Parsed parsed;
+    private final ModelManifestLookup view;
     private final RawYsmModel model = new RawYsmModel();
-    private final Map<Integer, String> blobRoles = new HashMap<>();
 
-    private MxcModelReader(MxcContainer container) {
+    private MxcModelReader(MxcContainer container) throws IOException {
         this.container = container;
+        // ModelFileView.java:80-117. Each full read must pay its own MixelMessage budget, including
+        // the descriptor fields validated before the nested settings, languages and contacts.
+        this.parsed = new Parsed(container);
+        this.view = new ModelManifestLookup(container, parsed);
     }
 
     public static RawYsmModel read(byte[] bytes) throws IOException {
         return read(new MxcContainer(bytes));
     }
 
+    /** DirectContainerAdmission.java:15-36. Direct files, uploads and completed exports require a preview. */
     public static RawYsmModel read(MxcContainer container) throws IOException {
-        return new MxcModelReader(container).read();
+        var reader = new MxcModelReader(container);
+        if (!container.has("thumb-button")) throw new IOException("MXC has no embedded preview");
+        return reader.read(null, null, true);
     }
 
-    private RawYsmModel read() throws IOException {
-        MixelMessage manifest = MixelMessage.read(container.payload("manifest"));
-        MixelMessage info = manifest.message(3);
-        var properties = info.message(2);
-        // ModelFileView.java:84-88 checks the manifest against property 2. c0fff0bc wrote raw
-        // hash bytes. 3ec70681 and subsequent releases carry canonical ASCII ModelIds instead.
-        if (container.hasTextIdentity()) {
-            String declared = properties.text(1);
-            if (!declared.equals(container.modelHash())) throw new IOException("MXC manifest identity mismatch");
-            model.properties.stableModelId = declared;
-        } else {
-            byte[] identity = properties.bytes(1);
-            if (identity.length != 32 || !hex(identity).equals(container.modelHash()))
-                throw new IOException("MXC manifest identity mismatch");
-            model.properties.stableModelId = ModelId.fromHash(container.modelHash())
-                .toString();
+    /**
+     * RawModelAssembler.java:420-430 and ConvertedContainerAdmission.java:36-50. A managed conversion
+     * may omit the thumbnail. Read all declared media and targets for the 1.7 publication, including
+     * the complete sounds and any embedded preview.
+     */
+    public static RawYsmModel readManaged(MxcContainer container) throws IOException {
+        return new MxcModelReader(container).read(null, null, true);
+    }
+
+    /**
+     * RemoteCatalogActivation.java:104-118,156-169 and CatalogModelMetadata.java:21-32. The verified
+     * prefix supplies the browser's declarations before any target or presentation asset is opened.
+     * ModelInfoView.java:55-93,136-157 exposes the forms themselves. The port projects their inline
+     * programs to declaration text without evaluating them or reading the shared function blob.
+     */
+    public static RawYsmModel readCatalog(MxcContainer metadata) throws IOException {
+        var reader = new MxcModelReader(metadata);
+        reader.readManifest(false);
+        reader.languages();
+        var player = reader.view.target("player");
+        reader.playerSettings(player);
+        reader.model.properties.defaultTexture = reader.view.chooseTexture(player, "");
+        // ClientCatalogProjection.java:79-91 and RenderTargetView.java:56-65. An assigned projectile or
+        // vehicle may be the first consumer. Match textured targets from the prefix without opening any blob.
+        for (var target : reader.view.targets.values()) {
+            if (!target.canMatchEntity()) continue;
+            var sub = replacementDeclaration(target);
+            (target.kind() == 3 ? reader.model.projectiles : reader.model.vehicles).put(target.id(), sub);
         }
+        return reader.model;
+    }
+
+    private static RawSubEntity replacementDeclaration(Target target) {
+        var sub = new RawSubEntity();
+        sub.identifier = target.id();
+        sub.matchIds = target.matches()
+            .toArray(new String[0]);
+        return sub;
+    }
+
+    /**
+     * ClientAssetRepository.java:523-555 loads presentation images independently of render targets.
+     * The 1.7 client publishes all player skins, selectable replacements and complete audio together.
+     */
+    public static RawYsmModel readRuntime(MxcContainer container) throws IOException {
+        return new MxcModelReader(container).read(null, null, false);
+    }
+
+    /**
+     * ModelRenderTargetLoader.java:140-149,178-184,426-444. Read only the chosen target and skin.
+     * A sub-target populates only its own map. The caller retains the container for {@link #readSound},
+     * since the 1.7 RawSoundFile representation only accepts complete media.
+     */
+    public static RawYsmModel readTarget(MxcContainer container, String targetId, String textureName)
+        throws IOException {
+        var reader = new MxcModelReader(container);
+        var target = reader.view.target(targetId);
+        return reader.read(target, reader.view.chooseTexture(target, textureName), false);
+    }
+
+    /**
+     * AnimatableEntity.java:257-263 and RemoteModelContent.java:85-89. An undeclared sound has no
+     * playback source. For a declared sound, acquire remaining chunks only when that sound is opened.
+     */
+    public static @Nullable RawSoundFile readSound(MxcContainer container, String name) throws IOException {
+        var sound = container.manifestView().sounds.get(name);
+        return sound == null ? null : completeSound(container, sound);
+    }
+
+    private Set<String> readManifest(boolean includePresentation) throws IOException {
+        var properties = parsed.properties;
+        model.properties.stableModelId = view.modelId;
         model.formatVersion = 32;
+        model.properties.hasRoamingDeclaration = container.hasRoamingDeclaration();
         // ModelFileIdentityReader.java:56-58. Author identity may survive a change of content.
         model.properties.sha256 = container.containerId();
         model.properties.isFree = properties.number(2) != 0;
@@ -100,43 +171,57 @@ public final class MxcModelReader {
             model.properties.individualExtraPlayerUpdate = properties.has(4) ? properties.number(4) != 0 : null;
             model.properties.individualShadowPlayerUpdate = properties.has(5) ? properties.number(5) != 0 : null;
         }
-        // DirectContainerAdmission requires a usable embedded thumbnail, not merely a chunk-table name.
-        if (info.integer(6) < 1 || info.integer(6) > 2 || !container.has("thumb-button"))
-            throw new IOException("MXC has no embedded preview");
-        // ModelFileView.java:95-98,199-209. Optional icons and their source must agree.
-        int icon = info.integer(7);
-        if (icon > 2 || (icon != 0) != container.has("thumb-icon"))
-            throw new IOException("MXC icon source and image chunk do not match");
-        model.previewImage = namedImage("thumb-button");
-        // ModelFileView.java:95-98,360-368 leaves decoding optional icons to the requesting client.
-        if (icon != 0) model.iconImage = container.payload("thumb-icon");
-        if (info.has(4)) metadata(info.message(4));
+        // ModelFileView.java:95-98,199-209,332-368. The manifest has already been checked against the
+        // chunk table. A declared preview must still be readable, including on a managed conversion.
+        if (includePresentation) {
+            if (container.has("thumb-button")) model.previewImage = namedImage(container, "thumb-button");
+            if (container.has("thumb-icon")) model.iconImage = container.payload("thumb-icon");
+        }
+        if (parsed.metadata != null) metadata(parsed.metadata, includePresentation);
         // RawModelAssembler.java:157-162. Settings and strings participate in every target's
         // MAIN inventory. A null collector denotes the source-compatible historical MXC schema.
         Set<String> shared = container.hasRoamingDeclaration() ? new HashSet<>() : null;
-        settings(info.message(3), shared);
-        common(manifest.message(2), shared);
-        for (MixelMessage language : info.messages(1)) {
+        settings(parsed.settings, shared, includePresentation);
+        return shared;
+    }
+
+    private void languages() throws IOException {
+        for (MixelMessage language : parsed.info.messages(1)) {
             RawLanguageFile file = new RawLanguageFile();
             pairs(language, 2, file.data);
             model.languageFiles.put(language.text(1), file);
         }
-        Set<String> ids = new HashSet<>();
-        boolean playerFound = false;
-        for (MixelMessage target : manifest.messages(1)) {
-            String id = target.text(1);
-            int kind = target.integer(2);
-            if (id.isBlank() || !ids.add(id) || kind != 1 && kind != 3 && kind != 4)
-                throw new IOException("Invalid MXC target id/kind");
-            int definitionId = target.unsignedInteger(4);
-            List<String> declaredFields = target.texts(8);
-            RoamingFieldsClosure.requireDeclaration(id, declaredFields);
+    }
+
+    // ModelFileView.java:99-106 and RenderTargetView.java:33-37,52-54. The declaration is available
+    // now. Checking it against MAIN programs still belongs to the later definition read.
+    private void playerSettings(Target player) throws IOException {
+        modelSettings(
+            parsed.targets.get(player.id())
+                .message(6));
+        model.properties.roamingFields = new ArrayList<>(player.roamingFields());
+    }
+
+    private RawYsmModel read(Target selected, String textureName, boolean publication) throws IOException {
+        boolean wholeModel = selected == null;
+        Set<String> shared = readManifest(publication);
+        common(shared, wholeModel);
+        languages();
+        for (Target target : wholeModel ? view.targets.values() : List.of(selected)) {
+            var skins = target.textures();
+            if (selected != null) {
+                skins = Map.of(textureName, skins.get(textureName));
+            } else if (!publication) {
+                skins = view.runtimeTextures(target);
+                if (skins.isEmpty()) continue;
+            }
+            String id = target.id();
+            int kind = target.kind();
+            List<String> declaredFields = target.roamingFields();
             Set<String> main = shared == null ? null : new HashSet<>(shared);
             Set<String> arm = shared == null ? null : new HashSet<>();
-            MixelMessage definition = MixelMessage.read(blob(definitionId, "definition"));
+            MixelMessage definition = MixelMessage.read(container.blob(target.definition()));
             if (kind == 1) {
-                if (!"player".equals(id) || playerFound) throw new IOException("Invalid MXC player target");
-                playerFound = true;
                 Map<String, RawGeometry> geometries = new LinkedHashMap<>();
                 geometryMap(definition, geometries);
                 model.mainEntity.mainModel = geometries.get("main");
@@ -156,31 +241,24 @@ public final class MxcModelReader {
                     model.mainEntity.animationControllerFiles,
                     main,
                     arm);
-                textures(target, model.mainEntity.textures);
-                modelSettings(target.message(6));
-                model.properties.roamingFields = new ArrayList<>(declaredFields);
+                textures(skins, model.mainEntity.textures);
+                playerSettings(target);
+                if (model.mainEntity.mainModel == null || model.mainEntity.armModel == null
+                    || model.mainEntity.textures.isEmpty()) throw new IOException("MXC player assets missing");
             } else {
-                if ("player".equals(id)) throw new IOException("MXC player has wrong target kind");
                 if (container.supportsPlayerPhysics() && definition.has(4))
                     throw new IOException("Physics is only allowed on the player target: " + id);
-                RawSubEntity sub = new RawSubEntity();
-                sub.identifier = id;
-                sub.matchIds = target.texts(3)
-                    .toArray(new String[0]);
+                var sub = replacementDeclaration(target);
                 Map<String, RawGeometry> geometries = new LinkedHashMap<>();
                 geometryMap(definition, geometries);
                 sub.model = geometries.get("main");
                 if (sub.model == null) throw new IOException("MXC sub-target has no main geometry");
                 animations(definition, sub.animationFiles, sub.animationControllerFiles, main, arm);
-                textures(target, sub.textures);
+                textures(skins, sub.textures);
                 (kind == 3 ? model.projectiles : model.vehicles).put(id, sub);
             }
             if (main != null) RoamingFieldsClosure.requireSelf(id, declaredFields, main, arm);
         }
-        if (!playerFound || model.mainEntity.mainModel == null
-            || model.mainEntity.armModel == null
-            || model.mainEntity.textures.isEmpty()) throw new IOException("MXC player assets missing");
-        model.properties.hasRoamingDeclaration = container.hasRoamingDeclaration();
         return model;
     }
 
@@ -194,20 +272,19 @@ public final class MxcModelReader {
 
     private RawGeometry geometry(MixelMessage source) throws IOException {
         RawGeometry geometry = new RawGeometry();
-        Map<String, RawBone> bonesByName = new HashMap<>();
+        Map<String, Integer> boneIndices = new HashMap<>();
         MixelMessage properties = source.message(2);
         geometry.textureHeight = properties.scalar(1);
         geometry.textureWidth = properties.scalar(2);
         List<MixelMessage> cubes = MixelMessage.read(source.bytes(3))
             .messages(1);
         int cubeIndex = 0;
-        Set<String> names = new HashSet<>();
         for (MixelMessage item : source.messages(1)) {
             RawBone bone = new RawBone();
             bone.name = item.text(1);
             bone.parentName = item.text(2);
-            if (bone.name.isEmpty() || !names.add(bone.name)) throw new IOException("Invalid MXC bone name");
-            bonesByName.put(bone.name, bone);
+            if (bone.name.isEmpty() || boneIndices.putIfAbsent(bone.name, geometry.bones.size()) != null)
+                throw new IOException("Invalid MXC bone name");
             bone.pivot = vector(item.floats(3));
             bone.rotation = vector(item.floats(4));
             int count = item.integer(6);
@@ -216,17 +293,37 @@ public final class MxcModelReader {
             geometry.bones.add(bone);
         }
         if (cubeIndex != cubes.size()) throw new IOException("Unclaimed MXC cubes");
-        for (RawBone bone : geometry.bones) {
-            Set<String> ancestry = new HashSet<>();
-            RawBone cursor = bone;
-            while (!cursor.parentName.isEmpty()) {
-                if (!ancestry.add(cursor.name)) throw new IOException("MXC bone hierarchy cycle");
-                String parent = cursor.parentName;
-                cursor = bonesByName.get(parent);
-                if (cursor == null) throw new IOException("MXC bone parent missing");
+        validateBoneHierarchy(geometry.bones, boneIndices);
+        return geometry;
+    }
+
+    // Native modules/gfx/src/bake/baked_model.cc:92-125,149-181 and PhysicsBindPose.java:44-99.
+    // A bone has at most one parent, so walking from every root visits each reachable bone once.
+    // The 1.7 reader needs only the count. Keep the original order of bones and their cube ranges.
+    private static void validateBoneHierarchy(List<RawBone> bones, Map<String, Integer> indices) throws IOException {
+        int size = bones.size();
+        int[] firstChild = new int[size];
+        int[] nextSibling = new int[size];
+        int[] queue = new int[size];
+        Arrays.fill(firstChild, -1);
+        int reached = 0;
+        for (int i = 0; i < size; i++) {
+            String name = bones.get(i).parentName;
+            if (name.isEmpty()) {
+                queue[reached++] = i;
+            } else {
+                Integer parent = indices.get(name);
+                if (parent == null) throw new IOException("MXC bone parent missing");
+                nextSibling[i] = firstChild[parent];
+                firstChild[parent] = i;
             }
         }
-        return geometry;
+        for (int i = 0; i < reached; i++) {
+            for (int child = firstChild[queue[i]]; child >= 0; child = nextSibling[child]) {
+                queue[reached++] = child;
+            }
+        }
+        if (reached != size) throw new IOException("MXC bone hierarchy cycle");
     }
 
     private static RawCube cube(MixelMessage source) throws IOException {
@@ -339,15 +436,15 @@ public final class MxcModelReader {
     private static void keyframes(MixelMessage source, int field, List<RawKeyframe> values, Set<String> fields)
         throws IOException {
         for (MixelMessage item : source.messages(field)) {
-            RawKeyframe frame = new RawKeyframe();
-            frame.timestamp = item.scalar(1) / 20;
+            float timestamp = item.scalar(1) / 20;
             int easing = item.integer(2);
             if (easing > 2) throw new IOException("Unknown MXC easing");
+            Object[] pre = animationVector(item, 3, fields);
+            boolean separatePost = item.has(4);
+            RawKeyframe frame = new RawKeyframe(pre, separatePost ? animationVector(item, 4, fields) : pre);
+            frame.timestamp = timestamp;
             frame.interpolationMode = easing == 2 ? 2 : 0;
-            List<MixelMessage> pre = item.messages(3), post = item.messages(4);
-            frame.preData = animationVector(pre, fields);
-            frame.postData = post.isEmpty() ? frame.preData : animationVector(post, fields);
-            frame.hasPreData = !post.isEmpty();
+            frame.hasPreData = separatePost;
             values.add(frame);
         }
         // BakedAnimationMapper.java:79-115 uses stable numeric order even for unordered containers.
@@ -355,48 +452,52 @@ public final class MxcModelReader {
     }
 
     // Vector3v.java:24-41 and AnimationBuilder.java:106-116 emit either one or three components per side.
-    private static Object[] animationVector(List<MixelMessage> source, Set<String> fields) throws IOException {
-        if (source.size() != 1 && source.size() != 3) throw new IOException("Invalid MXC keyframe vector");
-        Object[] values = new Object[source.size()];
-        for (int i = 0; i < values.length; i++) values[i] = expression(source.get(i), fields);
+    private static Object[] animationVector(MixelMessage source, int id, Set<String> fields) throws IOException {
+        Object[] values = source.expressionVector(id);
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] instanceof MixelMessage value) values[i] = expression(value, fields);
+        }
         return values;
     }
 
-    private void textures(MixelMessage source, Map<String, RawTexture> textures) throws IOException {
-        for (MixelMessage entry : source.messages(5)) {
-            String name = entry.text(1);
-            MixelMessage set = entry.message(2);
-            RawTexture texture = texture(name, set.message(1));
-            for (int role = 2; role <= 3; role++) if (set.has(role)) {
-                RawTexture component = texture(name, set.message(role));
-                RawTexture.SubTexture sub = new RawTexture.SubTexture();
-                sub.specularType = role - 1;
-                sub.width = component.width;
-                sub.height = component.height;
-                sub.imageFormat = component.imageFormat;
-                sub.data = component.data;
-                texture.subTextures.add(sub);
-            }
-            if (name.isEmpty() || textures.put(name, texture) != null)
-                throw new IOException("Invalid MXC texture name");
+    // AssetFileView.java:109-124. A texture owns its optional normal and specular components.
+    private void textures(Map<String, Texture> source, Map<String, RawTexture> textures) throws IOException {
+        for (var entry : source.entrySet()) {
+            String name = entry.getKey();
+            var set = entry.getValue();
+            RawTexture texture = texture(container, name, set.uv());
+            if (set.normal() != null) component(texture, set.normal(), 1);
+            if (set.specular() != null) component(texture, set.specular(), 2);
+            textures.put(name, texture);
         }
     }
 
-    private RawTexture texture(String name, MixelMessage image) throws IOException {
+    private void component(RawTexture texture, Image image, int role) throws IOException {
+        RawTexture component = texture(container, texture.name, image);
+        RawTexture.SubTexture sub = new RawTexture.SubTexture();
+        sub.specularType = role;
+        sub.width = component.width;
+        sub.height = component.height;
+        sub.imageFormat = component.imageFormat;
+        sub.data = component.data;
+        texture.subTextures.add(sub);
+    }
+
+    private static RawTexture texture(MxcContainer container, String name, Image image) throws IOException {
         RawTexture value = new RawTexture();
         value.name = name;
         value.sourceFileName = name.endsWith(".png") ? name : name + ".png";
-        value.width = image.integer(3);
-        value.height = image.integer(4);
-        if (image.integer(5) > 1 || value.width <= 0
+        value.width = image.width();
+        value.height = image.height();
+        if (image.frames() > 1 || value.width <= 0
             || value.height <= 0
             || (long) value.width * value.height > 64L * 1024 * 1024)
             throw new IOException("Unsupported MXC image dimensions/frames");
-        int blobId = image.unsignedInteger(1);
+        int blobId = image.blobId();
         String chunkName = MxcContainer.blobName(blobId);
         String encoding = container.chunkInfo(chunkName)
             .encoding();
-        String format = image.text(2)
+        String format = image.format()
             .toUpperCase(Locale.ROOT);
         // ChunkImageSource.java:143-149,177-190 permits a missing image encoding but rejects conflicts.
         if (!encoding.isEmpty() && !encoding.equalsIgnoreCase(format))
@@ -407,18 +508,17 @@ public final class MxcModelReader {
             case "JPEG" -> 3;
             case "WEBP" -> 4;
             case "AVIF" -> 5;
-            default -> throw new IOException("Unsupported MXC image format " + image.text(2));
+            default -> throw new IOException("Unsupported MXC image format " + image.format());
         };
-        value.data = blob(blobId, "image");
-        if ("ZTX".equals(format)) value.data = container.ztxImage(chunkName, value.width, value.height)
-            .rgba();
+        value.data = "ZTX".equals(format) ? container.ztxImage(chunkName, value.width, value.height)
+            .rgba() : container.blob(blobId);
         if (value.imageFormat == -1 && value.data.length != (long) value.width * value.height * 4)
             throw new IOException("MXC RGBA size mismatch");
         return value;
     }
 
-    private RawImage image(String name, MixelMessage descriptor) throws IOException {
-        RawTexture texture = texture(name, descriptor);
+    static RawImage image(MxcContainer container, String name, Image descriptor) throws IOException {
+        RawTexture texture = texture(container, name, descriptor);
         RawImage image = new RawImage();
         image.name = name;
         image.width = texture.width;
@@ -428,7 +528,7 @@ public final class MxcModelReader {
         return image;
     }
 
-    private void metadata(MixelMessage source) throws IOException {
+    private void metadata(MixelMessage source, boolean includePresentation) throws IOException {
         model.metadata.declared = true;
         model.metadata.name = source.text(1);
         model.metadata.tips = source.text(2);
@@ -437,24 +537,31 @@ public final class MxcModelReader {
         model.metadata.licenseDescription = source.message(3)
             .text(2);
         pairs(source, 5, model.metadata.links);
-        for (MixelMessage entry : source.messages(4)) {
+        for (int i = 0; i < view.authors.size(); i++) {
+            var descriptor = view.authors.get(i);
+            var entry = parsed.authors.get(i);
             RawMetadata.Author author = new RawMetadata.Author();
-            author.name = entry.text(1);
+            author.name = descriptor.name();
             author.role = entry.text(2);
             author.comment = entry.text(4);
             pairs(entry, 3, author.contacts);
-            if (entry.has(5)) author.avatarImage = image(author.name, entry.message(5));
+            if (includePresentation && descriptor.avatar() != null)
+                author.avatarImage = image(container, author.name, descriptor.avatar());
             model.metadata.authors.add(author);
         }
     }
 
-    private void settings(MixelMessage source, Set<String> shared) throws IOException {
+    private void settings(MixelMessage source, Set<String> shared, boolean includePresentation) throws IOException {
         pairs(source, 1, model.properties.extraAnimations);
-        if (source.has(4)) model.properties.defaultTexture = source.text(4);
+        // ModelManifestLookup.java:21-28. An absent field means each target chooses its own first
+        // texture. RawProperties' legacy initial value "default" is itself a valid explicit name.
+        model.properties.defaultTexture = source.text(4);
         model.properties.previewAnimation = source.text(5);
         model.properties.disablePreviewRotation = source.number(6) != 0;
-        if (source.has(7)) model.properties.backgroundImages.add(image("gui_foreground", source.message(7)));
-        if (source.has(8)) model.properties.backgroundImages.add(image("gui_background", source.message(8)));
+        if (includePresentation && view.foreground != null)
+            model.properties.backgroundImages.add(image(container, "gui_foreground", view.foreground));
+        if (includePresentation && view.background != null)
+            model.properties.backgroundImages.add(image(container, "gui_background", view.background));
         for (MixelMessage entry : source.messages(3)) {
             ExtraAnimationClassify category = new ExtraAnimationClassify();
             category.id = entry.text(1);
@@ -506,55 +613,67 @@ public final class MxcModelReader {
         model.properties.mergeMultilineExpr = settings.number(6) != 0;
     }
 
-    private void common(MixelMessage source, Set<String> shared) throws IOException {
-        int strings = source.unsignedInteger(2);
-        if (strings != 0) for (MixelMessage function : MixelMessage.read(blob(strings, "strings"))
+    private void common(Set<String> shared, boolean complete) throws IOException {
+        if (view.strings != 0) for (MixelMessage function : MixelMessage.read(container.blob(view.strings))
             .messages(1)) {
                 String name = function.text(1);
                 String text = PortableMolang.function(function.message(2), shared, name);
                 model.functionFiles.put(name, new RawDataFile("", text.getBytes(StandardCharsets.UTF_8)));
             }
-        for (MixelMessage sound : source.messages(1)) {
-            ByteArrayOutputStream data = new ByteArrayOutputStream();
-            byte[] first = sound.bytes(6);
-            if (first.length != RawSoundFile.HEAD_SIZE) throw new IOException("Invalid MXC OpusHead size");
-            data.write(first);
-            List<RawSoundFile.Chunk> layout = new ArrayList<>();
-            Set<Integer> soundChunks = new HashSet<>();
-            for (int id : sound.unsignedIntegers(7)) {
-                if (!soundChunks.add(id)) throw new IOException("Duplicate MXC sound chunk");
-                MxcContainer.Chunk descriptor = container.chunkInfo(MxcContainer.blobName(id));
-                if (!descriptor.encoding()
-                    .isEmpty() || descriptor.decoded() != 0 || descriptor.flags() != 0)
-                    throw new IOException("MXC sound chunk is not direct media storage");
-                byte[] part = blob(id, "sound");
-                if ((long) data.size() + part.length > 128L * 1024 * 1024)
-                    throw new IOException("MXC sound size limit");
-                layout.add(new RawSoundFile.Chunk(id, part.length));
-                data.write(part);
+        if (view.sounds.isEmpty()) return;
+        if (complete) {
+            // TargetSoundResources.java:61-84. ModelManifestLookup.readSounds interns matching media
+            // descriptors in this manifest. Materialize and validate each complete 1.7 stream once.
+            var files = new IdentityHashMap<Sound, RawSoundFile>();
+            for (var entry : view.sounds.entrySet()) {
+                var sound = entry.getValue();
+                var file = files.get(sound);
+                if (file == null) {
+                    file = completeSound(container, sound);
+                    files.put(sound, file);
+                }
+                model.soundFiles.put(entry.getKey(), file);
             }
-            // Upstream SoundMedia.create:43-90 admits the declared Opus representation and exact timeline.
-            if (!"OGG_OPUS".equals(sound.text(2)) || soundChunks.isEmpty())
-                throw new IOException("MXC sound is not chunked Opus");
-            byte[] encoded = data.toByteArray();
-            var admission = SupportedAudioProbe.admit(
-                ByteBuffer.wrap(encoded),
-                SupportedAudioProbe.Encoding.OGG_OPUS,
-                sound.integer(3),
-                sound.number(4),
-                sound.number(5));
-            if (!admission.playable() || admission.media()
-                .frames() <= 0) throw new IOException("Invalid MXC sound: " + admission.diagnostic());
-            if (sound.text(1)
-                .isEmpty() || model.soundFiles.put(sound.text(1), new RawSoundFile("", encoded, layout)) != null)
-                throw new IOException("Invalid MXC sound name");
+            return;
+        }
+        // TargetSoundResources.java:55-86. The container retains verified first chunks. Aliases with
+        // identical locators and descriptors share one validation, and no truncated file is published.
+        for (var sound : new HashSet<>(view.sounds.values())) {
+            byte[] first = container.blob(
+                sound.chunkIds()
+                    .get(0));
+            OpusPcmStream.validatePrefix(sound.head(), first, sound.channels(), sound.frames());
         }
     }
 
-    private byte[] blob(int id, String role) throws IOException {
-        String old = blobRoles.putIfAbsent(id, role);
-        if (old != null && !old.equals(role)) throw new IOException("MXC blob has conflicting roles");
-        return container.blob(id);
+    // SoundMedia.java:43-90,125-151. Only the complete 1.7 audio representation flattens the verified
+    // direct chunks. Keep their original identifiers and validate the declared timeline before use.
+    private static RawSoundFile completeSound(MxcContainer container, Sound sound) throws IOException {
+        List<RawSoundFile.Chunk> layout = new ArrayList<>();
+        byte[] head = sound.head();
+        long length = head.length;
+        for (int id : sound.chunkIds()) {
+            int size = container.chunkInfo(MxcContainer.blobName(id))
+                .size();
+            length += size;
+            if (length > 128L * 1024 * 1024) throw new IOException("MXC sound size limit");
+            layout.add(new RawSoundFile.Chunk(id, size));
+        }
+        byte[] encoded = Arrays.copyOf(head, (int) length);
+        int offset = head.length;
+        for (int id : sound.chunkIds()) {
+            byte[] part = container.blob(id);
+            System.arraycopy(part, 0, encoded, offset, part.length);
+            offset += part.length;
+        }
+        var admission = SupportedAudioProbe.admit(
+            ByteBuffer.wrap(encoded),
+            SupportedAudioProbe.Encoding.OGG_OPUS,
+            sound.channels(),
+            48_000,
+            sound.frames());
+        if (!admission.playable()) throw new IOException("Invalid MXC sound: " + admission.diagnostic());
+        return new RawSoundFile("", encoded, layout);
     }
 
     static void requireThumbnail(MxcContainer.Chunk chunk) throws IOException {
@@ -567,7 +686,7 @@ public final class MxcModelReader {
             || height > 4096) throw new IOException("MXC preview dimensions/size limit");
     }
 
-    private byte[] namedImage(String name) throws IOException {
+    static byte[] namedImage(MxcContainer container, String name) throws IOException {
         MxcContainer.Chunk chunk = container.chunkInfo(name);
         requireThumbnail(chunk);
         int width = (chunk.decoded() >>> 16) & 65535, height = chunk.decoded() & 65535;
@@ -649,11 +768,5 @@ public final class MxcModelReader {
     private static String ungroup(String value) {
         while (value.startsWith("(") && value.endsWith(")")) value = value.substring(1, value.length() - 1);
         return value;
-    }
-
-    private static String hex(byte[] bytes) {
-        StringBuilder text = new StringBuilder();
-        for (byte value : bytes) text.append(String.format(Locale.ROOT, "%02x", value & 255));
-        return text.toString();
     }
 }

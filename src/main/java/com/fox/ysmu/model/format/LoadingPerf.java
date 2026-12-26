@@ -19,6 +19,11 @@ public final class LoadingPerf {
     private static final LongAdder INDEX_HITS = new LongAdder();
     private static final LongAdder INDEX_MISSES = new LongAdder();
     private static final LongAdder INDEX_SOURCE_READ_BYTES = new LongAdder();
+    private static final LongAdder AUDIO_REQUESTS = new LongAdder();
+    private static final LongAdder AUDIO_PREPARATIONS = new LongAdder();
+    private static final LongAdder AUDIO_TRANSCODES = new LongAdder();
+    private static final LongAdder AUDIO_BUNDLED = new LongAdder();
+    private static final LongAdder BUILTIN_CONVERSIONS = new LongAdder();
 
     private LoadingPerf() {}
 
@@ -46,6 +51,24 @@ public final class LoadingPerf {
         INDEX_MISSES.increment();
     }
 
+    /** One source group in a managed model, after combining repeated filenames inside that model. */
+    public static void managedAudioRequest() {
+        AUDIO_REQUESTS.increment();
+    }
+
+    /** Count successful encoder output even if a model later selects the original Opus packets. */
+    public static void managedAudioPrepared(boolean transcoded, boolean bundled) {
+        AUDIO_PREPARATIONS.increment();
+        if (transcoded) {
+            if (bundled) AUDIO_BUNDLED.increment();
+            else AUDIO_TRANSCODES.increment();
+        }
+    }
+
+    public static void builtinConversion() {
+        BUILTIN_CONVERSIONS.increment();
+    }
+
     public static Snapshot snapshotAndReset() {
         return new Snapshot(
             SOURCE_FULL_READS.sumThenReset(),
@@ -53,7 +76,12 @@ public final class LoadingPerf {
             SOURCE_HEADER_READS.sumThenReset(),
             INDEX_HITS.sumThenReset(),
             INDEX_MISSES.sumThenReset(),
-            INDEX_SOURCE_READ_BYTES.sumThenReset());
+            INDEX_SOURCE_READ_BYTES.sumThenReset(),
+            AUDIO_REQUESTS.sumThenReset(),
+            AUDIO_PREPARATIONS.sumThenReset(),
+            AUDIO_TRANSCODES.sumThenReset(),
+            AUDIO_BUNDLED.sumThenReset(),
+            BUILTIN_CONVERSIONS.sumThenReset());
     }
 
     public static Snapshot snapshot() {
@@ -63,7 +91,12 @@ public final class LoadingPerf {
             SOURCE_HEADER_READS.sum(),
             INDEX_HITS.sum(),
             INDEX_MISSES.sum(),
-            INDEX_SOURCE_READ_BYTES.sum());
+            INDEX_SOURCE_READ_BYTES.sum(),
+            AUDIO_REQUESTS.sum(),
+            AUDIO_PREPARATIONS.sum(),
+            AUDIO_TRANSCODES.sum(),
+            AUDIO_BUNDLED.sum(),
+            BUILTIN_CONVERSIONS.sum());
     }
 
     public static final class Snapshot {
@@ -74,28 +107,45 @@ public final class LoadingPerf {
         public final long indexHits;
         public final long indexMisses;
         public final long indexSourceReadBytes;
+        public final long audioRequests;
+        public final long audioPreparations;
+        public final long audioTranscodes;
+        public final long audioBundled;
+        public final long builtinConversions;
 
         private Snapshot(long sourceFullReads, long sourceFullReadBytes, long sourceHeaderReads, long indexHits,
-            long indexMisses, long indexSourceReadBytes) {
+            long indexMisses, long indexSourceReadBytes, long audioRequests, long audioPreparations,
+            long audioTranscodes, long audioBundled, long builtinConversions) {
             this.sourceFullReads = sourceFullReads;
             this.sourceFullReadBytes = sourceFullReadBytes;
             this.sourceHeaderReads = sourceHeaderReads;
             this.indexHits = indexHits;
             this.indexMisses = indexMisses;
             this.indexSourceReadBytes = indexSourceReadBytes;
+            this.audioRequests = audioRequests;
+            this.audioPreparations = audioPreparations;
+            this.audioTranscodes = audioTranscodes;
+            this.audioBundled = audioBundled;
+            this.builtinConversions = builtinConversions;
         }
 
         @Override
         public String toString() {
             return String.format(
                 Locale.ROOT,
-                "fullReads=%d fullReadBytes=%d headerReads=%d indexHits=%d indexMisses=%d indexReadBytes=%d",
+                "fullReads=%d fullReadBytes=%d headerReads=%d indexHits=%d indexMisses=%d indexReadBytes=%d"
+                    + " audioRequests=%d audioPreparations=%d audioTranscodes=%d audioBundled=%d builtinConversions=%d",
                 sourceFullReads,
                 sourceFullReadBytes,
                 sourceHeaderReads,
                 indexHits,
                 indexMisses,
-                indexSourceReadBytes);
+                indexSourceReadBytes,
+                audioRequests,
+                audioPreparations,
+                audioTranscodes,
+                audioBundled,
+                builtinConversions);
         }
     }
 }

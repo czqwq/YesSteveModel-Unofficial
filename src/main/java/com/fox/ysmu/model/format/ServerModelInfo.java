@@ -3,6 +3,8 @@ package com.fox.ysmu.model.format;
 import java.util.Optional;
 import java.util.Set;
 
+import javax.annotation.Nullable;
+
 import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.util.Md5Utils;
 import com.google.gson.annotations.Expose;
@@ -39,6 +41,9 @@ public class ServerModelInfo {
     /** ServerAssetTransfers.java:549-561. Belongs to the winning server record, never to the wire DTO. */
     @Expose(serialize = false, deserialize = false)
     private transient PreviewStore.Embedded thumbnail;
+    /** ManagedContainer.java:61-96. Direct and converted MXCs both carry the admitted chunk source. */
+    @Expose(serialize = false, deserialize = false)
+    private transient MxcCatalogSource mxcSource;
 
     public ServerModelInfo(Set<String> textures, Type type) {
         this(textures, type, "");
@@ -100,6 +105,17 @@ public class ServerModelInfo {
 
     void setThumbnail(PreviewStore.Embedded thumbnail) {
         this.thumbnail = thumbnail;
+    }
+
+    @Nullable
+    public MxcCatalogSource getMxcSource() {
+        return mxcSource;
+    }
+
+    void setMxcSource(MxcCatalogSource source) {
+        mxcSource = source;
+        // ModelFileView.java:332-349. Keep the existing preview if this production has no button.
+        if (source.hasThumbnail()) thumbnail = source.thumbnail();
     }
 
     public Optional<String> getTexture() {

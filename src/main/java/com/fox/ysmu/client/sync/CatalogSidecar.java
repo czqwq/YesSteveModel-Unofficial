@@ -1,5 +1,8 @@
 package com.fox.ysmu.client.sync;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -9,6 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,7 +39,12 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.TypeAdapter;
 import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
+import com.google.gson.stream.JsonWriter;
 
 import rip.ysm.algorithms.CityHash;
 import rip.ysm.security.YsmCrypt;
@@ -50,7 +59,7 @@ import rip.ysm.security.YsmCrypt;
  * </p>
  *
  * <p>
- * 侧车以内容 hash 对命名；同一路径上已有完整且版本匹配的侧车时直接复用，不重复序列化/加密/原子写。完整读取失败过
+ * 侧车以内容 hash 对命名，版本、内容 hash 对和完整性检查均通过时可复用，省去序列化、加密和原子写。完整读取失败过
  * 的路径会被记下，下一次成功解析后的写入绕过前缀复用修复一次，随后恢复正常复用。读取还要求结构完整：Gson 能把
  * {@code "textures":null} 解析成一个合法对象，但目录无法用它登记模型，所以这种文件按未命中处理并触发同一修复路径。
  * </p>
@@ -59,12 +68,25 @@ final class CatalogSidecar {
 
     /**
      * Bump whenever the encoded fields or their meaning change. The reuse check trusts this value, so a shape change
-     * without a bump would keep serving the previous build's sidecar.
+     * without a bump would keep serving the previous build's sidecar. v6 retains the winning target's
+     * texture ownership in the wheel declarations. A v5 row cannot distinguish a player skin named
+     * vehicle_blue.png from a replacement or preserve the first of overlapping matches
+     * (ClientCatalogProjection.java:79-91 and RenderTargetView.java:64-71).
      */
-    // v3 carries the full MAIN roaming inventory even while the animation payload is still parked.
-    private static final int VERSION = 4;
+    private static final int VERSION = 6;
+
+    /**
+     * CatalogModelMetadata.java:21-32, ClientAssetRepository.java:207-241 and AnimationStore.java:527-560.
+     * The 1.7 legacy cache has no independent chunks for GUI images, avatars or functions. Keep those
+     * bytes in this local catalog projection so opening a tile does not require the full model. v4 used
+     * the global pretty printer and expanded every byte to a separate JSON number. Only this file format
+     * uses compact JSON with padded Base64, leaving the model and network codecs unchanged.
+     */
+    private static final Gson SIDECAR_GSON = new GsonBuilder().disableHtmlEscaping()
+        .registerTypeAdapter(byte[].class, new Base64Bytes().nullSafe())
+        .create();
     private static final String DIRECTORY = "catalog";
-    /** Plaintext prefix long enough for the leading JSON fields, including a reordered {@code version} key. */
+    /** Enough for the leading version and two signed 64-bit hashes in compact JSON. */
     private static final int HEADER_BYTES = 128;
     private static final AtomicLong WRITES = new AtomicLong();
     private static final AtomicLong REUSES = new AtomicLong();
@@ -80,6 +102,26 @@ final class CatalogSidecar {
 
     private CatalogSidecar() {}
 
+    private static final class Base64Bytes extends TypeAdapter<byte[]> {
+
+        @Override
+        public void write(JsonWriter out, byte[] bytes) throws IOException {
+            out.value(
+                Base64.getEncoder()
+                    .encodeToString(bytes));
+        }
+
+        @Override
+        public byte[] read(JsonReader in) throws IOException {
+            if (in.peek() != JsonToken.STRING) throw new IOException("Expected a Base64 sidecar string");
+            String encoded = in.nextString();
+            // The JDK decoder accepts incomplete final groups without padding. A v5 writer always pads.
+            if ((encoded.length() & 3) != 0) throw new IOException("Truncated Base64 sidecar string");
+            return Base64.getDecoder()
+                .decode(encoded);
+        }
+    }
+
     static void write(long hash1, long hash2, ModelData data, List<RawYsmModel.RawMetadata.Author> authors,
         Map<String, Integer> soundNames, Map<String, RawYsmModel.RawDataFile> functionFiles) {
         byte[] key = OpenYsmModelSyncClient.localClientKey();
@@ -90,13 +132,15 @@ final class CatalogSidecar {
         // A failed full read is the one piece of evidence the prefix check cannot see: the body can be unparseable
         // while the version prefix and trailer are still intact. Honour such a mark once, then clear it after the
         // successful atomic replace below; an ordinary hot start has no mark and keeps the reuse shortcut.
-        if (!REFRESH_REQUIRED.contains(target) && hasCurrentSidecar(target, key)) {
+        if (!REFRESH_REQUIRED.contains(target) && hasCurrentSidecar(target, key, hash1, hash2)) {
             REUSES.incrementAndGet();
             return;
         }
         try {
             StoredCatalog stored = new StoredCatalog();
             stored.version = VERSION;
+            stored.hash1 = hash1;
+            stored.hash2 = hash2;
             stored.modelId = data.getModelId();
             // 整张贴图键表，而不是玩家皮肤子集：目录阶段也要回答“这个模型有没有 arrow/boat 子实体贴图”。
             stored.textures = new ArrayList<>(
@@ -116,7 +160,7 @@ final class CatalogSidecar {
             stored.authors = new ArrayList<>(authors);
             stored.soundNames = new LinkedHashMap<>(soundNames);
             stored.functionFiles = new LinkedHashMap<>(functionFiles);
-            byte[] json = ysmu.GSON.toJson(stored)
+            byte[] json = SIDECAR_GSON.toJson(stored)
                 .getBytes(StandardCharsets.UTF_8);
             byte[] encrypted = YsmCrypt.encrypt(json, key, false)
                 .data();
@@ -133,16 +177,15 @@ final class CatalogSidecar {
      * identity.
      *
      * <p>
-     * The file name is the model payload hash pair, and that hash already covers the payload's own sha256, the
-     * bake/sync format and the sound policy ({@code ModelCacheWriter.hashSourceFor}), so a sidecar at this path
-     * describes exactly the catalog this parse would build. {@code modelId} is the only field that can differ per
-     * call, and catalog registration overwrites it from the current context. Version plus the encrypted trailer is
-     * therefore the whole reuse condition.
+     * RemoteModelStore.java:188-198,506-515,695-718 checks the expected identity when admitting cached metadata.
+     * The 1.7 cache uses the payload hash pair, which covers the source revision, bake format and sound policy.
+     * A valid packet can be moved to another path, so check both values inside it. Catalog registration supplies
+     * the current public model name, allowing aliases of the same content to share one sidecar.
      * </p>
      *
      * <p>
      * The check reads the ciphertext once and verifies the trailer hash, but it never decrypts or parses the whole
-     * sidecar: the version lives in the first JSON field, so only a small prefix is decrypted through the same
+     * sidecar. The three leading fields fit in a small prefix, decrypted through the same
      * {@link YsmCrypt#decrypt} path (a synthetic short packet with a recomputed trailer, valid because the stream
      * cipher's keystream does not depend on the total length). Real sidecars carry GUI images and script bodies and
      * reach several megabytes; serializing, encrypting and atomically replacing one costs far more than one read
@@ -156,7 +199,7 @@ final class CatalogSidecar {
      * this check.
      * </p>
      */
-    private static boolean hasCurrentSidecar(Path target, byte[] key) {
+    private static boolean hasCurrentSidecar(Path target, byte[] key, long hash1, long hash2) {
         try (var binding = StorageTrace.batch(ResourceTrace.client())) {
             if (!Files.isRegularFile(target)) {
                 return false;
@@ -181,24 +224,28 @@ final class CatalogSidecar {
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .putLong(prefixHash);
             byte[] clear = YsmCrypt.decrypt(prefix, key);
-            return clear != null && versionOf(clear) == VERSION;
+            return clear != null && matchesHeader(clear, hash1, hash2);
         } catch (Exception unreadable) {
             return false;
         }
     }
 
-    /** Reads only the leading {@code version} field from the decrypted prefix; any truncation rejects the reuse. */
-    private static int versionOf(byte[] clear) throws Exception {
+    /** A truncated or incomplete identity cannot authorize reuse, even for an expected hash of zero. */
+    private static boolean matchesHeader(byte[] clear, long hash1, long hash2) throws IOException {
         try (JsonReader reader = new JsonReader(new StringReader(new String(clear, StandardCharsets.UTF_8)))) {
+            var header = new StoredCatalog();
             reader.beginObject();
             while (reader.hasNext()) {
-                String name = reader.nextName();
-                if ("version".equals(name)) {
-                    return reader.nextInt();
+                switch (reader.nextName()) {
+                    case "version" -> header.version = reader.nextInt();
+                    case "hash1" -> header.hash1 = reader.nextLong();
+                    case "hash2" -> header.hash2 = reader.nextLong();
+                    default -> reader.skipValue();
                 }
-                reader.skipValue();
+                if (header.version != 0 && header.hash1 != null && header.hash2 != null)
+                    return header.matches(hash1, hash2);
             }
-            return -1;
+            return false;
         }
     }
 
@@ -227,14 +274,20 @@ final class CatalogSidecar {
                 REFRESH_REQUIRED.add(target);
                 return null;
             }
-            StoredCatalog stored = ysmu.GSON.fromJson(new String(clear, StandardCharsets.UTF_8), StoredCatalog.class);
-            if (stored == null || stored.version != VERSION || !isComplete(stored)) {
+            // Parse from UTF-8 directly. An obsolete v4 image array can be rejected at its first token.
+            var input = new InputStreamReader(new ByteArrayInputStream(clear), StandardCharsets.UTF_8);
+            StoredCatalog stored = SIDECAR_GSON.fromJson(input, StoredCatalog.class);
+            if (stored == null || !stored.matches(hash1, hash2) || !isComplete(stored)) {
                 // Includes a duplicate version key whose first value satisfied hasCurrentSidecar's prefix read but
                 // whose last value (the one Gson applies) does not match, and a well-formed JSON body that lost a
                 // field the catalog needs (e.g. "textures": null), which would otherwise be reused forever.
                 REFRESH_REQUIRED.add(target);
                 return null;
             }
+            // Validate the nested declarations while a failure can still trigger a full parse and repair.
+            // Reuse the immutable snapshot for every alias and release the original JSON string.
+            stored.wheel = WheelDeclarations.decode(stored.wheelDeclarations);
+            stored.wheelDeclarations = stored.wheel.encode();
             REFRESH_REQUIRED.remove(target);
             return stored;
         } catch (Exception failure) {
@@ -249,9 +302,8 @@ final class CatalogSidecar {
      * {@link StoredCatalog#toCatalogData} and {@code modelId} identifies the registered model, while the remaining
      * maps/lists are the tables the catalog registration and auxiliary indexes are built from. An explicit JSON null
      * or a missing key leaves the Gson field null without a parse error, which is exactly the shape that used to be
-     * accepted and then thrown out of {@code toCatalogData}. Null is not the empty value: empty maps, lists and strings
-     * are legal and are emitted as such; only a malformed or foreign file lacks the field, so treating it as invalid
-     * makes the next write repair it once.
+     * accepted and then thrown out of {@code toCatalogData}. Empty maps and lists are legal. The nested wheel JSON
+     * has its own decoder and must also pass before a sidecar can be accepted.
      */
     private static boolean isComplete(StoredCatalog stored) {
         return stored.modelId != null && stored.textures != null
@@ -330,10 +382,13 @@ final class CatalogSidecar {
         }
     }
 
-    /** 磁盘侧车形状；只含目录需要的字段，不含几何/动画/贴图字节。Gson 负责 byte[] 的 base64。 */
+    /** 磁盘侧车只含目录需要的字段。v5 用独立的 Base64 适配器保存 GUI、头像和脚本字节。 */
     static final class StoredCatalog {
 
         int version;
+        // Boxed so a missing field remains distinct from a legitimate zero hash.
+        Long hash1;
+        Long hash2;
         String modelId;
         List<String> textures;
         /** 子实体 match id；目录阶段没有几何键，必须单独带过来才能恢复箭头/载具的替换索引。 */
@@ -346,9 +401,14 @@ final class CatalogSidecar {
         Map<String, Map<String, String>> languageFiles;
         Map<String, byte[]> guiImages;
         String wheelDeclarations;
+        private transient WheelDeclarations wheel;
         List<RawYsmModel.RawMetadata.Author> authors;
         Map<String, Integer> soundNames;
         Map<String, RawYsmModel.RawDataFile> functionFiles;
+
+        private boolean matches(long expected1, long expected2) {
+            return version == VERSION && hash1 != null && hash1 == expected1 && hash2 != null && hash2 == expected2;
+        }
 
         /**
          * 建立只够目录使用的 ModelData：贴图键存在但字节为空；registerAll 会索引目录和声明，
@@ -359,9 +419,6 @@ final class CatalogSidecar {
             for (String name : textures) {
                 texture.put(name, new byte[0]);
             }
-            WheelDeclarations wheel = wheelDeclarations == null || wheelDeclarations.isEmpty()
-                ? WheelDeclarations.empty()
-                : WheelDeclarations.decode(wheelDeclarations);
             return new ModelData(
                 modelId,
                 Type.FOLDER,
@@ -379,10 +436,12 @@ final class CatalogSidecar {
         }
 
         /**
-         * 目录阶段登记作者、声音名称、子实体替换索引和脚本；这些在真正内容解析之前也必须可用。
-         * {@code registerAll} 因为没有几何键会清掉子实体索引，所以这里必须补回。
+         * ModelRenderTargetCache.java:164-175,210-219 reuses a ready target for identical content.
+         * Refresh the current session's authors, sounds and scripts even on reuse. Only a new
+         * catalog registration cleared the target indices. A replay must leave the published
+         * texture names and any matches withdrawn by ModelRenderTargetLoader.java:499-502 alone.
          */
-        void applyAuxiliary(String modelIdPath) {
+        void applyAuxiliary(String modelIdPath, boolean publishIndices, ModelData data) {
             ResourceLocation modelId = new ResourceLocation(ysmu.MODID, modelIdPath);
             ResourceLocation mainModelId = ModelIdUtil.getMainId(modelId);
             if (authors != null && !authors.isEmpty()) {
@@ -391,19 +450,12 @@ final class CatalogSidecar {
             if (soundNames != null && !soundNames.isEmpty()) {
                 YSMSoundManager.registerModelSoundNames(mainModelId, soundNames);
             }
-            applySubEntityIndex(
-                modelId,
-                projectileMatchIds,
-                ModelData.PROJECTILE_KEY_PREFIX,
-                ClientModelManager.PROJECTILE_MODEL_IDS,
-                ClientModelManager.PROJECTILE_TEXTURE_IDS);
-            applySubEntityIndex(
-                modelId,
-                vehicleMatchIds,
-                ModelData.VEHICLE_KEY_PREFIX,
-                ClientModelManager.VEHICLE_MODEL_IDS,
-                ClientModelManager.VEHICLE_TEXTURE_IDS);
+            if (publishIndices) applySubEntityIndices(modelIdPath, data);
             if (functionFiles == null || functionFiles.isEmpty()) {
+                // AnimationStore.java:530-533,560,579-582 installs fresh tables even without a source.
+                // Match full 1.7 registration for both the pack and its main animation target.
+                PackUserFunctions.register(modelId, Map.of());
+                MolangScriptRegistry.register(mainModelId, Map.of(), Map.of(), Map.of());
                 return;
             }
             Map<String, String> scriptFunctions = new LinkedHashMap<>();
@@ -443,8 +495,26 @@ final class CatalogSidecar {
             MolangScriptRegistry.register(mainModelId, scriptFunctions, scriptEvents, scriptControls);
         }
 
-        private void applySubEntityIndex(ResourceLocation modelId, List<String> matchIds, String prefix,
-            Map<ResourceLocation, List<String>> modelIndex,
+        void applySubEntityIndices(String modelIdPath, ModelData data) {
+            ResourceLocation modelId = new ResourceLocation(ysmu.MODID, modelIdPath);
+            applySubEntityIndex(
+                modelId,
+                data,
+                projectileMatchIds,
+                ModelData.PROJECTILE_KEY_PREFIX,
+                ClientModelManager.PROJECTILE_MODEL_IDS,
+                ClientModelManager.PROJECTILE_TEXTURE_IDS);
+            applySubEntityIndex(
+                modelId,
+                data,
+                vehicleMatchIds,
+                ModelData.VEHICLE_KEY_PREFIX,
+                ClientModelManager.VEHICLE_MODEL_IDS,
+                ClientModelManager.VEHICLE_TEXTURE_IDS);
+        }
+
+        private static void applySubEntityIndex(ResourceLocation modelId, ModelData data, List<String> matchIds,
+            String prefix, Map<ResourceLocation, List<String>> modelIndex,
             Map<ResourceLocation, List<ResourceLocation>> textureIndex) {
             if (matchIds == null || matchIds.isEmpty()) {
                 modelIndex.remove(modelId);
@@ -452,19 +522,7 @@ final class CatalogSidecar {
                 return;
             }
             modelIndex.put(modelId, new ArrayList<>(matchIds));
-            List<ResourceLocation> textureIds = new ArrayList<>();
-            if (textures != null) {
-                for (String name : textures) {
-                    if (name.startsWith(prefix)) {
-                        textureIds.add(ModelIdUtil.getSubModelId(modelId, name));
-                    }
-                }
-            }
-            if (textureIds.isEmpty()) {
-                textureIndex.remove(modelId);
-            } else {
-                textureIndex.put(modelId, textureIds);
-            }
+            ClientModelManager.indexReplacementTextures(modelId, data, prefix, textureIndex);
         }
     }
 }

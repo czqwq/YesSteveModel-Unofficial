@@ -20,7 +20,9 @@ import org.jetbrains.annotations.Nullable;
 import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientModelManager.GuiImageUse;
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
 import com.fox.ysmu.client.ClientSelectionAccess;
 import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
@@ -33,7 +35,6 @@ import com.fox.ysmu.client.renderer.PreviewRefreshPolicy;
 import com.fox.ysmu.model.catalog.CatalogRoot;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.BuiltinModelIndex;
-import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.util.FboCache;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.RenderUtil;
@@ -54,13 +55,11 @@ public class ModelButton extends GuiButton {
 
     // ── 行 43 GUI_MODEL_PREVIEW_REFRESH 的落点:这个 tile 自己的离屏 FBO 缓存 ──────────
     // 参考分支 client/gui/button/ModelButton.java:49-60(字段)、:263-366(烘焙块)、:154-173(dispose)。
-    // 本仓没有参考的 GUI 前景/背景 DynamicTexture(它的 ClientModelManager.GUI_FOREGROUND_IMAGE 等在本仓
-    // 不存在),所以这里只有 FBO 与刷新状态这几项。
     /** Off-screen framebuffer cache for this preview tile — bakes at the policy's rate, blits in between. */
     private final FboCache fboCache = new FboCache();
-    private final PreviewCard image = new PreviewCard();
-    private boolean backgroundDisplayed;
-    private boolean foregroundDisplayed;
+    private final PreviewCard image;
+    private final GuiImageUse background;
+    private final GuiImageUse foreground;
     /** 需要一次重烘焙(构造后第一次、FBO 被作废、模型重新发布后)。 */
     private boolean modelCacheDirty = true;
     /** 非自动模式的帧计数(1-4 = 每 N 帧);自动模式不用它。 */
@@ -95,6 +94,9 @@ public class ModelButton extends GuiButton {
         super(id, pX, pY, 52, 90, "");
         this.modelInfo = modelInfo;
         this.target = target;
+        this.image = new PreviewCard(ClientModelAccess.preview(modelInfo.getLeft()));
+        this.background = new GuiImageUse(modelInfo.getLeft(), ClientModelManager.GUI_IMAGE_BACKGROUND);
+        this.foreground = new GuiImageUse(modelInfo.getLeft(), ClientModelManager.GUI_IMAGE_FOREGROUND);
         this.displayString = ModelBrowserState.modelTitle(ModelBrowserState.displayPath(modelInfo.getLeft()));
 
         Minecraft mc = Minecraft.getMinecraft();
@@ -113,8 +115,8 @@ public class ModelButton extends GuiButton {
     }
 
     /** PlayerModelScreen.java:351-371 reads the current grant for both hit testing and visual feedback. */
-    private boolean needAuth() {
-        return ClientSelectionAccess.needsAuth(this.modelInfo.getLeft());
+    public boolean needAuth() {
+        return image.previewOnly(modelId()) || ClientSelectionAccess.needsAuth(modelId());
     }
 
     /**
@@ -139,6 +141,22 @@ public class ModelButton extends GuiButton {
     public List<IChatComponent> tooltips() {
         List<IChatComponent> lines = new ArrayList<>();
         var id = modelId();
+        if (image.previewOnly(id)) {
+            lines.add(new ChatComponentTranslation("gui.yes_steve_model.model.source.auth"));
+            var entry = ClientModelAccess.preview(id);
+            if (entry != null) {
+                CatalogModelTooltipFormatter.metadata(
+                    lines,
+                    null,
+                    ClientModelMetadataRegistry.currentLocale(),
+                    GuiScreen.isShiftKeyDown(),
+                    entry.location()
+                        .value(),
+                    null);
+                image.tooltip(lines);
+            }
+            return lines;
+        }
         lines.add(new ChatComponentTranslation(sourceKeyFor(id)));
         CatalogModelTooltipFormatter.metadata(
             lines,
@@ -190,6 +208,7 @@ public class ModelButton extends GuiButton {
      * ({@code ModelInfoView.translateOr:91-93}).
      */
     private String declaredName() {
+        if (image.previewOnly(modelId())) return displayString;
         return ClientModelMetadataRegistry
             .displayName(this.modelInfo.getLeft(), ClientModelMetadataRegistry.currentLocale(), this.displayString);
     }
@@ -228,11 +247,9 @@ public class ModelButton extends GuiButton {
      * Releases this tile's off-screen FBO. Must be called when the button is removed from the screen
      * (page flip / screen close), because {@link FboCache} holds a GL texture that nothing else frees -
      * the reference does the same in {@code ModelButton#dispose} (reference {@code :154-173}).
-     * <p>
-     * The reference's dispose also frees the two GUI foreground/background DynamicTextures it uploads; this port
-     * has no such images (see the GUI_ENHANCEMENTS finding), so only the FBO and the stagger state are reset.
      */
     public void dispose() {
+        releaseDecorations();
         this.image.close();
         this.fboCache.delete();
         this.previewRefresh.reset();
@@ -240,6 +257,12 @@ public class ModelButton extends GuiButton {
         // The tile's own animatable goes with it: an AnimationFactory that outlives its button keeps an FML ticker
         // registered for a screen that no longer exists (CustomGuiPlayerEntity#close).
         releasePreview();
+    }
+
+    /** CatalogCardImages.java:60-80. Static previews and closed cards have no model decorations. */
+    private void releaseDecorations() {
+        this.background.close();
+        this.foreground.close();
     }
 
     /** CatalogModelCardState.java:223-247 revokes the active entity when the card returns to its image. */
@@ -261,6 +284,7 @@ public class ModelButton extends GuiButton {
     @Override
     public void drawButton(Minecraft mc, int mouseX, int mouseY) {
         if (!this.visible) {
+            releaseDecorations();
             return;
         }
         FontRenderer font = mc.fontRenderer;
@@ -271,7 +295,8 @@ public class ModelButton extends GuiButton {
         // 绘制背景（原graphics.fillGradient）
         // Upstream CatalogModelButton.java:100: a locked card fills with translucent black instead of the flat opaque
         // grey, so the preview behind it reads as darkened rather than replaced.
-        int backgroundColor = needAuth() ? 0x7F000000 : 0xFF434242;
+        boolean locked = needAuth();
+        int backgroundColor = locked ? 0x7F000000 : 0xFF434242;
         this.drawGradientRect(
             this.xPosition,
             this.yPosition,
@@ -279,7 +304,6 @@ public class ModelButton extends GuiButton {
             this.yPosition + this.height,
             backgroundColor,
             backgroundColor);
-        ResourceLocation texture = this.defaultTexture();
         // CU-08: 没有贴图时跳过实体预览（原来会在 get(0) 处越界崩溃）。
         // The tile is drawn only once this model has been published on this connection. Asking is separate from
         // drawing on purpose: ensureGeometry queues the build, while isModelPublished answers whether the geometry
@@ -289,24 +313,27 @@ public class ModelButton extends GuiButton {
         // CatalogModelButton.java:124-144 renders a static preview separately from a live model's decorations.
         boolean showImage = this.image.usePreview(modelId(), this.field_146123_n);
         boolean published = !showImage && ClientModelManager.isModelPublished(modelId());
+        ResourceLocation texture = published ? this.defaultTexture() : null;
         if (showImage) {
             releasePreview();
             this.modelCacheDirty = true;
             this.image.draw(mc, this.xPosition, this.yPosition, this.width, this.height);
         } else {
-            ClientModelManager.ensureGeometry(modelId());
+            ClientModelManager.ensureBoundGeometry(modelId());
         }
         // The pack's own GUI background goes between that solid fill and the model preview, and its foreground over the
-        // preview - upstream's order in CatalogModelButton.renderWidget (:101-106): fillGradient -> background ->
-        // entity -> foreground, all three inside its "the render target is there" branch (:102-106). Both images cover
-        // the whole tile, as upstream's renderImage blits them (:164-172). Gating on `published` is the port's form of
+        // preview - upstream's order in CatalogModelButton.renderWidget (:124-133): fillGradient -> background ->
+        // entity -> foreground, all three inside its MODEL branch. Both images cover
+        // the whole tile, as upstream's renderImage blits them (:195-203). Gating on `published` is the port's form of
         // that branch: this tile has no loading placeholder, so an unpublished model keeps the bare fill it had before.
         // Config.GUI_ENHANCEMENTS gates both as well, which is the reference's own choice: upstream has no switch for
         // these two images (its hover/focus animation is a separate channel, driven at CatalogModelButton:99), and the
         // port keeps the gate because the switch's own description is "foreground/background textures and GUI
         // animations".
         if (Config.GUI_ENHANCEMENTS && published) {
-            this.drawGuiImage(mc, this.modelInfo.getLeft(), ClientModelManager.GUI_IMAGE_BACKGROUND);
+            this.drawGuiImage(mc, this.background);
+        } else if (showImage || !Config.GUI_ENHANCEMENTS) {
+            releaseDecorations();
         }
         if (texture != null && published) {
             // 行 43: 预览的实体渲染改成"按策略烘焙到离屏 FBO,其余帧只 blit"(参考 :263-366)。
@@ -322,9 +349,9 @@ public class ModelButton extends GuiButton {
             this.fboCache.draw(this.xPosition, this.yPosition, this.width, this.height - 20);
         }
         // The pack's GUI foreground goes over the model preview and under the tile's own text, border and star - the
-        // same slot upstream gives it (CatalogModelButton:106 draws it before renderName/renderState).
+        // same slot upstream gives it (CatalogModelButton:131 draws it before renderName/renderState).
         if (Config.GUI_ENHANCEMENTS && published) {
-            this.drawGuiImage(mc, this.modelInfo.getLeft(), ClientModelManager.GUI_IMAGE_FOREGROUND);
+            this.drawGuiImage(mc, this.foreground);
         }
         // 渲染文本
         // font.split->listFormattedStringToWidth
@@ -363,7 +390,7 @@ public class ModelButton extends GuiButton {
         // Upstream CatalogModelButton.java:194 draws the frame only on a card that is not locked
         // (`!needAuth && isHoveredOrFocused()`), while its tooltip still shows (:119-121), which is how the player
         // reads that the model is "Authorized".
-        if (!needAuth() && this.field_146123_n) {
+        if (!locked && this.field_146123_n) {
             this.drawGradientRect(
                 this.xPosition,
                 this.yPosition + 1,
@@ -396,7 +423,7 @@ public class ModelButton extends GuiButton {
         // Upstream CatalogModelButton.renderState (:203-206) then darkens a locked card over everything drawn so far -
         // its title included - and before the star badge. The 1.7.10 equivalent layers by call order (drawGradientRect
         // has no z argument; Gui.java:87-114), so this goes after the text and the border, before the star below.
-        if (needAuth()) {
+        if (locked) {
             this.drawGradientRect(
                 this.xPosition,
                 this.yPosition,
@@ -427,8 +454,8 @@ public class ModelButton extends GuiButton {
      * leaves depth test, lighting and colour material disabled ({@link FboCache#draw}), and the texture matrix is reset
      * because the model pass may leave a transform on it (the same reason the reference reset it).
      */
-    private void drawGuiImage(Minecraft mc, ResourceLocation modelId, String imageId) {
-        ResourceLocation imageTexture = ClientModelManager.guiImageTextureFor(modelId, imageId);
+    private void drawGuiImage(Minecraft mc, GuiImageUse decoration) {
+        ResourceLocation imageTexture = decoration.texture();
         if (imageTexture == null) {
             return;
         }
@@ -452,14 +479,7 @@ public class ModelButton extends GuiButton {
         tessellator.addVertexWithUV(this.xPosition, this.yPosition, 0.0, 0.0, 0.0);
         tessellator.draw();
         GL11.glDisable(GL11.GL_BLEND);
-        // ClientAssetRepository.java:312-340 and PageImages.java:235-245. These are separate image requests.
-        boolean background = ClientModelManager.GUI_IMAGE_BACKGROUND.equals(imageId);
-        if (background ? !backgroundDisplayed : !foregroundDisplayed) {
-            if (background) backgroundDisplayed = true;
-            else foregroundDisplayed = true;
-            var container = ClientModelManager.remoteContainer(modelId);
-            if (container != null) GlobalCache.recordUsage(container);
-        }
+        decoration.displayed();
     }
 
     /**

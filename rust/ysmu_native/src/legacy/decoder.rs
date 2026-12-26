@@ -1,6 +1,7 @@
 //! Layout: upstream modules/legacy/src/v3/container/decoder.cc:390-1743.
 use super::reader::Reader;
 use super::value::{object, Result, Value as V};
+use std::collections::HashSet;
 pub struct Decoder<'a> {
     r: Reader<'a>,
     version: u32,
@@ -1025,7 +1026,8 @@ impl<'a> Decoder<'a> {
         Ok(sounds)
     }
     fn replacements(&mut self, category: &str) -> Result<V> {
-        let mut targets = V::object();
+        let mut targets = Vec::new();
+        let mut names = HashSet::new();
         for index in 0..self.r.size()? {
             let mut name = if self.version < 27 {
                 self.r.string()?
@@ -1073,11 +1075,27 @@ impl<'a> Decoder<'a> {
             if self.sync && matches.items().len() == 1 {
                 name = matches.items()[0].text().into();
             }
+            // decoder.cc:1184-1197 and projector.cc:892-911. v27+ target order is independent
+            // of repeated matches. Mirror YSMBinaryDeserializer's slot key on a sync collision.
+            // Pre-v27 source maps still reject duplicate names. Avoid rescanning the target
+            // vector for every insertion.
+            if !names.insert(name.clone()) {
+                if !self.sync || self.version < 27 {
+                    return Err(format!("duplicate map key: {name}"));
+                }
+                let slot = format!("{category}_{index}");
+                name = slot.clone();
+                let mut suffix = 1;
+                while !names.insert(name.clone()) {
+                    name = format!("{slot}_{suffix}");
+                    suffix += 1;
+                }
+            }
             target.set("matchIds", matches);
             target.set("identifier", name.clone());
-            targets.insert(name, target)?;
+            targets.push((name, target));
         }
-        Ok(targets)
+        Ok(V::Object(targets))
     }
     fn avatars(&mut self, model: &mut V, legacy: bool) -> Result<()> {
         let mut avatars = V::object();

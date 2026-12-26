@@ -13,7 +13,9 @@ import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.network.NetworkManager;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.ModelId;
+import com.fox.ysmu.network.sync.OpenYsmAssetChannel;
 import com.gtnewhorizon.gtnhlib.eventbus.EventBusSubscriber;
 
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -45,6 +47,9 @@ public final class ModelSession {
     private long nextPublication = 1L;
     private Map<ModelId, Boolean> baseline;
     private volatile ContentPolicy contentPolicy;
+    private volatile PublishedAssets assets;
+
+    private record PublishedAssets(Object catalog, ContentPolicy policy, OpenYsmAssetChannel channel) {}
 
     ModelSession() {}
 
@@ -161,6 +166,37 @@ public final class ModelSession {
         return session == null || session.state != State.ACTIVE ? null : session.contentPolicy;
     }
 
+    /** ServerAssetTransfers.java:251-290. A channel can only be used with the index that admitted it. */
+    public static boolean publishAssets(EntityPlayer player, Object catalog, ContentPolicy policy,
+        OpenYsmAssetChannel channel) {
+        var session = find(player);
+        if (session == null || catalog == null || policy == null || channel == null) return false;
+        synchronized (session) {
+            if (session.state != State.ACTIVE || session.contentPolicy != policy
+                || catalog != ServerModelManager.catalogIdentity()) return false;
+            session.assets = new PublishedAssets(catalog, policy, channel);
+            return true;
+        }
+    }
+
+    public static void unpublishAssets(EntityPlayer player, OpenYsmAssetChannel channel) {
+        var session = find(player);
+        if (session == null) return;
+        synchronized (session) {
+            if (session.assets != null && session.assets.channel == channel) session.assets = null;
+        }
+    }
+
+    @Nullable
+    public static OpenYsmAssetChannel assetChannel(EntityPlayer player) {
+        var session = find(player);
+        var published = session == null ? null : session.assets;
+        if (published == null || session.state != State.ACTIVE
+            || session.contentPolicy != published.policy
+            || published.catalog != ServerModelManager.catalogIdentity()) return null;
+        return published.channel;
+    }
+
     /**
      * SessionProtocolHandler.java:344-356 and SessionCollectionPublication.java:565-572. The two 1.7.10
      * indexes contain only allowed payloads. Compare the effective denial set so changing a selection grant in
@@ -175,6 +211,7 @@ public final class ModelSession {
         }
         var previous = contentPolicy;
         if (previous != null && previous.denied.equals(denied)) return false;
+        assets = null;
         contentPolicy = new ContentPolicy(denied);
         return previous != null;
     }
@@ -193,5 +230,6 @@ public final class ModelSession {
         state = State.CLOSED;
         baseline = null;
         contentPolicy = null;
+        assets = null;
     }
 }

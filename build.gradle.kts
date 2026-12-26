@@ -7,3 +7,4 @@ plugins {
 apply(from = "gradle/native.gradle")
 apply(from = "gradle/port-review.gradle")
 apply(from = "gradle/declarations.gradle")
+apply(from = "gradle/default-animations.gradle")

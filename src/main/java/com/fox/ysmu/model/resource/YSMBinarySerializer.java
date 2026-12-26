@@ -66,8 +66,8 @@ public class YSMBinarySerializer {
         if (format < 26) {
             throw new UnsupportedOperationException();
         } else {
-            writeSubEntities(buf, model.vehicles, format, "Vehicle");
-            writeSubEntities(buf, model.projectiles, format, "Projectile");
+            writeSubEntities(buf, model.vehicles, format, model.properties.defaultTexture);
+            writeSubEntities(buf, model.projectiles, format, model.properties.defaultTexture);
         }
         buf.writeVarInt(1); // unknown
 
@@ -97,9 +97,8 @@ public class YSMBinarySerializer {
     }
 
     private static void writeSubEntities(YSMByteBuf buf, Map<String, RawYsmModel.RawSubEntity> entities, int format,
-        String category) {
+        String defaultTexture) {
         buf.writeVarInt(entities.size());
-        int index = 0;
         for (RawYsmModel.RawSubEntity sub : entities.values()) {
             buf.writeVarInt(sub.animationFiles.size());
             for (RawYsmModel.RawAnimationFile animFile : sub.animationFiles.values()) {
@@ -109,9 +108,9 @@ public class YSMBinarySerializer {
 
             writeAnimationControllers(buf, sub.animationControllerFiles, format, false);
 
-            RawYsmModel.RawTexture baseTex = sub.textures.values()
-                .iterator()
-                .next();
+            // AnimatableEntity.java:767-769 and ModelManifestLookup.java:13-28. The v32 replacement slot
+            // stores one UV and its PBR components. Reopening it must draw the same set as the live target.
+            RawYsmModel.RawTexture baseTex = RawYsmModelAdapter.targetDefaultTexture(defaultTexture, sub.textures);
             byte[] baseData = baseTex.data;
             int baseFormat = baseTex.imageFormat;
             if (baseFormat == -1) {
@@ -148,7 +147,6 @@ public class YSMBinarySerializer {
                 buf.writeVarInt(matches.length);
                 for (String match : matches) buf.writeString(match);
             }
-            index++;
         }
     }
 
@@ -424,7 +422,33 @@ public class YSMBinarySerializer {
     }
 
     private static void writeSoundFiles(YSMByteBuf buf, Map<String, RawYsmModel.RawDataFile> sounds, int format) {
-        buf.writeVarInt(sounds.size());
+        int count = sounds.size();
+        buf.writeVarInt(count);
+        // ModelFileWriter.java:49-60,100-111 and UniBufferIO.java:40-53. The 1.7 sync stream flattens
+        // all sounds into one Netty buffer. Reserve once using resident lengths, without encoding names twice.
+        if (count > 1) {
+            var raw = buf.getRawBuf();
+            int limit = raw.maxCapacity() - raw.writerIndex();
+            long payload = 0;
+            long overhead = 0;
+            for (var entry : sounds.entrySet()) {
+                var sound = entry.getValue();
+                if (sound == null) {
+                    payload = 0; // Preserve the original writer's failure at this entry.
+                    break;
+                }
+                if (sound.data != null) payload += sound.data.length;
+                // At most five bytes per length prefix and three UTF-8 bytes per UTF-16 code unit.
+                String name = entry.getKey();
+                overhead += 10L + (name == null ? 0L : 3L * name.length());
+                if (format > 15) overhead += 5L + (sound.hash == null ? 0L : 3L * sound.hash.length());
+                if (payload + overhead > limit) break;
+            }
+            // A conservative bound can exceed a buffer that fits the real bytes. Let the writer decide.
+            if (payload > raw.writableBytes() && payload + overhead <= limit) {
+                raw.ensureWritable((int) (payload + overhead));
+            }
+        }
         for (Map.Entry<String, RawYsmModel.RawDataFile> entry : sounds.entrySet()) {
             buf.writeString(entry.getKey());
             if (format > 15) {

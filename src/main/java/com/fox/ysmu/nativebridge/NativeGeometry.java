@@ -19,7 +19,7 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
  * consumer of the JSON path's object graph remains compatible. Decoded binary resources instead use
  * {@link NativeModel.Resource#bake(boolean)} and {@link NativeGeometryReader#readSkeleton(long)}:
  * Java receives the animated bones, locators and cube summaries; quads and vertices remain native.
- * Both paths use the same explicit geometry release and connection sweep.
+ * Both paths transfer one release obligation to the resulting geometry.
  *
  * <p>
  * The reference is upstream's {@code natives/render/NativeBakedModel.java}: a bake returns an immutable
@@ -27,9 +27,8 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
  * for the per-frame renderer. Here the same handle serves {@link NativeDrawGroups}.
  *
  * <p>
- * Handles are owned explicitly: the client geometry publish path closes the wrapper when the geometry is
- * released ({@code CustomPlayerModel.onGeoModelReleased}), and {@link #releaseAll()} is the connection
- * clear / shutdown sweep. A handle is a plain {@code long} into the Rust registry; {@code 0} means
+ * A candidate, preview or installed model owns its handle until it is discarded or released. See
+ * upstream NativeObject.java:11-18,80-88. A handle is a plain {@code long} into the Rust registry; {@code 0} means
  * "no native geometry", which every caller treats as a request to run the Java path.
  */
 public final class NativeGeometry {
@@ -83,11 +82,8 @@ public final class NativeGeometry {
             return 0L;
         }
         try {
-            long handle = bakeNative(geometryJson, formatVersion);
-            if (handle != 0L) {
-                LIVE_HANDLES.add(handle);
-            }
-            return handle;
+            // Same ownership transfer as decoded geometry. If tracking fails, adopt frees the new handle.
+            return adopt(bakeNative(geometryJson, formatVersion));
         } catch (Throwable failure) {
             NativeLoader.onModuleFailure(MODULE, failure);
             return 0L;
@@ -179,7 +175,7 @@ public final class NativeGeometry {
         }
     }
 
-    /** Releases every handle this session still owns; called on connection clear and shutdown. */
+    /** For shutdown only, after all workers, previews and draws have stopped using their handles. */
     public static void releaseAll() {
         releaseAllExcept(EMPTY_KEEP);
     }
@@ -188,18 +184,8 @@ public final class NativeGeometry {
      * Releases every live handle except the ones in {@code keepHandles}.
      *
      * <p>
-     * This is the orphan sweep: the geometry release path frees the handles of the models it drops, but a
-     * build that was completed and then discarded (stale connection generation, replaced payload, failed
-     * publish) never reaches the engine's geometry cache, so nothing else can see its handle. Called on the
-     * client thread once per catalogue clear, with the handles of the geometry still installed in the
-     * engine cache as the keep set - notably the pinned built-in default, whose geometry outlives the
-     * connection.
-     *
-     * <p>
-     * Idempotent by construction: {@link #release(long)} removes the handle from the live set before the
-     * native free, so a second sweep (or a model's own release racing it) is a no-op and a handle can never
-     * be freed twice. A native free that throws has already disabled the module for the session; that one
-     * registry entry then lives until the process exits rather than being retried.
+     * The caller must own every handle it releases and exclude concurrent use. In particular a catalogue
+     * reset cannot infer liveness from the engine cache, which omits worker builds and standalone previews.
      *
      * @param keepHandles handles that are still owned by a live model; must not be {@code null}
      */

@@ -69,13 +69,24 @@ public final class ModelScanWork {
      * 直接调用公开扫描器（没有 ModelScanWork 上下文）时仍回退到原来的 {@link Files#walkFileTree}。
      */
     public static void withScanTree(Path root, Runnable action) {
+        withScanTree(root, null, action);
+    }
+
+    /**
+     * CatalogReconciler.java:95-119 uses the same inventory for built-in coverage and discovery.
+     * Other roots are discovered in between. Reuse only the current reload's matching, unchanged
+     * tree. The independent pre-publication check in ModelIndexCache remains mandatory.
+     */
+    public static void withScanTree(Path root, ScanTree verified, Runnable action) {
         ModelScanWork work = CURRENT.get();
         if (work == null) {
             action.run();
             return;
         }
         ScanTree previous = work.scanTree;
-        work.scanTree = ScanTree.capture(root);
+        work.scanTree = verified != null && verified.root.equals(ScanTree.normalize(root)) && verified.stillCurrent()
+            ? verified
+            : ScanTree.capture(root);
         ModelIndexCache.observe(work.scanTree);
         try {
             action.run();
@@ -335,16 +346,18 @@ public final class ModelScanWork {
             if (node == null) {
                 return null;
             }
-            Map<Path, Node> index = new HashMap<>();
-            indexNodes(node, index);
+            // SourceStamp.java:28-52 collects the observation and its counts together. Keep the
+            // 1.7 shared tree's log totals in its index pass, excluding skipped subtrees.
+            ScanIndex index = new ScanIndex();
+            index.add(node);
             TREE_CAPTURES.increment();
             ysmu.LOG.info(
                 "[YSMU-SCAN] tree root={} dirs={} files={} elapsedMs={}",
                 normalized,
-                node.directoryCount(),
-                node.fileCount(),
+                index.directories,
+                index.files,
                 (System.nanoTime() - started) / 1_000_000L);
-            return new ScanTree(normalized, node, index);
+            return new ScanTree(normalized, node, index.nodes);
         }
 
         public Path root() {
@@ -509,10 +522,17 @@ public final class ModelScanWork {
                 .normalize();
         }
 
-        private static void indexNodes(Node node, Map<Path, Node> index) {
-            index.put(normalize(node.path), node);
-            for (Node child : node.children) {
-                indexNodes(child, index);
+        private static final class ScanIndex {
+
+            private final Map<Path, Node> nodes = new HashMap<>();
+            private long directories;
+            private long files;
+
+            private void add(Node node) {
+                nodes.put(normalize(node.path), node);
+                if (node.attributes.isDirectory()) directories++;
+                if (node.attributes.isRegularFile()) files++;
+                for (Node child : node.children) add(child);
             }
         }
 
@@ -553,8 +573,9 @@ public final class ModelScanWork {
             try {
                 BasicFileAttributes attributes = Files
                     .readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                List<Node> children = new ArrayList<>();
+                List<Node> children;
                 if (attributes.isDirectory()) {
+                    children = new ArrayList<>();
                     try (DirectoryStream<Path> stream = Files.newDirectoryStream(path)) {
                         for (Path child : stream) {
                             Node node = captureNode(child);
@@ -565,6 +586,8 @@ public final class ModelScanWork {
                         Comparator.comparing(
                             node -> node.path.getFileName()
                                 .toString()));
+                } else {
+                    children = List.of();
                 }
                 return new Node(path, attributes, children);
             } catch (IOException | RuntimeException unreadable) {
@@ -604,18 +627,6 @@ public final class ModelScanWork {
                     }
                 }
                 return null;
-            }
-
-            private long directoryCount() {
-                long count = attributes.isDirectory() ? 1 : 0;
-                for (Node child : children) count += child.directoryCount();
-                return count;
-            }
-
-            private long fileCount() {
-                long count = attributes.isRegularFile() ? 1 : 0;
-                for (Node child : children) count += child.fileCount();
-                return count;
             }
         }
     }

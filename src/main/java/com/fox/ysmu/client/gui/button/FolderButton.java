@@ -11,6 +11,8 @@ import net.minecraft.util.ResourceLocation;
 
 import org.lwjgl.opengl.GL11;
 
+import com.fox.ysmu.client.ClientPackInfo;
+import com.fox.ysmu.client.ClientPackRegistry;
 import com.fox.ysmu.ysmu;
 
 /**
@@ -34,7 +36,8 @@ public class FolderButton extends GuiButton {
     private static final int LABEL_WIDTH = 45;
 
     private final String hierarchy;
-    /** The pack's own cover, or {@code null} to use the generic folder art. */
+    private final ClientPackInfo pack;
+    /** A fixed texture supplied by the original constructor. */
     private final ResourceLocation icon;
     /** Rendered by {@code PlayerModelScreen} while hovered; the button itself has no screen reference. */
     public final List<String> tooltips;
@@ -47,9 +50,20 @@ public class FolderButton extends GuiButton {
      */
     public FolderButton(int id, int pX, int pY, String hierarchy, String displayName, ResourceLocation icon,
         String description) {
+        this(id, pX, pY, hierarchy, displayName, icon, description, null);
+    }
+
+    /** PackButton.java:34-43. Retain the page's descriptor so the cover can arrive after grid creation. */
+    public FolderButton(int id, int pX, int pY, String hierarchy, String displayName, ClientPackInfo pack) {
+        this(id, pX, pY, hierarchy, displayName, null, pack == null ? null : pack.description, pack);
+    }
+
+    private FolderButton(int id, int pX, int pY, String hierarchy, String displayName, ResourceLocation icon,
+        String description, ClientPackInfo pack) {
         super(id, pX, pY, 52, 90, displayName);
         this.hierarchy = hierarchy;
         this.icon = icon;
+        this.pack = pack;
         this.tooltips = Collections.singletonList(
             description == null || description.trim()
                 .isEmpty() ? hierarchy : description);
@@ -83,6 +97,8 @@ public class FolderButton extends GuiButton {
         if (!this.visible) {
             return;
         }
+        // PackButton.java:46-61. Re-read the live slot on each draw without rebuilding the page.
+        ResourceLocation cover = pack == null ? icon : ClientPackRegistry.icon(pack);
         FontRenderer font = mc.fontRenderer;
         this.field_146123_n = mouseX >= this.xPosition && mouseY >= this.yPosition
             && mouseX < this.xPosition + this.width
@@ -101,7 +117,7 @@ public class FolderButton extends GuiButton {
         GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
         GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
         mc.getTextureManager()
-            .bindTexture(this.icon == null ? DEFAULT_ICON : this.icon);
+            .bindTexture(cover == null ? DEFAULT_ICON : cover);
         drawFullTexture(this.xPosition, this.yPosition, this.width, this.height);
         if (!blending) {
             GL11.glDisable(GL11.GL_BLEND);

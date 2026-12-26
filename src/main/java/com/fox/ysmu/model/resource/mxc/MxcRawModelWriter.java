@@ -11,6 +11,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 
+import javax.annotation.Nullable;
+
 import com.fox.ysmu.expression.frontend.MolangFrontend.SourceMode;
 import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.resource.ModelImageConverter;
@@ -28,22 +30,39 @@ import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawTexture;
 
 /**
  * RawModelAssembler.java:124-175,200-377. Assemble the admitted folder representation into a
- * mixel/character manifest. A 1.7 folder is first parsed for the legacy cache, so the exporter
- * reconstructs the independent target definitions from that same raw model.
+ * mixel/character manifest. Managed imports and exports both reconstruct the independent target
+ * definitions from the same 1.7 raw representation.
  */
 final class MxcRawModelWriter {
 
     private final RawYsmModel raw;
     private final MxcContainerWriter writer;
     private final MxcProgramWriter programs;
+    @Nullable
+    private final MxcManagedCompiler compiler;
 
     MxcRawModelWriter(RawYsmModel raw, MxcContainerWriter writer) {
+        this(raw, writer, new MxcProgramWriter(raw), null);
+    }
+
+    MxcRawModelWriter(RawYsmModel raw, MxcContainerWriter writer, MxcProgramWriter programs,
+        @Nullable MxcManagedCompiler compiler) {
         this.raw = raw;
         this.writer = writer;
-        this.programs = new MxcProgramWriter(raw.properties);
+        this.programs = programs;
+        this.compiler = compiler;
+    }
+
+    // RawModelAssembler.java:420-430. A managed import carries only the supplied presentation images.
+    byte[] assembleManaged() throws IOException {
+        return assemble(raw.previewImage, null, false);
     }
 
     byte[] assemble(byte[] preview, byte[] exportInfo) throws IOException {
+        return assemble(raw.previewImage == null ? preview : raw.previewImage, exportInfo, true);
+    }
+
+    private byte[] assemble(byte[] preview, byte[] exportInfo, boolean export) throws IOException {
         var player = raw.mainEntity;
         if (player.mainModel == null || player.armModel == null || player.textures.isEmpty())
             throw new IOException("Export source is missing player assets");
@@ -51,7 +70,7 @@ final class MxcRawModelWriter {
         // RawModelAssembler.java:420-430 and ModelExporter.java:81-103. The two named images are
         // independent of the GUI images in Settings. An embedded thumbnail always wins.
         if (raw.iconImage != null) namedImage("thumb-icon", raw.iconImage);
-        namedImage("thumb-button", raw.previewImage == null ? preview : raw.previewImage);
+        if (export || preview != null) namedImage("thumb-button", preview);
 
         var shared = new TreeSet<String>();
         byte[] functions = programs.functions(raw.functionFiles);
@@ -68,8 +87,8 @@ final class MxcRawModelWriter {
         info.message(2, properties())
             .message(3, settings(shared));
         if (raw.metadata.declared) info.message(4, metadata());
-        info.bytes(5, exportInfo)
-            .number(6, raw.previewImage == null ? 2 : 1);
+        if (export) info.bytes(5, exportInfo);
+        if (preview != null) info.number(6, raw.previewImage == null ? 2 : 1);
         if (raw.iconImage != null) info.number(7, 1);
 
         var targets = new MxcProto();
@@ -198,6 +217,7 @@ final class MxcRawModelWriter {
     }
 
     private MxcProto target(String id, int kind, RawSubEntity sub, Set<String> shared) throws IOException {
+        MxcContainerWriter.checkInterrupted();
         var target = new MxcProto().text(1, id)
             .number(2, kind);
         var definition = new MxcProto();
@@ -273,6 +293,7 @@ final class MxcRawModelWriter {
     // AssetFileWriter.java:87-97,135-140. Folder textures have already been normalized by the 1.7
     // image loader. Preserve those encoded bytes, including independent normal/specular components.
     private MxcProto image(byte[] bytes, int width, int height, int format) throws IOException {
+        MxcContainerWriter.checkInterrupted();
         if (bytes == null || bytes.length == 0
             || width < 1
             || height < 1
@@ -315,7 +336,7 @@ final class MxcRawModelWriter {
             case 5 -> "AVIF";
             default -> "PNG";
         };
-        // The mandatory thumb-button is decoded again when the staged container is opened.
+        // A supplied thumb-button is decoded again when the staged container is opened.
         if ("thumb-icon".equals(name) && "PNG".equals(encoding)) {
             MxcModelReader.validateStaticImage(image.data, encoding, image.width, image.height);
         }
@@ -328,6 +349,7 @@ final class MxcRawModelWriter {
         record Group(byte[] data, List<String> names) {}
         var groups = new LinkedHashMap<ByteBuffer, Group>();
         for (var sound : raw.soundFiles.entrySet()) {
+            MxcContainerWriter.checkInterrupted();
             byte[] data = sound.getValue().data;
             var digest = ByteBuffer.wrap(MxcContainerWriter.hash(data));
             groups.computeIfAbsent(digest, ignored -> new Group(data, new ArrayList<>()))
@@ -336,11 +358,13 @@ final class MxcRawModelWriter {
         }
         var selected = new TreeMap<String, MxcProto>();
         for (var entry : groups.entrySet()) {
-            int serial = entry.getKey()
-                .getInt(0);
+            MxcContainerWriter.checkInterrupted();
+            var identity = entry.getKey();
             var group = entry.getValue();
             int first = writer.nextBlobId();
-            var normalized = SoundMediaGeneration.normalize(group.data(), serial, candidate -> {
+            var candidates = compiler == null ? SoundMediaGeneration.prepare(group.data(), identity.getInt(0))
+                : compiler.sounds(identity, group.data());
+            var normalized = candidates.select(candidate -> {
                 var proposed = new TreeMap<>(selected);
                 addSounds(proposed, group.names(), candidate, first);
                 int length = targets.size() + new MxcProto().message(2, common(stringsId, proposed))

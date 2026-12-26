@@ -17,17 +17,17 @@ import net.minecraft.util.ResourceLocation;
 import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.preview.ClientPreviews.PreviewRevision;
+import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.preview.PreviewKey;
 import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.storage.GlobalCache;
-import com.fox.ysmu.network.message.PreviewPacket.Assembly;
-import com.fox.ysmu.network.message.PreviewPacket.Frame;
-import com.fox.ysmu.network.message.PreviewPacket.Kind;
 import com.fox.ysmu.network.message.PreviewPacket.Status;
+import com.fox.ysmu.network.message.S2CPreviewCatalog.Entry;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
 
@@ -48,19 +48,54 @@ public final class PreviewCard implements AutoCloseable {
     }
 
     private final ModelTargetRetention.Binding binding = new ModelTargetRetention.Binding();
+    private final Entry presentation;
     private State state = State.NEW;
     private volatile PreviewKey key;
     private PreviewStore store;
     private boolean displayed;
     private PreviewRevision revision;
-    private long id;
+    private CompletableFuture<ClientPresentations.Result> transfer;
     private long hover = -1;
     private long touched;
     private DynamicTexture texture;
-    private Assembly assembly;
     private CompletableFuture<BufferedImage> result;
 
+    public PreviewCard() {
+        this(null);
+    }
+
+    public PreviewCard(Entry presentation) {
+        this.presentation = presentation;
+    }
+
+    public boolean previewOnly(ResourceLocation model) {
+        return presentation != null || !ClientModelAccess.permitsRuntimeContent(model);
+    }
+
+    // ServerModelSession.java:191-199 and CatalogModelCardState.java:76-99. A preview-only card cannot
+    // acquire a live target. The screen replaces its cards on publication, even if the model id is unchanged.
+    private boolean current(ResourceLocation model) {
+        return presentation == null ? ClientModelAccess.permitsRuntimeContent(model)
+            : presentation.equals(ClientModelAccess.preview(model));
+    }
+
+    private boolean current() {
+        return key != null && current(new ResourceLocation(ysmu.MODID, key.model()));
+    }
+
     public boolean usePreview(ResourceLocation model, boolean hovered) {
+        if (!current(model)) {
+            close();
+            return true;
+        }
+        if (presentation != null) {
+            if (key == null) {
+                key = presentation.key();
+                store = PreviewStore.client();
+                ClientPreviews.INSTANCE.register(this);
+            }
+            return true;
+        }
         if (Config.MODEL_SCREEN_EAGER_LOADING) {
             if (key != null) close();
             binding.bind(model);
@@ -98,7 +133,7 @@ public final class PreviewCard implements AutoCloseable {
             return true;
         }
         binding.bind(model);
-        ClientModelManager.ensureGeometry(model);
+        ClientModelManager.ensureBoundGeometry(model);
         return !ClientModelManager.isModelPublished(model);
     }
 
@@ -110,8 +145,12 @@ public final class PreviewCard implements AutoCloseable {
         return state == State.FETCH;
     }
 
-    long id() {
-        return id;
+    boolean probing() {
+        return state == State.CACHE;
+    }
+
+    boolean rendering() {
+        return state == State.RENDER;
     }
 
     void repaired(PreviewKey available) {
@@ -127,35 +166,29 @@ public final class PreviewCard implements AutoCloseable {
             return;
         }
         state = State.FETCH;
-        id = client.nextId();
-        client.send(new Frame(Kind.REQUEST, id, key, Status.OK));
+        transfer = client.presentations.preview(key);
+        var target = key;
+        transfer.whenComplete((outcome, failure) -> {
+            if (key != target || !waiting() || !current()) return;
+            if (failure != null) state = State.FAILED;
+            else receive(outcome);
+        });
     }
 
-    void receive(Frame frame) {
-        if (state != State.FETCH) return;
+    private void receive(ClientPresentations.Result outcome) {
+        transfer = null;
         touched = System.nanoTime();
-        if (frame.kind() == Kind.ABSENT) {
+        if (outcome.data() == null) {
             // ClientAssetRepository.java:608-639. AVAILABLE can precede the old ABSENT. Retry only
             // that superseded miss; an in-flight image still belongs to this same catalog member.
-            assembly = null;
-            state = ClientPreviews.INSTANCE.completePreviewAbsent(key, revision, frame.status()) ? State.ABSENT
+            state = ClientPreviews.INSTANCE.completePreviewAbsent(key, revision, outcome.status()) ? State.ABSENT
                 : State.NEW;
-        } else if (frame.kind() == Kind.IMAGE) {
-            if (assembly == null) assembly = new Assembly(frame.total());
-            if (!assembly.accept(frame)) {
+        } else {
+            try {
+                decode(key, outcome.data(), null);
+            } catch (RuntimeException rejected) {
                 state = State.FAILED;
-                assembly = null;
-                ClientPreviews.INSTANCE.send(new Frame(Kind.CANCEL, id));
-                return;
             }
-            byte[] data = assembly.completed();
-            if (data != null) {
-                assembly = null;
-                decode(key, data, null);
-            }
-        } else if (frame.kind() == Kind.RESULT) {
-            assembly = null;
-            state = State.FAILED;
         }
     }
 
@@ -175,26 +208,47 @@ public final class PreviewCard implements AutoCloseable {
         }, ThreadTools.THREAD_POOL);
     }
 
+    // ClientPreviewGenerator.java:249-306. A selected local MXC's declared thumbnail takes priority
+    // over generated images. A read or decode error must fail the probe, never request a remote page.
+    static BufferedImage probe(PreviewStore storage, PreviewKey target, PreviewStore.Embedded thumbnail)
+        throws IOException {
+        if (thumbnail != null) {
+            // PreviewStore.readPublished validates a non-transfer image by decoding then discarding it.
+            // Take the encoded image here and retain the single decode for the card instead.
+            return PreviewStore.decode(storage.readPublished(target, thumbnail, true));
+        }
+        try {
+            return storage.readImage(target);
+        } catch (IOException | RuntimeException invalidCache) {
+            return null;
+        }
+    }
+
     void tick() {
+        if (waiting()) return; // Progress and timeout belong to the page, including earlier members.
+        // ClientPreviews iterates the visible cards here. Removal belongs to usePreview or screen disposal.
+        if (!current()) return;
         try {
             if (state == State.NEW) {
-                touched = System.nanoTime();
                 var target = key;
                 var storage = store;
+                // ActivationSnapshot.java:56-68. Wait for the chosen content before starting a worker.
+                // Only a runtime grant can consult its local model. A display-only card uses the page.
+                boolean remoteModel = presentation == null && storage.remote();
+                if (remoteModel && OpenYsmModelSyncClient.pendingLocalThumbnail(target)) return;
+                touched = System.nanoTime();
                 result = CompletableFuture.supplyAsync(() -> {
                     try {
-                        return storage.readImage(target);
-                    } catch (IOException | RuntimeException invalidCache) {
-                        return null;
+                        var thumbnail = remoteModel ? OpenYsmModelSyncClient.localThumbnail(target) : null;
+                        return probe(storage, target, thumbnail);
+                    } catch (IOException failure) {
+                        throw new CompletionException(failure);
                     }
                 }, ThreadTools.THREAD_POOL);
                 state = State.CACHE;
                 return;
             }
-            if (ClientPreviews.expired(touched)) {
-                if (waiting()) ClientPreviews.INSTANCE.send(new Frame(Kind.CANCEL, id));
-                throw new IOException("Preview timed out");
-            }
+            if (ClientPreviews.expired(touched)) throw new IOException("Preview timed out");
             if (state == State.RENDER) {
                 binding.bind(new ResourceLocation(ysmu.MODID, key.model()));
                 var pixels = PreviewRenderHost.poll(key);
@@ -208,14 +262,14 @@ public final class PreviewCard implements AutoCloseable {
                 texture = new DynamicTexture(image);
                 image.flush();
                 state = State.IMAGE;
-            } else if (store.remote()) {
+            } else if (presentation != null || store.remote()) {
                 request();
             } else {
+                touched = System.nanoTime();
                 state = State.RENDER;
             }
         } catch (IOException | RuntimeException | LinkageError failure) {
             ysmu.LOG.warn("Could not display preview for {}", key.model(), failure);
-            assembly = null;
             result = null;
             state = State.FAILED;
         }
@@ -288,7 +342,8 @@ public final class PreviewCard implements AutoCloseable {
         store = null;
         revision = null;
         displayed = false;
-        assembly = null;
+        if (transfer != null) transfer.cancel(false);
+        transfer = null;
         hover = -1;
         state = State.NEW;
     }

@@ -2,6 +2,7 @@ package com.fox.ysmu.nativebridge;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -9,6 +10,7 @@ import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
+import java.util.regex.Pattern;
 
 import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.diagnostics.StorageTrace.Event;
@@ -21,6 +23,10 @@ import com.fox.ysmu.util.DirectoryAccess.ObservedDirectory;
 public final class NativeCacheIndex implements AutoCloseable {
 
     private static final String MODULE = "cache_index";
+    private static final String CHUNK = "chunk";
+    // Earlier ABI 3 libraries can have the index without either of these additive JNI entries.
+    private static volatile boolean chunkLookupUnavailable;
+    private static volatile boolean chunkPublishUnavailable;
     // StorageResult.java:18 and storage/result.h:33.
     public static final int MAXIMUM_ROWS = 64;
 
@@ -52,15 +58,20 @@ public final class NativeCacheIndex implements AutoCloseable {
 
     public record Location(String instance, long size, String digest) {
 
+        // A page may contain 64 descriptors. Compile the shared wire grammar once for all of them.
+        private static final Pattern DESCRIPTOR = Pattern.compile("([0-9a-f]{32}):([1-9][0-9]{0,9}):([0-9a-f]{64})");
+
         public static Location parse(String wire) throws IOException {
             if (wire == null || wire.length() > 108) throw new IOException("Invalid cache index location");
-            String[] parts = wire.split(":", -1);
-            if (parts.length != 3 || !parts[0].matches("[0-9a-f]{32}")
-                || !parts[1].matches("[1-9][0-9]{0,9}")
-                || !parts[2].matches("[0-9a-f]{64}")) throw new IOException("Invalid cache index location");
-            long size = Long.parseLong(parts[1]);
+            var descriptor = DESCRIPTOR.matcher(wire);
+            if (!descriptor.matches()) throw new IOException("Invalid cache index location");
+            long size = Long.parseLong(descriptor.group(2));
             if (size > Integer.MAX_VALUE) throw new IOException("Invalid cache object size");
-            return new Location(parts[0], size, parts[2]);
+            return new Location(descriptor.group(1), size, descriptor.group(3));
+        }
+
+        private String wire() {
+            return instance + ":" + size + ":" + digest;
         }
     }
 
@@ -189,6 +200,92 @@ public final class NativeCacheIndex implements AutoCloseable {
             String wire = lookupNative(id, scope, key, version);
             return wire == null ? null : Location.parse(wire);
         }, location -> location == null ? Event.DB_MISSING : Event.DB_FOUND);
+    }
+
+    private void checkChunks(String version, int count) throws IOException {
+        if (role != Role.REMOTE) throw new IOException("Chunk pages require a remote cache index");
+        checkBatch(count);
+        if (version == null || version.isEmpty()) throw new IOException("Missing chunk version");
+    }
+
+    /**
+     * StorageIndex.java:121-133 and RemoteModelStore.java:575-607. One remote snapshot preserves request order,
+     * including repeated keys and a null slot for each miss. Only a missing ABI 3 export permits per-key reads.
+     */
+    public synchronized List<Location> lookupChunks(String version, List<String> keys) throws IOException {
+        int count = keys.size();
+        checkChunks(version, count);
+        String[] page = keys.toArray(new String[0]);
+        if (page.length != count) throw new IOException("Chunk lookup page changed");
+        for (String key : page) {
+            if (key == null || key.isEmpty()) throw new IOException("Missing chunk key");
+        }
+        if (!chunkLookupUnavailable) {
+            List<Location> result = call("lookupChunks", false, id -> {
+                String[] rows;
+                try {
+                    rows = lookupChunksNative(id, version, page);
+                } catch (UnsatisfiedLinkError absent) {
+                    chunkLookupUnavailable = true;
+                    return null;
+                }
+                if (rows == null || rows.length != count) throw new IOException("Incomplete chunk lookup page");
+                var locations = new ArrayList<Location>(count);
+                for (String row : rows) locations.add("".equals(row) ? null : Location.parse(row));
+                return Collections.unmodifiableList(locations);
+            }, rows -> rows == null ? Event.DB_DELIVERY : Event.DB_FOUND);
+            if (result != null) return result;
+        }
+        var locations = new ArrayList<Location>(count);
+        for (String key : page) locations.add(lookup(CHUNK, key, version));
+        return Collections.unmodifiableList(locations);
+    }
+
+    /**
+     * StorageIndex.java:135-143, RemoteChunkWrites.java:130-148 and cache_remote.cc:99-125. Publish one staged
+     * page in one transaction. Never replay a failed transaction through the older single-row ABI.
+     * UnavailableException means no publication was delivered. Other I/O failures can follow a commit,
+     * including the earlier rows of a legacy write, so their files must remain available.
+     */
+    public synchronized void publishChunks(String version, Map<String, Location> items) throws IOException {
+        int count = items.size();
+        checkChunks(version, count);
+        String[] keys = new String[count];
+        Location[] values = new Location[count];
+        int index = 0;
+        for (var entry : items.entrySet()) {
+            if (index >= count) throw new IOException("Chunk publication page changed");
+            String key = entry.getKey();
+            if (key == null || key.isEmpty()) throw new IOException("Missing chunk key");
+            keys[index] = key;
+            Location value = entry.getValue();
+            if (value == null) throw new IOException("Missing chunk location");
+            values[index++] = value;
+        }
+        if (index != count) throw new IOException("Chunk publication page changed");
+        if (!chunkPublishUnavailable) {
+            String[] locations = new String[count];
+            for (int i = 0; i < count; i++) locations[i] = values[i].wire();
+            boolean published = call("publishChunks", true, id -> {
+                try {
+                    publishChunksNative(id, version, keys, locations);
+                    return true;
+                } catch (UnsatisfiedLinkError absent) {
+                    chunkPublishUnavailable = true;
+                    return false;
+                }
+            }, committed -> committed ? Event.DB_COMMIT : Event.DB_DELIVERY);
+            if (published) return;
+        }
+        for (int i = 0; i < count; i++) {
+            try {
+                publish(CHUNK, keys[i], version, values[i]);
+            } catch (UnavailableException missing) {
+                // The caller may discard every staged file only if no earlier row could have committed.
+                if (i == 0) throw missing;
+                throw new IOException("Partial cache publication through the single-row ABI", missing);
+            }
+        }
     }
 
     public synchronized void publish(String scope, String key, String version, Location location) throws IOException {
@@ -332,10 +429,8 @@ public final class NativeCacheIndex implements AutoCloseable {
     public synchronized void revokePage(List<Location> locations) throws IOException {
         checkBatch(locations.size());
         String[] page = new String[locations.size()];
-        for (int i = 0; i < page.length; i++) {
-            var entry = locations.get(i);
-            page[i] = entry.instance() + ":" + entry.size() + ":" + entry.digest();
-        }
+        for (int i = 0; i < page.length; i++) page[i] = locations.get(i)
+            .wire();
         write("revokePage", id -> revokePageNative(id, page));
     }
 
@@ -439,6 +534,10 @@ public final class NativeCacheIndex implements AutoCloseable {
     private static native void closeNative(long handle);
 
     private static native String lookupNative(long handle, String scope, String key, String version);
+
+    private static native String[] lookupChunksNative(long handle, String version, String[] keys);
+
+    private static native void publishChunksNative(long handle, String version, String[] keys, String[] locations);
 
     private static native void publishNative(long handle, String scope, String key, String version, String instance,
         long size, String digest);

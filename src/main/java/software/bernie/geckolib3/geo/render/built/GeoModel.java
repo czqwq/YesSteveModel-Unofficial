@@ -39,10 +39,8 @@ public class GeoModel implements Serializable {
      * {@code transient} on purpose: the client's baked-geometry cache writes this graph with default Java
      * serialisation, and a deserialised entry has no native geometry behind it, so it must come back as
      * {@code 0}. The renderer's native fast path gates on {@code nativeHandle != 0}; the Java path never
-     * reads the field. Ownership is explicit: the geometry release path
-     * ({@code ClientModelManager.releaseEngineCaches}) frees it per model, and
-     * {@code ClientModelManager.sweepOrphanNativeGeometry} sweeps handles of builds that never reached the
-     * engine cache while keeping the pinned default's.
+     * reads the field. The owning build, preview or installed model releases this handle when discarded.
+     * The engine cache cannot enumerate handles still borrowed by a worker (upstream NativeObject.java:11-18).
      */
     public transient long nativeHandle = 0L;
     public transient PlayerPhysics.Prepared playerPhysics;

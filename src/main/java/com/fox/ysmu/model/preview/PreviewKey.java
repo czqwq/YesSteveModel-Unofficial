@@ -3,10 +3,9 @@ package com.fox.ysmu.model.preview;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
-import org.apache.commons.codec.digest.Blake3;
-
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.format.ServerModelInfo;
+import com.fox.ysmu.model.storage.ModelHashing;
 import com.fox.ysmu.util.Md5Utils;
 
 /**
@@ -42,9 +41,7 @@ public record PreviewKey(String model, String signature) {
 
     /** PreviewStore.java:318-356 binds the cache entry to the container. Never resolve a supplied model path. */
     String cacheName() {
-        byte[] key = Blake3.initHash()
-            .update(signature.getBytes(StandardCharsets.UTF_8))
-            .doFinalize(32);
+        byte[] key = ModelHashing.blake3(signature.getBytes(StandardCharsets.UTF_8));
         return Md5Utils.toHexString(key) + ".preview";
     }
 }

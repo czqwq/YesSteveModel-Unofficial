@@ -14,13 +14,12 @@
 //! | [`codec`] | `rip/ysm/algorithms/YsmZstd` + `rip/ysm/zstd/ZstdUtil` | `natives/Zstd.java`, `codec/zstd.cc` |
 //! | [`image`] | `javax.imageio.ImageIO` PNG decode/encode, WebP→PNG normalisation | `natives/image/Image.java`, `codec/image/png.cc` |
 //! | [`geometry`] | `Converter` + `RawGeometryTree` + `GeoBuilder` | `natives/render/NativeBakedModel.java`, `gfx/src/bake/baked_model.cc` |
+//! | [`hashing`] | Commons Codec BLAKE3 for model data | `natives/Blake3.java`, `codec/blake3.cc` |
 //! | [`render`] | `IGeoRenderer.renderCube` vertex loop | `natives/render/NativeRenderer.java`, `gfx/src/renderer/render_impl.inc` |
 //!
-//! Every JNI entry follows the same contract: inputs are copied out of the Java heap into Rust
-//! memory, work happens without any JNI calls, outputs are copied back once, and a panic is caught and
-//! turned into a Java `IllegalStateException`. The Java facade classes catch that exception, turn the
-//! whole native layer off for the session and continue on the Java implementation, so a bug here can
-//! cost performance but never correctness or a crash.
+//! JNI entries may copy inputs in bounded regions or briefly borrow arrays. Calls into Java must
+//! happen outside critical array borrows. The JNI guard turns a panic into an `IllegalStateException`.
+//! The Java facade disables the affected module for the session and falls back to Java.
 
 mod cancellation;
 mod archives;
@@ -29,6 +28,7 @@ mod codec;
 mod coordinator;
 mod faces;
 mod geometry;
+mod hashing;
 mod image;
 mod jni_util;
 mod legacy;

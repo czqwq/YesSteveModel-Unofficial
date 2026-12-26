@@ -68,13 +68,26 @@ public final class ModelOriginVersion {
     }
 
     public static boolean hasMajorVersionBelow3(String version) {
-        if (version == null || !RELEASE_TEXT.matcher(version)
+        if (version == null || !numericRelease(version) && !RELEASE_TEXT.matcher(version)
             .matches()) return false;
         int end = 0;
         while (end < version.length() && version.charAt(end) >= '0' && version.charAt(end) <= '9') end++;
         int significant = 0;
         while (significant < end && version.charAt(significant) == '0') significant++;
         return significant == end || end - significant == 1 && version.charAt(significant) < '3';
+    }
+
+    // ModelOriginVersion.java:32-33,40-55. The 1.7 shared renderer evaluates these options per
+    // draw. Match just the numeric part without allocating a matcher. Qualifiers use the full rule.
+    private static boolean numericRelease(String version) {
+        boolean digit = false;
+        for (int i = 0; i < version.length(); i++) {
+            char c = version.charAt(i);
+            if (c >= '0' && c <= '9') digit = true;
+            else if (digit && c == '.') digit = false;
+            else return false;
+        }
+        return digit;
     }
 
     public static boolean usesFileHandLoop(int originVer, boolean copiedFromDefault) {

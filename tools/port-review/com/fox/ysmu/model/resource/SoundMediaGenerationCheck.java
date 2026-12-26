@@ -80,6 +80,20 @@ public final class SoundMediaGenerationCheck {
         decode(compressed);
         check(SoundMediaGeneration.normalize(stereo, 91, candidate -> 1).role() == Role.RETAINED,
             "equal serialized lengths retain original");
+        var shared = SoundMediaGeneration.prepare(stereo, 91);
+        var smaller = shared.select(candidate -> candidate.role() == Role.TRANSCODED ? 1 : 2);
+        var tied = shared.select(candidate -> 1);
+        check(smaller.role() == Role.TRANSCODED && tied.role() == Role.RETAINED
+            && Arrays.equals(flatten(smaller), flatten(compressed))
+            && Arrays.equals(flatten(tied), flatten(retained)), "each manifest owns its size comparison");
+        check(shared.encodedBytes() == flatten(smaller).length + flatten(tied).length,
+            "cache weight includes retained and transcoded media");
+        try {
+            shared.select(candidate -> { throw new IOException("invalid manifest"); });
+            throw new AssertionError("A failed size comparison selected a payload");
+        } catch (IOException expected) {
+            check(shared.select(candidate -> 1) == tied, "size failure does not invalidate source media");
+        }
         checkMultipleChunks(stereo);
         checkLacing();
 
@@ -201,6 +215,10 @@ public final class SoundMediaGenerationCheck {
         var result = ByteBuffer.allocate(length).put(candidate.firstPage());
         for (var chunk : chunks) result.put(chunk);
         return result.array();
+    }
+
+    public static byte[] silenceFixture() {
+        return fixture(960);
     }
 
     private static byte[] fixture(int samples, String... comments) {

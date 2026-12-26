@@ -16,6 +16,8 @@ import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.ClientModelMetadataRegistry;
+import com.fox.ysmu.client.ClientModelMetadataRegistry.Author;
+import com.fox.ysmu.client.ClientModelMetadataRegistry.Metadata;
 import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.gui.button.AuthorButton;
 import com.fox.ysmu.client.gui.button.FlatColorButton;
@@ -60,7 +62,7 @@ public class ModelInfoScreen extends GuiScreen {
     /** The URLs of the link buttons currently on screen, in button order; parallel to {@link #linkButtons}. */
     private final List<String> linkUrls = new ArrayList<>();
     private final List<FlatColorButton> linkButtons = new ArrayList<>();
-    private int startAuthorIndex;
+    private AuthorPage page;
     private int x;
     private int y;
 
@@ -69,23 +71,69 @@ public class ModelInfoScreen extends GuiScreen {
         this.modelId = modelId;
     }
 
+    /**
+     * Upstream ModelInfoScreen.java:76-118,154-163. One screen owns one model. In this port its metadata
+     * can be filled in place and the ordered, immutable link map is published separately. Keep only the
+     * five visible authors so a replacement can still retire the preceding page's exact image requests.
+     */
+    record AuthorPage(int first, int count, int revision, List<Author> authors, Map<String, String> links)
+        implements AutoCloseable {
+
+        static AuthorPage open(ResourceLocation modelId, int first) {
+            Metadata metadata = ClientModelMetadataRegistry.get(modelId);
+            List<Author> all = metadata == null ? Collections.emptyList() : metadata.authors;
+            if (first >= all.size()) first = 0;
+            return new AuthorPage(
+                first,
+                all.size(),
+                metadata == null ? 0 : metadata.revision(),
+                List.copyOf(all.subList(first, Math.min(first + AUTHORS_PER_PAGE, all.size()))),
+                ModelConfigRegistry.linksFor(modelId));
+        }
+
+        boolean matches(ResourceLocation modelId, int start) {
+            Metadata metadata = ClientModelMetadataRegistry.get(modelId);
+            return first == start && revision == (metadata == null ? 0 : metadata.revision())
+                && links == ModelConfigRegistry.linksFor(modelId);
+        }
+
+        AuthorPage refresh(ResourceLocation modelId, int start) {
+            if (matches(modelId, start)) return this;
+            var next = open(modelId, start);
+            // ModelInfoScreen.java:82-118 keeps image requests when only widgets change. A late
+            // translation or link update keeps the same author objects, even during a transfer.
+            if (first != next.first || !authors.equals(next.authors)) close();
+            return next;
+        }
+
+        @Nullable
+        Author author(int slot) {
+            return slot < authors.size() ? authors.get(slot) : null;
+        }
+
+        @Override
+        public void close() {
+            for (Author author : authors) ClientModelMetadataRegistry.releaseAvatar(author);
+        }
+    }
+
     @Override
     public void initGui() {
+        showPage(page == null ? 0 : page.first());
+    }
+
+    private void showPage(int start) {
         binding.bind(modelId);
+        page = page == null ? AuthorPage.open(modelId, start) : page.refresh(modelId, start);
         this.buttonList.clear();
         this.x = (width - 420) / 2;
         this.y = (height - 235) / 2;
 
-        List<ClientModelMetadataRegistry.Author> authors = authors();
-        if (authors.size() <= this.startAuthorIndex) {
-            this.startAuthorIndex = 0;
-        }
-
         for (int slot = 0; slot < AUTHORS_PER_PAGE; slot++) {
-            int index = this.startAuthorIndex + slot;
+            int index = page.first() + slot;
             // Empty slots are rendered as placeholders, like upstream: the row keeps its shape and the page arrows
             // stay where the user last saw them.
-            ClientModelMetadataRegistry.Author author = index < authors.size() ? authors.get(index) : null;
+            Author author = page.author(slot);
             this.buttonList.add(
                 new AuthorButton(10 + slot, x + AUTHOR_X + AUTHOR_X_STEP * slot, y + AUTHOR_Y, author, modelId, index));
         }
@@ -112,7 +160,7 @@ public class ModelInfoScreen extends GuiScreen {
     private void addLinkButtons() {
         this.linkButtons.clear();
         this.linkUrls.clear();
-        List<Map.Entry<String, String>> links = visibleLinks(this.modelId);
+        List<Map.Entry<String, String>> links = firstLinks(page.links());
         for (int i = 0; i < links.size(); i++) {
             Map.Entry<String, String> link = links.get(i);
             FlatColorButton button = new FlatColorButton(
@@ -134,7 +182,10 @@ public class ModelInfoScreen extends GuiScreen {
      * client state so the cap and the order can be checked without a live screen.
      */
     static List<Map.Entry<String, String>> visibleLinks(@Nullable ResourceLocation modelId) {
-        Map<String, String> links = ModelConfigRegistry.linksFor(modelId);
+        return firstLinks(ModelConfigRegistry.linksFor(modelId));
+    }
+
+    private static List<Map.Entry<String, String>> firstLinks(Map<String, String> links) {
         if (links.isEmpty()) {
             return Collections.emptyList();
         }
@@ -151,7 +202,7 @@ public class ModelInfoScreen extends GuiScreen {
     /** Upstream's label rule ({@code ModelInfoScreen.java:117-121}): a home/donate preset, else the type itself. */
     private String linkLabel(@Nullable String type) {
         // Upstream ModelInfoScreen.java:137-143: localize display only; retain the original URL.
-        ClientModelMetadataRegistry.Metadata metadata = ClientModelMetadataRegistry.get(modelId);
+        Metadata metadata = ClientModelMetadataRegistry.get(modelId);
         String localized = metadata == null ? null
             : metadata.localized("metadata.link." + type, ClientModelMetadataRegistry.currentLocale());
         if (localized != null && !localized.isBlank()) return localized;
@@ -164,25 +215,23 @@ public class ModelInfoScreen extends GuiScreen {
         return type == null ? "" : type;
     }
 
-    private List<ClientModelMetadataRegistry.Author> authors() {
-        ClientModelMetadataRegistry.Metadata metadata = ClientModelMetadataRegistry.get(this.modelId);
-        return metadata == null ? Collections.emptyList() : metadata.authors;
+    // ModelInfoScreen.java:154-157. In 1.7.10 publication may run between a tick and the next GUI draw.
+    private boolean refreshPage() {
+        if (page != null && page.matches(modelId, page.first())) return false;
+        initGui();
+        return true;
     }
 
     @Override
     protected void actionPerformed(GuiButton button) {
+        // A button from the old page must never activate the new link at the same position.
+        if (refreshPage()) return;
         switch (button.id) {
             case 0:
-                if (this.startAuthorIndex > 0) {
-                    this.startAuthorIndex = Math.max(0, this.startAuthorIndex - AUTHORS_PER_PAGE);
-                    this.initGui();
-                }
+                if (page.first() > 0) showPage(Math.max(0, page.first() - AUTHORS_PER_PAGE));
                 break;
             case 1:
-                if (this.startAuthorIndex + AUTHORS_PER_PAGE < authors().size()) {
-                    this.startAuthorIndex += AUTHORS_PER_PAGE;
-                    this.initGui();
-                }
+                if (page.first() + AUTHORS_PER_PAGE < page.count()) showPage(page.first() + AUTHORS_PER_PAGE);
                 break;
             case 2:
                 parent.showSelectionPage(parent);
@@ -244,23 +293,24 @@ public class ModelInfoScreen extends GuiScreen {
 
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
+        refreshPage();
         this.drawDefaultBackground();
         this.drawGradientRect(x, y, x + 420, y + 235, 0xff_222222, 0xff_222222);
 
-        ClientModelMetadataRegistry.Metadata metadata = ClientModelMetadataRegistry.get(this.modelId);
+        Metadata metadata = ClientModelMetadataRegistry.get(this.modelId);
         // The pack's own language table for the running locale comes first, then the name the geometry declares, then
         // the leaf name: upstream ModelInfoView.translateOr:91-93 returns the caller's default when neither the
         // requested locale nor en_us declares the key.
-        String title = ClientModelMetadataRegistry.displayName(
-            this.modelId,
-            ClientModelMetadataRegistry.currentLocale(),
-            ModelIdUtil.getModelFileName(this.modelId));
+        String locale = ClientModelMetadataRegistry.currentLocale();
+        String title = ClientModelMetadataRegistry
+            .displayName(this.modelId, locale, ModelIdUtil.getModelFileName(this.modelId));
         this.drawCenteredString(fontRendererObj, title, x + 210, y + 6, 0xFF_AA00);
 
-        if (metadata != null && !metadata.tips.trim()
-            .isEmpty()) {
+        // ModelInfoScreen.java:192-199 also resolves localized tips when no literal tips were supplied.
+        String tips = metadata == null ? "" : metadata.localizedOr("metadata.tips", locale, metadata.tips);
+        if (!tips.isBlank()) {
             int lineY = y + 20;
-            for (String line : fontRendererObj.listFormattedStringToWidth(metadata.tips, 410)) {
+            for (String line : fontRendererObj.listFormattedStringToWidth(tips, 410)) {
                 if (lineY > y + AUTHOR_Y - fontRendererObj.FONT_HEIGHT) {
                     break;
                 }
@@ -269,11 +319,10 @@ public class ModelInfoScreen extends GuiScreen {
             }
         }
 
-        List<ClientModelMetadataRegistry.Author> authors = authors();
         String pageInfo = String.format(
             "%d/%d",
-            this.startAuthorIndex / AUTHORS_PER_PAGE + 1,
-            Math.max(1, (authors.size() + AUTHORS_PER_PAGE - 1) / AUTHORS_PER_PAGE));
+            page.first() / AUTHORS_PER_PAGE + 1,
+            Math.max(1, (page.count() + AUTHORS_PER_PAGE - 1) / AUTHORS_PER_PAGE));
         this.drawString(fontRendererObj, pageInfo, x + 205, y + 210, 0xF3EFE0);
 
         if (metadata != null && !metadata.license.trim()
@@ -322,6 +371,8 @@ public class ModelInfoScreen extends GuiScreen {
 
     @Override
     public void onGuiClosed() {
+        if (page != null) page.close();
+        page = null;
         binding.close();
         parent.releaseSelectionGrant();
     }

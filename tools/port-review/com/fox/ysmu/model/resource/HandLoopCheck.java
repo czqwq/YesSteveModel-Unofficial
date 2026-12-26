@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.regex.Pattern;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.resource.mxc.MxcModelReader;
 import software.bernie.geckolib3.geo.raw.pojo.Converter;
@@ -13,6 +14,7 @@ import rip.ysm.security.YsmCrypt;
 public final class HandLoopCheck {
     private static int passed;
     public static void main(String[] args) throws Exception {
+        checkSourceRelease();
         for (int i = 0; i <= ModelOriginVersion.CURRENT; i++)
             check(ModelOriginVersion.fromModVersion(ModelOriginVersion.toModVersion(i)) == i, "historical release " + i);
         check(ModelOriginVersion.fromModVersion("") == 33, "blank defaults current");
@@ -71,6 +73,26 @@ public final class HandLoopCheck {
         }
         System.out.println("HAND_LOOP_RESULT pass=" + passed + " fail=0");
     }
+    private static void checkSourceRelease() {
+        // ModelOriginVersion.java:32-33,40-55. Evaluate the original grammar independently of the numeric fast path.
+        var grammar = Pattern.compile("[0-9]+(?:\\.[0-9]+)*(?:-[A-Za-z0-9._-]+)?(?:\\+[A-Za-z0-9._-]+)?");
+        check(!ModelOriginVersion.hasMajorVersionBelow3(null), "null release");
+        int cases = 0;
+        for (String major : List.of("", "0", "00", "1", "2", "02", "0002", "3", "03", "4", "10",
+            "0000000000000000000000000000000", "100000000000000000000000", "-1", "２", " 1", "1 ")) {
+            for (String suffix : List.of("", ".0", ".6.5", ".003", ".", "..0", ".1.", ".1..2", ".0.1.2.3",
+                "-rc.1", "+0", "+", "-", "-test+build.9", "++2", ".0-snapshot-20+build.4", ".0\n", ".0-β")) {
+                String release = major + suffix;
+                boolean expected = grammar.matcher(release).matches() && major.matches("0*(?:[012])?");
+                if (ModelOriginVersion.hasMajorVersionBelow3(release) != expected
+                    || ModelOriginVersion.usesDivZeroFallback(release) != expected)
+                    throw new AssertionError("source release " + release);
+                cases++;
+            }
+        }
+        System.out.println("SOURCE_RELEASE_RESULT cases=" + cases);
+    }
+
     private static void check(boolean value, String label) {
         if (!value) throw new AssertionError(label);
         passed++; System.out.println("PASS " + label);

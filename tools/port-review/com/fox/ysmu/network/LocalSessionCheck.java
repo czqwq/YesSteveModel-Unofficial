@@ -148,6 +148,12 @@ public final class LocalSessionCheck {
         int version = NetworkHandler.NETWORK_PROTOCOL;
         var buffer = Unpooled.buffer();
         try {
+            // Version 19 embeds pack images and has no MXC identity after each catalog row.
+            new HandshakeMessage(19, true).toBytes(buffer);
+            var old = new HandshakeMessage();
+            old.fromBytes(buffer);
+            check(version >= 20 && protocol.getInt(old) == 19 && !old.isLocalSession(),
+                "the old packet 03 layout is refused before interpreting its session decision");
             for (boolean local : new boolean[] { false, true }) {
                 new HandshakeMessage(version, local).toBytes(buffer.clear());
                 check(buffer.readableBytes() == 5, "protocol and one decision");

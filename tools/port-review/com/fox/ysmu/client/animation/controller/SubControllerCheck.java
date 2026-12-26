@@ -33,6 +33,7 @@ import com.fox.ysmu.client.animation.store.AnimationStore;
 import com.fox.ysmu.client.audio.MolangSoundContext;
 import com.fox.ysmu.client.particle.SubEntityParticleCheck;
 import com.fox.ysmu.client.renderer.SubEntityMaterialsCheck;
+import com.fox.ysmu.client.renderer.VehicleRenderer;
 import com.fox.ysmu.data.EntityModelSnapshot;
 import com.fox.ysmu.data.VehicleModelStates;
 import com.fox.ysmu.model.catalog.CatalogLocation;
@@ -104,6 +105,7 @@ public final class SubControllerCheck {
             transitions();
             projectileSnapshot();
             projectileTypes();
+            vehicleTypes();
             checks += SubEntityMaterialsCheck.run();
             checks += SubEntityParticleCheck.run();
             check(MolangSoundContext.current() == null && MolangActionPermission.isAllowed(), "restored contexts");
@@ -546,6 +548,21 @@ public final class SubControllerCheck {
             && "minecraft:egg".equals(ProjectileQueries.throwableItem(EntityEgg.class))
             && "minecraft:snowball".equals(ProjectileQueries.throwableItem(EntitySnowball.class)),
             "1.7 throwable names map to the model's vocabulary");
+    }
+
+    // ModelIdUtil.java:64-85. Exercise the renderer's actual candidate comparison without a world or GL.
+    private static void vehicleTypes() throws Exception {
+        var matches = VehicleRenderer.class.getDeclaredMethod("matchNames", String.class, List.class);
+        matches.setAccessible(true);
+        var vanilla = List.of("minecraft:minecartrideable", "minecraft:minecart");
+        for (String id : List.of("minecart", "minecraft:minecart", "#minecart", "#minecraft:minecart")) {
+            check((boolean) matches.invoke(null, id, vanilla), "vehicle declaration " + id);
+        }
+        check((boolean) matches.invoke(null, "boat", List.of("minecraft:boat"))
+            && !(boolean) matches.invoke(null, "boat", List.of("other:boat"))
+            && !(boolean) matches.invoke(null, "other:boat", List.of("minecraft:boat"))
+            && (boolean) matches.invoke(null, "other:boat", List.of("other:boat")),
+            "vehicle default namespace cannot cross mod boundaries");
     }
 
     private static void projectileSnapshot() {

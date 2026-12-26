@@ -54,7 +54,7 @@ public final class OpenYsmAnimationControllerRegistry {
     }
 
     /**
-     * @param animationNames every animation defined by the model (light name scan,
+     * @param animationNames effective main-domain animation names (light name scan,
      *                       available in both eager and lazy animation mode). Used to
      *                       synthesise the implicit parallel controllers that OpenYSM
      *                       builds from the animation list rather than from
@@ -72,10 +72,11 @@ public final class OpenYsmAnimationControllerRegistry {
         var prepared = prepare(animationId, controllerFiles, animationNames);
         ControllerSet set = prepared.controllers;
         if (set.controllers.isEmpty()) {
-            CONTROLLERS.remove(animationId);
+            release(animationId);
             return;
         }
         CONTROLLERS.put(animationId, set);
+        SLOT_CACHE.remove(animationId);
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
             ysmu.LOG.info(
                 "YSM client registered OpenYSM controllers for {}: files={}, controllers={}",
@@ -151,9 +152,8 @@ public final class OpenYsmAnimationControllerRegistry {
      * for parallel animations that have no declared controller entry, mirroring
      * OpenYSM's {@code ParallelProcessor}. A declared entry always wins
      * ({@code CompositeAnimationController.init} prefers the animation entry), so
-     * an existing controller with the same name is left untouched. An animation
-     * that has no keyframes at all is skipped, the way upstream skips it at
-     * {@code ParallelControllerDiscovery.java:66-67} ({@code !animation.isEmpty()}):
+     * an existing controller with the same name is left untouched. Missing and
+     * empty animations are skipped as in {@code ParallelControllerDiscovery.java:66-74}:
      * a controller built for it would have nothing to play, and the raw slot would
      * keep answering for that name.
      */
@@ -162,12 +162,8 @@ public final class OpenYsmAnimationControllerRegistry {
         if (animationNames == null) {
             return;
         }
-        // Upstream maps the matched name to its Animation through
-        // `resourceAdapter.getAnimations(model, assets)`
-        // (ParallelControllerDiscovery.java:45/66); the store installed for this animation id is the port's
-        // counterpart of that map, so the emptiness question is asked of it. Null means "this id has no store here"
-        // (a caller that passed names without an installed file, e.g. a unit test), which is not the same as
-        // "declared and empty", so it synthesises.
+        // A caller supplying names alone has no store to query. With a store, an indexed name whose
+        // binder failed and which has no fallback must not create an implicit slot.
         for (String animationName : animationNames) {
             if (animationName == null) {
                 continue;
@@ -176,18 +172,18 @@ public final class OpenYsmAnimationControllerRegistry {
             if (!matcher.matches()) {
                 continue;
             }
-            if (store != null) {
-                Animation animation = store.get(animationName);
-                if (animation != null && animation.isEmpty()) {
-                    continue;
-                }
-            }
             String controllerName = "player." + matcher.group(1) + "_" + matcher.group(2);
             String shortName = matcher.group(1) + "_" + matcher.group(2);
             if (set.controllers.containsKey(controllerName) || set.controllers.containsKey(shortName)
                 || set.declaredNames.contains(controllerName)
                 || set.declaredNames.contains(shortName)) {
                 continue;
+            }
+            if (store != null) {
+                Animation animation = store.get(animationName);
+                if (animation == null || animation.isEmpty()) {
+                    continue;
+                }
             }
             State state = new State();
             state.name = "default";
@@ -448,6 +444,12 @@ public final class OpenYsmAnimationControllerRegistry {
     private static boolean containsSneak(String text) {
         return text != null && text.toLowerCase(java.util.Locale.ROOT)
             .contains("sneak");
+    }
+
+    /** AnimationStore.java:390-401. The 1.7 declaration and derived slot tables live outside the owning store. */
+    public static void release(ResourceLocation animationId) {
+        CONTROLLERS.remove(animationId);
+        SLOT_CACHE.remove(animationId);
     }
 
     public static void clear() {

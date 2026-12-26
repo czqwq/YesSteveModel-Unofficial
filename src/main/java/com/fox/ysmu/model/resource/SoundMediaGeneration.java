@@ -9,6 +9,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
+import javax.annotation.Nullable;
+
+import com.fox.ysmu.model.format.LoadingPerf;
 import com.fox.ysmu.model.resource.SupportedAudioProbe.Encoding;
 import com.fox.ysmu.model.resource.SupportedAudioProbe.MediaInfo;
 
@@ -58,18 +61,65 @@ public final class SoundMediaGeneration {
     /** RawModelAssembler.java:595-618 supplies the serialized manifest and chunk length for each candidate. */
     public static Candidate normalize(byte[] source, int transcodedSerial, CandidateSizer sizer) throws IOException {
         Objects.requireNonNull(sizer, "sizer");
+        return prepare(source, transcodedSerial).select(sizer);
+    }
+
+    /**
+     * RawModelAssembler.java:549-618 and SoundMediaGeneration.java:19-69. The source bytes and serial determine
+     * the audio candidates. Only the owning manifest can determine which one makes the smaller file.
+     */
+    public static Candidates prepare(byte[] source, int transcodedSerial) throws IOException {
+        return prepare(source, inspect(source), transcodedSerial, null);
+    }
+
+    /** RawModelAssembler.java:576-596. Only managed imports use a serial derived from the full source hash. */
+    public static Candidates prepareManaged(byte[] source, ByteBuffer identity) throws IOException {
         MediaInfo media = inspect(source);
-        if (media.encoding() == Encoding.OGG_VORBIS) return transcode(source, media, transcodedSerial);
-        Candidate retained = retained(source, media);
-        if (!exceedsTargetRate(retained.audioPacketBytes(), retained.frames())) return retained;
-        final Candidate compressed;
+        Candidate bundled = BuiltinSound.read(source, identity, media.outputGain());
+        Candidates result = prepare(source, media, identity.getInt(0), bundled);
+        LoadingPerf.managedAudioPrepared(result.hasTranscodedAudio(), bundled != null);
+        return result;
+    }
+
+    private static Candidates prepare(byte[] source, MediaInfo media, int transcodedSerial, @Nullable Candidate bundled)
+        throws IOException {
+        if (media.encoding() == Encoding.OGG_VORBIS)
+            return new Candidates(bundled != null ? bundled : transcode(source, media, transcodedSerial), null);
+        Candidate retained = retained(source, media, bundled != null);
+        if (!exceedsTargetRate(retained.audioPacketBytes(), retained.frames())) return new Candidates(retained, null);
         try {
-            compressed = transcode(source, media, transcodedSerial);
+            return new Candidates(retained, bundled != null ? bundled : transcode(source, media, transcodedSerial));
         } catch (EncoderRejected unavailable) {
-            return retained;
+            return new Candidates(retained, null);
         }
-        long originalLength = sizer.serializedLength(retained);
-        return sizer.serializedLength(compressed) < originalLength ? compressed : retained;
+    }
+
+    /** Immutable encoded media. Every caller receives independent read-only buffer views. */
+    public static final class Candidates {
+
+        private final Candidate primary;
+        @Nullable
+        private final Candidate alternative;
+
+        private Candidates(Candidate primary, @Nullable Candidate alternative) {
+            this.primary = primary;
+            this.alternative = alternative;
+        }
+
+        public Candidate select(CandidateSizer sizer) throws IOException {
+            Objects.requireNonNull(sizer, "sizer");
+            if (alternative == null) return primary;
+            long originalLength = sizer.serializedLength(primary);
+            return sizer.serializedLength(alternative) < originalLength ? alternative : primary;
+        }
+
+        public int encodedBytes() {
+            return Math.addExact(primary.encodedBytes(), alternative == null ? 0 : alternative.encodedBytes());
+        }
+
+        public boolean hasTranscodedAudio() {
+            return primary.role() == Role.TRANSCODED || alternative != null;
+        }
     }
 
     static boolean exceedsTargetRate(long bytes, long frames) {
@@ -93,6 +143,10 @@ public final class SoundMediaGeneration {
 
     // audio.cc:315-443,734-804. Decode every packet, retain its bytes and remove any granule origin.
     private static Candidate retained(byte[] source, MediaInfo media) throws IOException {
+        return retained(source, media, false);
+    }
+
+    static Candidate retained(byte[] source, MediaInfo media, boolean verifiedAtBuild) throws IOException {
         var reader = new NormalizedOgg.Reader(source, true);
         byte[] head = reader.next()
             .bytes();
@@ -100,7 +154,22 @@ public final class SoundMediaGeneration {
             reader.next()
                 .bytes());
         var writer = new NormalizedOgg.Writer(reader.serial(), head, tags);
-        opus(reader, media, writer, null);
+        if (verifiedAtBuild) {
+            // audio.cc:315-443,734-804. The build tool has already decoded every packet of this exact
+            // input and compared both mux paths. Keep the original packets and normalize the origin
+            // using the admitted Opus timeline, without allocating PCM a second time on the JVM.
+            long decoded = 0;
+            long end = media.preSkip() + media.frames();
+            while (true) {
+                var packet = reader.next();
+                decoded += SupportedAudioProbe.admittedPacketFrames(packet.bytes());
+                writer.audio(packet.bytes(), packet.eos() ? end : decoded);
+                if (packet.eos()) break;
+            }
+            if (decoded < end) throw new IOException("Opus stream shorter than declared timeline");
+        } else {
+            opus(reader, media, writer, null);
+        }
         return writer.finish(Role.RETAINED, media.channels(), media.frames(), media.outputGain());
     }
 
@@ -314,6 +383,12 @@ public final class SoundMediaGeneration {
         public ByteBuffer firstPage() {
             return ByteBuffer.wrap(firstPage)
                 .asReadOnlyBuffer();
+        }
+
+        private int encodedBytes() {
+            int bytes = firstPage.length;
+            for (byte[] chunk : chunks) bytes = Math.addExact(bytes, chunk.length);
+            return bytes;
         }
 
         public ByteBuffer[] chunks() {

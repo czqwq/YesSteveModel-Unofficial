@@ -20,8 +20,11 @@ import java.util.UUID;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
+import com.fox.ysmu.model.format.PackagedBuiltinMxcCheck;
 import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
+import com.fox.ysmu.model.resource.mxc.MxcContainer;
 import com.fox.ysmu.model.storage.GlobalCache;
+import com.fox.ysmu.model.storage.ModelHashing;
 import com.fox.ysmu.model.storage.PlayerPreferences;
 import com.fox.ysmu.nativebridge.AssetDirectoryProbe.GlobalRoots;
 import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
@@ -58,6 +61,32 @@ public final class PackagedContractCheck {
             asset(archive, "native/" + host.tag() + "/" + host.library("ysmu_native"));
             NativeLoader.ensureLoaded();
             check(NativeLoader.isAvailable(), NativeLoader.status());
+            // ModelHashing.java:17-33. Exercise the packaged bridge and a slice of the real animation table.
+            byte[] payload = Arrays.copyOfRange(bytes, 4, bytes.length);
+            byte[] expected = Blake3.initHash().update(payload).doFinalize(32);
+            byte[] actual = NativeBlake3.computeHash(bytes, 4, bytes.length - 4, true);
+            check(Arrays.equals(ModelHashing.blake3(bytes, 4, bytes.length - 4), expected), "packaged model hash");
+            boolean required = built || "windows-x86_64".equals(host.tag());
+            if (required || actual != null) {
+                check(Arrays.equals(actual, expected), "native animation table hash on " + host.tag());
+            } else {
+                check(NativeLoader.moduleUsable("blake3"), "unexpected failure of the optional native hash module");
+                System.out.println("SKIP native BLAKE3 on the legacy ABI 3 library for " + host.tag());
+            }
+            segmentedHashes(host.tag(), required, bytes, payload);
+            byte[] frame = NativeCodecs.zstdCompressRange(bytes, 4, payload.length, 3);
+            if (required || frame != null) {
+                check(frame != null && Arrays.equals(frame, NativeCodecs.zstdCompress(payload, 3)),
+                    "packaged range compression differs from the original codec on " + host.tag());
+                check(Arrays.equals(payload, NativeCodecs.zstdDecompress(frame, payload.length)),
+                    "packaged range did not recover the animation table on " + host.tag());
+            } else {
+                check(NativeLoader.moduleUsable("codec") && NativeCodecs.zstdCompress(payload, 3) != null,
+                    "missing optional range entry disabled the native codec");
+            }
+            if (actual != null)
+                check(Arrays.equals(NativeBlake3.computeHash(bytes, 4, payload.length, true), expected),
+                    "segmented BLAKE3 probe disabled the single-array entry on " + host.tag());
             GlobalRoots roots = AssetDirectoryProbe.globalRoots(Paths.get("."), System.getenv());
             check(roots.cacheGuard() != null, "packaged SQLite directory probe failed on " + host.tag());
             GlobalCache.initialize(roots.cacheGuard());
@@ -79,6 +108,32 @@ public final class PackagedContractCheck {
             + " native=" + args[2] + " storage=" + GlobalCache.enabled());
     }
 
+    // ModelHashCanonicalizer.java:36-56. The count and payload form one stream, with no segment framing.
+    private static void segmentedHashes(String host, boolean required, byte[] table, byte[] payload) {
+        byte[] count = Arrays.copyOf(table, 4);
+        byte[] empty = new byte[0];
+        byte[][] split = { count, payload };
+        byte[][] padded = { empty, count, empty, payload, empty };
+        byte[][] blanks = { empty, empty };
+        byte[][] none = new byte[0][];
+        byte[] fullHash = Blake3.initHash().update(table).doFinalize(32);
+        byte[] emptyHash = Blake3.initHash().doFinalize(32);
+        byte[] actual = NativeBlake3.computeHashSegments(split);
+        check(Arrays.equals(ModelHashing.blake3Segments(split), fullHash), "packaged split animation table");
+        check(Arrays.equals(ModelHashing.blake3Segments(padded), fullHash), "packaged table with empty segments");
+        check(Arrays.equals(ModelHashing.blake3Segments(blanks), emptyHash), "packaged empty segments");
+        check(Arrays.equals(ModelHashing.blake3Segments(none), emptyHash), "packaged zero segments");
+        if (required || actual != null) {
+            check(Arrays.equals(actual, fullHash), "native split animation table on " + host);
+            check(Arrays.equals(NativeBlake3.computeHashSegments(padded), fullHash), "native padded table on " + host);
+            check(Arrays.equals(NativeBlake3.computeHashSegments(blanks), emptyHash), "native empty stream on " + host);
+            check(Arrays.equals(NativeBlake3.computeHashSegments(none), emptyHash), "native zero segments on " + host);
+        } else {
+            check(NativeLoader.moduleUsable("blake3"), "missing segmented entry disabled the native hash module");
+            System.out.println("SKIP segmented BLAKE3 on the legacy ABI 3 library for " + host);
+        }
+    }
+
     // gradle.properties:54-64. The downgrader omits redundant overlays, so resolve the highest
     // eligible entry per class. ZipFile exposes raw paths independently of the VM's MR selection.
     private static int verifyClasses(Path archive, String mode) throws Exception {
@@ -89,10 +144,11 @@ public final class PackagedContractCheck {
         check("java8".equals(mode) ? runtime == 8 : runtime >= 17, "unexpected JVM for " + mode + ": " + runtime);
         int profileVersion = 0;
         try (ZipFile zip = new ZipFile(archive.toFile())) {
-            for (Class<?> type : new Class<?>[] { DefaultAnimationProfile.class, GlobalCache.class,
-                PlayerPreferences.class, AssetDirectoryProbe.class, GlobalRoots.class, NativeLoader.class,
-                NativePlatform.class, NativeCacheCoordinator.class, NativeCacheIndex.class, Role.class,
-                NativePlayerData.class, Blake3.class }) {
+            for (Class<?> type : new Class<?>[] { DefaultAnimationProfile.class, PackagedBuiltinMxcCheck.READER,
+                MxcContainer.class, GlobalCache.class, PlayerPreferences.class, AssetDirectoryProbe.class,
+                GlobalRoots.class, NativeLoader.class, NativePlatform.class, NativeCacheCoordinator.class,
+                ModelHashing.class, NativeBlake3.class, NativeCodecs.class,
+                NativeCacheIndex.class, Role.class, NativePlayerData.class, Blake3.class }) {
                 URL source = type.getProtectionDomain().getCodeSource().getLocation();
                 check(Files.isSameFile(archive, Paths.get(source.toURI())), "unexpected owner of " + type.getName());
                 String path = type.getName().replace('.', '/') + ".class";
@@ -107,23 +163,47 @@ public final class PackagedContractCheck {
                         break;
                     }
                 }
-                byte[] packaged = readClass(zip.getInputStream(expected), expected);
-                byte[] loaded = readClass(type.getResourceAsStream("/" + path), expected);
+                byte[] packaged = readEntry(zip.getInputStream(expected), expected);
+                byte[] loaded = readEntry(type.getResourceAsStream("/" + path), expected);
                 check(Arrays.equals(loaded, packaged), "wrong runtime selection for " + expected.getName());
                 check(ByteBuffer.wrap(loaded).getShort(6) == release + 44, "wrong major for " + expected.getName());
                 if (type == DefaultAnimationProfile.class) profileVersion = release;
             }
+            int models = PackagedBuiltinMxcCheck.verify(zip);
+            check(models > 0, "missing packaged builtin MXC receipts");
+            System.out.println("Verified " + models + " packaged builtin MXCs");
+            verifySoundCandidates(zip);
         }
         check(multi ? profileVersion >= 17 : profileVersion == 8, "missing expected animation profile for " + mode);
         return profileVersion;
     }
 
-    private static byte[] readClass(InputStream input, ZipEntry expected) throws IOException {
-        if (input == null) throw new IOException("Missing class resource for " + expected.getName());
+    // BuiltinSoundTool and BuiltinSound.decode use the source BLAKE3 key as the first 32 bytes and
+    // the digest of the complete encoded candidate as its last 32. Check the release bytes independently.
+    private static void verifySoundCandidates(ZipFile zip) throws IOException {
+        String prefix = "assets/ysmu/compiled-sounds/v1/";
+        int count = 0;
+        for (ZipEntry file : Collections.list(zip.entries())) {
+            if (file.isDirectory() || !file.getName().startsWith(prefix)) continue;
+            check(file.getSize() >= 64 && file.getSize() <= 4 * 1024 * 1024, "sound size " + file.getName());
+            byte[] data = readEntry(zip.getInputStream(file), file);
+            String key = String.format(Locale.ROOT, "%064x", new BigInteger(1, Arrays.copyOf(data, 32)));
+            check(file.getName().equals(prefix + key), "wrong packaged sound source " + file.getName());
+            int end = data.length - 32;
+            byte[] expected = Blake3.initHash().update(data, 0, end).doFinalize(32);
+            check(Arrays.equals(expected, Arrays.copyOfRange(data, end, data.length)), "sound digest " + key);
+            count++;
+        }
+        check(count > 0, "missing packaged sound candidates");
+        System.out.println("Verified " + count + " packaged sound candidates");
+    }
+
+    private static byte[] readEntry(InputStream input, ZipEntry expected) throws IOException {
+        if (input == null) throw new IOException("Missing resource for " + expected.getName());
         try (DataInputStream data = new DataInputStream(input)) {
             byte[] bytes = new byte[Math.toIntExact(expected.getSize())];
             data.readFully(bytes);
-            check(data.read() == -1, "wrong runtime class length for " + expected.getName());
+            check(data.read() == -1, "wrong resource length for " + expected.getName());
             return bytes;
         }
     }

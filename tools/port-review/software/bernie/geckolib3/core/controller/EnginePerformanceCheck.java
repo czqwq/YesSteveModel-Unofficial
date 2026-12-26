@@ -67,6 +67,7 @@ public final class EnginePerformanceCheck {
         locatorAndScriptChecks();
         playbackChecks();
         hybridHandoff();
+        processorQueueOrder();
         try (Fixture fixture = new Fixture()) {
             rotationParity(fixture.controller);
             channelParity(fixture.controller);
@@ -414,6 +415,48 @@ public final class EnginePerformanceCheck {
                 new AnimationController.ConcurrentAnimation("b", false));
             f.process();
             check(f.controller.animationsFinished(false) && f.controller.animationsFinished(true), "empty selection");
+        }
+    }
+
+    /** Exercise the processor itself. Fixture.consume() only observes the controller's output. */
+    private static void processorQueueOrder() {
+        try (Fixture f = new Fixture()) {
+            var processor = new AnimationProcessor<Entity>(f.model);
+            var writes = new ArrayList<String>();
+            var expected = new ArrayList<>(f.bones.keySet());
+            for (String name : expected) {
+                var bone = new GeoBone() {
+                    @Override
+                    public void setPositionX(float value) {
+                        super.setPositionX(value);
+                        writes.add(getName());
+                    }
+                };
+                bone.name = name;
+                processor.registerModelRenderer(bone);
+            }
+            var data = f.entity.factory.getOrCreateAnimationData(1);
+            var empty = new AnimationController<>(f.entity, "empty", 0, e -> PlayState.STOP);
+            data.addAnimationController(empty);
+            data.addAnimationController(f.controller);
+            for (int tick = 0; tick < 3; tick++) {
+                writes.clear();
+                f.event.animationTick = tick;
+                processor.tickAnimation(f.entity, 1, tick, f.event, f.parser, true);
+                check(empty.getActiveBoneAnimationQueues().isEmpty(), "stopped controller produces no queues");
+                check(writes.equals(expected), "each bone written once in first-seen order after an empty controller");
+                var active = f.controller.getActiveBoneAnimationQueues();
+                check(active.size() == expected.size(), "processor preserves the controller's active list");
+                for (int i = 0; i < active.size(); i++) {
+                    var q = active.get(i);
+                    check(q.bone.getName().equals(expected.get(i)) && q.activeThisTick
+                        && q.rotationXQueue.isEmpty() && q.positionXQueue.isEmpty() && q.scaleXQueue.isEmpty(),
+                        "processor consumes points without retiring the active queue");
+                    check(Math.abs(q.bone.getPositionX() - 3) < 1e-6 && Math.abs(q.bone.getScaleX() - 3) < 1e-6,
+                        "concurrent child positions and scales reach the bone");
+                }
+            }
+            f.entity.factory.dispose(1);
         }
     }
 

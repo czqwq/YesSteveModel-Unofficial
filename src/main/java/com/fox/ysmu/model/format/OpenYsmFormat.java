@@ -4,14 +4,19 @@ import static com.fox.ysmu.model.ServerModelManager.removeExtension;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Locale;
 
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.data.ConfigDeclarations;
@@ -19,6 +24,7 @@ import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.data.WheelDeclarations;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.CatalogRoot;
+import com.fox.ysmu.model.format.ZipModelFormat.Archive;
 import com.fox.ysmu.model.preview.PreviewKey;
 import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.resource.ModelImageConverter;
@@ -59,7 +65,7 @@ public final class OpenYsmFormat {
         throws IOException {
         var raw = deserializer.deserialize();
         raw.modelId = modelId;
-        if (!intrinsicDefault(rootPath, modelId)) DefaultAnimationProfile.filterImported(raw);
+        if (!intrinsicDefault(rootPath, modelId)) deserializer.filterDefaultAnimations(modelId);
         return raw;
     }
 
@@ -129,7 +135,7 @@ public final class OpenYsmFormat {
         if (ModelIndexCache.restoreIfHit(source, modelId)) {
             return;
         }
-        cacheExtractedFolderModel(rootPath, dir, modelId, source, dir);
+        cacheExtractedFolderModel(rootPath, dir, modelId, source, null);
     }
 
     /**
@@ -139,15 +145,32 @@ public final class OpenYsmFormat {
      * 暂存目录再交给它，理由见 {@link ZipModelFormat} 的类注释）。索引命中判定留在调用方：ZIP 扫描器在解压**之前**
      * 就要问索引，命中时连暂存目录都不建。
      *
-     * @param dir                实际读取的模型目录（普通扫描就是磁盘目录，ZIP 就是暂存目录）
-     * @param registrationSource 登记/日志里显示的来源（普通扫描是 {@code dir}，ZIP 是 {@code .zip} 文件——
-     *                           不能让暂存目录名进登记表），{@code null} 时退回 {@code dir}
+     * @param display 扫描与登记的原始目录或压缩包路径
+     * @param staged  压缩包独占的暂存目录，普通目录传入 {@code null}
      */
-    static void cacheExtractedFolderModel(Path rootPath, Path dir, String modelId, ModelIndexCache.Source source,
-        Path registrationSource) {
-        Path display = registrationSource == null ? dir : registrationSource;
-        try (YSMFolderDeserializer deserializer = new YSMFolderDeserializer(dir)) {
-            RawYsmModel raw = importFolder(deserializer, rootPath, modelId);
+    static void cacheExtractedFolderModel(Path rootPath, Path display, String modelId, ModelIndexCache.Source source,
+        @Nullable Archive staged) {
+        try (var deserializer = staged == null ? new YSMFolderDeserializer(display)
+            : YSMFolderDeserializer.forStagedArchive(staged)) {
+            // CatalogReconciler.java:315-317. Use the same relative source on a fresh scan and
+            // a cache hit, including an archive whose extraction directory is temporary.
+            String location = source == null ? modelId : source.getRelativePath();
+            boolean intrinsic = intrinsicDefault(rootPath, modelId);
+            // ModelSourceResolver.java:129-136. An exact build-time observation can supply the
+            // converted file before parsing the editable directory. Archives have their own VFS.
+            if (staged == null && !intrinsic && Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
+                String key = ModelIndexCache.observedBuiltinKey(source, modelId);
+                if (key != null) {
+                    var packaged = ManagedModelConversion.builtin(rootPath, location, modelId, key);
+                    if (packaged != null) {
+                        registerConverted(rootPath, display, modelId, source, packaged);
+                        LoadingPerf.builtinConversion();
+                        return;
+                    }
+                }
+            }
+            RawYsmModel raw = deserializer.deserialize();
+            raw.modelId = modelId;
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_SCAN) {
                 int texCount = raw.mainEntity != null ? raw.mainEntity.textures.size() : 0;
                 ysmu.LOG
@@ -160,6 +183,22 @@ public final class OpenYsmFormat {
             }
             boolean binaryPayloadBridgeable = RawYsmModelAdapter.isBinaryPayloadBridgeable(raw);
             boolean openYsmOnly = Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL && binaryPayloadBridgeable;
+            // ModelSourceDiscovery.java:32, ModelSourceResolver.java:116-141 and RawModelAssembler.java:256-272.
+            // Directories, ZIP and 7z share one conversion. The compiler filters the actual emitted clips.
+            // Keep the 1.7 intrinsic fallback and imports with no owning index on their original path.
+            var compiler = ModelIndexCache.managedCompiler();
+            if (openYsmOnly && !intrinsic && source != null && compiler != null) {
+                var converted = ManagedModelConversion
+                    .prepare(compiler, raw, rootPath, location, deserializer.diagnostics());
+                if (converted != null) {
+                    registerConverted(rootPath, display, modelId, source, converted);
+                    return;
+                }
+            }
+            // RawModelAssembler.java:151-171,256-272. The scanner owns the freshly parsed source
+            // until both outputs are built. Keep syntax diagnostics with this source in either case.
+            var diagnostics = new ArrayList<>(deserializer.diagnostics());
+            if (!intrinsic) DefaultAnimationProfile.filterParsedFolder(raw, location, diagnostics::add);
             OpenYsmSyncInfo syncInfo = null;
             if (openYsmOnly) {
                 try {
@@ -170,7 +209,7 @@ public final class OpenYsmFormat {
                         WheelDeclarations.from(raw.properties)
                             .values());
                     ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
-                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, deserializer.diagnostics());
+                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, diagnostics);
                     return;
                 } catch (Exception | LinkageError openYsmFailure) {
                     ysmu.LOG.warn(
@@ -179,7 +218,7 @@ public final class OpenYsmFormat {
                         openYsmFailure);
                 }
             }
-            ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, modelId);
+            ModelData data = RawYsmModelAdapter.toLegacyFolderData(raw, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
             bindThumbnail(raw, rootPath, info, null);
             // phase78：服务端设置声明快照（只留 button id/form 类型/label 名）与登记一起交出，服务端 config 动作
@@ -200,26 +239,39 @@ public final class OpenYsmFormat {
                     display,
                     RawYsmModelAdapter.countBakedFaces(raw.mainEntity.mainModel),
                     RawYsmModelAdapter.countBakedFaces(raw.mainEntity.armModel));
-                ModelIndexCache.remember(source, modelId, info, null, declarations, deserializer.diagnostics());
+                ModelIndexCache.remember(source, modelId, info, null, declarations, diagnostics);
                 return;
             }
             if (openYsmOnly) {
                 if (syncInfo != null) {
                     ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
-                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, deserializer.diagnostics());
+                    ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, diagnostics);
                 } else {
-                    ModelIndexCache.remember(source, modelId, info, null, declarations, deserializer.diagnostics());
+                    ModelIndexCache.remember(source, modelId, info, null, declarations, diagnostics);
                 }
                 return;
             }
             syncInfo = ModelCacheWriter.writeOpenYsm(raw, modelId, rootPath);
             ServerModelManager.registerModel(modelId, info, syncInfo, display, rootPath, declarations);
-            ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, deserializer.diagnostics());
+            ModelIndexCache.remember(source, modelId, info, syncInfo, declarations, diagnostics);
         } catch (Exception | LinkageError e) {
             // S-02:类加载/链接期错误(缺类、版本不匹配)也应按"跳过并 warn"处理,而不是中断整次扫描。
             ServerModelManager.scanFailure(rootPath, display, e);
             ysmu.LOG.warn("Failed to load OpenYSM folder model {}", display, e);
         }
+    }
+
+    private static void registerConverted(Path root, Path display, String modelId, ModelIndexCache.Source source,
+        ManagedModelConversion converted) {
+        ServerModelManager
+            .registerModel(modelId, converted.info(), converted.sync(), display, root, converted.declarations());
+        ModelIndexCache.remember(
+            source,
+            modelId,
+            converted.info(),
+            converted.sync(),
+            converted.declarations(),
+            converted.diagnostics());
     }
 
     // RawModelAssembler.java:420-430 and native legacy/v3/conversion/projector.cc:932-947,1024-1033.
@@ -250,7 +302,7 @@ public final class OpenYsmFormat {
 
     private static void cacheBinaryModel(Path rootPath, Path file) {
         try {
-            if (Files.size(file) > 128L * 1024 * 1024) throw new IOException("Model source exceeds 128 MiB");
+            checkedBinarySize(Files.size(file));
             // 评审 04：先用短头分流，再问索引。旧路径在这里无条件 Files.readAllBytes，热启动时这份完整读取
             // 白白支付；命中索引后真正需要完整源字节的只有源指纹（且由 ModelIndexCache 自己读一次）。
             byte[] header = readHeader(file);
@@ -389,12 +441,17 @@ public final class OpenYsmFormat {
     private static void cacheMxcModel(Path root, Path file) {
         String id = ModelIdUtil.getInternalModelId(removeExtension(toModelName(root, file)));
         ModelIndexCache.Source source = ModelIndexCache.Source.of(ModelIndexCache.Scanner.OPEN_YSM, root, file);
-        if (ModelIndexCache.restoreIfHit(source, id)) return;
         try {
-            if (Files.size(file) > 128L * 1024 * 1024) throw new IOException("MXC source exceeds 128 MiB");
-            var container = new MxcContainer(readSource(file));
-            RawYsmModel raw = MxcModelReader.read(container);
-            var thumbnail = container.thumbnail(file);
+            // ModelSourceResolver.java:235-245,283-286. Only an existing candidate warrants a
+            // streamed replay attempt. Cold admission uses one snapshot for both conversion and v5.
+            var before = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!before.isRegularFile()) throw new IOException("Invalid direct MXC source");
+            checkedBinarySize(before.size());
+            if (ModelIndexCache.restoreDirectMxcIfHit(source, id, before)) return;
+            byte[] snapshot = readSource(file, LinkOption.NOFOLLOW_LINKS);
+            MxcCatalogSource.requireUnchanged(file, before, snapshot.length);
+            var observed = ModelIndexCache.observeDirectMxc(source, id, snapshot);
+            RawYsmModel raw = MxcModelReader.read(observed.container());
             raw.modelId = id;
             boolean binaryPayloadBridgeable = RawYsmModelAdapter.isBridgeable(raw)
                 && RawYsmModelAdapter.isBinaryPayloadBridgeable(raw);
@@ -404,7 +461,7 @@ public final class OpenYsmFormat {
                 try {
                     sync = ModelCacheWriter.writeOpenYsm(raw, id, root);
                     ServerModelInfo info = RawYsmModelAdapter.toServerModelInfo(raw, id);
-                    info.setThumbnail(thumbnail);
+                    info.setMxcSource(observed.source());
                     ConfigDeclarations declarations = ConfigDeclarations.from(
                         WheelDeclarations.from(raw.properties)
                             .values());
@@ -420,7 +477,7 @@ public final class OpenYsmFormat {
             }
             ModelData data = RawYsmModelAdapter.toLegacyModelData(raw, id);
             ServerModelInfo info = ModelCacheWriter.write(data);
-            info.setThumbnail(thumbnail);
+            info.setMxcSource(observed.source());
             if (raw.previewImage != null) PreviewStore.server(root)
                 .embedded(PreviewKey.of(data.getModelId(), info, null), raw.previewImage);
             ConfigDeclarations declarations = ConfigDeclarations.from(
@@ -502,8 +559,28 @@ public final class OpenYsmFormat {
         return shortened;
     }
 
-    private static byte[] readSource(Path file) throws IOException {
-        byte[] bytes = StorageFile.readAllBytes(file, StorageFile.Target.MODEL);
+    static int checkedBinarySize(long size) throws IOException {
+        if (size < 0 || size > 128L * 1024 * 1024) throw new IOException("Model source exceeds 128 MiB");
+        return (int) size;
+    }
+
+    // PreviewStore.java:185-201. Recheck the opened file and require an exact snapshot even when
+    // the source was replaced between the scan, index lookup and this cold-path conversion.
+    private static byte[] readSource(Path file, OpenOption... options) throws IOException {
+        byte[] bytes;
+        try (
+            var input = StorageFile.open("file", StorageFile.Target.MODEL, () -> Files.newByteChannel(file, options))) {
+            var channel = input.stream();
+            bytes = new byte[checkedBinarySize(channel.size())];
+            var data = ByteBuffer.wrap(bytes);
+            // Bound the JDK's temporary direct buffer for heap-backed channel reads.
+            while (data.position() < bytes.length) {
+                data.limit(Math.min(bytes.length, data.position() + 64 * 1024));
+                if (channel.read(data) < 0) throw new IOException("Model source truncated during read");
+            }
+            if (channel.size() != bytes.length || channel.read(ByteBuffer.allocate(1)) != -1)
+                throw new IOException("Model source changed during read");
+        }
         LoadingPerf.sourceFullRead(bytes.length);
         return bytes;
     }

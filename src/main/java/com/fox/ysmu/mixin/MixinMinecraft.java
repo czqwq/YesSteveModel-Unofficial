@@ -9,6 +9,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.gui.debug.DebugOverlay;
+import com.fox.ysmu.client.model.AnimationInputCache;
 import com.fox.ysmu.model.resource.mxc.PhysicsDebug;
 
 @Mixin(value = Minecraft.class, priority = 900)
@@ -16,6 +17,7 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "shutdownMinecraftApplet", at = @At("HEAD"))
     private void ysmu$closePhysicsRecording(CallbackInfo ci) {
+        AnimationInputCache.shutdown();
         YSMSoundManager.shutdownAudioRuntime();
         PhysicsDebug.close();
     }

@@ -4,6 +4,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 
 import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.diagnostics.StorageTrace.Event;
@@ -52,6 +53,22 @@ public final class StorageFile<T extends Closeable> implements Closeable {
         }
         StorageTrace.report(trace, Event.FILE_READ, "file", target);
         return bytes;
+    }
+
+    /** One whole-file read for tracing, including close. The caller owns the digest and scratch buffer. */
+    public static void updateDigest(Path file, Target target, MessageDigest digest, byte[] buffer) throws IOException {
+        if (buffer.length == 0) throw new IllegalArgumentException("Empty digest buffer");
+        var trace = StorageTrace.capture();
+        try (var input = Files.newInputStream(file)) {
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                digest.update(buffer, 0, count);
+            }
+        } catch (IOException | RuntimeException failure) {
+            StorageTrace.report(trace, Event.FILE_READ_FAILED, "file", target);
+            throw failure;
+        }
+        StorageTrace.report(trace, Event.FILE_READ, "file", target);
     }
 
     public static <T extends Closeable> StorageFile<T> open(String operation, Target target, Opener<T> opener)

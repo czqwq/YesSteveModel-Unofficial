@@ -373,16 +373,11 @@ class ZstdFrameDecompressor {
             int[] offsetCodesNewStates = currentOffsetCodesTable.newState;
             byte[] offsetCodesSymbols = currentOffsetCodesTable.symbol;
 
+            BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, input);
             while (sequenceCount > 0) {
                 sequenceCount--;
 
-                BitInputStream.Loader loader = new BitInputStream.Loader(
-                    inputBase,
-                    input,
-                    currentAddress,
-                    bits,
-                    bitsConsumed);
-                loader.load();
+                loader.load(currentAddress, bits, bitsConsumed);
                 bitsConsumed = loader.getBitsConsumed();
                 bits = loader.getBits();
                 currentAddress = loader.getCurrentAddress();
@@ -453,17 +448,11 @@ class ZstdFrameDecompressor {
 
                 int totalBits = literalsLengthBits + matchLengthBits + offsetBits;
                 if (totalBits > 64 - 7 - (LITERAL_LENGTH_TABLE_LOG + MATCH_LENGTH_TABLE_LOG + OFFSET_TABLE_LOG)) {
-                    BitInputStream.Loader loader1 = new BitInputStream.Loader(
-                        inputBase,
-                        input,
-                        currentAddress,
-                        bits,
-                        bitsConsumed);
-                    loader1.load();
+                    loader.load(currentAddress, bits, bitsConsumed);
 
-                    bitsConsumed = loader1.getBitsConsumed();
-                    bits = loader1.getBits();
-                    currentAddress = loader1.getCurrentAddress();
+                    bitsConsumed = loader.getBitsConsumed();
+                    bits = loader.getBits();
+                    currentAddress = loader.getCurrentAddress();
                 }
 
                 int numberOfBits;

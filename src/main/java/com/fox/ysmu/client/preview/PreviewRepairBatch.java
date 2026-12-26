@@ -83,7 +83,7 @@ final class PreviewRepairBatch {
         if (step == Step.QUERY) {
             if (frame.kind() == Kind.MISSING) {
                 if (entries.size() >= PreviewPacket.MAX_MEMBERS || !seen.add(frame.key()))
-                    abort("Invalid preview list");
+                    abort("Invalid preview list", true);
                 else entries.add(frame);
             } else if (frame.kind() == Kind.END && frame.status() == Status.OK) {
                 repaired.retainAll(seen);
@@ -91,12 +91,13 @@ final class PreviewRepairBatch {
             } else {
                 abort(
                     frame.status()
-                        .name());
+                        .name(),
+                    frame.kind() != Kind.RESULT);
             }
         } else if (step == Step.MAIN && frame.kind() == Kind.MAIN) {
             if (assembly == null) assembly = new Assembly(frame.total());
             if (!assembly.accept(frame)) {
-                send.accept(new Frame(Kind.CANCEL, id));
+                cancelRequest();
                 finish("failed", "Invalid player preview transfer");
                 return;
             }
@@ -133,9 +134,11 @@ final class PreviewRepairBatch {
     void tick() {
         if (finished()) return;
         if (ClientPreviews.expired(touched)) {
-            send.accept(new Frame(Kind.CANCEL, id));
-            if (step == Step.QUERY) abort("Preview query timed out");
-            else if (step != Step.NEXT) finish("failed", "Preview request timed out");
+            if (step == Step.QUERY) abort("Preview query timed out", true);
+            else if (step != Step.NEXT) {
+                cancelRequest();
+                finish("failed", "Preview request timed out");
+            }
         }
         if (step == Step.QUERY || finished()) return;
         if (step == Step.NEXT) {
@@ -170,8 +173,7 @@ final class PreviewRepairBatch {
         // ServerAssetTransfers.java:476-504 authorizes only this player target for management.
         // The legacy catalog can omit restricted models. A conflicting publication is still stale.
         if (!current(key)) {
-            if (step == Step.MAIN || step == Step.ADMISSION || step == Step.UPLOAD || step == Step.RESULT)
-                send.accept(new Frame(Kind.CANCEL, id));
+            cancelRequest();
             finish("skipped", "Catalog identity retired");
             return;
         }
@@ -223,6 +225,7 @@ final class PreviewRepairBatch {
                 default -> {}
             }
         } catch (IOException | RuntimeException | LinkageError failure) {
+            cancelRequest();
             ysmu.LOG.warn("Could not generate preview for {}", key.model(), failure);
             finish("failed", String.valueOf(failure.getMessage()));
         }
@@ -272,8 +275,23 @@ final class PreviewRepairBatch {
         step = Step.NEXT;
     }
 
-    void abort(String reason) {
+    // PreviewRepairBatch.java:196-228 and ClientAssetTransfer.java:587-597,714-735. Only an outstanding
+    // wire request owns an ID. During local rendering or encoding the preceding operation is already done.
+    private void cancelRequest() {
+        if (step != Step.QUERY && step != Step.MAIN
+            && step != Step.ADMISSION
+            && step != Step.UPLOAD
+            && step != Step.RESULT) return;
+        try {
+            send.accept(new Frame(Kind.CANCEL, id));
+        } catch (RuntimeException ignored) {
+            // A closed channel must not prevent release of the local image and render work.
+        }
+    }
+
+    void abort(String reason, boolean notifyServer) {
         if (finished()) return;
+        if (notifyServer) cancelRequest();
         if (step == Step.QUERY) {
             step = Step.FINISHED;
             ClientPreviews.report("query_failed", reason);

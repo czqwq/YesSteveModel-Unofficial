@@ -6,36 +6,42 @@ import static com.fox.ysmu.model.ServerModelManager.PASSWORD_FILE;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 import javax.annotation.Nullable;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.Tags;
+import com.fox.ysmu.compatibility.AbiVersion;
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.diagnostics.MolangTrace;
@@ -45,15 +51,19 @@ import com.fox.ysmu.model.catalog.CatalogRootKind;
 import com.fox.ysmu.model.catalog.ModelScanReport;
 import com.fox.ysmu.model.catalog.ModelScanReport.Diagnostic;
 import com.fox.ysmu.model.catalog.ModelScanReport.Kind;
+import com.fox.ysmu.model.format.MxcCatalogSource.Production;
 import com.fox.ysmu.model.preview.PreviewKey;
 import com.fox.ysmu.model.preview.PreviewStore;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.resource.mxc.MxcContainer;
+import com.fox.ysmu.model.resource.mxc.MxcManagedCompiler;
 import com.fox.ysmu.model.storage.CacheReadFailure;
 import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.model.storage.GlobalCache.CatalogSource;
 import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.nativebridge.NativeCacheIndex.Location;
 import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
+import com.fox.ysmu.util.DirectoryAccess;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.ysmu;
 
@@ -141,12 +151,21 @@ public final class ModelIndexCache {
     private final Set<String> completedScans = new TreeSet<>();
     private final Map<Path, ModelScanWork.ScanTree> observations = new LinkedHashMap<>();
     private final Set<String> retiredCacheFiles = new TreeSet<>();
+    // ConvertedObjectStore.java:19-38. The immutable MXC and the 1.7 channel's signed working file
+    // have independent ownership even when their 32-hex names coincide.
+    private final Set<String> retiredManaged = new TreeSet<>();
     private volatile boolean localPublicationFailed;
     private volatile boolean globalPublicationFailed;
     /** 本轮算过的指纹，避免 lookup 与 remember 各算一遍。并发 worker 可同时读写。 */
     private final Map<String, SourceFingerprint> fingerprints = new ConcurrentHashMap<>();
+    private final MxcManagedCompiler managedCompiler = new MxcManagedCompiler();
 
-    private record SourceFingerprint(String digest, boolean directMxc, PreviewStore.Embedded thumbnail) {}
+    private record SourceFingerprint(String digest, MxcCatalogSource directMxc, String builtinKey) {
+
+        SourceFingerprint(String digest, MxcCatalogSource directMxc) {
+            this(digest, directMxc, null);
+        }
+    }
 
     private int restored;
     private boolean allowRestore = true;
@@ -281,7 +300,8 @@ public final class ModelIndexCache {
     // The v4/key-change migration folds old files into a single retirement list. Without a complete global
     // scan, keep the old sidecar if migrating it would lose the scope of any unobserved working copy.
     private boolean canRetainGlobalEntries() {
-        if (loadedText == null || !entries.isEmpty() || retiredCacheFiles.isEmpty()) return true;
+        if (loadedText == null || !entries.isEmpty() || retiredCacheFiles.isEmpty() && retiredManaged.isEmpty())
+            return true;
         var old = ysmu.GSON.fromJson(loadedText, StoredIndex.class);
         return currentIndex(old) || old.entries.stream()
             .noneMatch(entry -> "global".equals(entry.namespace));
@@ -308,6 +328,7 @@ public final class ModelIndexCache {
     public static final String GLOBAL_SCHEMA = SCHEMA + "-" + INDEX_VERSION;
     private static final int GLOBAL_INDEX_LIMIT = 64 << 20;
     private static final Pattern SOURCE_HASH = Pattern.compile("[0-9a-fA-F]{64}");
+    private static final Pattern MANAGED_ID = Pattern.compile("[0-9a-f]{32}");
 
     private boolean currentIndex(StoredIndex stored) {
         return stored != null && SCHEMA.equals(stored.schema)
@@ -325,10 +346,11 @@ public final class ModelIndexCache {
             byte[] bytes = snapshot.bytes();
             if (bytes == null) return;
             var stored = ysmu.GSON.fromJson(new String(bytes, StandardCharsets.UTF_8), StoredIndex.class);
-            if (!currentIndex(stored) || !scope.equals(stored.scope) || stored.retired != null) return;
+            if (!currentIndex(stored) || !scope.equals(stored.scope)
+                || stored.retired != null
+                || stored.retiredManaged != null) return;
             var candidates = parse(stored);
-            candidates.values()
-                .forEach(ModelIndexCache::validateGlobal);
+            validateGlobalInventory(candidates);
             globalCandidates = candidates;
         } catch (IOException | RuntimeException | LinkageError failure) {
             ysmu.LOG.warn("Global source index unavailable, retaining local candidates", failure);
@@ -359,19 +381,30 @@ public final class ModelIndexCache {
 
     private static Map<String, Entry> globalEntries(Map<String, Entry> all) {
         var global = new LinkedHashMap<String, Entry>();
-        all.forEach((key, entry) -> {
-            if ("global".equals(entry.namespace)) {
-                validateGlobal(entry);
-                global.put(key, entry);
-            }
-        });
+        all.forEach((key, entry) -> { if ("global".equals(entry.namespace)) global.put(key, entry); });
         return global;
+    }
+
+    // Unlike the instance directories, a shared catalog has a single key space for both objects.
+    // A collision must reject the entire snapshot before any reference can be published or restored.
+    private static Map<String, Entry> validateGlobalInventory(Map<String, Entry> global) {
+        global.values()
+            .forEach(ModelIndexCache::validateGlobal);
+        var managed = managedFiles(global);
+        if (!managed.isEmpty()) {
+            for (String name : ownedFiles(global)) {
+                if (managed.containsKey(name.toLowerCase(Locale.ROOT)))
+                    throw new MalformedIndexException("ambiguous global conversion key");
+            }
+        }
+        return managed;
     }
 
     private byte[] encodeGlobal(String scope, Map<String, Entry> global) {
         StoredIndex snapshot = toStored(global);
         snapshot.scope = scope;
         snapshot.retired = null;
+        snapshot.retiredManaged = null;
         return ysmu.GSON.toJson(snapshot)
             .getBytes(StandardCharsets.UTF_8);
     }
@@ -385,6 +418,7 @@ public final class ModelIndexCache {
             // Every global scanner has completed. Both cache hits and conversions are in recorded.
             var global = globalEntries(recorded);
             if (global.size() > MAX_ENTRIES) return null;
+            var managed = validateGlobalInventory(global);
             byte[] bytes = encodeGlobal(scope, global);
             if (bytes.length > GLOBAL_INDEX_LIMIT) return null;
             var conversions = new LinkedHashMap<String, CatalogSource>();
@@ -392,6 +426,16 @@ public final class ModelIndexCache {
                 if (entry.md5 != null && !addConversion(entry.md5, null, conversions)) return null;
                 OpenYsm sync = entry.openYsm;
                 if (sync != null && !addConversion(sync.cacheFileName, sync, conversions)) return null;
+            }
+            if (!managed.isEmpty()) {
+                var pool = MxcCatalogSource.convertedDirectory(cacheServerDir);
+                for (Entry entry : managed.values()) {
+                    var production = entry.production;
+                    production.validate();
+                    String name = production.fileId();
+                    conversions
+                        .put(name, CatalogSource.managed(pool.resolve(name), syncContainer(entry.openYsm), production));
+                }
             }
             // CatalogReconciler.java:188-206. A large conversion batch can outlive the first
             // discovery check. Verify the same inventory again immediately before replacement.
@@ -403,17 +447,20 @@ public final class ModelIndexCache {
                 conversions,
                 () -> completeInventory(ServerModelManager.defaultModelsRoot()))) return null;
             return new GlobalPublication(scope, sha256Hex(bytes));
-        } catch (RuntimeException | LinkageError failure) {
+        } catch (IOException | RuntimeException | LinkageError failure) {
             ysmu.LOG.warn("Cannot publish global source index", failure);
             return null;
         }
     }
 
+    private static String syncContainer(OpenYsm sync) {
+        return "o:" + Long.toHexString(sync.hash1) + ":" + Long.toHexString(sync.hash2);
+    }
+
     private boolean addConversion(String name, @Nullable OpenYsm sync, Map<String, CatalogSource> conversions) {
         // ConvertedSourceIndexStore.java:99-125. Associate the exact same content identity used by the
         // registered 1.7 model with its production so maintenance can resolve a bake's owner.
-        String container = sync == null ? "l:" + name
-            : "o:" + Long.toHexString(sync.hash1) + ":" + Long.toHexString(sync.hash2);
+        String container = sync == null ? "l:" + name : syncContainer(sync);
         // ModelCacheWriter.java:223-252. Check the actual staged bytes, not a path that another
         // writer can replace between validation and copying.
         var source = new CatalogSource(
@@ -443,17 +490,28 @@ public final class ModelIndexCache {
             if (snapshot == null || !publication.digest()
                 .equals(sha256Hex(snapshot))) throw new IOException("Incomplete global source publication");
             var stored = ysmu.GSON.fromJson(new String(snapshot, StandardCharsets.UTF_8), StoredIndex.class);
-            if (!cache.currentIndex(stored) || !scope.equals(stored.scope) || stored.retired != null)
-                throw new IOException("Stale global source index");
+            if (!cache.currentIndex(stored) || !scope.equals(stored.scope)
+                || stored.retired != null
+                || stored.retiredManaged != null) throw new IOException("Stale global source index");
             var global = parse(stored);
-            global.values()
-                .forEach(ModelIndexCache::validateGlobal);
+            var managed = validateGlobalInventory(global);
             var names = ownedFiles(global);
             for (String name : names) {
                 if (!GlobalCache.verifiedCopy(Role.CATALOG, scope, name, GLOBAL_SCHEMA, CACHE_SERVER.resolve(name)))
                     throw new IOException("Incomplete global converted object");
             }
-            return new GlobalInventory(scope, names);
+            if (!managed.isEmpty()) {
+                var pool = MxcCatalogSource.convertedDirectory(CACHE_SERVER);
+                for (Entry entry : managed.values()) {
+                    var production = entry.production;
+                    production.validate();
+                    String name = production.fileId();
+                    if (!GlobalCache.verifiedManagedCopy(scope, GLOBAL_SCHEMA, pool.resolve(name), production))
+                        throw new IOException("Incomplete global managed production");
+                    names.add(name);
+                }
+            }
+            return new GlobalInventory(scope, Collections.unmodifiableSet(names));
         } catch (RuntimeException | LinkageError failure) {
             throw new IOException("Invalid global source inventory", failure);
         }
@@ -463,6 +521,32 @@ public final class ModelIndexCache {
         return Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
             && (sync == null ? ModelCacheWriter.isStoredLegacyCacheValid(file.toFile(), name)
                 : ModelCacheWriter.isStoredOpenYsmCacheValid(file.toFile(), sync.hash1, sync.hash2));
+    }
+
+    // ManagedContainer.java:198-213 and ModelSourceResolver.java:116-164. A stale named version
+    // always misses. A shared copy may fill an absent version but cannot overwrite a live one.
+    @Nullable
+    private MxcCatalogSource restoreManaged(Production production, boolean shared) throws IOException {
+        production.validate();
+        Path pool = MxcCatalogSource.convertedDirectory(cacheServerDir);
+        Path target = pool.resolve(production.fileId());
+        if (!Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) return MxcCatalogSource.restore(target, production);
+        if (!shared) return null;
+        Path stage = Files.createTempDirectory(pool, "ysmu-managed-");
+        Path candidate = stage.resolve(production.fileId());
+        try {
+            if (!GlobalCache.restoreManaged(globalScope(), GLOBAL_SCHEMA, candidate, production)) return null;
+            MxcCatalogSource.restore(candidate, production);
+            try {
+                Files.move(candidate, target);
+            } catch (FileAlreadyExistsException raced) {
+                // The concurrent winner must pass exactly the same admission as our staged copy.
+            }
+            return MxcCatalogSource.restore(target, production);
+        } finally {
+            Files.deleteIfExists(candidate);
+            Files.deleteIfExists(stage);
+        }
     }
 
     private boolean convertedAvailable(String name, @Nullable OpenYsm sync, boolean shared) throws IOException {
@@ -508,6 +592,12 @@ public final class ModelIndexCache {
         active = cache;
     }
 
+    @Nullable
+    static MxcManagedCompiler managedCompiler() {
+        ModelIndexCache cache = active;
+        return cache == null ? null : cache.managedCompiler;
+    }
+
     /** 摘掉本轮的索引：之后的 {@link #restoreIfHit} 一律未命中、{@link #remember} 一律不记。 */
     static void uninstall() {
         active = null;
@@ -540,14 +630,13 @@ public final class ModelIndexCache {
         if (cache == null || source == null || modelId == null) {
             return false;
         }
-        Optional<Entry> hit = cache.hit(source, modelId);
+        Optional<Hit> hit = cache.findHit(source, modelId);
         if (!hit.isPresent()) {
             LoadingPerf.indexMiss();
             return false;
         }
-        Entry entry = hit.get();
-        var observed = cache.observeSource(source, modelId);
-        if (observed == null) return false;
+        Entry entry = hit.get()
+            .entry();
         var info = entry.toServerModelInfo();
         if (ServerModelInfo.hasWellFormedCacheFileName(info.getMd5())) {
             long size = cache.cacheServerDir.resolve(info.getMd5())
@@ -555,7 +644,12 @@ public final class ModelIndexCache {
                 .length();
             info.setMd5(info.getMd5(), size);
         }
-        info.setThumbnail(observed.thumbnail() != null ? observed.thumbnail() : entry.convertedThumbnail(source));
+        info.setThumbnail(entry.convertedThumbnail(source));
+        if (hit.get()
+            .mxc() != null)
+            info.setMxcSource(
+                hit.get()
+                    .mxc());
         ServerModelManager.registerModel(
             modelId,
             info,
@@ -625,12 +719,14 @@ public final class ModelIndexCache {
         completedScans.clear();
         observations.clear();
         retiredCacheFiles.clear();
+        retiredManaged.clear();
         localPublicationFailed = false;
         globalPublicationFailed = false;
         fingerprints.clear();
         restored = 0;
         loadedText = null;
-        if (serverKeyFingerprint == null || passwordFingerprint == null || !Files.isRegularFile(indexFile)) {
+        if (serverKeyFingerprint == null || passwordFingerprint == null
+            || !Files.isRegularFile(indexFile, LinkOption.NOFOLLOW_LINKS)) {
             return;
         }
         final String text;
@@ -650,16 +746,23 @@ public final class ModelIndexCache {
                 || !SCHEMA.equals(stored.schema)
                 || (stored.version != 4 && stored.version != INDEX_VERSION)) return;
             var parsed = parse(stored);
+            // Validate every named version before accepting retirement authority from the sidecar.
+            var managed = managedFiles(parsed);
             if (stored.retired != null) retiredCacheFiles.addAll(stored.retired);
+            if (stored.retiredManaged != null) retiredManaged.addAll(stored.retiredManaged);
             if (stored.version != INDEX_VERSION || !modVersion.equals(stored.modVersion)
                 || !serverKeyFingerprint.equals(stored.serverKeyFp)
                 || !passwordFingerprint.equals(stored.passwordFp)) {
                 // 不是损坏，只是这一代（版本/密钥）的索引不适用：保留文件，全部按未命中处理。
                 retiredCacheFiles.addAll(ownedFiles(parsed));
+                retiredManaged.addAll(managed.keySet());
                 return;
             }
             entries.putAll(parsed);
         } catch (Exception | LinkageError malformed) {
+            entries.clear();
+            retiredCacheFiles.clear();
+            retiredManaged.clear();
             ysmu.LOG.warn(
                 "Model index cache {} is malformed ({}); discarding it and rebuilding every model",
                 indexFile,
@@ -680,6 +783,14 @@ public final class ModelIndexCache {
      *         {@link Optional#empty()}，调用方走完整路径
      */
     public Optional<Entry> hit(Source source, String modelId) {
+        return findHit(source, modelId).map(Hit::entry);
+    }
+
+    // ModelSourceResolver.java:116-164,189-222. The admitted descriptor used for registration
+    // comes from the same observation that accepted this hit, without a second prefix read.
+    private record Hit(Entry entry, @Nullable MxcCatalogSource mxc) {}
+
+    private Optional<Hit> findHit(Source source, String modelId) {
         if (source == null || modelId == null) {
             return Optional.empty();
         }
@@ -699,10 +810,11 @@ public final class ModelIndexCache {
                 entry = entries.get(source.key());
                 shared = globalCandidates.get(source.key());
             }
-            if (!reusable(entry, source, modelId, observed, false)) {
-                if (shared == null || !ServerModelManager.isGlobalRoot(source.root)
-                    || !reusable(shared, source, modelId, observed, true)) return Optional.empty();
-                entry = shared;
+            Hit hit = reusable(entry, source, modelId, observed, false);
+            if (hit == null) {
+                if (shared == null || !ServerModelManager.isGlobalRoot(source.root)) return Optional.empty();
+                hit = reusable(shared, source, modelId, observed, true);
+                if (hit == null) return Optional.empty();
             }
             synchronized (this) {
                 if (!allowRestore) {
@@ -710,52 +822,73 @@ public final class ModelIndexCache {
                 }
                 restored++;
                 // A hit must survive scope replacement too, otherwise every second fast reload misses it.
-                recorded.put(source.key(), entry);
+                recorded.put(source.key(), hit.entry());
             }
             LoadingPerf.indexHit();
-            return Optional.of(entry);
+            return Optional.of(hit);
         } catch (Exception | LinkageError failure) {
             ysmu.LOG.warn("Model index lookup failed for {}; rebuilding it", source.getAbsolute(), failure);
             return Optional.empty();
         }
     }
 
-    private boolean reusable(@Nullable Entry entry, Source source, String modelId, SourceFingerprint observed,
+    @Nullable
+    private Hit reusable(@Nullable Entry entry, Source source, String modelId, SourceFingerprint observed,
         boolean shared) throws IOException {
         if (entry == null || !entry.modelId.equals(modelId)
             || !entry.fingerprint.equals(observed.digest())
             || entry.scanner != source.scanner
             || !entry.namespace.equals(source.namespace)
-            || !entry.relativePath.equals(source.relativePath)) return false;
+            || !entry.relativePath.equals(source.relativePath)) return null;
         if (!shared && ServerModelManager.isGlobalRoot(source.root)) {
             try {
                 validateGlobal(entry);
             } catch (MalformedIndexException invalid) {
-                return false;
+                return null;
             }
         }
         // Older sidecars recorded both channels. A current OpenYSM-only conversion supersedes that pair.
         OpenYsm sync = entry.openYsm;
-        if (Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL && sync != null && entry.md5 != null) return false;
-        if (entry.md5 == null && (!Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL || sync == null)) return false;
+        if (Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL && sync != null && entry.md5 != null) return null;
+        if (entry.md5 == null && (!Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL || sync == null)) return null;
+        MxcCatalogSource mxc = observed.directMxc();
+        if (entry.production != null) {
+            if (mxc != null
+                || source.scanner == Scanner.OPEN_YSM && !Files.isDirectory(source.absolute, LinkOption.NOFOLLOW_LINKS))
+                return null;
+            // The 1.7 channel still owns a separate signed file. Reject even an otherwise valid
+            // pair if a stale index combines productions from different source revisions.
+            if (OPEN_YSM_SERVER_KEY == null || OPEN_YSM_SERVER_KEY.length != 56) return null;
+            var input = ModelCacheWriter.hashSourceForProduction(entry.production);
+            long[] expected = YsmCrypt.calculateModelHashes(input, OPEN_YSM_SERVER_KEY);
+            if (expected[0] != sync.hash1 || expected[1] != sync.hash2) return null;
+        }
         // RawModelAssembler.java:420-430 and legacy/v3/conversion/projector.cc:1024-1033. Earlier
         // folder, archive and historical entries cannot distinguish no thumbnail from a lost one.
         // Direct MXC owns its own answer even when its thumb-button is absent.
-        boolean raw = source.scanner == Scanner.ZIP || source.scanner == Scanner.OPEN_YSM && !observed.directMxc();
-        if (raw && entry.thumbnailDigest == null) return false;
+        boolean raw = source.scanner == Scanner.ZIP
+            || source.scanner == Scanner.OPEN_YSM && observed.directMxc() == null;
+        if (raw && entry.thumbnailDigest == null && entry.production == null) return null;
         if (entry.thumbnailDigest != null && !entry.thumbnailDigest.isEmpty()) {
-            if (!raw) return false;
+            if (!raw) return null;
             try {
                 entry.convertedThumbnail(source)
                     .read();
             } catch (IOException failure) {
                 // A failed conversion is a miss. The source itself has not failed admission.
                 CacheReadFailure.miss(modelId, failure);
-                return false;
+                return null;
             }
         }
-        return (entry.md5 == null || convertedAvailable(entry.md5, null, shared))
-            && (sync == null || convertedAvailable(sync.cacheFileName, sync, shared));
+        if (entry.md5 != null && !convertedAvailable(entry.md5, null, shared)
+            || sync != null && !convertedAvailable(sync.cacheFileName, sync, shared)) return null;
+        // Do not install a new immutable working copy from the shared pool until its companion
+        // signed cache and any separate thumbnail have also passed their checks.
+        if (entry.production != null) {
+            mxc = restoreManaged(entry.production, shared);
+            if (mxc == null || entry.thumbnailDigest == null && !mxc.hasThumbnail()) return null;
+        }
+        return new Hit(entry, mxc);
     }
 
     /** 记下一次完整路径的结果。任何失败都只是"这条不入索引"，绝不打扰已经完成的登记。 */
@@ -791,7 +924,10 @@ public final class ModelIndexCache {
                 legacy.getThumbnail() == null ? ""
                     : legacy.getThumbnail()
                         .convertedDigest(),
-                diagnostics);
+                diagnostics,
+                legacy.getMxcSource() == null ? null
+                    : legacy.getMxcSource()
+                        .production());
             synchronized (this) {
                 recorded.put(source.key(), entry);
             }
@@ -845,6 +981,8 @@ public final class ModelIndexCache {
             // several live reloads or a failed prune intervene (CachePruner.java:119-196).
             retiredCacheFiles.addAll(ownedFiles(entries));
             retiredCacheFiles.removeAll(ownedFiles(merged));
+            retiredManaged.addAll(managedFiles(entries).keySet());
+            retiredManaged.removeAll(managedFiles(merged).keySet());
             String text = ysmu.GSON.toJson(toStored(merged));
             if (text.equals(loadedText)) {
                 // 评审 13：本轮内容/作用域未变，侧车不需要再写一遍。旧路径每轮都临时文件+回读+原子替换。
@@ -916,26 +1054,96 @@ public final class ModelIndexCache {
         return observed == null ? null : observed.digest();
     }
 
+    private static String observationKey(Source source, String modelId) {
+        return source.key() + '\0' + modelId + '\0' + source.getAbsolute();
+    }
+
+    private MessageDigest beginFingerprint(Source source, String modelId) {
+        MessageDigest digest = newDigest();
+        updateText(digest, SCHEMA);
+        updateInt(digest, INDEX_VERSION);
+        updateText(digest, modVersion);
+        updateText(digest, serverKeyFingerprint);
+        updateText(digest, passwordFingerprint);
+        updateText(digest, ModelCacheWriter.hashSourceFor(null, modelId));
+        updateInt(digest, EncryptTools.PREVIEW_MODEL_VERSION);
+        updateText(digest, Boolean.toString(Config.ACCEPT_SOUND_FX));
+        updateText(digest, source.key());
+        // ConvertedScope.java:15-18. Switching the configured global root must also fence the instance copy.
+        if (ServerModelManager.isGlobalRoot(source.root)) updateText(digest, globalScope());
+        return digest;
+    }
+
+    /** A scanner-local result. Only the small descriptor may survive this source's conversion. */
+    record DirectMxc(MxcContainer container, MxcCatalogSource source) {}
+
+    // ModelSourceResolver.java:235-245,283-286. A candidate only selects the read strategy. The
+    // existing hit() still checks the entire v5 fingerprint, conversion policy and cache contents.
+    static boolean restoreDirectMxcIfHit(Source source, String modelId, BasicFileAttributes before) throws IOException {
+        ModelIndexCache cache = active;
+        if (cache == null || source == null || modelId == null) return false;
+        if (!cache.hasCandidate(source, modelId)) {
+            LoadingPerf.indexMiss();
+            return false;
+        }
+        var observed = fingerprintSingleFile(cache.beginFingerprint(source, modelId), source, before);
+        if (observed.directMxc() == null) throw new IOException("Direct MXC signature changed during scan");
+        cache.observeDirectFingerprint(source, modelId, observed);
+        return restoreIfHit(source, modelId);
+    }
+
+    private synchronized boolean hasCandidate(Source source, String modelId) {
+        if (!allowRestore) return false;
+        var local = entries.get(source.key());
+        var shared = globalCandidates.get(source.key());
+        return local != null && local.modelId.equals(modelId)
+            || shared != null && shared.modelId.equals(modelId) && ServerModelManager.isGlobalRoot(source.root);
+    }
+
+    // A stale candidate needs a complete snapshot for conversion. Never pair that snapshot with
+    // the earlier stream's fingerprint if even one byte changed between the two observations.
+    private void observeDirectFingerprint(Source source, String modelId, SourceFingerprint observed)
+        throws IOException {
+        var previous = fingerprints.putIfAbsent(observationKey(source, modelId), observed);
+        if (previous != null && (previous.directMxc() == null || !previous.digest()
+            .equals(observed.digest()))) throw new IOException("Direct MXC changed during scan");
+    }
+
+    /**
+     * ModelSourceResolver.java:106-140,153-161. Share one snapshot across lookup and conversion.
+     * The old v5 digest is still computed over the full file, including payloads outside the prefix.
+     */
+    static DirectMxc observeDirectMxc(Source source, String modelId, byte[] bytes) throws IOException {
+        var container = new MxcContainer(bytes);
+        var descriptor = new MxcCatalogSource(source, container);
+        ModelIndexCache cache = active;
+        if (cache != null) {
+            MessageDigest digest = cache.beginFingerprint(source, modelId);
+            updateBytes(digest, bytes);
+            LoadingPerf.indexSourceRead(bytes.length);
+            var observed = new SourceFingerprint(Md5Utils.toHexString(digest.digest()), descriptor);
+            cache.observeDirectFingerprint(source, modelId, observed);
+        }
+        return new DirectMxc(container, descriptor);
+    }
+
     private SourceFingerprint observeSource(Source source, String modelId) {
-        String cacheKey = source.key() + '\0' + modelId + '\0' + source.getAbsolute();
+        String cacheKey = observationKey(source, modelId);
         var cached = fingerprints.get(cacheKey);
         if (cached != null) {
             return cached;
         }
         try {
-            MessageDigest digest = newDigest();
-            updateText(digest, SCHEMA);
-            updateInt(digest, INDEX_VERSION);
-            updateText(digest, modVersion);
-            updateText(digest, serverKeyFingerprint);
-            updateText(digest, passwordFingerprint);
-            updateText(digest, ModelCacheWriter.hashSourceFor(null, modelId));
-            updateInt(digest, EncryptTools.PREVIEW_MODEL_VERSION);
-            updateText(digest, Boolean.toString(Config.ACCEPT_SOUND_FX));
-            updateText(digest, source.key());
-            // ConvertedScope.java:15-18. Switching the configured global root must also fence the instance copy.
-            if (ServerModelManager.isGlobalRoot(source.root)) updateText(digest, globalScope());
-            var fingerprint = fingerprintSourceTree(digest, source);
+            // ModelSourceResolver.java:129-136,189-199. Only a cold builtin can use the build's
+            // converted candidate. Its content observation must cover exactly the bytes entering v5.
+            boolean packaged = allowRestore && source.scanner == Scanner.OPEN_YSM
+                && Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL
+                && ServerModelManager.isBuiltinRoot(source.root)
+                && !hasCandidate(source, modelId)
+                && ServerModelManager.isBuiltinOrigin(source.root, modelId)
+                && BuiltinModelIndex.declaredModelPaths()
+                    .contains(source.relativePath);
+            var fingerprint = fingerprintSourceTree(beginFingerprint(source, modelId), source, packaged);
             var previous = fingerprints.putIfAbsent(cacheKey, fingerprint);
             return previous == null ? fingerprint : previous;
         } catch (Exception | LinkageError failure) {
@@ -944,40 +1152,180 @@ public final class ModelIndexCache {
         }
     }
 
-    private static SourceFingerprint fingerprintSourceTree(MessageDigest digest, Source candidate) throws IOException {
-        Path source = candidate.getAbsolute();
-        if (Files.isDirectory(source)) {
-            List<Path> files = new ArrayList<>();
-            try (Stream<Path> walk = Files.walk(source)) {
-                walk.filter(Files::isRegularFile)
-                    .forEach(files::add);
-            }
-            // 排序只为"同一棵树每次得到同一个指纹"；顺序本身不参与任何协议。
-            files.sort((left, right) -> relativeName(source, left).compareTo(relativeName(source, right)));
-            for (Path file : files) {
-                updateText(digest, relativeName(source, file));
-                updateBytes(digest, readFingerprintBytes(file));
-            }
-            return new SourceFingerprint(Md5Utils.toHexString(digest.digest()), false, null);
-        }
-        byte[] bytes = readFingerprintBytes(source);
-        updateBytes(digest, bytes);
-        // ServerAssetTransfers.java:549-561,896-905 and DirectContainerAdmission.java:22-35.
-        // The 1.7 baked payload omits the thumbnail. Reconstruct its verified descriptor from the
-        // same bytes the index already reads, never a path or a byte range supplied by an index.
-        boolean directMxc = candidate.scanner == Scanner.OPEN_YSM && MxcContainer.matches(bytes);
-        return new SourceFingerprint(
-            Md5Utils.toHexString(digest.digest()),
-            directMxc,
-            directMxc ? new MxcContainer(bytes).thumbnail(source) : null);
+    private record FingerprintFile(Path path, String name) {}
+
+    @Nullable
+    static String observedBuiltinKey(Source source, String modelId) {
+        var cache = active;
+        if (cache == null || !cache.allowRestore || source == null) return null;
+        var observed = cache.fingerprints.get(observationKey(source, modelId));
+        return observed == null ? null : observed.builtinKey();
     }
 
-    /** 源指纹的整读入口：只在这里统一计数，测试才能按文件统计逻辑读取量（评审 00/04）。 */
-    private static byte[] readFingerprintBytes(Path file) throws IOException {
-        byte[] bytes = StorageFile.readAllBytes(file, StorageFile.Target.MODEL);
-        LoadingPerf.sourceFullRead(bytes.length);
-        LoadingPerf.indexSourceRead(bytes.length);
-        return bytes;
+    // BuiltinModelIndex.java:415-427. Historical clip acceptance, the writer version and the
+    // diagnostic location all affect the result. Session keys only affect the later sync file.
+    private static MessageDigest beginBuiltin(String location) {
+        var digest = newDigest();
+        updateText(digest, Tags.VERSION);
+        updateText(digest, AbiVersion.CONTAINER);
+        updateText(digest, AbiVersion.MODEL_SCHEMA);
+        updateInt(digest, ModelCacheWriter.OPEN_YSM_BAKE_VERSION);
+        updateText(digest, DefaultAnimationProfile.importProfileHash());
+        updateText(digest, location);
+        return digest;
+    }
+
+    static String builtinKey(Path directory, String location) throws IOException {
+        var digest = beginBuiltin(location);
+        if (!fingerprintDirectory(directory, digest, null))
+            throw new IOException("Non-portable builtin source " + location);
+        return Md5Utils.toHexString(digest.digest());
+    }
+
+    private static SourceFingerprint fingerprintSourceTree(MessageDigest digest, Source candidate, boolean packaged)
+        throws IOException {
+        Path source = candidate.getAbsolute();
+        boolean directory = Files.isDirectory(source);
+        // ModelSourceResolver.java:189-199,222 replays the converted source's diagnostics.
+        // Older 1.7 folder and archive entries omitted recovered default-clip syntax. Refresh
+        // those observations once without changing compiled-file fingerprints or payloads.
+        if (candidate.scanner == Scanner.ZIP || (directory && candidate.scanner == Scanner.OPEN_YSM))
+            updateText(digest, "raw-animation-diagnostics-v1");
+        if (directory) {
+            MessageDigest builtin = packaged ? beginBuiltin(candidate.relativePath) : null;
+            boolean regular = fingerprintDirectory(source, digest, builtin);
+            return new SourceFingerprint(
+                Md5Utils.toHexString(digest.digest()),
+                null,
+                builtin == null || !regular
+                    || !source.toAbsolutePath()
+                        .normalize()
+                        .equals(source.toRealPath()) ? null : Md5Utils.toHexString(builtin.digest()));
+        }
+        var before = candidate.scanner == Scanner.OPEN_YSM
+            ? Files.readAttributes(source, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)
+            : null;
+        return fingerprintSingleFile(digest, candidate, before);
+    }
+
+    private static boolean fingerprintDirectory(Path source, MessageDigest digest, @Nullable MessageDigest builtin)
+        throws IOException {
+        ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
+        // SourceStamp.java:28-74. Collect the relative name once and use the walk's attributes.
+        // The 1.7 scanners follow file links and v5 still requires every byte, including same-stat edits.
+        // Re-enumerate on the worker: ScanTree skips unreadable entries, and files can be added
+        // after discovery without changing directory timestamps (SourceStamp.java:117-120).
+        // The final inventory check gates publication, which is too late to prevent a stale hit here.
+        List<FingerprintFile> files = new ArrayList<>();
+        // SourceStamp.java:28-60,76-84. A link or an ambiguous separator can never identify
+        // the shipped tree. Keep the existing v5 observation for ordinary folder imports.
+        class DirectoryVisitor extends SimpleFileVisitor<Path> {
+
+            boolean regular = true;
+
+            void inspect(Path path, BasicFileAttributes attributes) {
+                if (attributes.isSymbolicLink() || attributes.isOther()
+                    || path.getFileName()
+                        .toString()
+                        .indexOf('\\') >= 0)
+                    regular = false;
+            }
+
+            @Override
+            public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes)
+                throws IOException {
+                checkFingerprintCancelled();
+                inspect(directory, attributes);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                checkFingerprintCancelled();
+                inspect(file, attributes);
+                if (ModelScanWork.isRegularFile(file, attributes))
+                    files.add(new FingerprintFile(file, relativeName(source, file)));
+                return FileVisitResult.CONTINUE;
+            }
+        }
+        var visitor = new DirectoryVisitor();
+        Files.walkFileTree(source, visitor);
+        files.sort(Comparator.comparing(FingerprintFile::name));
+        for (FingerprintFile file : files) {
+            updateText(digest, file.name());
+            if (builtin != null) updateText(builtin, file.name());
+            fingerprintFile(digest, file.path(), buffer, null, builtin);
+        }
+        return visitor.regular;
+    }
+
+    // ServerAssetTransfers.java:549-561,896-905 and DirectContainerAdmission.java:22-35.
+    // Recreate the direct descriptor on explicit replay too, never from persisted path/range data.
+    private static SourceFingerprint fingerprintSingleFile(MessageDigest digest, Source candidate,
+        @Nullable BasicFileAttributes before) throws IOException {
+        var mxc = fingerprintFile(digest, candidate.getAbsolute(), ByteBuffer.allocate(64 * 1024), before, null);
+        return new SourceFingerprint(
+            Md5Utils.toHexString(digest.digest()),
+            mxc == null ? null : new MxcCatalogSource(candidate, mxc));
+    }
+
+    /**
+     * PreviewStore.java:181-201 reads a fixed-size snapshot through one handle and verifies EOF.
+     * Stream the v5 length-prefixed contents through a buffer shared by the directory. Standalone
+     * OpenYSM files may be direct MXCs, whose metadata comes from that same stream.
+     */
+    @Nullable
+    private static MxcContainer fingerprintFile(MessageDigest digest, Path file, ByteBuffer buffer,
+        @Nullable BasicFileAttributes before, @Nullable MessageDigest builtin) throws IOException {
+        checkFingerprintCancelled();
+        MxcContainer mxc = null;
+        int size;
+        // A regular standalone source must not turn into a link between observation and open.
+        // Directory scans and historical file links keep the v5 scanner's existing link behavior.
+        try (var input = StorageFile.open(
+            "file",
+            StorageFile.Target.MODEL,
+            () -> before != null && before.isRegularFile() ? Files.newByteChannel(file, LinkOption.NOFOLLOW_LINKS)
+                : Files.newByteChannel(file))) {
+            var channel = input.stream();
+            long length = channel.size();
+            if (length < 0 || length > Integer.MAX_VALUE) throw new IOException("Model index file size out of range");
+            size = (int) length;
+            updateInt(digest, size);
+            if (builtin != null) updateInt(builtin, size);
+            for (int offset = 0; offset < size;) {
+                checkFingerprintCancelled();
+                int count = Math.min(buffer.capacity(), size - offset);
+                buffer.clear();
+                buffer.limit(count);
+                while (buffer.hasRemaining()) {
+                    if (channel.read(buffer) <= 0) throw new IOException("Model source truncated during fingerprint");
+                }
+                if (offset == 0 && before != null && MxcContainer.matchesPrefix(buffer.array(), count)) {
+                    mxc = MxcContainer
+                        .readInlineMetadata(channel, OpenYsmFormat.checkedBinarySize(length), buffer, digest);
+                    break;
+                }
+                digest.update(buffer.array(), 0, count);
+                if (builtin != null) builtin.update(buffer.array(), 0, count);
+                offset += count;
+            }
+            if (mxc == null) {
+                buffer.clear();
+                buffer.limit(1);
+                if (channel.size() != length || channel.read(buffer) != -1)
+                    throw new IOException("Model source changed during fingerprint");
+            }
+        }
+        if (mxc != null) MxcCatalogSource.requireUnchanged(file, before, size);
+        LoadingPerf.sourceFullRead(size);
+        LoadingPerf.indexSourceRead(size);
+        return mxc;
+    }
+
+    private static void checkFingerprintCancelled() throws InterruptedIOException {
+        if (Thread.currentThread()
+            .isInterrupted()) throw new InterruptedIOException("Model source observation cancelled");
     }
 
     private static String relativeName(Path root, Path file) {
@@ -1080,6 +1428,14 @@ public final class ModelIndexCache {
     }
 
     private static Map<String, Entry> parse(StoredIndex stored) {
+        if (stored.version < INDEX_VERSION && stored.retiredManaged != null)
+            throw new MalformedIndexException("unexpected managed retirement in old index");
+        if (stored.retiredManaged != null) {
+            for (String file : stored.retiredManaged) {
+                if (file == null || !MANAGED_ID.matcher(file)
+                    .matches()) throw new MalformedIndexException("invalid retired production location");
+            }
+        }
         if (stored.retired != null) {
             for (String file : stored.retired) {
                 if (!ServerModelInfo.hasWellFormedCacheFileName(file))
@@ -1098,6 +1454,8 @@ public final class ModelIndexCache {
                 throw new MalformedIndexException("null entry");
             }
             Entry converted = entry.toEntry();
+            if (stored.version < INDEX_VERSION && converted.production != null)
+                throw new MalformedIndexException("unexpected managed production in old index");
             if (parsed.put(converted.key(), converted) != null) {
                 throw new MalformedIndexException("duplicate entry " + converted.key());
             }
@@ -1118,6 +1476,7 @@ public final class ModelIndexCache {
         }
         stored.entries = list;
         if (!retiredCacheFiles.isEmpty()) stored.retired = new ArrayList<>(retiredCacheFiles);
+        if (!retiredManaged.isEmpty()) stored.retiredManaged = new ArrayList<>(retiredManaged);
         return stored;
     }
 
@@ -1131,6 +1490,19 @@ public final class ModelIndexCache {
         return files;
     }
 
+    private static Map<String, Entry> managedFiles(Map<String, Entry> sources) {
+        var files = new LinkedHashMap<String, Entry>();
+        for (Entry entry : sources.values()) {
+            var production = entry.production;
+            if (production == null) continue;
+            var previous = files.putIfAbsent(production.fileId(), entry);
+            if (previous != null && (!production.equals(previous.production)
+                || !entry.openYsm.cacheFileName.equals(previous.openYsm.cacheFileName)))
+                throw new MalformedIndexException("inconsistent managed production reference");
+        }
+        return files;
+    }
+
     /**
      * CachePruner.java:64-79,119-196. Called inside the startup owner's exclusive process window. Unknown
      * files stay unowned, including other 32-hex names. Partial deletion preserves every retired location for
@@ -1138,39 +1510,66 @@ public final class ModelIndexCache {
      */
     public static int pruneRetiredCaches(Path directory, Map<String, ServerModelInfo> models,
         Map<String, OpenYsmSyncInfo> syncModels) throws IOException {
+        return pruneRetiredCaches(directory, models.values(), syncModels.values());
+    }
+
+    // At startup a previous publication can remain readable while a candidate with the same model
+    // names is prepared. Protect both sets without merging away one of the versions by model name.
+    public static int pruneRetiredCaches(Path directory, Collection<ServerModelInfo> models,
+        Collection<OpenYsmSyncInfo> syncModels) throws IOException {
         Path index = directory.resolve(INDEX_FILE_NAME);
         if (!Files.isRegularFile(index, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Missing model index");
         var stored = ysmu.GSON.fromJson(Files.readString(index, StandardCharsets.UTF_8), StoredIndex.class);
         if (stored == null || stored.scope != null || !SCHEMA.equals(stored.schema) || stored.version != INDEX_VERSION)
             throw new IOException("Unrecognized model index");
         var entries = parse(stored);
-        if (stored.retired == null || stored.retired.isEmpty()) return 0;
+        if ((stored.retired == null || stored.retired.isEmpty())
+            && (stored.retiredManaged == null || stored.retiredManaged.isEmpty())) return 0;
         var activeNames = ModelCacheWriter.registeredCacheFileNames(models, syncModels);
         for (String name : ownedFiles(entries)) activeNames.add(name.toLowerCase(Locale.ROOT));
+        var activeManaged = new TreeSet<>(managedFiles(entries).keySet());
+        for (var model : models) {
+            if (model == null || model.getMxcSource() == null) continue;
+            var production = model.getMxcSource()
+                .production();
+            if (production != null) activeManaged.add(production.fileId());
+        }
+        var working = prunePool(directory, stored.retired, activeNames);
+        var managed = stored.retiredManaged == null || stored.retiredManaged.isEmpty()
+            ? new Pruned(0, stored.retiredManaged)
+            : prunePool(MxcCatalogSource.convertedDirectory(directory), stored.retiredManaged, activeManaged);
+        if (!Objects.equals(working.retained(), stored.retired)
+            || !Objects.equals(managed.retained(), stored.retiredManaged)) {
+            stored.retired = working.retained();
+            stored.retiredManaged = managed.retained();
+            writeAtomically(index, ysmu.GSON.toJson(stored));
+        }
+        return working.removed() + managed.removed();
+    }
+
+    private record Pruned(int removed, @Nullable List<String> retained) {}
+
+    private static Pruned prunePool(Path directory, @Nullable List<String> retired, Set<String> activeNames)
+        throws IOException {
+        if (retired == null || retired.isEmpty()) return new Pruned(0, retired);
+        var pool = DirectoryAccess.ensureDirectory(directory);
         int removed = 0;
         var retained = new ArrayList<String>();
-        for (String file : stored.retired) {
+        for (String file : retired) {
             if (Thread.currentThread()
                 .isInterrupted()) throw new InterruptedIOException("Cache cleanup cancelled");
             if (activeNames.contains(file.toLowerCase(Locale.ROOT))) {
                 retained.add(file);
                 continue;
             }
-            Path location = directory.resolve(file);
             try {
-                var attrs = Files.readAttributes(location, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                if (!attrs.isRegularFile() || attrs.isSymbolicLink() || attrs.isOther())
-                    throw new IOException("Unexpected entry at a retired cache location");
-                if (Files.deleteIfExists(location)) removed++;
+                pool.delete(file, pool.fileIdentity(file));
+                removed++;
             } catch (NoSuchFileException absent) {
                 // A failed previous deletion batch may already have removed this object.
             }
         }
-        if (retained.size() != stored.retired.size()) {
-            stored.retired = retained.isEmpty() ? null : retained;
-            writeAtomically(index, ysmu.GSON.toJson(stored));
-        }
-        return removed;
+        return new Pruned(removed, retained.isEmpty() ? null : retained);
     }
 
     private static String scanKey(Scanner scanner, String namespace) {
@@ -1403,6 +1802,8 @@ public final class ModelIndexCache {
         private final String md5;
         private final OpenYsm openYsm;
         @Nullable
+        private final Production production;
+        @Nullable
         private final ConfigDeclarations configDeclarations;
 
         /** 旧构造器（不含声明快照），等价于声明为 {@code null} 的新构造器。 */
@@ -1426,12 +1827,14 @@ public final class ModelIndexCache {
                 configDeclarationsJson,
                 "",
                 "",
-                List.of());
+                List.of(),
+                null);
         }
 
         private Entry(Scanner scanner, String namespace, String relativePath, String fingerprint, String modelId,
             Type type, List<String> textures, String md5, OpenYsm openYsm, @Nullable String configDeclarationsJson,
-            String declaredDefaultTexture, @Nullable String thumbnailDigest, List<Diagnostic> diagnostics) {
+            String declaredDefaultTexture, @Nullable String thumbnailDigest, List<Diagnostic> diagnostics,
+            @Nullable Production production) {
             this.scanner = require(scanner, "scanner");
             this.namespace = requireText(namespace, "namespace");
             this.relativePath = requireText(relativePath, "source");
@@ -1456,6 +1859,21 @@ public final class ModelIndexCache {
             this.diagnostics = List.copyOf(diagnostics);
             this.openYsm = openYsm;
             this.configDeclarations = decodeConfigDeclarations(configDeclarationsJson);
+            if (production != null) {
+                production.validate();
+                if (scanner != Scanner.OPEN_YSM && scanner != Scanner.ZIP || type != Type.FOLDER
+                    || openYsm == null
+                    || !modelId.equals(openYsm.modelId)
+                    || !openYsm.cacheFileName
+                        .equals(String.format(Locale.US, "%016x%016x", openYsm.hash1, openYsm.hash2))
+                    || configDeclarations == null
+                    || !production.modelId()
+                        .equals(configDeclarations.stableModelId)
+                    || !production.sourceRevision()
+                        .equals(configDeclarations.sha256))
+                    throw new MalformedIndexException("inconsistent managed production identity");
+            }
+            this.production = production;
         }
 
         /** 索引里的声明快照；{@code null} 表示这条条目没有记录声明（旧签名写入的条目）。 */
@@ -1575,6 +1993,7 @@ public final class ModelIndexCache {
         String passwordFp;
         List<StoredEntry> entries;
         List<String> retired;
+        List<String> retiredManaged;
     }
 
     private static final class StoredEntry {
@@ -1592,6 +2011,7 @@ public final class ModelIndexCache {
         @Nullable
         String md5;
         StoredOpenYsm openYsm;
+        StoredProduction production;
         /** phase78：{@link ConfigDeclarations#encode()} 的 JSON；旧签名写入的条目为 {@code null}。 */
         String configDeclarations;
 
@@ -1614,6 +2034,7 @@ public final class ModelIndexCache {
             }
             stored.md5 = entry.getMd5();
             stored.openYsm = entry.getOpenYsm() == null ? null : StoredOpenYsm.of(entry.getOpenYsm());
+            stored.production = entry.production == null ? null : new StoredProduction(entry.production);
             stored.configDeclarations = entry.getConfigDeclarationsJson();
             return stored;
         }
@@ -1639,7 +2060,8 @@ public final class ModelIndexCache {
                 configDeclarations,
                 declaredDefaultTexture,
                 thumbnailDigest,
-                readDiagnostics());
+                readDiagnostics(),
+                production == null ? null : production.toProduction());
         }
 
         private List<Diagnostic> readDiagnostics() {
@@ -1676,6 +2098,43 @@ public final class ModelIndexCache {
             reason = item.reason();
             segmentIndex = item.segmentIndex();
             sourceOffset = item.sourceOffset();
+        }
+    }
+
+    // ConvertedSourceIndexStore.java:155-193. Never deserialize a record directly with 1.7's Gson.
+    // Preserve all facts needed for prefix admission and the original source revision used by 1.7.
+    private static final class StoredProduction {
+
+        String fileId;
+        String modelId;
+        String containerId;
+        Integer prefixLength;
+        Integer fileSize;
+        String prefixDigest;
+        String sourceRevision;
+        String fileDigest;
+
+        StoredProduction(Production production) {
+            fileId = production.fileId();
+            modelId = production.modelId();
+            containerId = production.containerId();
+            prefixLength = production.prefixLength();
+            fileSize = production.fileSize();
+            prefixDigest = production.prefixDigest();
+            sourceRevision = production.sourceRevision();
+            fileDigest = production.fileDigest();
+        }
+
+        Production toProduction() {
+            return new Production(
+                requireText(fileId, "production.fileId"),
+                requireText(modelId, "production.modelId"),
+                requireText(containerId, "production.containerId"),
+                require(prefixLength, "production.prefixLength"),
+                require(fileSize, "production.fileSize"),
+                requireText(prefixDigest, "production.prefixDigest"),
+                requireText(sourceRevision, "production.sourceRevision"),
+                requireText(fileDigest, "production.fileDigest"));
         }
     }
 

@@ -24,6 +24,7 @@ import com.fox.ysmu.Config;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.ServerPreviews;
 import com.fox.ysmu.model.catalog.CatalogLocation;
+import com.fox.ysmu.model.format.MxcCatalogSource;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.ServerPackData;
@@ -32,6 +33,7 @@ import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.C2SCompleteFeedback17;
 import com.fox.ysmu.network.message.CatalogAddressCodec;
+import com.fox.ysmu.network.message.MxcAssetPacket;
 import com.fox.ysmu.network.message.S2CModelSyncPayload17;
 import com.fox.ysmu.network.message.S2COpenYsmCacheFragment;
 import com.fox.ysmu.network.message.SyncModelFiles;
@@ -39,8 +41,10 @@ import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Fragment;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
+import com.google.common.base.Utf8;
 import com.google.common.collect.Maps;
 
+import cpw.mods.fml.common.network.ByteBufUtils;
 import io.netty.buffer.Unpooled;
 import rip.ysm.security.YSMByteBuf;
 import rip.ysm.security.YsmCrypt;
@@ -60,6 +64,8 @@ public final class OpenYsmModelSyncServer {
     // The shared dispatcher paces each frame against BANDWIDTH_LIMIT (minimum 32 KiB/s). Keep a frame below that
     // minimum's two-second budget so a healthy transfer cannot look idle to the client between fragments.
     private static final int ON_DEMAND_FRAGMENT_BYTES = 64 * 1024;
+    // Keep the 1.7 data slice boundary independent of the actual encoded model name.
+    private static final int ON_DEMAND_RESERVE = 1024;
     private static final int MAX_ON_DEMAND_PER_PLAYER = 2;
     /**
      * N-11: packet 05 "the server has no cache file for this model" marker. The client decrements its pending
@@ -67,12 +73,6 @@ public final class OpenYsmModelSyncServer {
      * {@link Config#PLAYER_SYNC_TIMEOUT} to expire.
      */
     static final int SKIP_LENGTH = -1;
-    /**
-     * Cover images inside the packet-03 index share this budget. S3F custom payloads are capped at 32 KB, and the
-     * model index plus ciphertext overhead already use part of it; covers beyond the budget are omitted (the client
-     * falls back to its generic folder tile) instead of producing a packet the client cannot receive.
-     */
-    private static final int PACK_ICON_BUDGET_BYTES = 8 * 1024;
     private static final Map<UUID, PlayerSyncState> SYNC_STATES = Maps.newConcurrentMap();
     /** Bounds complete cache payloads retained by a single player's active demand transfers. */
     private static final Map<UUID, Set<Long>> ON_DEMAND_TRANSFERS = Maps.newConcurrentMap();
@@ -143,10 +143,9 @@ public final class OpenYsmModelSyncServer {
      * restricted model to a player who may not receive it is not harmless: packet 03 is what makes the client hash its
      * own cache and register a hit without asking the server for payload bytes
      * ({@code client/sync/OpenYsmModelSyncClient.handlePacket03}), so the index entry alone would hand that player the
-     * model while the payload is refused. Upstream keeps the catalog published - its presentation is a separate
-     * payload and {@code ServerAssetTransfers.java:299,447} still serves PREVIEW/ICON - but this port's presentation
-     * rides inside the model payload, so there is no smaller unit to allow (recorded in
-     * {@code .agent/phase53-model-authorization.md}). With the switch off (the default) nothing is filtered.
+     * model while the payload is refused. ServerPreviews publishes denied display keys separately after
+     * catalog admission (ServerModelSession.java:191-199, SessionCollectionPublication.java:560-573).
+     * With the switch off (the default) nothing is filtered.
      * </p>
      */
     private static List<PublishedModel> snapshotAllowedModels(EntityPlayerMP player) {
@@ -202,7 +201,6 @@ public final class OpenYsmModelSyncServer {
             return;
         }
         if (status == C2SCompleteFeedback17.STATUS_SUCCESS) {
-            if (sessionId == state.sessionId && state.step >= 2) state.published.run();
             ysmu.LOG.info(
                 "OpenYSM model sync completed for {}: loaded={}, downloaded={}, cacheHits={}, session={}",
                 state.playerName,
@@ -289,10 +287,16 @@ public final class OpenYsmModelSyncServer {
                 info,
                 catalog,
                 policy);
-            if (!ServerModelTransferExecutor.enqueue(player, List.of(transfer))) {
-                transfer.failAdmission();
-                ysmu.LOG
-                    .debug("On-demand OpenYSM cache transfer was not admitted for {}", player.getCommandSenderName());
+            boolean admitted = false;
+            try {
+                admitted = ServerModelTransferExecutor.enqueue(player, List.of(transfer));
+            } finally {
+                if (!admitted) {
+                    transfer.failAdmission();
+                    ysmu.LOG.debug(
+                        "On-demand OpenYSM cache transfer was not admitted for {}",
+                        player.getCommandSenderName());
+                }
             }
         });
     }
@@ -311,6 +315,24 @@ public final class OpenYsmModelSyncServer {
                 0,
                 new byte[0]),
             player);
+    }
+
+    // RangePacket.java:98-115, ResourceDispatchWorker.java:279-324. S2COpenYsmCacheFragment.java:73-83
+    // writes three longs, status, three ints and a Forge UTF-8 string for both data and failure.
+    // Count the discriminator and the actual name prefix. The data slice reserve is not a wire charge.
+    static int onDemandFrameBytes(String modelId, int length) {
+        int nameBytes = Utf8.encodedLength(modelId);
+        return 1 + 3 * Long.BYTES
+            + 1
+            + 3 * Integer.BYTES
+            + ByteBufUtils.varIntByteCount(nameBytes)
+            + nameBytes
+            + length;
+    }
+
+    static int onDemandLength(int maxFrameBytes, long remaining) {
+        int capacity = Math.min(ON_DEMAND_FRAGMENT_BYTES, maxFrameBytes - ON_DEMAND_RESERVE);
+        return (int) Math.min(Math.max(0, capacity), remaining);
     }
 
     private static final class OnDemandTransfer implements ServerModelTransferExecutor.TransferJob {
@@ -348,12 +370,18 @@ public final class OpenYsmModelSyncServer {
         }
 
         @Override
+        public long estimateFrameBytes(int maxFrameBytes) {
+            long remaining = input == null ? MAX_CLIENT_MODEL_CACHE_BYTES : fileLength - offset;
+            return onDemandFrameBytes(info.getModelId(), onDemandLength(maxFrameBytes, remaining));
+        }
+
+        @Override
         public Fragment buildFragment(int maxFrameBytes) throws Exception {
             if (isCancelled()) return null;
             try {
+                if (maxFrameBytes <= ON_DEMAND_RESERVE) return failedFragment();
                 if (input == null && !openFile()) return failedFragment();
-                int length = (int) Math
-                    .min(Math.min(ON_DEMAND_FRAGMENT_BYTES, maxFrameBytes - 1024), fileLength - offset);
+                int length = onDemandLength(maxFrameBytes, fileLength - offset);
                 if (length <= 0) throw new IOException("No room for an on-demand OpenYSM cache fragment");
                 byte[] bytes = new byte[length];
                 input.seek(offset);
@@ -373,7 +401,7 @@ public final class OpenYsmModelSyncServer {
                     totalLength,
                     fragmentOffset,
                     bytes);
-                return new Fragment(length + 1024, last, () -> {
+                return new Fragment(onDemandFrameBytes(info.getModelId(), length), last, () -> {
                     if (isCancelled()) return false;
                     NetworkHandler.sendToClientPlayer(message, player);
                     offset += length;
@@ -405,7 +433,6 @@ public final class OpenYsmModelSyncServer {
         }
 
         private Fragment failedFragment() {
-            terminal = true;
             var message = new S2COpenYsmCacheFragment(
                 transferId,
                 info.getModelId(),
@@ -415,22 +442,27 @@ public final class OpenYsmModelSyncServer {
                 0,
                 0,
                 new byte[0]);
-            return new Fragment(512, true, () -> {
+            return new Fragment(onDemandFrameBytes(info.getModelId(), 0), true, () -> {
+                if (isCancelled()) return false;
                 NetworkHandler.sendToClientPlayer(message, player);
+                terminal = true;
                 return true;
             });
         }
 
         private void failAdmission() {
             terminal = true;
-            sendOnDemandFailure(player, transferId, info.getModelId(), info.getHash1(), info.getHash2());
-            releaseTransfer();
+            try {
+                sendOnDemandFailure(player, transferId, info.getModelId(), info.getHash1(), info.getHash2());
+            } finally {
+                releaseTransfer();
+            }
         }
 
         @Override
         public void failed(Throwable failure) {
             ysmu.LOG.warn("On-demand OpenYSM cache transfer failed for {}", info.getModelId(), failure);
-            if (!terminal) {
+            if (!isCancelled()) {
                 terminal = true;
                 sendOnDemandFailure(player, transferId, info.getModelId(), info.getHash1(), info.getHash2());
             }
@@ -444,11 +476,17 @@ public final class OpenYsmModelSyncServer {
                     input = null;
                 }
             } finally {
-                if (!terminal) {
-                    terminal = true;
-                    sendOnDemandFailure(player, transferId, info.getModelId(), info.getHash1(), info.getHash2());
+                // ServerAssetTransfers.java:1207-1221,1277-1285. A queued request may be withdrawn by
+                // a catalog or policy change before it sends its first byte. Only its original connection
+                // may receive the failure. Do not rely on a delivery timeout to return either reservation.
+                try {
+                    if (!terminal && player.playerNetServerHandler == handler) {
+                        terminal = true;
+                        sendOnDemandFailure(player, transferId, info.getModelId(), info.getHash1(), info.getHash2());
+                    }
+                } finally {
+                    releaseTransfer();
                 }
-                releaseTransfer();
             }
         }
 
@@ -686,6 +724,10 @@ public final class OpenYsmModelSyncServer {
                         .getType();
                     out.writeVarInt((catalogType == null ? Type.UNKNOWN : catalogType).ordinal());
                     catalogTextureBudget -= writeCatalogTextureNames(out, entry.modelInfo(), catalogTextureBudget);
+                    writeCatalogSource(
+                        out,
+                        entry.modelInfo()
+                            .getMxcSource());
                 }
 
                 writePackData(out);
@@ -693,13 +735,45 @@ public final class OpenYsmModelSyncServer {
                 out.writeVarInt(0);
 
                 YsmCrypt.EncryptedPacket encrypted = YsmCrypt.encrypt(out.toArray(), state.clientNextKey, false);
-                sendPayload(playerId, state, encrypted.data());
+                synchronized (state) {
+                    var channel = new OpenYsmAssetChannel(state.key1);
+                    if (!isActive(playerId, state)
+                        || !ModelSession.publishAssets(state.player, state.catalog, state.policy, channel)) return;
+                    // SessionProtocolHandler.java:419-445. The first visible card may request an image
+                    // immediately after packet 03, before cache probes and final feedback finish.
+                    try {
+                        state.published.run();
+                        NetworkHandler.sendToClientPlayer(
+                            new S2CModelSyncPayload17(state.sessionId, encrypted.data()),
+                            state.player);
+                    } catch (RuntimeException | Error sendFailure) {
+                        ModelSession.unpublishAssets(state.player, channel);
+                        throw sendFailure;
+                    }
+                }
             }
         } catch (Exception e) {
             // The model index never reached the client; this 17 round is dead, so drop it.
             SYNC_STATES.remove(playerId, state);
             ysmu.LOG.warn("Failed to send OpenYSM packet 03 to " + state.playerName, e);
         }
+    }
+
+    /**
+     * SessionCollectionPublication.java:560-573 publishes the model and its current container together.
+     * Converted folders and ZIPs also keep the original file-table revision for 1.7 roaming and settings.
+     */
+    static void writeCatalogSource(YSMByteBuf out, MxcCatalogSource source) {
+        if (source == null || !source.allowedForTransfer()) {
+            out.writeVarInt(0);
+            return;
+        }
+        var production = source.production();
+        out.writeVarInt(production == null ? 1 : 2);
+        MxcAssetPacket.writeIdentity(
+            out.getRawBuf(),
+            new MxcAssetPacket.Identity(source.modelId(), source.containerId(), source.metadataPrefixLength()));
+        if (production != null) out.writeString(production.sourceRevision());
     }
 
     /** Keep the initial index bounded while supplying texture names to browse and select remote models. */
@@ -725,33 +799,19 @@ public final class OpenYsmModelSyncServer {
         return usedBytes;
     }
 
-    /**
-     * Writes the model pack list that follows the model index in packet 03, in the layout the client already parses
-     * (it used to skip it): folder hierarchy, optional cover, optional name/description, then the locale table.
-     * <p>
-     * Upstream inlines the cover image in this packet. 1.7.10's {@code S3FPacketCustomPayload} only carries 32 KB, so
-     * the covers share a budget and the ones that do not fit are sent without an image (the client then falls back to
-     * its generic folder tile): a server with dozens of packs must not produce a packet the client will drop.
-     */
+    /** ModelPackDescriptor.java:7-22. Transfer descriptors in packet 03, fetch remote covers on page demand. */
     private static void writePackData(YSMByteBuf out) {
         List<ServerPackData> packs = new ArrayList<>(ServerModelManager.PACKS.values());
         out.writeVarInt(packs.size());
-        int iconBudget = PACK_ICON_BUDGET_BYTES;
-        boolean droppedIcon = false;
         for (ServerPackData pack : packs) {
             out.writeString(pack.hierarchy);
 
-            byte[] icon = pack.icon;
-            if (icon != null && icon.length <= iconBudget) {
-                iconBudget -= icon.length;
+            if (pack.cover != null) {
                 out.writeVarInt(1);
-                out.writeByteArray(icon);
-                out.writeVarInt(pack.iconWidth);
-                out.writeVarInt(pack.iconHeight);
-                out.writeVarInt(pack.iconFormat);
-                out.writeVarInt(1);
+                out.writeString(pack.cover.hash());
+                out.writeVarInt(pack.cover.size());
+                out.writeString(pack.cover.format());
             } else {
-                droppedIcon |= icon != null;
                 out.writeVarInt(0);
             }
 
@@ -773,12 +833,6 @@ public final class OpenYsmModelSyncServer {
                     out.writeString(translation.getValue());
                 }
             }
-        }
-        if (droppedIcon) {
-            ysmu.LOG.info(
-                "OpenYSM sync index carries {} pack(s) but only {} bytes of cover images; the rest are sent without a cover",
-                packs.size(),
-                PACK_ICON_BUDGET_BYTES - iconBudget);
         }
     }
 
@@ -809,6 +863,15 @@ public final class OpenYsmModelSyncServer {
         });
     }
 
+    // FML discriminator, session and payload length, random prefix, type, two variable-length
+    // hashes, total/offset/length and the trailing packet signature. See createPacket05 below.
+    private static final int PACKET_05_MAX_HEADER = 9 + 65 + 1 + 20 + 15 + 8;
+
+    static int packet05Length(int maxFrameBytes, long remaining) {
+        int capacity = Math.min(getChunkSize(), maxFrameBytes - PACKET_05_MAX_HEADER);
+        return (int) Math.min(Math.max(0, capacity), remaining);
+    }
+
     private static final class OpenYsmTransfer implements ServerModelTransferExecutor.TransferJob {
 
         private final UUID playerId;
@@ -834,9 +897,19 @@ public final class OpenYsmModelSyncServer {
             return !isActive(playerId, state);
         }
 
-        // FML discriminator, session and payload length, garbage prefix, type, two variable-length
-        // hashes, total/offset/length and the trailing packet signature. See createPacket05 below.
-        private static final int MAX_HEADER = 9 + 65 + 1 + 20 + 15 + 8;
+        // ResourceDispatchWorker.java:279-324,404-406 and RangePacket.java:98-115. Until the 1.7
+        // file opens, reserve at most one slice. A denied model can only send a skip marker.
+        // The random prefix is produced once in the builder and charged using packet.length below.
+        @Override
+        public long estimateFrameBytes(int maxFrameBytes) {
+            if (modelIndex >= requested.size()) return 0;
+            if (!currentlyAllowed.contains(
+                requested.get(modelIndex)
+                    .getModelId()))
+                return PACKET_05_MAX_HEADER;
+            long remaining = input == null ? MAX_CLIENT_MODEL_CACHE_BYTES : fileLength - offset;
+            return PACKET_05_MAX_HEADER + packet05Length(maxFrameBytes, remaining);
+        }
 
         @Override
         public Fragment buildFragment(int maxFrameBytes) throws Exception {
@@ -844,11 +917,11 @@ public final class OpenYsmModelSyncServer {
             var model = requested.get(modelIndex);
             // Grants are server-thread-owned. Revoked requests receive the protocol's terminal skip marker.
             if (!currentlyAllowed.contains(model.getModelId())) return skipped(model);
-            int capacity = Math.min(getChunkSize(), maxFrameBytes - MAX_HEADER);
-            if (capacity <= 0) throw new IllegalStateException("Channel cannot fit an OpenYSM fragment");
+            if (maxFrameBytes <= PACKET_05_MAX_HEADER)
+                throw new IllegalStateException("Channel cannot fit an OpenYSM fragment");
             try {
                 if (input == null && !openModel(model)) return skipped(model);
-                int length = (int) Math.min(capacity, fileLength - offset);
+                int length = packet05Length(maxFrameBytes, fileLength - offset);
                 byte[] buffer = new byte[length];
                 input.seek(offset);
                 input.readFully(buffer);
@@ -984,7 +1057,7 @@ public final class OpenYsmModelSyncServer {
         return hashes;
     }
 
-    private static byte[] randomGarbage() {
+    static byte[] randomGarbage() {
         byte[] garbage = new byte[16 + RANDOM.nextInt(48)];
         RANDOM.nextBytes(garbage);
         return garbage;
@@ -996,7 +1069,8 @@ public final class OpenYsmModelSyncServer {
 
     private static boolean isActive(UUID playerId, PlayerSyncState state) {
         return SYNC_STATES.get(playerId) == state && state.catalog == ServerModelManager.catalogIdentity()
-            && ModelSession.active(state.player);
+            && state.policy != null
+            && state.policy == ModelSession.contentPolicy(state.player);
     }
 
     private static boolean isTimedOut(PlayerSyncState state) {
@@ -1011,6 +1085,7 @@ public final class OpenYsmModelSyncServer {
         private final int sessionId;
         private final byte[] clientCacheKey;
         private final Object catalog = ServerModelManager.catalogIdentity();
+        private final ModelSession.ContentPolicy policy;
         private final Runnable published;
         private final List<PublishedModel> allowedModels = new ArrayList<>();
         /** 评审 15：hash 对 → 已授权模型；chunk 请求只查表，不再线性扫描。 */
@@ -1025,6 +1100,7 @@ public final class OpenYsmModelSyncServer {
             this.playerName = player.getCommandSenderName();
             this.sessionId = sessionId;
             this.clientCacheKey = clientCacheKey;
+            this.policy = ModelSession.contentPolicy(player);
             this.published = ServerPreviews.publication(player, true);
         }
 

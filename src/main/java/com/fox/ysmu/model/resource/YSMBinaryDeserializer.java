@@ -498,6 +498,16 @@ public class YSMBinaryDeserializer implements AutoCloseable {
             subEntity.matchIds = new String[matchCount];
             for (int i = 0; i < matchCount; i++) subEntity.matchIds[i] = reader.readString();
             if (matchCount == 1) subEntity.identifier = subEntity.matchIds[0];
+            // decoder.cc:1184-1197 and projector.cc:892-911. v27+ stores an ordered vector with
+            // potentially repeated matches. Preserve the sync lookup for unique names and retain
+            // collisions under their slots, even if a literal match already used that slot's name.
+            if (targetMap.containsKey(subEntity.identifier)) {
+                String slot = categoryName + "_" + index;
+                subEntity.identifier = slot;
+                for (int suffix = 1; targetMap.containsKey(subEntity.identifier); suffix++) {
+                    subEntity.identifier = slot + "_" + suffix;
+                }
+            }
             logOffset("parseSubEntity footer names DONE");
         }
 

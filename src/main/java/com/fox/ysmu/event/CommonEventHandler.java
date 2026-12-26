@@ -58,6 +58,7 @@ import com.fox.ysmu.network.message.SyncPlayerMotionState;
 import com.fox.ysmu.network.message.SyncStarModels;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor;
+import com.fox.ysmu.network.sync.ServerMxcTransfers;
 import com.fox.ysmu.util.ResourceDiagnostics;
 import com.gtnewhorizon.gtnhlib.eventbus.EventBusSubscriber;
 
@@ -242,6 +243,7 @@ public class CommonEventHandler {
             // its own handler and must perform login fresh (review 13 P2).
             ServerModelManager.forgetStartupWork((EntityPlayerMP) event.player);
             ServerPreviews.disconnected((EntityPlayerMP) event.player);
+            ServerMxcTransfers.disconnect((EntityPlayerMP) event.player);
             ServerModelTransferExecutor.disconnect((EntityPlayerMP) event.player);
             // phase78: the roaming FULL baseline is connection-scoped (upstream ServerModelSession), so a relog must
             // not inherit the DELTA eligibility of the session that just ended.

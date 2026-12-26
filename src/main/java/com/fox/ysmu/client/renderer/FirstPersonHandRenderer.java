@@ -25,6 +25,7 @@ import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientProxy;
 import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.animation.AnimationDomain;
+import com.fox.ysmu.client.compat.AngelicaCompat;
 import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.client.model.CustomPlayerModel;
@@ -149,7 +150,7 @@ public final class FirstPersonHandRenderer {
                     texture,
                     partialTicks,
                     // 副手必须恰好画一次：半透明副手由 Angelica 的 translucent hand pass 画，其余由这里画。
-                    com.fox.ysmu.client.compat.AngelicaCompat.shouldDrawOffhandInHandEvent());
+                    AngelicaCompat.shouldDrawOffhandInHandEvent());
             } finally {
                 entityRenderer.disableLightmap((double) partialTicks);
             }
@@ -303,12 +304,16 @@ public final class FirstPersonHandRenderer {
             // The state this draw gets is the state the world path draws this same geometry with, not a state of the
             // arm path's own; see armRenderType.
             YsmRenderType renderType = armRenderType(renderer, texture, customPlayer.hasTranslucentVertices());
-            prepareCustomArmState(renderType);
             try {
+                prepareCustomArmState(renderType);
                 alignGeckoArmToVanillaBipedArm();
+                // CustomFirstPersonArmEntity.java:117-133. Use the key for the part we just posed.
+                // External callers of render() can still pass a plain body animatable.
+                ResourceLocation armKey = customPlayer instanceof CustomFirstPersonArmEntity arm ? arm.getAnimation()
+                    : ModelIdUtil.getArmId(ModelIdUtil.getModelIdFromMainId(customPlayer.getMainModel()));
                 GeoModel armModel = GeckoLibCache.getInstance()
                     .getGeoModels()
-                    .get(ModelIdUtil.getArmId(ModelIdUtil.getModelIdFromMainId(customPlayer.getMainModel())));
+                    .get(armKey);
                 renderer.renderMaterialRoot(customPlayer, armModel, rightArm, texture, renderType);
                 ModelTargetRetention.recordDelivery(player, customPlayer.getMainModel());
             } finally {
@@ -485,7 +490,7 @@ public final class FirstPersonHandRenderer {
         // holding nothing but looking at their own hand still gets the model built; the lookup below stays null-safe
         // for the few frames before that finishes.
         ModelTargetRetention.request(player, requested);
-        ClientModelManager.ensureGeometry(requested);
+        ClientModelManager.ensureBoundGeometry(requested);
         // ...but the arm geometry outlives a connection in the engine's cache while this connection's textures do
         // not, and this path binds the model's texture directly (see renderCustomEmptyMainHand). A stale arm from the
         // previous server would therefore bind a texture that has not been uploaded, so the custom hand waits for
@@ -509,9 +514,10 @@ public final class FirstPersonHandRenderer {
             modelId = ModelIdUtil.getModelIdFromMainId(applied.mainModelId());
             textureId = applied.textureId();
         }
+        ResourceLocation firstPersonKey = ModelIdUtil.getArmId(modelId);
         GeoModel geoModel = GeckoLibCache.getInstance()
             .getGeoModels()
-            .get(ModelIdUtil.getArmId(modelId));
+            .get(firstPersonKey);
         // R-09: resolve the right-arm bone once here and reuse it for the whole frame (the render path no
         // longer calls hasRenderableRightArm/findRightArmBone a second time).
         Optional<GeoBone> rightArm = findRightArmBone(geoModel);
@@ -522,12 +528,25 @@ public final class FirstPersonHandRenderer {
         if (renderer == null) {
             return null;
         }
-        CustomPlayerEntity customPlayer = getCustomHandPlayer(modelId, textureId, player);
+        CustomPlayerEntity customPlayer = getCustomHandPlayer(firstPersonKey, textureId, player);
         if (customPlayer == null) {
             return null;
         }
+        ResourceLocation pairedMain = customPlayer.getRequestedMainModel();
         SpecialPlayerRenderEvent renderEvent = new SpecialPlayerRenderEvent(player, customPlayer, modelId);
-        if (MinecraftForge.EVENT_BUS.post(renderEvent)) {
+        // CustomFirstPersonArmRenderer.java:42-50, FirstPersonArmBinding.java:80-88 and
+        // CustomFirstPersonArmEntity.java:117-133. A listener can retire the binding or replace
+        // the geometry under the same id. Never draw the old bone with the new model's material.
+        if (MinecraftForge.EVENT_BUS.post(renderEvent) || player != mc.thePlayer
+            || customPlayer.getPlayer() != player
+            || eep.isDisabled()
+            || Config.DISABLE_SELF_MODEL
+            || Config.DISABLE_SELF_HANDS
+            || !pairedMain.equals(customPlayer.getRequestedMainModel())
+            || !ClientModelManager.isModelReady(pairedMain)
+            || GeckoLibCache.getInstance()
+                .getGeoModels()
+                .get(firstPersonKey) != geoModel) {
             return null;
         }
         // The arm uses the same rule as the body, which is what upstream's CustomFirstPersonArmRenderer does: an
@@ -543,7 +562,7 @@ public final class FirstPersonHandRenderer {
      * The animatable this arm draws with: {@link CustomFirstPersonArmEntity}, i.e. the model read from the
      * first-person animation domain rather than the model proper's ({@link AnimationDomain}). Upstream's counterpart
      * is {@code CustomFirstPersonArmEntity} and its {@code fpArmAnimations} store
-     * ({@code model/resource/client/render/ModelRenderTargetLoader.java:251-253}).
+     * ({@code model/resource/client/render/ModelRenderTargetLoader.java:575-591}).
      * <p>
      * It is cached under the model's {@code arm} id, not under the model id a GUI preview uses, so the arm can never
      * inherit a pose or a model a preview left on that animatable. Since the catalog tiles moved to their own
@@ -557,9 +576,8 @@ public final class FirstPersonHandRenderer {
      * @param textureId the texture this model is drawn with - the player's selection, or the applied model's own
      *                  texture while a newer selection is still Pending or Failed; see the caller
      */
-    private static CustomPlayerEntity getCustomHandPlayer(ResourceLocation modelId, ResourceLocation textureId,
+    private static CustomPlayerEntity getCustomHandPlayer(ResourceLocation firstPersonKey, ResourceLocation textureId,
         EntityPlayer player) {
-        ResourceLocation firstPersonKey = ModelIdUtil.getArmId(modelId);
         IAnimatable animatable;
         try {
             animatable = AnimatableCacheUtil.ANIMATABLE_CACHE.get(firstPersonKey, () -> {
@@ -572,7 +590,11 @@ public final class FirstPersonHandRenderer {
         }
         if (animatable instanceof CustomPlayerEntity customPlayer) {
             customPlayer.setPlayer(player);
-            customPlayer.setMainModel(ModelIdUtil.getMainId(modelId));
+            if (customPlayer instanceof CustomFirstPersonArmEntity arm) {
+                arm.setArmModel(firstPersonKey);
+            } else {
+                customPlayer.setMainModel(ModelIdUtil.getMainIdFromSubId(firstPersonKey));
+            }
             customPlayer.setTexture(textureId);
             return customPlayer;
         }

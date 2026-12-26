@@ -21,6 +21,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 
 import javax.imageio.ImageIO;
 
@@ -31,14 +32,22 @@ import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientPackRegistry;
 import com.fox.ysmu.client.ClientPerfTimeline;
+import com.fox.ysmu.client.ModelTargetRetention;
+import com.fox.ysmu.client.SidecarReplacementFixture;
+import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.catalog.CatalogLocation;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.model.format.OpenYsmSyncInfo;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.preview.PreviewKey;
+import com.fox.ysmu.model.resource.RawYsmModelAdapter;
+import com.fox.ysmu.model.resource.SoundMediaGenerationCheck;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
+import com.fox.ysmu.model.resource.mxc.MxcContainer;
+import com.fox.ysmu.model.resource.mxc.MxcModelExporter;
+import com.fox.ysmu.model.resource.mxc.MxcPresentation.Kind;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
@@ -46,9 +55,11 @@ import com.fox.ysmu.nativebridge.NativeLoader;
 import com.fox.ysmu.network.message.C2SCompleteFeedback17;
 import com.fox.ysmu.network.message.C2SOpenYsmCacheRequest;
 import com.fox.ysmu.network.message.CatalogAddressCodec;
+import com.fox.ysmu.network.message.MxcAssetPacket;
 import com.fox.ysmu.network.message.S2COpenYsmCacheFragment;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.util.DirectoryAccess;
+import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
@@ -120,11 +131,13 @@ public final class SameHashHotReconnectCheck {
 
         requestBatches();
         emptyAndStalePacks();
+        catalogTransferIdentities();
         invalidFragments();
         deliveredFragments();
         intrinsicDefaultRound();
         coldRegistrationWindow();
         mainColdThenHotRound();
+        demandSoundRound();
         staleDemandRound();
         grantSubsetRound();
         aliasSelectionPrioritization();
@@ -135,6 +148,7 @@ public final class SameHashHotReconnectCheck {
         corruptContentRecoveryRounds();
         wrongSidecarVersionFallsBack();
         largePayloadHotRound();
+        replacementReplayRound();
         sharedCacheRounds(cacheRoot);
         check(DEMANDS.isEmpty(), "no unconsumed on-demand requests");
 
@@ -198,6 +212,66 @@ public final class SameHashHotReconnectCheck {
         fetchOnDemand(replacement, replacement.canonical());
     }
 
+    /** ModelRenderTargetLoader.java:442-446,561-564. Audio follows the consumer of the prepared target. */
+    private static void demandSoundRound() throws Exception {
+        var live = new Group(hash(1810), hash(1811), "audio_live");
+        var closed = new Group(hash(1812), hash(1813), "audio_closed");
+        var silent = new Group(hash(1814), hash(1815), "audio_silent");
+        int completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(live, closed, silent);
+        drainOneRound(completions);
+        var audio = SoundMediaGenerationCheck.silenceFixture();
+        var raw = buildRawFixture(1);
+        raw.soundFiles.put("probe", new RawYsmModel.RawDataFile("", audio));
+        byte[] withSound;
+        try (var buffer = YSMBinarySerializer.serialize(raw, FORMAT, true)) {
+            withSound = buffer.toArray();
+        }
+        var liveId = new ResourceLocation(ysmu.MODID, live.canonical());
+        var closedId = new ResourceLocation(ysmu.MODID, closed.canonical());
+        var silentId = new ResourceLocation(ysmu.MODID, silent.canonical());
+        var liveMain = ModelIdUtil.getMainId(liveId);
+        var closedMain = ModelIdUtil.getMainId(closedId);
+        var silentMain = ModelIdUtil.getMainId(silentId);
+        String liveKey = liveMain + "::probe";
+        String closedKey = closedMain + "::probe";
+        String silentKey = silentMain + "::probe";
+        var lookup = YSMSoundManager.class.getDeclaredMethod("getSoundBytes", String.class);
+        lookup.setAccessible(true);
+        Runnable late;
+        try (var binding = new ModelTargetRetention.Binding()) {
+            binding.bind(liveId);
+            Runnable publish = demandPublication(live, live.canonical(), withSound);
+            check(!YSMSoundManager.getSoundFiles().containsKey(liveKey),
+                "queued transfer has not published audio");
+            publish.run();
+            check(Arrays.equals(audio, YSMSoundManager.getSoundFiles().get(liveKey)),
+                "live demand publishes the original sound with the target before playback");
+            binding.bind(silentId);
+            fetchOnDemand(silent, silent.canonical());
+            for (int i = 0; i < 3; i++) {
+                YSMSoundManager.prefetchModelSounds(silentMain);
+                YSMSoundManager.prefetchModelSounds(liveMain);
+            }
+            var requests = (Set<?>) field(YSMSoundManager.class, "PREFETCHED").get(null);
+            check(!requests.contains(silentMain) && !requests.contains(liveMain),
+                "repeated explicit prefetch does not submit a full read for absent or ready sounds");
+            check(invoke(lookup, null, silentKey) == null && Arrays.equals(audio, (byte[]) invoke(lookup, null, liveKey)),
+                "a silent target has no sound and leaves the previous model available by exact key");
+            binding.bind(closedId);
+            late = demandPublication(closed, closed.canonical(), withSound);
+        }
+        late.run();
+        check(!YSMSoundManager.getSoundFiles().containsKey(closedKey),
+            "a closed preview keeps the catalog declaration without warming the media");
+        check(invoke(lookup, null, closedMain + "::missing") == null
+            && !YSMSoundManager.getSoundFiles().containsKey(closedKey),
+            "an unknown sound does not open the model");
+        byte[] direct = (byte[]) invoke(lookup, null, closedKey);
+        check(Arrays.equals(audio, direct) && direct == invoke(lookup, null, closedKey),
+            "direct playback opens an undrawn target once and reuses its own sound");
+    }
+
     /** A/B one group: one requested model, then the sidecar hot reconnect must settle both logical IDs. */
     private static void mainColdThenHotRound() throws Exception {
         Group group = new Group(hash(1), hash(2), "model_a", "model_b");
@@ -252,6 +326,73 @@ public final class SameHashHotReconnectCheck {
             && ModelIdentities.location(first).value().equals("global:Moved/model_a.YsM"),
             "same-content hot reconnect replaces a moved public address");
         moved = false;
+    }
+
+    /**
+     * ModelRenderTargetCache.java:164-175,210-219. Reusing the same target must keep its installed
+     * materials and the outcome of animation admission. A disconnect drops that registration.
+     */
+    private static void replacementReplayRound() throws Exception {
+        var group = new Group(hash(1820), hash(1821), "sidecar_live", "sidecar_other");
+        var target = new ResourceLocation(ysmu.MODID, group.canonical());
+        var alias = new ResourceLocation(ysmu.MODID, group.declaredIds[1]);
+        var raw = buildRawFixture(1);
+        for (String match : List.of("arrow", "boat")) {
+            var sub = new RawYsmModel.RawSubEntity();
+            sub.identifier = match;
+            sub.matchIds = new String[] { match };
+            sub.model = raw.mainEntity.mainModel;
+            sub.textures.putAll(raw.mainEntity.textures);
+            ("arrow".equals(match) ? raw.projectiles : raw.vehicles).put(match, sub);
+        }
+        // The MXC loader writes the sidecar from the named images before the v32 file is reopened.
+        var original = RawYsmModelAdapter.toLegacyModelData(raw, group.canonical(), true);
+        CatalogSidecar.write(group.h1, group.h2, original, List.of(), Map.of(), Map.of());
+        try (var buffer = YSMBinarySerializer.serialize(raw, FORMAT, true)) {
+            seedCacheAndSidecar(group, buffer.toArray());
+        }
+        int requests = PAYLOAD_REQUESTS.get();
+        int completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(group);
+        drainOneRound(completions);
+        assertIdsRegistered(group, "initial replacement catalog");
+        var named = List.copyOf(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(target));
+        var aliasNames = List.copyOf(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(alias));
+        check(named.size() == 1 && List.of("boat").equals(ClientModelManager.VEHICLE_MODEL_IDS.get(target)),
+            "a fresh sidecar installs the declared replacement names");
+        var uploads = SidecarReplacementFixture.reopen(target);
+        var published = List.copyOf(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(target));
+        check(published.size() == 1 && !published.equals(named) && uploads.containsAll(published)
+            && List.of("arrow").equals(ClientModelManager.PROJECTILE_MODEL_IDS.get(target))
+            && ClientModelManager.VEHICLE_MODEL_IDS.get(target).isEmpty(),
+            "v32 publication installs its uploaded texture and withdraws the missing default domain");
+        try {
+            moved = true;
+            completions = ClientPerfTimeline.syncCompletionCount();
+            receiveIndex(group);
+            drainOneRound(completions);
+            assertIdsRegistered(group, "same identity replacement replay");
+            check(OpenYsmModelSyncClient.sidecarHitsForTest() == 1 && ClientModelManager.isModelReady(target)
+                && published.equals(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(target))
+                && ClientModelManager.VEHICLE_MODEL_IDS.get(target).isEmpty(),
+                "replaying a moved sidecar leaves the installed texture and rejected target untouched");
+            check(aliasNames.equals(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(alias))
+                && List.of("boat").equals(ClientModelManager.VEHICLE_MODEL_IDS.get(alias)),
+                "another alias retains its independent catalog entries");
+        } finally {
+            moved = false;
+        }
+        ClientModelManager.clearConnectionState();
+        OpenYsmModelSyncClient.beginConnection(null);
+        completions = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(group);
+        drainOneRound(completions);
+        assertIdsRegistered(group, "replacement reconnect");
+        check(OpenYsmModelSyncClient.sidecarHitsForTest() == 1 && !ClientModelManager.isModelPublished(target)
+            && named.equals(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(target))
+            && List.of("boat").equals(ClientModelManager.VEHICLE_MODEL_IDS.get(target))
+            && PAYLOAD_REQUESTS.get() == requests && DEMANDS.isEmpty(),
+            "a real disconnect restores the fresh catalog declarations from disk without a download");
     }
 
     /** Only the first ID is granted: the second must not appear anywhere. */
@@ -629,14 +770,23 @@ public final class SameHashHotReconnectCheck {
     }
 
     private static void assertCatalogOnly(Group group, String label) {
+        assertCatalogOnly(group, label, Set.of());
+    }
+
+    private static void assertCatalogOnly(Group group, String label, Set<String> directIds) {
         for (String name : group.declaredIds) {
             var id = new ResourceLocation(ysmu.MODID, name);
             check(ClientModelManager.hasModelContent(id) && ClientModelManager.isModelAvailable(id),
                 label + " keeps " + id + " selectable");
             check(address(name).equals(ModelIdentities.location(id)), label + " publishes the address for " + id);
             check(!ClientModelManager.hasReloadableClientCache(id), label + " binds no unverified file for " + id);
-            check(ClientModelManager.MODELS.get(id).contains(new ResourceLocation(ysmu.MODID, name + "/skin")),
+            var skin = new ResourceLocation(ysmu.MODID, name + (directIds.contains(name) ? "/skin.png" : "/skin"));
+            check(ClientModelManager.MODELS.get(id).contains(skin),
                 label + " preserves packet 03 skin names for " + id);
+            if (directIds.contains(name)) {
+                check(skin.equals(ClientModelManager.DECLARED_DEFAULT_TEXTURES.get(id)),
+                    label + " publishes the verified manifest's default texture for " + id);
+            }
         }
     }
 
@@ -677,8 +827,15 @@ public final class SameHashHotReconnectCheck {
     }
 
     private static Runnable demandPublication(Group group, String name) throws Exception {
+        return demandPublication(group, name, clearPayload);
+    }
+
+    private static Runnable demandPublication(Group group, String name, byte[] payload) throws Exception {
         long transferId = beginDemand(group, name);
-        byte[] bytes = YsmCrypt.encryptServerCache(clearPayload, serverKey, group.h1, group.h2);
+        OpenYsmModelSyncClient.tickOnDemandDownloads(Long.MAX_VALUE);
+        check(OpenYsmModelSyncClient.requestModelCache(new ResourceLocation(ysmu.MODID, name)) && DEMANDS.isEmpty(),
+            "waiting in the paced FIFO cannot expire an unstarted whole-file request");
+        byte[] bytes = YsmCrypt.encryptServerCache(payload, serverKey, group.h1, group.h2);
         int middle = bytes.length / 2;
         deliver(group, name, transferId, bytes, middle, bytes.length);
         deliver(group, name, transferId, bytes, middle, bytes.length);
@@ -690,6 +847,7 @@ public final class SameHashHotReconnectCheck {
             if (System.nanoTime() >= deadline) throw new AssertionError("timed out waiting for " + name);
             Thread.sleep(5L);
         }
+        OpenYsmModelSyncClient.tickOnDemandDownloads(Long.MAX_VALUE);
         check(!ClientModelManager.ensureGeometry(new ResourceLocation(ysmu.MODID, name)) && DEMANDS.isEmpty(),
             "a queued client publication still owns its transfer");
         return task;
@@ -741,6 +899,125 @@ public final class SameHashHotReconnectCheck {
         drainOneRound(completions);
         check(ClientPackRegistry.version() == before + 1,
             "only the replacement empty catalog publishes its packs before completion");
+    }
+
+    /** RemoteCatalogActivation.java:59-169. A shared cache hash still has a separate source identity per row. */
+    private static void catalogTransferIdentities() throws Exception {
+        var direct = catalogSource("Fixture/Direct@1.2.3");
+        var identity = catalogIdentity(direct);
+        var declarations = Map.of("default", catalogIdentity(catalogSource("Fixture/Fallback@1.2.3")),
+            "direct_alias", identity, "direct_twin", identity);
+        var mixed = new Group(hash(1700), hash(1701), "default", "whole_cache", "direct_alias", "direct_twin");
+        var published = new Group(mixed.h1, mixed.h2, "whole_cache", "direct_alias", "direct_twin");
+        int completions = ClientPerfTimeline.syncCompletionCount();
+        int requests = PAYLOAD_REQUESTS.get();
+        var pages = new ConcurrentLinkedQueue<MxcAssetPacket.Page>();
+        var cancels = new ConcurrentLinkedQueue<Long>();
+        OpenYsmModelSyncClient.installMxcTransportForTest(pages::add, cancels::add);
+        try {
+            receivePacket03(buildPacket03(declarations.keySet(), (out, id) -> {
+                var declared = declarations.get(id);
+                out.writeVarInt(declared == null ? 0 : 1);
+                if (declared != null) MxcAssetPacket.writeIdentity(out.getRawBuf(), declared);
+            }, mixed));
+            var info = new OpenYsmSyncInfo("direct_alias", "", mixed.h1, mixed.h2, FORMAT, false);
+            var expected = new MxcAssetPacket.Prefix(PreviewKey.of("direct_alias", null, info), identity);
+            deliverCatalogPrefix(pages, expected, direct.metadataPrefix(), completions);
+            drainOneRound(completions);
+            var result = lastCompletion();
+            check(result.status == C2SCompleteFeedback17.STATUS_SUCCESS && result.loaded == 4 && result.total == 4
+                && result.downloaded == 0 && result.cacheHits == 0,
+                "packet 03 settles both direct aliases, the ordinary row and the intrinsic default");
+            assertCatalogOnly(published, "mixed packet 03", declarations.keySet());
+            check(pages.isEmpty() && cancels.isEmpty() && PAYLOAD_REQUESTS.get() == requests && DEMANDS.isEmpty(),
+                "one verified prefix activates both aliases without geometry, a whole cache or the default");
+        } finally {
+            OpenYsmModelSyncClient.clearTestTransportForTest();
+            installTransport();
+        }
+        var remote = (Map<?, ?>) field(OpenYsmModelSyncClient.class, "REMOTE_MODELS").get(null);
+        check(remote.size() == published.declaredIds.length
+            && !remote.containsKey(new ResourceLocation(ysmu.MODID, "default")),
+            "only non-intrinsic rows retain remote descriptors after feedback");
+        var source = field(contextType, "mxc");
+        for (String id : published.declaredIds) {
+            var descriptor = remote.get(new ResourceLocation(ysmu.MODID, id));
+            var context = field(descriptor.getClass(), "context").get(descriptor);
+            var actual = source.get(context);
+            check("whole_cache".equals(id) ? actual == null : declarations.get(id).equals(actual),
+                "packet 03 preserves the per-row transfer identity for " + id);
+        }
+        check(OpenYsmModelSyncClient.requestPresentation(new ResourceLocation(ysmu.MODID, "whole_cache"),
+            Kind.MODEL_ICON, 0) == null, "whole-cache rows retain the existing presentation path");
+        invalidIndex((out, id) -> out.writeVarInt(2), "unknown MXC marker");
+        invalidIndex((out, id) -> out.writeVarInt(1), "truncated MXC identity");
+        invalidIndex((out, id) -> {
+            out.writeVarInt(1);
+            MxcAssetPacket.writeIdentity(out.getRawBuf(), identity);
+            out.getRawBuf().setInt(out.getRawBuf().writerIndex() - Integer.BYTES, 0);
+        }, "zero metadata prefix length");
+    }
+
+    private static MxcContainer catalogSource(String modelId) throws Exception {
+        var raw = buildRawFixture(1);
+        raw.properties.stableModelId = modelId;
+        var output = Files.createTempFile(Path.of("."), "catalog-", ".mxc");
+        try {
+            MxcModelExporter.export(raw, raw.mainEntity.textures.get("skin").data, output, null, action -> action.run());
+            return new MxcContainer(Files.readAllBytes(output));
+        } finally {
+            Files.deleteIfExists(output);
+        }
+    }
+
+    private static MxcAssetPacket.Identity catalogIdentity(MxcContainer source) {
+        return new MxcAssetPacket.Identity(source.modelId(), source.containerId(), source.metadataPrefixLength());
+    }
+
+    /** ClientAssetTransfer.java:327-363 and RemoteModelStore.java:177-226. Only a complete prefix can publish. */
+    private static void deliverCatalogPrefix(ConcurrentLinkedQueue<MxcAssetPacket.Page> pages,
+        MxcAssetPacket.Prefix expected, byte[] prefix, int completions) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SETTLE_TIMEOUT_MS);
+        while (pages.isEmpty() && ClientPerfTimeline.syncCompletionCount() == completions
+            && System.nanoTime() < deadline) {
+            Runnable task = CLIENT_TASKS.poll();
+            if (task != null) task.run();
+            else Thread.sleep(5L);
+        }
+        var page = pages.poll();
+        var channel = ClientMxcTransfers.channel(null);
+        check(channel != null && page != null && page.chunks().isEmpty() && page.prefixes().equals(List.of(expected))
+            && pages.isEmpty(), "the two direct aliases share one prefix request on their own catalog key");
+        int split = prefix.length / 2;
+        ClientMxcTransfers.receive(null, channel,
+            new MxcAssetPacket.Part(page.id(), 0, split, true, Arrays.copyOfRange(prefix, split, prefix.length)));
+        for (Runnable task; (task = CLIENT_TASKS.poll()) != null;) task.run();
+        check(ClientPerfTimeline.syncCompletionCount() == completions
+            && !OpenYsmModelSyncClient.cacheProcessingCompleteForTest()
+            && OpenYsmModelSyncClient.pendingModelsForTest() == 2
+            && !ClientModelManager.hasModelContent(new ResourceLocation(ysmu.MODID, "direct_alias"))
+            && !ClientModelManager.hasModelContent(new ResourceLocation(ysmu.MODID, "direct_twin")),
+            "the terminal range alone cannot publish either direct alias or complete the catalog");
+        ClientMxcTransfers.receive(null, channel,
+            new MxcAssetPacket.Part(page.id(), 0, 0, false, Arrays.copyOf(prefix, split)));
+    }
+
+    private static void invalidIndex(BiConsumer<YSMByteBuf, String> writeBadRow, String label) throws Exception {
+        var group = new Group(hash(1702), hash(1703), "unpublished_row", "malformed_row");
+        var packet = buildPacket03((out, id) -> {
+            if (id.equals(group.canonical())) out.writeVarInt(0);
+            else writeBadRow.accept(out, id);
+        }, group);
+        int tasks = CLIENT_TASKS.size();
+        try {
+            receivePacket03(packet);
+            throw new AssertionError("packet 03 accepted " + label);
+        } catch (IllegalStateException | IllegalArgumentException | IndexOutOfBoundsException rejected) {
+            check(!OpenYsmModelSyncClient.isRemoteModel(new ResourceLocation(ysmu.MODID, group.canonical()))
+                && CLIENT_TASKS.size() == tasks, label + " prevents partial catalog publication");
+        } finally {
+            OpenYsmModelSyncClient.resetConnectionState();
+        }
     }
 
     private static void invalidFragments() throws Exception {
@@ -811,10 +1088,15 @@ public final class SameHashHotReconnectCheck {
     }
 
     private static void receiveIndex(Group... groups) throws Exception {
+        receivePacket03(buildPacket03((out, id) -> out.writeVarInt(0), groups));
+    }
+
+    private static void receivePacket03(byte[] packet) throws Exception {
         OpenYsmModelSyncClient.preparePacket03ForTest();
-        byte[] packet = buildPacket03(groups);
+        field(OpenYsmModelSyncClient.class, "key1").set(null, key(17));
         try (YSMByteBuf buffer = new YSMByteBuf(Unpooled.wrappedBuffer(packet))) {
             invoke(handlePacket03, null, buffer);
+            check(!buffer.getRawBuf().isReadable(), "packet 03 consumes every row and the pack trailer");
         }
     }
 
@@ -890,7 +1172,12 @@ public final class SameHashHotReconnectCheck {
         return CatalogLocation.parse(moved ? "global:Moved/" + modelId + ".YsM" : "local:Mixed Case/" + modelId + ".MXC");
     }
 
-    private static byte[] buildPacket03(Group... groups) throws Exception {
+    private static byte[] buildPacket03(BiConsumer<YSMByteBuf, String> transfer, Group... groups) throws Exception {
+        return buildPacket03(Set.of(), transfer, groups);
+    }
+
+    private static byte[] buildPacket03(Set<String> directIds, BiConsumer<YSMByteBuf, String> transfer, Group... groups)
+        throws Exception {
         try (YSMByteBuf out = new YSMByteBuf(Unpooled.buffer())) {
             byte[] garbage = new byte[4];
             out.writeGarbageHeader(garbage.length, garbage);
@@ -913,9 +1200,11 @@ public final class SameHashHotReconnectCheck {
                     out.writeVarInt(0);
                     out.writeVarInt(FORMAT);
                     CatalogAddressCodec.write(out.getRawBuf(), address(modelId));
-                    out.writeVarInt(Type.FOLDER.ordinal());
+                    boolean direct = directIds.contains(modelId);
+                    out.writeVarInt((direct ? Type.YSM : Type.FOLDER).ordinal());
                     out.writeVarInt(1);
-                    out.writeString("skin");
+                    out.writeString(direct ? "skin.png" : "skin");
+                    transfer.accept(out, modelId);
                 }
             }
             out.writeVarInt(0); // Empty pack list.
@@ -973,6 +1262,14 @@ public final class SameHashHotReconnectCheck {
     }
 
     private static byte[] buildClearPayload(int imageSize) throws Exception {
+        var raw = buildRawFixture(imageSize);
+        try (YSMByteBuf buffer = YSMBinarySerializer.serialize(raw, FORMAT, true)) {
+            return buffer.toArray();
+        }
+    }
+
+    /** Shared input for the legacy encrypted cache and the direct MXC transfer fixtures. */
+    static RawYsmModel buildRawFixture(int imageSize) throws Exception {
         Path fixture = Files.createTempDirectory("ysmu-same-hash-");
         try {
             String geometry = "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":[{\"description\":"
@@ -998,9 +1295,7 @@ public final class SameHashHotReconnectCheck {
                 raw = deserializer.deserialize();
             }
             raw.modelId = "source";
-            try (YSMByteBuf buffer = YSMBinarySerializer.serialize(raw, FORMAT, true)) {
-                return buffer.toArray();
-            }
+            return raw;
         } finally {
             deleteTree(fixture);
         }

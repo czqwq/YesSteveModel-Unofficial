@@ -85,6 +85,7 @@ public final class AnimationProvider implements AssetProvider<ResourceLocation, 
     /** Also used by catalog targets whose animation payload is not in the optional legacy cache. */
     public static void releaseInstalled(ResourceLocation mainId) {
         ResourceLocation baseId = ModelIdUtil.getParentModelId(mainId);
+        ResourceLocation armId = ModelIdUtil.getArmId(baseId);
         // 释放这一模型自己的动画存储（两个 domain + 它的 projectile/vehicle 子模型），内置 default 的 pinned store 不动
         // ——上游在目标被清理时关闭它的 store、从不释放 default（ModelRenderTarget.java:136-143）。
         ClientModelManager.releaseAnimationStores(mainId);
@@ -92,11 +93,11 @@ public final class AnimationProvider implements AssetProvider<ResourceLocation, 
         // 堆并没有真的释放（参考 provider/AnimationProvider.java:40 只做 mainId，本仓两个 domain 各绑各的，见类
         // javadoc 第 3 条）。
         AnimationData.releaseAnimationFile(mainId);
-        AnimationData.releaseAnimationFile(ModelIdUtil.getArmId(baseId));
-        // 参考 provider/AnimationProvider.java:41：让控制器丢掉按旧文件解析出来的片段，
-        // 下一帧按重载后的文件重新 setAnimation（本仓的运行时状态见
-        // OpenYsmPlayerControllerRuntime.releaseModelAnimations，phase32 表格第 6 行）。
+        AnimationData.releaseAnimationFile(armId);
+        // AnimatableEntity.java:199-215, CustomFirstPersonArmEntity.java:137-145. Each runtime owns
+        // its playback and sound scopes under the actual animation id, even with shared declarations.
         OpenYsmPlayerControllerRuntime.releaseModelAnimations(mainId);
+        OpenYsmPlayerControllerRuntime.releaseModelAnimations(armId);
     }
 
     @Override

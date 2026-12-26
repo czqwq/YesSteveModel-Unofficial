@@ -149,10 +149,9 @@ public final class EntityQueryScope {
      * </p>
      *
      * <p>
-     * The partial tick is 0, because there is no frame to interpolate within. The two bindings that read it are
-     * {@code ysm.input_vertical} (the body yaw it interpolates) and {@code query.distance_from_camera} (the camera
-     * position it interpolates); with 0 both answer from the entity's <em>current</em> position and yaw, which is the
-     * honest answer for a read that happens between frames.
+     * Between frames the entity interpolation uses a partial tick of zero. The main camera is already
+     * interpolated when the render frame opens. Camera queries return zero outside that frame, where there
+     * is no world view to measure against.
      * </p>
      *
      * <p>

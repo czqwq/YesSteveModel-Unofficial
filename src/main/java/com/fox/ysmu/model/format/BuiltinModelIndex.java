@@ -26,6 +26,7 @@ import java.util.stream.Stream;
 import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.storage.StorageFile;
+import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 import com.google.gson.JsonArray;
@@ -336,11 +337,16 @@ public final class BuiltinModelIndex {
         if (cached != null && cached.signature.equals(signature)) {
             return cached.sha256;
         }
+        // ModelHashing.java:35-49 reads the full content. The 1.7 directory contract uses JDK SHA-256,
+        // so each file can share one bounded buffer and digest() resets the state between files.
+        byte[] buffer = new byte[64 * 1024];
+        MessageDigest digest = newSha256();
         StringBuilder canonical = new StringBuilder();
         for (String relative : relativePaths) {
+            StorageFile.updateDigest(modelDir.resolve(relative), StorageFile.Target.MODEL, digest, buffer);
             canonical.append(relative)
                 .append('\u0000')
-                .append(sha256Hex(StorageFile.readAllBytes(modelDir.resolve(relative), StorageFile.Target.MODEL)))
+                .append(Md5Utils.toHexString(digest.digest()))
                 .append('\n');
         }
         String sha256 = sha256Hex(
@@ -513,15 +519,12 @@ public final class BuiltinModelIndex {
     // ------------------------------------------------------------------ 哈希工具
 
     public static String sha256Hex(byte[] data) {
+        return Md5Utils.toHexString(newSha256().digest(data));
+    }
+
+    private static MessageDigest newSha256() {
         try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hashed = digest.digest(data);
-            StringBuilder hex = new StringBuilder(hashed.length * 2);
-            for (byte value : hashed) {
-                hex.append(Character.forDigit((value >> 4) & 0xF, 16))
-                    .append(Character.forDigit(value & 0xF, 16));
-            }
-            return hex.toString();
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             // SHA-256 是 JDK 必须提供的算法；真缺了就只能显式失败，而不是悄悄返回 null。
             throw new IllegalStateException("SHA-256 is not available in this JVM", e);
@@ -636,7 +639,13 @@ public final class BuiltinModelIndex {
             return verifyActual(builtRoot, ModelScanWork.ScanTree.capture(builtRoot));
         }
 
-        Report verifyActual(Path builtRoot, ModelScanWork.ScanTree tree) throws IOException {
+        /** CatalogReconciler.java:95-119 checks coverage against the inventory used for discovery. */
+        public Report verifyActual(Path builtRoot, ModelScanWork.ScanTree tree) throws IOException {
+            if (tree != null && !tree.root()
+                .equals(
+                    builtRoot.toAbsolutePath()
+                        .normalize()))
+                throw new IOException("Built-in inventory does not belong to the supplied root");
             Map<String, String> actual = new LinkedHashMap<>();
             for (String path : discoverModelPaths(builtRoot, tree)) {
                 actual.put(path, sha256OfModelDir(builtRoot.resolve(path), tree));

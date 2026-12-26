@@ -8,6 +8,7 @@ import java.nio.channels.Channels;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -25,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
@@ -39,6 +41,8 @@ import com.fox.ysmu.diagnostics.ResourceTrace;
 import com.fox.ysmu.diagnostics.StorageTrace;
 import com.fox.ysmu.format.AssetLoadException;
 import com.fox.ysmu.model.format.ModelIndexCache;
+import com.fox.ysmu.model.format.MxcCatalogSource;
+import com.fox.ysmu.model.format.MxcCatalogSource.Production;
 import com.fox.ysmu.model.storage.StorageFile.Target;
 import com.fox.ysmu.nativebridge.NativeCacheCoordinator;
 import com.fox.ysmu.nativebridge.NativeCacheIndex;
@@ -59,6 +63,7 @@ import com.fox.ysmu.ysmu;
 public final class GlobalCache implements AutoCloseable {
 
     public static final String REMOTE_MODEL = "remote";
+    public static final String REMOTE_CHUNK = "chunk";
     public static final String LEGACY_MODEL = "legacy";
     public static final String REMOTE_PREVIEW = "preview";
     public static final String CATALOG_PREVIEW = "preview";
@@ -76,6 +81,7 @@ public final class GlobalCache implements AutoCloseable {
     // CacheRootCoordinator.java:159-177. A bake may be reopened from its installed model during this process.
     private final Set<Location> retainedBakes = ConcurrentHashMap.newKeySet();
     private final CacheMaintenance maintenance;
+    private final DerivedStorageWork derivedWork = new DerivedStorageWork();
     private final RemoteUsageBuffer usage;
     private final ObservedDirectory root;
     private final Clock clock;
@@ -179,6 +185,14 @@ public final class GlobalCache implements AutoCloseable {
         return owner != null && owner.maintenance.active();
     }
 
+    // ModelStorageInfra.java:28,38-45,289 and AtomicSharedCache.java:124-126. Bakes and verified
+    // downloads use a single bounded writer. Its lifetime does not depend on a connection.
+    @Nullable
+    public static DerivedStorageWork derivedWork() {
+        var owner = process;
+        return owner != null && owner.maintenance.active() ? owner.derivedWork : null;
+    }
+
     public static void recordUsage(String container) {
         var owner = process;
         if (owner != null && owner.maintenance.active()) owner.usage.record(
@@ -198,24 +212,41 @@ public final class GlobalCache implements AutoCloseable {
 
     /** A row is a candidate. Only complete, verified files qualify for reuse or for a maintenance inventory. */
     public static boolean verifiedCopy(Role role, String scope, String key, String version, Path source) {
+        return verifiedCopy(role, scope, key, version, source, null);
+    }
+
+    // ConvertedSourceIndexStore.java:155-193. A complete inventory requires the production held by
+    // this snapshot. Two matching copies of a newer object cannot authorize this scope's cleanup.
+    public static boolean verifiedManagedCopy(String scope, String version, Path source, Production production) {
+        return verifiedCopy(Role.CATALOG, scope, production.fileId(), version, source, production);
+    }
+
+    private static boolean verifiedCopy(Role role, String scope, String key, String version, Path source,
+        @Nullable Production production) {
         var owner = process;
         if (owner == null) return false;
         try {
             return owner.maintenance.access(() -> {
                 Location entry = owner.indexes.get(role)
                     .lookup(scope, key, version);
-                if (entry == null || !owner.transfer(role, entry, null, null)) return false;
+                if (entry == null || production != null && !matches(entry, production)
+                    || !owner.transfer(role, entry, null, null)) return false;
+                if (production != null) return MxcCatalogSource.restore(source, production)
+                    .readProduction(input -> matches(input, entry));
                 if (source == null) return true;
                 try (var file = openSource(source)) {
-                    var input = file.stream();
-                    return input.size() == entry.size() && entry.digest()
-                        .equals(copy(input, null, null, entry.size()));
+                    return matches(file.stream(), entry);
                 }
             });
         } catch (IOException | RuntimeException | LinkageError failure) {
             ysmu.LOG.debug("Shared {} entry verification failed", role, failure);
             return false;
         }
+    }
+
+    private static boolean matches(SeekableByteChannel input, Location entry) throws IOException {
+        return input.size() == entry.size() && entry.digest()
+            .equals(copy(input, null, null, entry.size()));
     }
 
     public static boolean restore(Role role, String scope, String key, String version, Path target, long limit) {
@@ -227,6 +258,37 @@ public final class GlobalCache implements AutoCloseable {
             ysmu.LOG.debug("Could not restore {} from the shared cache", role, failure);
             return false;
         }
+    }
+
+    // ConvertedSourceIndexStore.java:70-80. Bind the 1.7 working copy to this production's
+    // descriptor in the same lookup that supplies the file for the verified transfer.
+    public static boolean restoreManaged(String scope, String version, Path target, Production production) {
+        var owner = process;
+        if (owner == null) return false;
+        try {
+            production.validate();
+            if (!production.fileId()
+                .equals(
+                    target.getFileName()
+                        .toString()))
+                return false;
+            return owner.materialize(
+                Role.CATALOG,
+                scope,
+                production.fileId(),
+                version,
+                target,
+                production.fileSize(),
+                production);
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            ysmu.LOG.debug("Could not restore a managed file from the shared catalog", failure);
+            return false;
+        }
+    }
+
+    private static boolean matches(Location entry, Production production) {
+        return entry.size() == production.fileSize() && entry.digest()
+            .equals(production.fileDigest());
     }
 
     // ServerResourceRuntime.java:143-157,301. A failed transfer read must remain distinct from a miss.
@@ -245,6 +307,45 @@ public final class GlobalCache implements AutoCloseable {
             ysmu.LOG.debug("Failed to read shared {} entry", role, failure);
             return null;
         }
+    }
+
+    /**
+     * StorageIndex.java:121-133 and RemoteModelStore.java:575-607. Look up a single page in
+     * request order. Keep the 1.7 access lock through file validation so maintenance cannot
+     * remove an observed location between the query and its read.
+     */
+    public static Map<String, byte[]> readChunkPage(Map<String, Integer> sizes, BooleanSupplier cancelled) {
+        var owner = process;
+        if (owner == null || sizes.isEmpty()) return Map.of();
+        if (sizes.size() > NativeCacheIndex.MAXIMUM_ROWS) throw new IllegalArgumentException("Oversized chunk page");
+        var keys = List.copyOf(sizes.keySet());
+        var found = new LinkedHashMap<String, byte[]>();
+        try {
+            owner.maintenance.access(() -> {
+                var files = owner.indexes.get(Role.REMOTE)
+                    .lookupChunks(FORMAT, keys);
+                for (int i = 0; i < keys.size(); i++) {
+                    if (cancelled.getAsBoolean() || Thread.currentThread()
+                        .isInterrupted()) throw new CancellationException("Remote chunk read cancelled");
+                    var key = keys.get(i);
+                    var entry = files.get(i);
+                    if (entry == null || entry.size() != sizes.get(key)) continue;
+                    byte[] data = new byte[(int) entry.size()];
+                    try {
+                        if (owner.transfer(Role.REMOTE, entry, null, data)) found.put(key, data);
+                    } catch (IOException | RuntimeException | LinkageError failure) {
+                        // RemoteModelContent.java:119-138. Recover just this member, including broken files.
+                        ysmu.LOG.debug("Failed to read a shared remote chunk", failure);
+                    }
+                }
+                return null;
+            });
+        } catch (CancellationException cancelledPage) {
+            throw cancelledPage;
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            ysmu.LOG.debug("Failed to look up remote chunks", failure);
+        }
+        return found;
     }
 
     byte[] readBytes(Role role, String scope, String key, String version, int limit) throws IOException {
@@ -281,8 +382,16 @@ public final class GlobalCache implements AutoCloseable {
     // ContentStorageBinding.java:17-29. A lost or corrupt object revokes only the observed instance.
     // Access errors and caller limits never retire a healthy object, including a newer concurrent publication.
     private boolean transfer(Role role, Location entry, WritableByteChannel out, byte[] result) throws IOException {
+        if (readVerifiedIfPresent(role, entry, out, result)) return true;
+        indexes.get(role)
+            .retireExact(entry);
+        return false;
+    }
+
+    private boolean readVerifiedIfPresent(Role role, Location entry, WritableByteChannel out, byte[] result)
+        throws IOException {
         try {
-            if (readVerified(role, entry, out, result)) return true;
+            return readVerified(role, entry, out, result);
         } catch (NoSuchFileException missing) {
             var pool = pools.get(role);
             pool.verify();
@@ -292,8 +401,6 @@ public final class GlobalCache implements AutoCloseable {
                     .resolve(entry.instance()),
                 LinkOption.NOFOLLOW_LINKS)) throw missing;
         }
-        indexes.get(role)
-            .retireExact(entry);
         return false;
     }
 
@@ -312,10 +419,16 @@ public final class GlobalCache implements AutoCloseable {
 
     boolean materialize(Role role, String scope, String key, String version, Path target, long limit)
         throws IOException {
+        return materialize(role, scope, key, version, target, limit, null);
+    }
+
+    private boolean materialize(Role role, String scope, String key, String version, Path target, long limit,
+        @Nullable Production production) throws IOException {
         return maintenance.access(() -> {
             Location entry = indexes.get(role)
                 .lookup(scope, key, version);
-            if (entry == null || entry.size() > limit) return false;
+            if (entry == null || entry.size() > limit || production != null && !matches(entry, production))
+                return false;
             Path destination = target.toAbsolutePath()
                 .normalize();
             Path folder = destination.getParent();
@@ -366,7 +479,21 @@ public final class GlobalCache implements AutoCloseable {
 
     public record Snapshot(@Nullable Location location, @Nullable byte[] bytes) {}
 
-    public record CatalogSource(Path file, String container, Predicate<byte[]> valid) {}
+    public record CatalogSource(Path file, String container, @Nullable Predicate<byte[]> valid,
+        @Nullable Production production) {
+
+        public CatalogSource {
+            if ((valid == null) == (production == null)) throw new IllegalArgumentException("Invalid catalog verifier");
+        }
+
+        public CatalogSource(Path file, String container, Predicate<byte[]> valid) {
+            this(file, container, valid, null);
+        }
+
+        public static CatalogSource managed(Path file, String container, Production production) {
+            return new CatalogSource(file, container, null, production);
+        }
+    }
 
     // ConvertedSourceIndexStore.java:70-91. The 1.7 adapter stores the scope in one immutable file.
     // Even a forced rebuild (limit zero) must observe the location it intends to replace.
@@ -400,6 +527,7 @@ public final class GlobalCache implements AutoCloseable {
 
     private boolean commitSnapshot(String scope, String version, @Nullable Location previous, byte[] bytes,
         Map<String, CatalogSource> sources, BooleanSupplier stillCurrent) throws IOException {
+        sources = new LinkedHashMap<>(sources);
         var candidates = new ArrayList<Staged>();
         try {
             var conversions = new LinkedHashMap<String, Conversion>();
@@ -409,21 +537,30 @@ public final class GlobalCache implements AutoCloseable {
             }
             String expected = previous == null ? "" : previous.instance();
             Location snapshot = null;
+            // ConvertedSourceIndexStore.java:107-125. Even a damaged object stays in the expected
+            // set. The 1.7 SQLite transaction retires it only if the entire replacement succeeds.
             if (previous != null && previous.size() == bytes.length
                 && previous.digest()
-                    .equals(digest(bytes))) {
-                if (transfer(Role.CATALOG, previous, null, null)) snapshot = previous;
-                else expected = ""; // transfer retired only the damaged instance. A peer replacement must win.
-            }
+                    .equals(digest(bytes))
+                && readVerifiedIfPresent(Role.CATALOG, previous, null, null)) snapshot = previous;
             if (snapshot == null) {
                 try (var input = Channels.newChannel(new ByteArrayInputStream(bytes))) {
-                    var staged = stage(Role.CATALOG, "sources", scope, version, input, bytes.length);
+                    var staged = writeStaging(Role.CATALOG, "sources", scope, version, input, bytes.length);
                     candidates.add(staged);
                     snapshot = staged.entry;
                 }
             }
+            if (!stillCurrent.getAsBoolean()) return false;
+            // AtomicSharedCache.java:270-279 and ConvertedContainerAdmission.java:36-50. Unlike
+            // upstream, 1.7 closes each file before the inventory gate. FileIdentity.java:5-10
+            // allows a missing file key on Windows. Do the one full readback after the gate so
+            // a replacement cannot be published merely because it too is a regular file.
+            for (var candidate : candidates) {
+                var source = candidate.entry == snapshot ? null : sources.get(candidate.key);
+                candidate.verifyContent(source == null ? null : source.valid());
+            }
             for (var candidate : candidates) candidate.verifyCandidate();
-            if (!stillCurrent.getAsBoolean() || Thread.currentThread()
+            if (Thread.currentThread()
                 .isInterrupted()) return false;
             // Only a definite rejection or an absent JNI symbol permits disposing the staged files.
             candidates.forEach(candidate -> candidate.consumed = true);
@@ -437,39 +574,117 @@ public final class GlobalCache implements AutoCloseable {
                 throw missing;
             }
         } finally {
-            for (var candidate : candidates) {
-                try {
-                    // This batch already holds maintenance access. Do not reacquire its interruptible
-                    // lock when cancelling an observed scan (ReloadableModelCatalog.java:485-489).
-                    if (!candidate.consumed) pools.get(candidate.role)
-                        .delete(candidate.entry.instance(), candidate.identity);
-                } catch (IOException | RuntimeException failure) {
-                    ysmu.LOG.debug("Could not release staged catalog file", failure);
-                }
-            }
+            releaseCandidates(candidates);
         }
     }
 
-    // ConvertedSourceIndexStore.java:107-125. Each candidate is verified and closed before the next
-    // file opens. No conversion becomes discoverable before the entire publication is accepted.
+    private void releaseCandidates(List<Staged> candidates) {
+        for (var candidate : candidates) releaseCandidate(candidate);
+    }
+
+    private void releaseCandidate(Staged candidate) {
+        try {
+            // This batch already holds maintenance access. Do not reacquire its interruptible
+            // lock when cancelling an observed scan (ReloadableModelCatalog.java:485-489).
+            if (candidate.consumed) return;
+            // As in deletePage, a replacement is outside this batch's cleanup authority.
+            if (candidate.role == Role.CATALOG && !readVerifiedIfPresent(candidate.role, candidate.entry, null, null))
+                return;
+            pools.get(candidate.role)
+                .delete(candidate.entry.instance(), candidate.identity);
+        } catch (IOException | RuntimeException failure) {
+            ysmu.LOG.debug("Could not release staged {} file", candidate.role, failure);
+        }
+    }
+
+    // ConvertedSourceIndexStore.java:107-125. Close each candidate before opening the next one.
+    // No conversion becomes discoverable before the entire publication is verified and accepted.
     private Conversion prepareConversion(String scope, String version, String key, CatalogSource source,
         List<Staged> candidates) throws IOException {
         Location previous = indexes.get(Role.CATALOG)
             .lookup(scope, key, version);
-        if (previous != null && !transfer(Role.CATALOG, previous, null, null)) previous = null;
+        String expected = previous == null ? "" : previous.instance();
+        // ManagedContainer.java:198-213. Check the working copy's prefix, identities and length.
+        // The extra 1.7 shared copy still needs a full read against both its own index and the
+        // digest recorded when the managed production was verified, even on a hot reload.
+        Production production = source.production();
+        if (production != null) {
+            if (!key.equals(production.fileId())) throw new IOException("Wrong managed catalog key");
+            var managed = MxcCatalogSource.restore(source.file(), production);
+            if (previous != null && matches(previous, production)
+                && readVerifiedIfPresent(Role.CATALOG, previous, null, null))
+                return new Conversion(expected, previous, source.container());
+            return managed.readProduction(input -> {
+                var staged = writeStaging(Role.CATALOG, scope, key, version, input, production.fileSize());
+                // Keep cleanup ownership even if the source's final file identity check fails.
+                candidates.add(staged);
+                if (!matches(staged.entry, production)) throw new IOException("Managed catalog file digest changed");
+                return new Conversion(expected, staged.entry, source.container());
+            });
+        }
+        boolean verified = previous != null && readVerifiedIfPresent(Role.CATALOG, previous, null, null);
         try (var file = openSource(source.file())) {
             var input = file.stream();
             long size = input.size();
-            if (previous != null && previous.size() == size) {
+            if (verified && previous.size() == size) {
                 if (previous.digest()
                     .equals(copy(input, null, null, size)))
-                    return new Conversion(previous.instance(), previous, source.container());
+                    return new Conversion(expected, previous, source.container());
                 input.position(0);
             }
-            var staged = stage(Role.CATALOG, scope, key, version, input, size, source.valid());
+            var staged = writeStaging(Role.CATALOG, scope, key, version, input, size);
             candidates.add(staged);
-            return new Conversion(previous == null ? "" : previous.instance(), staged.entry, source.container());
+            return new Conversion(expected, staged.entry, source.container());
         }
+    }
+
+    /**
+     * RemoteChunkWrites.java:125-149 and StorageIndex.java:135-144. Stage and verify the whole page
+     * before the single commit. Each file is closed before the next one opens on the 1.7 host.
+     */
+    public static void publishChunkPage(Map<String, byte[]> chunks, DerivedStorageWork.CommitGate gate)
+        throws IOException {
+        var owner = process;
+        if (owner == null) throw new ClosedChannelException();
+        if (chunks.isEmpty() || chunks.size() > NativeCacheIndex.MAXIMUM_ROWS)
+            throw new IOException("Invalid chunk page size");
+        owner.maintenance.access(() -> {
+            var files = new ArrayList<Staged>(chunks.size());
+            var entries = new LinkedHashMap<String, Location>();
+            try {
+                for (var item : chunks.entrySet()) {
+                    if (Thread.currentThread()
+                        .isInterrupted()) throw new InterruptedIOException("Chunk staging cancelled");
+                    byte[] data = item.getValue();
+                    if (item.getKey() == null || item.getKey()
+                        .isEmpty() || data == null || data.length == 0)
+                        throw new IOException("Invalid chunk page member");
+                    try (var input = Channels.newChannel(new ByteArrayInputStream(data))) {
+                        var file = owner.stage(Role.REMOTE, REMOTE_CHUNK, item.getKey(), FORMAT, input, data.length);
+                        files.add(file);
+                        entries.put(item.getKey(), file.entry);
+                    }
+                }
+                gate.commit(() -> {
+                    // AtomicSharedCache.java:270-279 publishes the files inside the gate. Here the
+                    // files already have unique names, so confirm their identities at that same point.
+                    for (var file : files) file.verifyCandidate();
+                    // A delivery error may arrive after COMMIT. Never unlink a possibly live object.
+                    files.forEach(file -> file.consumed = true);
+                    try {
+                        owner.indexes.get(Role.REMOTE)
+                            .publishChunks(FORMAT, entries);
+                    } catch (NativeCacheIndex.UnavailableException missing) {
+                        // Missing entry points before any row was delivered are a definite rejection.
+                        files.forEach(file -> file.consumed = false);
+                        throw missing;
+                    }
+                });
+                return null;
+            } finally {
+                owner.releaseCandidates(files);
+            }
+        });
     }
 
     public static boolean publishBytes(Role role, String scope, String key, String version, byte[] bytes) {
@@ -480,21 +695,48 @@ public final class GlobalCache implements AutoCloseable {
         String container) {
         var owner = process;
         if (owner == null) return false;
-        try (var input = Channels.newChannel(new ByteArrayInputStream(bytes))) {
-            return owner.maintenance.access(() -> {
-                Location existing = owner.indexes.get(role)
-                    .lookup(scope, key, version);
-                if (existing != null && existing.size() == bytes.length
-                    && existing.digest()
-                        .equals(digest(bytes))
-                    && owner.transfer(role, existing, null, null)) return true;
-                owner.install(role, scope, key, version, input, bytes.length, container);
-                return true;
-            });
+        try {
+            owner.publishContent(role, scope, key, version, bytes, container, DerivedStorageWork.Replacement::run);
+            return true;
         } catch (IOException | RuntimeException | LinkageError failure) {
             ysmu.LOG.debug("Failed to store shared {} entry", role, failure);
             return false;
         }
+    }
+
+    // BakedModelCache.java:67-88 and AnimationInputStore.java:100-121. An abandoned writer can
+    // finish staging and validation, but cannot publish its file once the commit gate is retired.
+    public static void publishBake(String scope, String key, String version, byte[] bytes, String container,
+        DerivedStorageWork.CommitGate gate) throws IOException {
+        var owner = process;
+        if (owner == null) throw new ClosedChannelException();
+        owner.publishContent(Role.BAKE, scope, key, version, bytes, container, gate);
+    }
+
+    private void publishContent(Role role, String scope, String key, String version, byte[] bytes, String container,
+        DerivedStorageWork.CommitGate gate) throws IOException {
+        maintenance.access(() -> {
+            Location existing = indexes.get(role)
+                .lookup(scope, key, version);
+            if (existing != null && existing.size() == bytes.length
+                && existing.digest()
+                    .equals(digest(bytes))
+                && transfer(role, existing, null, null)) {
+                // The verified location already exists. Complete the job without replacing that instance.
+                gate.commit(() -> {});
+                return null;
+            }
+            try (var input = Channels.newChannel(new ByteArrayInputStream(bytes))) {
+                var staged = stage(role, scope, key, version, input, bytes.length);
+                try {
+                    gate.commit(() -> staged.commitUnderAccess(container));
+                } finally {
+                    // This access is already pinned. An interrupted worker cannot reacquire its lock.
+                    releaseCandidate(staged);
+                }
+            }
+            return null;
+        });
     }
 
     void install(Role role, String scope, String key, String version, Path source) throws IOException {
@@ -539,11 +781,18 @@ public final class GlobalCache implements AutoCloseable {
 
     private Staged stage(Role role, String scope, String key, String version, ReadableByteChannel input, long size)
         throws IOException {
-        return stage(role, scope, key, version, input, size, null);
+        var staged = writeStaging(role, scope, key, version, input, size);
+        try {
+            staged.verifyContent(null);
+            return staged;
+        } catch (IOException | RuntimeException | Error failure) {
+            releaseCandidate(staged);
+            throw failure;
+        }
     }
 
-    private Staged stage(Role role, String scope, String key, String version, ReadableByteChannel input, long size,
-        @Nullable Predicate<byte[]> valid) throws IOException {
+    private Staged writeStaging(Role role, String scope, String key, String version, ReadableByteChannel input,
+        long size) throws IOException {
         if (size <= 0 || size > Integer.MAX_VALUE) throw new IOException("Invalid shared cache size");
         var pool = pools.get(role);
         String instance = UUID.randomUUID()
@@ -559,15 +808,6 @@ public final class GlobalCache implements AutoCloseable {
                     .force(true);
             }
             Location entry = new Location(instance, size, digest);
-            try (var verified = StorageFile
-                .open("cache", Target.CACHE, () -> pool.openOwnedRead(instance, file.identity()))) {
-                var check = verified.stream();
-                // ConvertedContainerAdmission.java:36-50. Verify the exact candidate before publication.
-                byte[] payload = valid == null ? null : new byte[(int) size];
-                if (check.size() != size || !digest.equals(copy(check, null, payload, size))
-                    || valid != null && !valid.test(payload))
-                    throw new IOException("Shared cache write verification failed");
-            }
             return new Staged(role, scope, key, version, entry, file.identity());
         } catch (IOException | RuntimeException | Error failure) {
             try {
@@ -606,6 +846,19 @@ public final class GlobalCache implements AutoCloseable {
             });
         }
 
+        private void verifyContent(@Nullable Predicate<byte[]> valid) throws IOException {
+            if (consumed) throw new ClosedChannelException();
+            var pool = pools.get(role);
+            try (var verified = StorageFile
+                .open("cache", Target.CACHE, () -> pool.openOwnedRead(entry.instance(), identity))) {
+                var check = verified.stream();
+                byte[] payload = valid == null ? null : new byte[(int) entry.size()];
+                if (check.size() != entry.size() || !entry.digest()
+                    .equals(copy(check, null, payload, entry.size())) || valid != null && !valid.test(payload))
+                    throw new IOException("Shared cache write verification failed");
+            }
+        }
+
         private void verifyCandidate() throws IOException {
             if (consumed) throw new ClosedChannelException();
             if (!identity.equals(
@@ -618,8 +871,13 @@ public final class GlobalCache implements AutoCloseable {
             verifyCandidate();
             // Delivery can fail after COMMIT. Never delete a candidate whose publication result is uncertain.
             consumed = true;
-            indexes.get(role)
-                .publish(scope, key, version, entry, container);
+            try {
+                indexes.get(role)
+                    .publish(scope, key, version, entry, container);
+            } catch (NativeCacheIndex.UnavailableException missing) {
+                consumed = false;
+                throw missing;
+            }
             if (role == Role.BAKE) retainedBakes.add(entry);
         }
 
@@ -639,27 +897,33 @@ public final class GlobalCache implements AutoCloseable {
     // stored bytes works for streaming transfers and for byte-array publications alike.
     private static String digest(byte[] bytes) {
         return HexFormat.of()
-            .formatHex(
-                Blake3.initHash()
-                    .update(bytes)
-                    .doFinalize(32));
+            .formatHex(ModelHashing.blake3(bytes));
     }
 
     private static String copy(ReadableByteChannel input, WritableByteChannel out, byte[] result, long expected)
         throws IOException {
-        var digest = Blake3.initHash();
-        var buffer = ByteBuffer.allocate((int) Math.min(expected, 64 * 1024));
+        // RemoteModelStore.java:695-718,744-757. Fill the exact destination when materializing
+        // a cache hit. Bound each 1.7 heap-buffer read so the JDK's direct scratch space stays small.
+        if (expected <= 0 || result != null && result.length != expected)
+            throw new IOException("Invalid shared cache read size");
+        // ModelHashing.java:17-33. Where we already materialize an exact array, verify that owned
+        // result directly. Stream-only transfers keep the original bounded incremental hash.
+        var digest = result == null ? Blake3.initHash() : null;
+        var buffer = result == null ? ByteBuffer.allocate((int) Math.min(expected, 64 * 1024))
+            : ByteBuffer.wrap(result);
         long remaining = expected;
         while (remaining > 0) {
+            int offset = result == null ? 0 : (int) (expected - remaining);
             buffer.clear();
-            buffer.limit((int) Math.min(remaining, buffer.capacity()));
+            buffer.position(offset);
+            buffer.limit(offset + (int) Math.min(remaining, 64 * 1024));
             int count = input.read(buffer);
             if (count <= 0) throw new IOException("Truncated shared cache file");
-            if (result != null) System.arraycopy(buffer.array(), 0, result, (int) (expected - remaining), count);
             remaining -= count;
-            digest.update(buffer.array(), 0, count);
-            buffer.flip();
+            if (digest != null) digest.update(buffer.array(), offset, count);
             if (out != null) {
+                buffer.flip();
+                buffer.position(offset);
                 while (buffer.hasRemaining()) {
                     if (out.write(buffer) <= 0) throw new IOException("Short shared cache write");
                 }
@@ -668,6 +932,7 @@ public final class GlobalCache implements AutoCloseable {
         buffer.clear();
         buffer.limit(1);
         if (input.read(buffer) != -1) throw new IOException("Shared cache changed during read");
+        if (result != null) return digest(result);
         return HexFormat.of()
             .formatHex(digest.doFinalize(32));
     }
@@ -812,6 +1077,9 @@ public final class GlobalCache implements AutoCloseable {
 
     @Override
     public void close() {
+        // DerivedStorageWork.java:198-223. Let a committing page finish before closing its index
+        // or taking the exclusive maintenance lock required by the 1.7 cache owner.
+        derivedWork.close();
         maintenance.close(() -> {
             try {
                 usage.close();

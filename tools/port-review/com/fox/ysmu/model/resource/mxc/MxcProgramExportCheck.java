@@ -30,8 +30,11 @@ import com.fox.ysmu.model.resource.YSMBinaryDeserializer;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimation;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationControllerFile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationFile;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawBoneAnimation;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawKeyframe;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawProperties;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
@@ -48,6 +51,7 @@ public final class MxcProgramExportCheck {
     private MxcProgramExportCheck() {}
 
     public static void main(String[] args) throws Exception {
+        passed += MxcManagedCompilerCheck.run();
         var raw = fixture();
         var failures = new ArrayList<SourceFailure>();
         var writer = new MxcProgramWriter(raw.properties, failures::add);
@@ -67,6 +71,7 @@ public final class MxcProgramExportCheck {
         check(arm.equals(Set.of("wrist")), "independent fp_arm references");
         checkWire(data, files, controllers);
         checkPrograms(raw, writer, failures);
+        checkRepeatedExpressions();
         checkHistorical(source.animationFiles, source.animationControllerFiles);
         checkReplacement(writer, source.animationFiles.get("main"), source.animationControllerFiles);
         checkDefaultAnimations(writer);
@@ -189,6 +194,7 @@ public final class MxcProgramExportCheck {
         changedGround.loopMode = changedGround.loopMode == 1 ? 2 : 1;
         rejectChangedDefault(replacements, "render_target_kind_vehicle/");
         checkRawReplacementImport();
+        checkIndependentParticleSource();
         checkReplacementDomains(builtin, domain);
     }
 
@@ -212,6 +218,52 @@ public final class MxcProgramExportCheck {
             "additional target match prevents inheritance on import");
         check(arrow.animationFiles.isEmpty() && arrow.animationControllerFiles.size() == 1
             && raw.projectiles.containsValue(arrow), "fully inherited target and controllers survive import");
+
+        // RawModelAssembler.java:350-365. The same names can occur on different replacement domains.
+        // Reuse the fixture's geometry, but parse a fresh mixed file for each replacement.
+        byte[] source = """
+            {"animations":{"ground":{"loop":true},"parallel1":{"loop":true,"particle_effects":{}}}}
+            """.getBytes(StandardCharsets.UTF_8);
+        arrow.animationControllerFiles.clear();
+        for (var target : List.of(first, arrow)) {
+            var file = YSMFolderDeserializer.parseAnimations(source, true);
+            file.sourceJson = source;
+            file.sourceName = target.matchIds[0] + ".json";
+            target.animationFiles.clear();
+            target.animationFiles.put("main", file);
+        }
+        DefaultAnimationProfile.filterParsedFolder(raw, "mixed", diagnostic -> {
+            throw new AssertionError(diagnostic);
+        });
+        var output = RawYsmModelAdapter.toLegacyFolderData(raw, "mixed").getAnimation();
+        for (var target : List.of(first, arrow)) {
+            var file = target.animationFiles.get("main");
+            check(file.sourceJson == source && file.animations.keySet().equals(Set.of("parallel1")),
+                "structured replacement keeps source and particle override");
+            var key = (target == arrow ? "projectile_" : "vehicle_") + target.matchIds[0];
+            var clips = new JsonParser().parse(new String(output.get(key), StandardCharsets.UTF_8))
+                .getAsJsonObject().getAsJsonObject("animations");
+            check(!clips.has("ground") && clips.getAsJsonObject("parallel1").has("particle_effects"),
+                "legacy replacement projects only retained clips for " + key);
+        }
+    }
+
+    private static void checkIndependentParticleSource() throws Exception {
+        var raw = new RawYsmModel();
+        var file = YSMFolderDeserializer.parseAnimations("""
+            {"animations":{"parallel0":{"loop":true},"parallel1":{"loop":true}}}
+            """.getBytes(StandardCharsets.UTF_8), false);
+        file.sourceName = "edited.json";
+        file.sourceJson = """
+            {"animations":{"parallel0":{"loop":true},"parallel1":{"loop":true,"particle_effects":{}}}}
+            """.getBytes(StandardCharsets.UTF_8);
+        raw.mainEntity.animationFiles.put("fp_arm", file);
+        DefaultAnimationProfile.filterImported(raw);
+        var clips = new JsonParser().parse(new String(file.sourceJson, StandardCharsets.UTF_8))
+            .getAsJsonObject().getAsJsonObject("animations");
+        check(file.animations.keySet().equals(Set.of("parallel1")) && !clips.has("parallel0")
+            && clips.getAsJsonObject("parallel1").has("particle_effects"),
+            "general filter rechecks independently edited particle JSON and updates source bytes");
     }
 
     private static void checkReplacementDomains(RawYsmModel raw, String boatDomain) throws Exception {
@@ -402,6 +454,52 @@ public final class MxcProgramExportCheck {
         check(failures.size() == 1 && recovered.contains("null") && fields.contains("good"), "recover one statement");
         check(PortableMolang.source(MixelMessage.read(writer.program("null", SourceMode.EXPRESSION).encode()), fields)
             .equals("null"), "unset preserved");
+    }
+
+    private static void checkRepeatedExpressions() throws IOException {
+        var failures = new ArrayList<SourceFailure>();
+        var writer = new MxcProgramWriter(new RawProperties(), failures::add);
+        var clip = new RawAnimation();
+        clip.name = "repeat";
+        String expression = "v.roaming.weight";
+        String broken = "4; math.sin(1)); v.roaming.good";
+        clip.blendWeight = expression;
+        var bone = new RawBoneAnimation();
+        bone.boneName = "Head";
+        clip.boneAnimations.add(bone);
+        var first = new RawKeyframe();
+        first.hasPreData = true;
+        first.preData = new Object[] { expression, broken, 0f };
+        first.postData = new Object[] { -0f, expression, broken };
+        bone.rotation.add(first);
+        var second = new RawKeyframe();
+        second.timestamp = 1f;
+        second.postData = new Object[] { expression };
+        bone.rotation.add(second);
+        var payload = writer.animation(clip, "main#animation/repeat").encode();
+        var copy = writer.animation(clip, "arm#animation/repeat").encode();
+        check(Arrays.equals(payload, copy), "clip bytes independent of diagnostic path");
+        var body = MixelMessage.read(payload);
+        var frames = body.message(5).messages(2);
+        var pre = frames.get(0).messages(3);
+        var post = frames.get(0).messages(4);
+        var reference = writer.program(expression, SourceMode.EXPRESSION).encode();
+        check(Arrays.equals(body.message(4).bytes(2), reference) && Arrays.equals(pre.get(0).bytes(2), reference)
+            && Arrays.equals(post.get(1).bytes(2), reference)
+            && Arrays.equals(frames.get(1).message(3).bytes(2), reference), "repeated single-mode program bytes");
+        check(frames.get(1).messages(3).size() == 1 && !frames.get(1).has(4)
+            && frames.get(1).scalar(1) == 20, "reused frame buffer keeps no preceding fields");
+        check(pre.get(2).has(1) && post.get(0).has(1)
+            && Float.floatToRawIntBits(pre.get(2).scalar(1)) == 0
+            && Float.floatToRawIntBits(post.get(0).scalar(1)) == Integer.MIN_VALUE, "signed zero oneof fields");
+        check(failures.stream().map(f -> f.location().value()).toList().equals(List.of(
+            "main#animation/repeat/bone/Head/rotation/0/pre/1",
+            "main#animation/repeat/bone/Head/rotation/0/post/2",
+            "arm#animation/repeat/bone/Head/rotation/0/pre/1",
+            "arm#animation/repeat/bone/Head/rotation/0/post/2")),
+            "recovered expressions retain every source path");
+        check(failures.stream().allMatch(f -> f.segmentIndex() == 0 && f.sourceOffset() == failures.get(0).sourceOffset()
+            && f.detail().equals(failures.get(0).detail())), "recovery coordinates unchanged");
     }
 
     private static void checkHistorical(Map<String, RawAnimationFile> files, List<RawAnimationControllerFile> controllers)

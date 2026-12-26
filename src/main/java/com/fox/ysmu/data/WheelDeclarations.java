@@ -94,13 +94,18 @@ public final class WheelDeclarations {
 
     public static WheelDeclarations from(RawYsmModel.RawProperties properties, List<String> fields,
         ExtraInfo catalogInfo, Map<String, String> replacementDomains) {
+        return from(properties, fields, catalogInfo, replacementDomains, null);
+    }
+
+    public static WheelDeclarations from(RawYsmModel.RawProperties properties, List<String> fields,
+        ExtraInfo catalogInfo, Map<String, String> replacementDomains, String sourceRevision) {
         Values values = new Values();
         values.catalogInfo = catalogInfo;
         if (!replacementDomains.isEmpty()) values.replacementDomains = replacementDomains;
         values.roamingFields = fields == null ? new ArrayList<>() : fields;
         if (properties != null) {
             values.hasRoamingDeclaration = properties.hasRoamingDeclaration;
-            values.sha256 = properties.sha256;
+            values.sha256 = sourceRevision == null ? properties.sha256 : sourceRevision;
             values.stableModelId = properties.stableModelId == null ? "" : properties.stableModelId;
             values.animations = properties.extraAnimations;
             values.buttons = properties.extraAnimationButtons;

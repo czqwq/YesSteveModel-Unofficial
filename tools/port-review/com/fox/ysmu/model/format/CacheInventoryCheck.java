@@ -62,7 +62,7 @@ public final class CacheInventoryCheck {
         result = ModelIndexCache.finalizeCatalog(builtin, root, auth);
         check(!result.confirmsAbsence() && !result.indexPublished(), "changed inventory blocks confirmation");
         Files.delete(added);
-        return 12;
+        return 12 + ManagedIndexCheck.run(base.resolve("managed"));
     }
 
     private static void observeEmpty(ModelIndexCache cache, Path... roots) {

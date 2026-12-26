@@ -112,61 +112,69 @@ public interface IGeoRenderer<T> {
             GlStateManager.disableBlend();
         }
         GL11.glEnable(GL11.GL_TEXTURE_2D);
-        renderEarly(model, animatable, partialTicks, red, green, blue, alpha);
-        // renderEarly pushes onto the shared static MATRIX_STACK and renderAfter pops it, so the pair has to be
-        // balanced on every path. The draw body used to sit outside this try/finally, and a throw from it (the
-        // tessellator's own flush, a material drain, an Error from a bone) skipped the pop: one leaked frame per
-        // failure, and because the stack is process-static every later model rendered with a wrong transform until
-        // the stack grew into its MAX_DEPTH guard. renderRecursively already brackets each bone this way for the
-        // same reason; this is the same bracket one level up.
+        // Upstream IGeoRenderer.java:19-27,35-50 leaves state to the host RenderType.
+        // Fixed-function state must be restored even when a hook rejects the draw by throwing.
         try {
-            renderLate(model, animatable, partialTicks, red, green, blue, alpha);
-            Tessellator tess = Tessellator.instance;
-            // BufferBuilder builder = Tessellator.instance.getBuffer();
-
-            // builder.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
-            tess.startDrawing(GL11.GL_QUADS);// , DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
-            MaterialDrawSession session = MaterialDrawSession.begin(model, type, alpha);
+            renderEarly(model, animatable, partialTicks, red, green, blue, alpha);
+            // renderEarly pushes onto the shared static MATRIX_STACK and renderAfter pops it, so the pair has to be
+            // balanced on every path. The draw body used to sit outside this try/finally, and a throw from it (the
+            // tessellator's own flush, a material drain, an Error from a bone) skipped the pop: one leaked frame per
+            // failure, and because the stack is process-static every later model rendered with a wrong transform until
+            // the stack grew into its MAX_DEPTH guard. renderRecursively already brackets each bone this way for the
+            // same reason; this is the same bracket one level up.
             try {
-                // M4: the Rust emitter replaces the per-vertex Java loops only when every model-level
-                // condition holds (native geometry handle, no face-classifying material session, no
-                // texture override in this pose, no tessellator translation). The walk itself still
-                // re-checks per bone and falls back to the untouched Java methods on any doubt; with the
-                // gate off nothing below is reached and the frame is exactly the pre-M4 one.
-                if (canRenderNative(model, session, tess)) {
-                    long geometry = model.nativeHandle;
-                    for (GeoBone group : model.topLevelBones) {
-                        renderRecursivelyNative(tess, animatable, group, red, green, blue, alpha, geometry);
-                    }
-                } else {
-                    for (GeoBone group : model.topLevelBones) {
-                        renderRecursively(tess, animatable, group, red, green, blue, alpha);
-                    }
-                }
-            } finally {
-                session.close(tess);
-            }
+                renderLate(model, animatable, partialTicks, red, green, blue, alpha);
+                Tessellator tess = Tessellator.instance;
+                // BufferBuilder builder = Tessellator.instance.getBuffer();
 
-            software.bernie.geckolib3.util.GeoStats.noteFlush();
-            software.bernie.geckolib3.util.TessellatorBufferKeep.draw(Tessellator.instance);
+                // builder.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
+                tess.startDrawing(GL11.GL_QUADS);// , DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
+                MaterialDrawSession session = MaterialDrawSession.begin(model, type, alpha);
+                try {
+                    // M4: the Rust emitter replaces the per-vertex Java loops only when every model-level
+                    // condition holds (native geometry handle, no face-classifying material session, no
+                    // texture override in this pose, no tessellator translation). The walk itself still
+                    // re-checks per bone and falls back to the untouched Java methods on any doubt; with the
+                    // gate off nothing below is reached and the frame is exactly the pre-M4 one.
+                    if (canRenderNative(model, session, tess)) {
+                        long geometry = model.nativeHandle;
+                        for (GeoBone group : model.topLevelBones) {
+                            renderRecursivelyNative(tess, animatable, group, red, green, blue, alpha, geometry);
+                        }
+                    } else {
+                        for (GeoBone group : model.topLevelBones) {
+                            renderRecursively(tess, animatable, group, red, green, blue, alpha);
+                        }
+                    }
+                } finally {
+                    session.close(tess);
+                }
+
+                GeoStats.noteFlush();
+                TessellatorBufferKeep.draw(Tessellator.instance);
+            } finally {
+                renderAfter(model, animatable, partialTicks, red, green, blue, alpha);
+            }
         } finally {
-            renderAfter(model, animatable, partialTicks, red, green, blue, alpha);
+            // Restores the 1.7.10 baseline the vanilla draws after this one expect: no blend, alpha test on, culling
+            // on.
+            // The alpha test is part of that baseline rather than of this draw: Minecraft enables it once at startup
+            // (Minecraft.java:575-576, GL_GREATER/0.1F) and vanilla rendering code never turns it on per draw - it
+            // relies
+            // on it (RendererLivingEntity.java:163, ItemRenderer.renderItem's 2D path). This method, however, applies
+            // the
+            // render type's own state for the draw, so it must put the baseline back afterwards; leaving the test
+            // disabled
+            // (as this used to) breaks every vanilla draw that follows a YSM model inside the same frame. The concrete
+            // case is the held-item layer: it is rendered after this method returns
+            // (GeoReplacedEntityRenderer#renderLayers), so the 2D item's alpha-0 texels were not discarded - an opaque
+            // "flat sheet" in the world, and a transparent hole showing the sky when the HUD paper doll bakes the model
+            // into its alpha-only FBO. See .agent/phase56-held-item-alpha-state.md.
+            GlStateManager.disableBlend();
+            GlStateManager.enableAlpha();
+            GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
+            GlStateManager.enableCull();
         }
-        // GlStateManager.disableRescaleNormal();
-        // Restores the 1.7.10 baseline the vanilla draws after this one expect: no blend, alpha test on, culling on.
-        // The alpha test is part of that baseline rather than of this draw: Minecraft enables it once at startup
-        // (Minecraft.java:575-576, GL_GREATER/0.1F) and vanilla rendering code never turns it on per draw - it relies
-        // on it (RendererLivingEntity.java:163, ItemRenderer.renderItem's 2D path). This method, however, applies the
-        // render type's own state for the draw, so it must put the baseline back afterwards; leaving the test disabled
-        // (as this used to) breaks every vanilla draw that follows a YSM model inside the same frame. The concrete
-        // case is the held-item layer: it is rendered after this method returns
-        // (GeoReplacedEntityRenderer#renderLayers), so the 2D item's alpha-0 texels were not discarded - an opaque
-        // "flat sheet" in the world, and a transparent hole showing the sky when the HUD paper doll bakes the model
-        // into its alpha-only FBO. See .agent/phase56-held-item-alpha-state.md.
-        GlStateManager.disableBlend();
-        GlStateManager.enableAlpha();
-        GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
-        GlStateManager.enableCull();
     }
 
     /**
@@ -378,15 +386,15 @@ public interface IGeoRenderer<T> {
      * </p>
      */
     static void flushBatchIfNearlyFull(Tessellator builder) {
-        if (software.bernie.geckolib3.util.TessellatorBufferKeep.nearlyFull(builder)) {
+        if (TessellatorBufferKeep.nearlyFull(builder)) {
             flushBatch(builder);
         }
     }
 
     /** Submit before a GL state change; a restarted batch has no vertex attributes set. */
     static void flushBatch(Tessellator builder) {
-        software.bernie.geckolib3.util.GeoStats.noteFlush();
-        software.bernie.geckolib3.util.TessellatorBufferKeep.draw(builder);
+        GeoStats.noteFlush();
+        TessellatorBufferKeep.draw(builder);
         builder.startDrawing(GL11.GL_QUADS);
     }
 
@@ -476,24 +484,24 @@ public interface IGeoRenderer<T> {
             return;
         }
 
-        software.bernie.geckolib3.util.GeoStats.noteFlush();
-        software.bernie.geckolib3.util.TessellatorBufferKeep.draw(Tessellator.instance);
+        GeoStats.noteFlush();
+        TessellatorBufferKeep.draw(Tessellator.instance);
 
         // ── Pass 1: negative-size cubes (CULL_FRONT → back faces only) ──
         Tessellator.instance.startDrawing(GL11.GL_QUADS);
         GL11.glEnable(GL11.GL_CULL_FACE);
         GL11.glCullFace(GL11.GL_FRONT);
         renderCubeGroup(builder, bone, -1, red, green, blue, alpha);
-        software.bernie.geckolib3.util.GeoStats.noteFlush();
-        software.bernie.geckolib3.util.TessellatorBufferKeep.draw(Tessellator.instance);
+        GeoStats.noteFlush();
+        TessellatorBufferKeep.draw(Tessellator.instance);
         GL11.glCullFace(GL11.GL_BACK);
         GL11.glDisable(GL11.GL_CULL_FACE);
 
         // ── Pass 2: positive-size cubes (normal depth testing) ──
         Tessellator.instance.startDrawing(GL11.GL_QUADS);
         renderCubeGroup(builder, bone, 1, red, green, blue, alpha);
-        software.bernie.geckolib3.util.GeoStats.noteFlush();
-        software.bernie.geckolib3.util.TessellatorBufferKeep.draw(Tessellator.instance);
+        GeoStats.noteFlush();
+        TessellatorBufferKeep.draw(Tessellator.instance);
 
         Tessellator.instance.startDrawing(GL11.GL_QUADS);
     }
@@ -886,7 +894,7 @@ public interface IGeoRenderer<T> {
         } finally {
             session.close(builder);
         }
-        software.bernie.geckolib3.util.TessellatorBufferKeep.draw(builder);
+        TessellatorBufferKeep.draw(builder);
     }
 
     default void renderCube(Tessellator builder, GeoCube cube, float red, float green, float blue, float alpha) {
@@ -896,7 +904,7 @@ public interface IGeoRenderer<T> {
         MATRIX_STACK.beginCube(cube);
         // 诊断计数：只有引擎开关 GeckoLib.geoStatsEnabled 打开时才真的自增（宿主按自己的调试开关设置它，
         // 见 GeoStats 与 AGENTS.md「Host Contract」）。
-        software.bernie.geckolib3.util.GeoStats.noteCube(cube.quadSlots() * 4);
+        GeoStats.noteCube(cube.quadSlots() * 4);
 
         final javax.vecmath.Matrix4f model = MATRIX_STACK.getCubeModelMatrix();
         final javax.vecmath.Matrix3f normalMatrix = MATRIX_STACK.getCubeNormalMatrix();

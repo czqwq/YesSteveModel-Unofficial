@@ -31,6 +31,7 @@ import javax.imageio.ImageIO;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.animation.molang.MolangScriptRegistry;
 import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.sync.LocalModelLoader;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
@@ -153,6 +154,7 @@ public final class CatalogLifecycleCheck {
         remoteSameNameIsNotInherited();
         localRegistrationBoundToItsGeneration();
         localRegistrationTraceStages();
+        verifiedLocalDirectoryReuse();
         rawCacheReadBindsGeneration();
         rawCacheReadBindsRepresentation();
         localLegacyRegistration();
@@ -524,7 +526,12 @@ public final class CatalogLifecycleCheck {
 
         reset("reload_profile_fail");
         ResourceLocation failedId = id("reload_profile_fail");
-        ClientModelManager.rememberOpenYsmModelCache(failedId, "0/missing_profile.bin", true);
+        // readBoundCache checks the bound identity before attempting the instance read. A made-up
+        // filename only exercises the invalid-name path, not a missing file for a valid identity.
+        String missing = YSMClientCache.generateCacheFileName(hash(153), hash(154), localClientKeyBytes);
+        check(missing != null && !Files.exists(WORK.resolve("client").resolve("0").resolve(missing)),
+            "B2 profile: valid cache identity has no file");
+        ClientModelManager.rememberOpenYsmModelCache(failedId, "0/" + missing, true);
         ClientModelManager.markCatalogContentReloadable(failedId);
         ClientModelManager.installCatalogReloadHooksForTest(null, RELOADS);
         int failedBefore = ClientModelManager.catalogReloadCompletedForTest();
@@ -535,8 +542,8 @@ public final class CatalogLifecycleCheck {
             .lastCatalogReloadProfileForTest();
         check(failure != null && "fail".equals(failure.result()), "B2 profile: a real failure is reported as fail");
         check("openysm".equals(failure.source()), "B2 profile: the failing real reload keeps its cache source");
-        check(failure.readNanos() == -1L && failure.decryptNanos() == -1L,
-            "B2 profile: a missing cache file leaves read/decrypt at -1");
+        check(failure.readNanos() >= 0L && failure.bytes() == -1L && failure.decryptNanos() == -1L,
+            "B2 profile: missing file measures a failed lookup without bytes or decryption");
         check(failure.deserializeNanos() == -1L && failure.bridgeNanos() == -1L,
             "B2 profile: a missing cache file leaves deserialize/bridge at -1");
         check(failure.queueNanos() >= 0L && failure.publishNanos() >= 0L,
@@ -872,6 +879,96 @@ public final class CatalogLifecycleCheck {
         }
     }
 
+    /** A directory hit cannot replace the backing cache, the generation fence, or the current model id. */
+    private static void verifiedLocalDirectoryReuse() throws Exception {
+        String source = "local_directory";
+        String alias = "local_directory_alias";
+        long h1 = hash(151);
+        long h2 = hash(152);
+        reset(source);
+        byte[] payload = localPayload(true);
+        String file = registerLocalCatalogueModel(source, h1, h2, payload);
+        var sourceInfo = ServerModelManager.OPEN_YSM_SYNC_INFO.get(source);
+        check(OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(sourceInfo),
+            "Directory: fixture first parses its verified file");
+        drainClientTasks();
+        Path catalog = WORK.resolve("client/catalog").resolve(String.format("%016x%016x.ysmc", h1, h2));
+        Path backing = WORK.resolve("client").resolve(file);
+        check(Files.size(catalog) > 0, "Directory: the complete registration published its directory");
+        byte[] packet = Files.readAllBytes(backing);
+        byte[] damaged = packet.clone();
+        damaged[0] ^= 1;
+        Files.write(backing, damaged);
+        try {
+            check(!OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(sourceInfo),
+                "Directory: a valid sidecar cannot mask same-size damage in the client file");
+        } finally {
+            Files.write(backing, packet);
+        }
+
+        ClientPerfTimeline.installPerfTraceForTest(true);
+        try {
+            registerLocalCatalogueModel(alias, h1, h2, payload);
+            ResourceLocation id = id(alias);
+            check(registerLocal() > 0, "Directory: re-register the same content under the current name");
+            var hit = ClientPerfTimeline.registrationTraceForTest(alias);
+            check(hit != null && "cache-sidecar".equals(hit.path) && "registered".equals(hit.outcome)
+                && hit.cacheVerifyNanos >= 0L && hit.sidecarNanos >= 0L,
+                "Directory: verified file and sidecar register together");
+            check(hit.decryptNanos == -1L && hit.parseOpenNanos == -1L && hit.deserializeNanos == -1L
+                && hit.footerNanos == -1L && hit.bridgeNanos == -1L && hit.serverReadNanos == -1L,
+                "Directory: no complete decrypt, binary decode, bridge or server read on hit");
+            check(ClientModelManager.matchesLocalCatalog(id) && ClientModelManager.hasReloadableClientCache(id)
+                && !ClientModelManager.catalogHasContentForTest(id) && !ClientModelManager.isModelRegisteredByConnection(id),
+                "Directory: the alias is a lazy local member, without a parked placeholder");
+            check(ClientModelManager.PROJECTILE_MODEL_IDS.getOrDefault(id, List.of()).contains("arrow")
+                && ClientModelManager.VEHICLE_MODEL_IDS.getOrDefault(id, List.of()).contains("boat"),
+                "Directory: both replacement indexes survive registration before a draw");
+            check(MolangScriptRegistry.functionScript(ModelIdUtil.getMainId(id), "pulse") != null,
+                "Directory: the alias owns its function before geometry is requested");
+            ClientModelManager.installCatalogReloadHooksForTest(null, RELOADS);
+            ClientModelManager.ensureGeometry(id);
+            waitUntil(() -> ClientModelManager.catalogHasContentForTest(id), "Directory: lazy read completes");
+            var reopened = ClientModelManager.catalogContentForTest(id);
+            check(hasGeometry(reopened, "main") && alias.equals(reopened.getModelId()),
+                "Directory: lazy read uses the retained file and the alias id");
+
+            Files.write(catalog, new byte[] { 1, 2, 3 });
+            String repair = "local_directory_repair";
+            registerLocalCatalogueModel(repair, h1, h2, payload);
+            check(registerLocal() > 0, "Directory: unreadable directory falls back to the verified packet");
+            var rebuilt = ClientPerfTimeline.registrationTraceForTest(repair);
+            check(rebuilt != null && "cache".equals(rebuilt.path) && rebuilt.decryptNanos >= 0L
+                && rebuilt.parseOpenNanos >= 0L && rebuilt.serverReadNanos == -1L && Files.size(catalog) > 3L,
+                "Directory: local parse repairs the directory without a server read");
+
+            String shared = "local_directory_shared";
+            var sharedInfo = new OpenYsmSyncInfo(shared, "unused", h1, h2, FORMAT, false);
+            ResourceLocation sharedId = id(shared);
+            check(OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(sharedInfo),
+                "Directory: repaired directory queues local registration");
+            ModelData remote = model(shared, "remote_only");
+            ClientModelManager.registerAll(remote, "o:local_directory_remote", false, true);
+            drainClientTasks();
+            check(ClientModelManager.catalogContentForTest(sharedId) == remote
+                && ClientModelManager.isModelRegisteredByConnection(sharedId)
+                && !ClientModelManager.PROJECTILE_MODEL_IDS.containsKey(sharedId),
+                "Directory: a remote owner wins before publication, including auxiliary indexes");
+            String stale = "local_directory_stale";
+            var staleInfo = new OpenYsmSyncInfo(stale, "unused", h1, h2, FORMAT, false);
+            check(OpenYsmModelSyncClient.tryRegisterLocalModelFromClientCache(staleInfo),
+                "Directory: a verified registration can outlive the requesting generation");
+            ClientModelManager.clearConnectionState();
+            drainClientTasks();
+            check(!ClientModelManager.hasModelContent(id(stale))
+                && !ClientModelManager.VEHICLE_MODEL_IDS.containsKey(id(stale)),
+                "Directory: stale local publication cannot enter a newer generation");
+        } finally {
+            ClientPerfTimeline.installPerfTraceForTest(null);
+            ClientPerfTimeline.clearRegistrationTracesForTest();
+        }
+    }
+
     /** A same-round replacement retires the old task before its success/null/throw can publish or invalidate. */
     private static void sameRoundReplacement(String mode) throws Exception {
         String name = "same_round_" + mode;
@@ -1200,6 +1297,10 @@ public final class CatalogLifecycleCheck {
     }
 
     private static byte[] localPayload() throws Exception {
+        return localPayload(false);
+    }
+
+    private static byte[] localPayload(boolean auxiliary) throws Exception {
         Path fixture = Files.createTempDirectory("ysmu-catalog-lifecycle-");
         try {
             String geometry = "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":[{\"description\":"
@@ -1216,6 +1317,18 @@ public final class CatalogLifecycleCheck {
                 raw = deserializer.deserialize();
             }
             raw.modelId = "source";
+            if (auxiliary) {
+                raw.functionFiles.put("pulse.molang", new RawYsmModel.RawDataFile("pulse",
+                    "return 2;".getBytes(StandardCharsets.UTF_8)));
+                for (String match : List.of("arrow", "boat")) {
+                    var replacement = new RawYsmModel.RawSubEntity();
+                    replacement.identifier = match;
+                    replacement.matchIds = new String[] { match };
+                    replacement.model = raw.mainEntity.mainModel;
+                    replacement.textures.putAll(raw.mainEntity.textures);
+                    ("arrow".equals(match) ? raw.projectiles : raw.vehicles).put(match, replacement);
+                }
+            }
             try (YSMByteBuf buffer = YSMBinarySerializer.serialize(raw, FORMAT, true)) {
                 return buffer.toArray();
             }

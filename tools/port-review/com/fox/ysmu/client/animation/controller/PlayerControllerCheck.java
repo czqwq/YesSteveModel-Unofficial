@@ -8,13 +8,18 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
+import net.minecraft.client.entity.EntityOtherPlayerMP;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.animation.AnimationDomain;
 import com.fox.ysmu.client.animation.AnimationManager;
 import com.fox.ysmu.client.animation.AnimationRegister;
 import com.fox.ysmu.client.animation.condition.ConditionArmor;
@@ -24,14 +29,23 @@ import com.fox.ysmu.client.animation.controller.OpenYsmPlayerControllerRuntime.R
 import com.fox.ysmu.client.animation.molang.CtrlScriptBinding;
 import com.fox.ysmu.client.animation.molang.MolangScriptRegistry;
 import com.fox.ysmu.client.animation.molang.PackUserFunctions;
+import com.fox.ysmu.client.asset.provider.AnimationProvider;
+import com.fox.ysmu.client.audio.MolangSoundContext;
+import com.fox.ysmu.client.audio.MolangSoundPlayback;
 import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.resource.YsmControllerResources;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawDataFile;
 import com.fox.ysmu.util.ModelIdUtil;
+import com.google.gson.GsonBuilder;
+import com.mojang.authlib.GameProfile;
 
 import software.bernie.geckolib3.core.PlayState;
 import software.bernie.geckolib3.core.builder.Animation;
+import software.bernie.geckolib3.core.controller.AnimationController;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.core.keyframe.BoneAnimationQueue;
 import software.bernie.geckolib3.core.manager.AnimationData;
@@ -54,10 +68,12 @@ public final class PlayerControllerCheck {
             hands();
             completion();
             reset();
+            scriptDispatch();
             registration();
             inventory();
             caseSensitiveNames();
             overflowInventory();
+            replaceInstalledModel();
         } finally {
             PackUserFunctions.clear();
             MolangScriptRegistry.clear();
@@ -149,6 +165,106 @@ public final class PlayerControllerCheck {
         }
     }
 
+    /** Only identity is read by these constant programs. The normal player constructor requires a live world. */
+    private static final class OfflinePlayer extends EntityOtherPlayerMP {
+        private static final UUID ID = new UUID(0, 94);
+
+        private OfflinePlayer(GameProfile profile) { super(null, profile); }
+
+        @Override
+        public UUID getUniqueID() { return ID; }
+    }
+
+    private static AnimationEvent<CustomPlayerEntity> eventFor(CustomPlayerEntity owner, String name) {
+        var event = new AnimationEvent<CustomPlayerEntity>(owner, 0, 0, 0, false, List.of());
+        event.setController(new AnimationController<>(owner, name, 0, e -> PlayState.STOP));
+        return event;
+    }
+
+    private static void dispatch(AnimationEvent<CustomPlayerEntity> event, PlayState expected, boolean builtin,
+        String label) {
+        var outer = MolangSoundContext.current();
+        int[] calls = { 0 };
+        var result = AnimationManager.getInstance().predicateWithPackScript(event, frame -> {
+            calls[0]++;
+            var sound = MolangSoundContext.current();
+            check(frame == event && sound != null && sound != outer && sound.owner() == frame.getAnimatable().getPlayer()
+                && sound.manager(false) == frame.getController().getPlaybackOwnerToken(), label + " sound context");
+            return PlayState.PAUSE;
+        });
+        check(result == expected && calls[0] == (builtin ? 1 : 0) && MolangSoundContext.current() == outer, label);
+    }
+
+    private static void scriptDispatch() {
+        var player = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().create().fromJson("{}", OfflinePlayer.class);
+        var body = new CustomPlayerEntity() {
+            @Override
+            public ResourceLocation getMainModel() { return MAIN; }
+            @Override
+            public ResourceLocation getAnimation() { return MAIN; }
+        };
+        body.setPlayer(player);
+        body.setMainModel(MAIN);
+        var arm = new CustomFirstPersonArmEntity();
+        arm.setPlayer(player);
+        arm.setArmModel(ARM);
+        var main = eventFor(body, MAIN_CONTROLLER);
+        var misc = eventFor(arm, FP_ARM_MISC_CONTROLLER);
+        boolean original = Config.MOLANG_CONTROL_SCRIPTS;
+        String stop = "return ctrl.state_stop;";
+        check(MolangSoundContext.current() == null, "no sound scope before evaluation");
+        try (var outer = MolangSoundContext.push(player, player, MAIN, new Object(), false, true)) {
+            Config.MOLANG_CONTROL_SCRIPTS = true;
+            dispatch(main, PlayState.PAUSE, true, "no programs");
+            var failure = new IllegalStateException("predicate failure");
+            try {
+                AnimationManager.getInstance().predicateWithPackScript(main, frame -> { throw failure; });
+                throw new AssertionError("predicate unexpectedly succeeded");
+            } catch (IllegalStateException thrown) {
+                check(thrown == failure && MolangSoundContext.current() == outer, "throw restores outer sound scope");
+            }
+            MolangScriptRegistry.register(MAIN, Map.of(), Map.of(), Map.of("main", stop, "cap", stop));
+            MolangScriptRegistry.register(ARM, Map.of(), Map.of(), Map.of("fp.arm.misc", stop));
+            dispatch(main, PlayState.STOP, false, "legacy-only controller");
+            dispatch(misc, PlayState.PAUSE, true, "arm never uses the legacy interpreter");
+            Config.MOLANG_CONTROL_SCRIPTS = false;
+            dispatch(main, PlayState.PAUSE, true, "disabled legacy interpreter");
+            PackUserFunctions.register(MODEL, Map.of(
+                "@player_ctrl_main.molang", new RawDataFile("", stop.getBytes(StandardCharsets.UTF_8)),
+                "@fp_ctrl_arm_ctrl_misc.molang", new RawDataFile("", "return ctrl.state_continue;".getBytes(StandardCharsets.UTF_8))));
+            try (var hooks = new PackUserFunctions.Scope(MAIN)) {
+                dispatch(main, PlayState.STOP, false, "compiled body hook independent of legacy switch");
+                dispatch(misc, PlayState.CONTINUE, false, "qualified arm hook");
+                OpenYsmAnimationControllerRegistry.register(MAIN, List.of("""
+                    {"animation_controllers":{"player.main":{"states":{"default":{}}}}}
+                    """.getBytes(StandardCharsets.UTF_8)));
+                dispatch(main, PlayState.CONTINUE, false, "authored state precedes coded hook");
+                OpenYsmAnimationControllerRegistry.register(MAIN, List.of("""
+                    {"animation_controllers":{"player.main":{"initial_state":"ysm-builtin","states":{"ysm-builtin":{}}}}}
+                    """.getBytes(StandardCharsets.UTF_8)));
+                dispatch(main, PlayState.STOP, false, "explicit builtin delegates to the coded hook");
+            }
+            Config.MOLANG_CONTROL_SCRIPTS = true;
+            PackUserFunctions.register(MODEL, Map.of("@player_ctrl_main.molang",
+                new RawDataFile("", "return ctrl.state_bypass;".getBytes(StandardCharsets.UTF_8))));
+            try (var hooks = new PackUserFunctions.Scope(MAIN)) {
+                dispatch(main, PlayState.PAUSE, true, "compiled bypass skips legacy");
+                dispatch(eventFor(body, CAP_CONTROLLER), PlayState.STOP, false, "unrelated hook permits legacy");
+            }
+            PackUserFunctions.register(MODEL, Map.of());
+            dispatch(main, PlayState.STOP, false, "removed hook restores legacy");
+        } finally {
+            Config.MOLANG_CONTROL_SCRIPTS = original;
+            OpenYsmPlayerControllerRuntime.clearPlayer(player.getUniqueID());
+            OpenYsmAnimationControllerRegistry.release(MAIN);
+            PackUserFunctions.register(MODEL, Map.of());
+            MolangScriptRegistry.register(MAIN, Map.of(), Map.of(), Map.of());
+            MolangScriptRegistry.register(ARM, Map.of(), Map.of(), Map.of());
+            MolangSoundPlayback.releaseOwner(player);
+        }
+        check(MolangSoundContext.current() == null, "outermost sound scope clears the owner");
+    }
+
     private static void registration() {
         var body = new CustomPlayerEntity();
         var arm = new CustomFirstPersonArmEntity();
@@ -172,6 +288,37 @@ public final class PlayerControllerCheck {
             check(armData.getAnimationControllers().containsKey(ARM_EXTRA), "arm named parallel pool");
             arm.setMainModel(MAIN);
             check(ARM.equals(arm.getAnimation()), "missing arm store never aliases body");
+            arm.setArmModel(ARM);
+            var pairedMain = arm.getRequestedMainModel();
+            var firstLookup = arm.getAnimation();
+            check(firstLookup == ARM && arm.getAnimation() == firstLookup && MAIN == pairedMain,
+                "all arm slots use the supplied geometry key and keep the body binding");
+            var nextArm = ModelIdUtil.getArmId(MODEL);
+            arm.setArmModel(nextArm);
+            check(arm.getAnimation() == nextArm && arm.getRequestedMainModel() == pairedMain,
+                "repeated bindings refresh the arm key without allocating another body key");
+            check(AnimationDomain.controllerSetId(ARM, pairedMain) == pairedMain,
+                "the paired controller lookup reuses the requested body key");
+            var nested = new ResourceLocation("ysmu", "pack/nested/main");
+            var nestedArm = ModelIdUtil.getArmId(nested);
+            var nestedMain = ModelIdUtil.getMainId(nested);
+            arm.setArmModel(nestedArm);
+            check(arm.getAnimation() == nestedArm && nestedMain.equals(arm.getRequestedMainModel()),
+                "rebinding a nested model replaces both keys");
+            check(nestedMain.equals(AnimationDomain.controllerSetId(nestedArm, pairedMain))
+                && nestedMain.equals(AnimationDomain.controllerSetId(nestedArm,
+                    new ResourceLocation("other", nestedMain.getResourcePath())))
+                && nestedMain.equals(AnimationDomain.controllerSetId(nestedArm,
+                    new ResourceLocation("ysmu", "pack/nested/maIn/main"))),
+                "a different root, domain or case cannot supply the arm controller key");
+            check(AnimationDomain.controllerSetId(MAIN, nestedMain) == MAIN
+                && AnimationDomain.controllerSetId(null, nestedMain) == null,
+                "fallback and missing animation keys keep their own controller routing");
+            arm.setMainModel(MAIN);
+            check(ARM.equals(arm.getAnimation()), "a body-only rebind releases the old arm source");
+            arm.setMainModel(null);
+            check(arm.getAnimation() == null, "an unbound arm cannot use an old source");
+            arm.setMainModel(MAIN);
             check("head".equals(OpenYsmPlayerControllerRuntime.armorSlotOf("head_controller")), "armor slot");
             order(bodyData, "player.armor_mainhand", "player.armor_offhand", "feet_controller", "head_controller");
             order(armData, "fp.arm.armor_mainhand", "fp.arm.armor_offhand", "fp.arm.armor_feet");
@@ -335,6 +482,101 @@ public final class PlayerControllerCheck {
             Config.NAMED_PARALLEL_EXTRA_SLOTS = parallel;
             Config.SLOT_EXTRA_CONTROLLERS = suffix;
         }
+    }
+
+    private static void replaceInstalledModel() throws ReflectiveOperationException {
+        ClientModelManager.markClientThread();
+        var model = new ResourceLocation("ysmu", "pack/replaced_controller");
+        var main = ModelIdUtil.getMainId(model);
+        var arm = ModelIdUtil.getArmId(model);
+        var arrow = ModelIdUtil.getSubModelId(model, "projectile_arrow");
+        var boat = ModelIdUtil.getSubModelId(model, "vehicle_boat");
+        var controllers = """
+            {"animation_controllers":{
+                "fp.arm.misc":{"states":{"default":{}}},
+                "fp.arm.parallel_wave":{"states":{"default":{}}},
+                "player.parallel_4":{"states":{"default":{}}}
+            }}
+            """.getBytes(StandardCharsets.UTF_8);
+        var bodyClips = """
+            {"animations":{"parallel0":{"bones":{"body":{"rotation":[1,2,3]}}}}}
+            """.getBytes(StandardCharsets.UTF_8);
+        var armClips = """
+            {"animations":{"parallel3":{"bones":{"arm":{"rotation":[4,5,6]}}}}}
+            """.getBytes(StandardCharsets.UTF_8);
+        var first = new ModelData(model.getResourcePath(), Type.FOLDER, Map.of(), Map.of(),
+            Map.of("main", bodyClips, "fp_arm", armClips, YsmControllerResources.resourceName("routes", 0), controllers,
+                "projectile_ctrl_arrow", controllers, "vehicle_ctrl_boat", controllers));
+        var replacement = new ModelData(model.getResourcePath(), Type.FOLDER, Map.of(), Map.of(),
+            Map.of("main", armClips, "fp_arm", bodyClips));
+        try {
+            ClientModelManager.registerAll(first, "o:controller_a", false);
+            ClientModelManager.ensureAnimations(main);
+            ClientModelManager.ensureAnimationsImmediately(main);
+            var oldMain = ClientModelManager.animationStoreFor(main);
+            var oldArm = ClientModelManager.animationStoreFor(arm);
+            check(oldMain != null && oldArm != null && oldArm.get("parallel3") != null,
+                "both stores installed before replacement");
+            check(OpenYsmAnimationControllerRegistry.hasController(main, "player.parallel_0")
+                && !OpenYsmAnimationControllerRegistry.hasController(main, "player.parallel_3"),
+                "implicit player slots use body clips only");
+            OpenYsmAnimationControllerRegistry.register(main, List.of(controllers), List.of("parallel0", "parallel3"));
+            check(!OpenYsmAnimationControllerRegistry.hasController(main, "player.parallel_3"),
+                "an indexed name with no resolvable clip cannot synthesize a player slot");
+            check(OpenYsmAnimationControllerRegistry.hasController(main, "player.parallel_4")
+                && OpenYsmAnimationControllerRegistry.hasController(main, "fp.arm.misc")
+                && OpenYsmAnimationControllerRegistry.namedParallelSlots(arm, "fp.arm.parallel")
+                    .equals(List.of("wave")),
+                "explicit body and arm declarations survive domain-specific discovery");
+            check(OpenYsmAnimationControllerRegistry.get(arrow) != null
+                && OpenYsmAnimationControllerRegistry.get(boat) != null,
+                "sub-model controller tables installed");
+            var bodyPlayback = seedPlayback(main);
+            var armPlayback = seedPlayback(arm);
+            var otherPlayback = seedPlayback(ARM);
+            ClientModelManager.registerAll(first, "o:controller_a", false);
+            check(ClientModelManager.animationStoreFor(main) == oldMain
+                && ClientModelManager.animationStoreFor(arm) == oldArm
+                && !bodyPlayback.lastSelectedAnimation.isEmpty() && !armPlayback.lastSelectedAnimation.isEmpty(),
+                "identical catalog content retains installed stores and playback");
+            ClientModelManager.registerAll(replacement, "o:controller_b", false);
+            check(oldMain.isClosed() && oldArm.isClosed() && !ClientModelManager.isAnimationStoreInstalled(main)
+                && !ClientModelManager.isAnimationStoreInstalled(arm),
+                "new content retires installed stores before demand");
+            check(bodyPlayback.lastSelectedAnimation.isEmpty() && armPlayback.lastSelectedAnimation.isEmpty()
+                && !otherPlayback.lastSelectedAnimation.isEmpty(),
+                "retire both playback domains of only the replaced model");
+            check(OpenYsmAnimationControllerRegistry.get(main) == null
+                && OpenYsmAnimationControllerRegistry.get(arrow) == null
+                && OpenYsmAnimationControllerRegistry.get(boat) == null,
+                "replacement drops player and sub-model declarations");
+            ClientModelManager.ensureAnimations(main);
+            ClientModelManager.ensureAnimationsImmediately(main);
+            check(ClientModelManager.animationStoreFor(main).localNames().equals(Set.of("parallel3"))
+                && ClientModelManager.animationStoreFor(arm).localNames().equals(Set.of("parallel0")),
+                "first demand installs only the replacement clips");
+            check(OpenYsmAnimationControllerRegistry.get(main) == null
+                && OpenYsmAnimationControllerRegistry.namedParallelSlots(arm, "fp.arm.parallel").isEmpty(),
+                "clip-only replacement inherits neither controller declarations nor discovered slots");
+        } finally {
+            AnimationProvider.releaseInstalled(main);
+        }
+    }
+
+    /** Exercise both id-keyed runtimes without constructing a world or adding a production test hook. */
+    @SuppressWarnings("unchecked")
+    private static RuntimeState seedPlayback(ResourceLocation id) throws ReflectiveOperationException {
+        var runtime = OpenYsmPlayerControllerRuntime.class;
+        var states = runtime.getDeclaredField("STATES");
+        states.setAccessible(true);
+        var key = Class.forName(runtime.getName() + "$StateKey")
+            .getDeclaredConstructor(UUID.class, ResourceLocation.class, String.class, String.class);
+        key.setAccessible(true);
+        var playback = new RuntimeState();
+        playback.lastSelectedAnimation = "selected";
+        var target = (Map<Object, RuntimeState>) states.get(null);
+        target.put(key.newInstance(new UUID(0, 1), id, "slot", "slot"), playback);
+        return playback;
     }
 
     private static void order(AnimationData data, String... names) {

@@ -21,10 +21,10 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  * domain instead of the main one, with its own controller set and its own per-frame tick.
  *
  * <p>
- * Upstream separates the two the same way: a {@code player} render target keeps a second animation store for its
- * {@code fp_arm} set ({@code model/resource/client/render/ModelRenderTargetLoader.java:251-253}), and its
- * {@code CustomFirstPersonArmEntity} answers {@code getAnimation(name)} from that store rather than from the model's
- * own ({@code client/entity/CustomFirstPersonArmEntity.java:88-91}). The port has one animation file per domain keyed
+ * Upstream pairs the main and arm resources on the player target
+ * ({@code model/resource/client/render/ModelRenderTargetLoader.java:575-591}). The arm reads the paired
+ * {@code fpArmAnimations()} store ({@code client/entity/CustomFirstPersonArmEntity.java:144-145}).
+ * The port has one animation file per domain keyed
  * by id ({@link AnimationDomain}), so the arm's counterpart is an animatable whose animation file id is the model's
  * {@code arm} id - the id its arm geometry already lives under.
  *
@@ -35,6 +35,22 @@ import software.bernie.geckolib3.resource.GeckoLibCache;
  */
 public class CustomFirstPersonArmEntity extends CustomPlayerEntity {
 
+    // The renderer supplies the actual 1.7 arm geometry/animation key alongside the body binding.
+    // A key conveys no readiness. tickFirstPersonArm still resolves the current geometry on every draw.
+    private ResourceLocation suppliedArm;
+
+    /** Bind the arm key the renderer just resolved and its corresponding body key for this draw. */
+    public void setArmModel(ResourceLocation armModel) {
+        super.setMainModel(AnimationDomain.controllerSetId(armModel, getRequestedMainModel()));
+        suppliedArm = armModel;
+    }
+
+    @Override
+    public void setMainModel(ResourceLocation mainModel) {
+        super.setMainModel(mainModel);
+        suppliedArm = null;
+    }
+
     /**
      * The model's {@code arm} id, which is where the first-person domain's animation file is installed
      * ({@link AnimationDomain#animationFileId}).
@@ -44,6 +60,7 @@ public class CustomFirstPersonArmEntity extends CustomPlayerEntity {
      */
     @Override
     protected ResourceLocation getAnimationFileId() {
+        if (suppliedArm != null) return suppliedArm;
         ResourceLocation mainId = getRequestedMainModel();
         if (mainId == null) {
             return null;

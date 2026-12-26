@@ -68,7 +68,8 @@ public final class MolangSoundContext implements AutoCloseable {
 
     @Override
     public void close() {
-        if (previous == null) CURRENT.remove();
-        else CURRENT.set(previous);
+        // EntityExpressionRuntime.java:462-470 restores the previous owner, including null at
+        // the outermost boundary. Keep the empty thread-local entry between coded predicates.
+        CURRENT.set(previous);
     }
 }

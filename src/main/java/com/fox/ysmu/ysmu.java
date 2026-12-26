@@ -12,6 +12,7 @@ import com.fox.ysmu.model.ModelExportService;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.ServerPreviews;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor;
+import com.fox.ysmu.network.sync.ServerMxcTransfers;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 
@@ -87,6 +88,7 @@ public class ysmu {
             proxy.serverStarting(event);
         } catch (RuntimeException | Error failure) {
             ModelExportService.close();
+            ServerMxcTransfers.clear();
             ServerModelTransferExecutor.stop();
             RuntimeTrace.stopServer(scope);
             throw failure;
@@ -107,6 +109,7 @@ public class ysmu {
         try {
             ModelExportService.close();
             CacheCommand.SERVER.close();
+            ServerMxcTransfers.clear();
             ServerModelTransferExecutor.stop();
             ServerModelManager.cancelPendingReload();
             ServerPreviews.close();

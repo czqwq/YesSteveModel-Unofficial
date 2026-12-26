@@ -126,12 +126,9 @@ final class BitInputStream {
         private int bitsConsumed;
         private boolean overflow;
 
-        public Loader(Object inputBase, long startAddress, long currentAddress, long bits, int bitsConsumed) {
+        public Loader(Object inputBase, long startAddress) {
             this.inputBase = inputBase;
             this.startAddress = startAddress;
-            this.bits = bits;
-            this.currentAddress = currentAddress;
-            this.bitsConsumed = bitsConsumed;
         }
 
         public long getBits() {
@@ -150,7 +147,13 @@ final class BitInputStream {
             return overflow;
         }
 
-        public boolean load() {
+        // Upstream modules/codec/src/codec/zstd.cc:157-164 decodes the whole buffer in one call.
+        // Keep the Java fallback's scratch local to one bit stream and replace all state on each refill.
+        public boolean load(long address, long bitContainer, int consumed) {
+            currentAddress = address;
+            bits = bitContainer;
+            bitsConsumed = consumed;
+            overflow = false;
             if (bitsConsumed > 64) {
                 overflow = true;
                 return true;

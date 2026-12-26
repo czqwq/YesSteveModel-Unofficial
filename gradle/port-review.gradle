@@ -337,7 +337,8 @@ tasks.register('performanceRecordingReport', JavaExec) {
     workingDir = projectDir
     doFirst {
         def dir = file(providers.gradleProperty('performanceCapture').get())
-        args new File(dir, 'client.jfr'), new File(dir, 'performance.tsv'), new File(dir, 'sampling.json')
+        args new File(dir, 'client.jfr'), new File(dir, 'performance.tsv'), new File(dir, 'sampling.json'),
+            providers.gradleProperty('performanceModelCount').getOrElse('3')
     }
 }
 tasks.register('portReviewCheck', JavaExec) {
@@ -414,7 +415,10 @@ def contractStubs = configurations.detachedConfiguration(
 // or a loose output directory supply code that should have been included in the release JAR.
 def contractBundled = ['jackson-', 'commons-compress-', 'xz-', 'commons-codec-', 'concentus-',
                        'semaweave-engine-', 'janino-', 'commons-compiler-']
-def contractHost = mainSources.compileClasspath.filter { File entry ->
+// Upstream expression-verification.gradle:65-72,99-110 separates the host from the shaded mod.
+// GTNH supplies Forge Configuration in patchedMc classes, not in a compileClasspath JAR.
+def hostClasses = extensions.getByType(SourceSetContainer).named('patchedMc').map { it.output.classesDirs }
+def contractHost = files(hostClasses) + mainSources.compileClasspath.filter { File entry ->
     entry.name.endsWith('.jar') && !contractBundled.any { entry.name.startsWith(it) }
 }
 def compileContract = tasks.register('compilePackagedContractCheck', JavaCompile) {
@@ -488,8 +492,23 @@ tasks.register('scanReportCheck', JavaExec) {
 // preferences, extracted JNI libraries or configured model roots.
 [
     globalCacheCheck: 'com.fox.ysmu.model.storage.GlobalCacheCheck',
+    nativeBlake3Check: 'com.fox.ysmu.nativebridge.NativeBlake3Check',
+    derivedStorageWorkCheck: 'com.fox.ysmu.model.storage.DerivedStorageWorkCheck',
     globalCatalogCheck: 'com.fox.ysmu.model.format.GlobalCatalogCheck',
+    managedCatalogCheck: 'com.fox.ysmu.model.storage.ManagedCatalogCheck',
     globalBakeCheck: 'com.fox.ysmu.client.model.GlobalBakeCheck',
+    sourceFingerprintCheck: 'com.fox.ysmu.model.format.SourceFingerprintCheck',
+    folderSourceReuseCheck: 'com.fox.ysmu.model.resource.FolderSourceReuseCheck',
+    modelPreparationLifecycleCheck: 'com.fox.ysmu.client.ModelPreparationLifecycleCheck',
+    assetCacheLifecycleCheck: 'com.fox.ysmu.client.asset.AssetCacheLifecycleCheck',
+    mxcMetadataPrefixCheck: 'com.fox.ysmu.model.resource.mxc.MxcMetadataPrefixCheck',
+    renderTargetChunkPlanCheck: 'com.fox.ysmu.model.resource.mxc.RenderTargetChunkPlanCheck',
+    remoteModelStoreCheck: 'com.fox.ysmu.model.resource.mxc.RemoteModelStoreCheck',
+    mxcAssetPacketCheck: 'com.fox.ysmu.network.message.MxcAssetPacketCheck',
+    mxcPreviewSourceCheck: 'com.fox.ysmu.model.format.MxcPreviewSourceCheck',
+    clientMxcTransfersCheck: 'com.fox.ysmu.client.sync.ClientMxcTransfersCheck',
+    packCoverCheck: 'com.fox.ysmu.client.PackCoverCheck',
+    presentationPageCheck: 'com.fox.ysmu.client.preview.PresentationPageCheck',
     legacyGlobalCacheCheck: 'com.fox.ysmu.network.message.LegacyGlobalCacheCheck',
     legacyAnimationFallbackCheck: 'com.fox.ysmu.model.format.LegacyAnimationFallbackCheck',
     intrinsicDefaultCheck: 'com.fox.ysmu.client.IntrinsicDefaultCheck'
@@ -516,6 +535,7 @@ tasks.register('scanReportCheck', JavaExec) {
     modelAuthorityCheck: 'com.fox.ysmu.network.message.ModelAuthorityCheck',
     modelRestoreCheck: 'com.fox.ysmu.model.ModelRestoreCheck',
     playerControllerCheck: 'com.fox.ysmu.client.animation.controller.PlayerControllerCheck',
+    vanillaPlayerSkinCheck: 'com.fox.ysmu.client.VanillaPlayerSkinCheck',
     modelRetentionCheck: 'com.fox.ysmu.client.ModelRetentionCheck',
     restrictedModelPolicyCheck: 'com.fox.ysmu.model.RestrictedModelPolicyCheck',
     resourceDispatchCheck: 'com.fox.ysmu.network.sync.ResourceDispatchCheck',
@@ -541,4 +561,20 @@ tasks.register('scanReportCheck', JavaExec) {
         if (name in ['mxcExportCheck', 'mxcProgramExportCheck', 'modelExportServiceCheck']) maxHeapSize = '1g'
         workingDir = projectDir
     }
+}
+
+// Resource probes run at enum initialization. Use a separate headless JVM so both the normal and the
+// SSB checks have a single class loader throughout Minecraft's logger initialization and shutdown.
+def ssbFixture = providers.gradleProperty('ssbFixture').orNull
+if (ssbFixture) {
+    def ssbCheck = tasks.register('simpleSkinBackportCheck', JavaExec) {
+        group = 'verification'
+        dependsOn compileReview, 'processResources'
+        def fixture = project.file(ssbFixture)
+        classpath = files(checkClasses, mainSources.output, mainSources.runtimeClasspath, mainSources.compileClasspath, fixture)
+        mainClass.set('com.fox.ysmu.client.VanillaPlayerSkinCheck')
+        args fixture.absolutePath
+        workingDir = projectDir
+    }
+    tasks.named('vanillaPlayerSkinCheck', JavaExec) { dependsOn ssbCheck }
 }

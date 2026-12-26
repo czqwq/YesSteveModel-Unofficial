@@ -3,6 +3,10 @@ package com.fox.ysmu.model.resource.mxc;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.io.Writer;
+import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -15,8 +19,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
+import com.fox.ysmu.model.catalog.ModelScanReport.Diagnostic;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawAnimationFile;
@@ -26,17 +32,21 @@ import com.fox.ysmu.ysmu;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import com.google.gson.stream.JsonWriter;
 
 /**
- * BuiltinModelIndex.java:63-90,241-265,317-365,415-427. The 1.7 builtin index covers folder bytes.
- * Materialize the separate MXC contract from the shipped resources on first use, using the same
- * animation parser and wire writer as the candidate. A server's mutable custom/default is never proof.
+ * BuiltinModelIndex.java:63-90,241-265,317-365,415-427. The 1.7 builtin index covers folder bytes,
+ * so the animation contract is generated separately with the same parser and wire writer as the
+ * candidate. A server's mutable custom/default is never proof.
  */
 public final class DefaultAnimationProfile {
 
     private static final String DEFAULT = "/assets/ysmu/builtin/default/";
     private static final String HISTORY = "/assets/ysmu/default-animation-history.json";
+    static final String INDEX = "/assets/ysmu/default-animation-index.json";
+    private static final int FORMAT_VERSION = 1;
     private static final HexFormat HEX = HexFormat.of();
     private static final Pattern HASH = Pattern.compile("[0-9a-f]{64}");
     private final Map<Key, String> current;
@@ -88,31 +98,55 @@ public final class DefaultAnimationProfile {
      * Only called on newly parsed raw sources, never on a published model or a compiled container.
      */
     public static void filterImported(RawYsmModel model) throws IOException {
-        var profile = builtin();
-        if (profile.profileHash == null) return;
-        var writer = new MxcProgramWriter(model.properties);
-        profile.filterFiles(writer, model.mainEntity.animationFiles, null);
-        profile.filterReplacements(writer, "vehicle", model.vehicles.values());
-        profile.filterReplacements(writer, "projectile", model.projectiles.values());
+        filterImported(model, model.modelId, ignored -> {});
     }
 
-    private void filterReplacements(MxcProgramWriter writer, String kind, Iterable<RawSubEntity> targets)
+    public static void filterImported(RawYsmModel model, String source, Consumer<Diagnostic> diagnostics)
         throws IOException {
+        filterImported(model, source, diagnostics, true);
+    }
+
+    /**
+     * RawModelAssembler.java:256-272,350-365,471-478 and BuiltinModelIndex.java:251-267 filter the
+     * parsed clips and write only the retained ones. The 1.7 folder scanner also keeps the original
+     * bytes for legacy JSON metadata. On a fresh parse every source key and particle flag is already
+     * in the structured file. Leave the bytes untouched and use RawYsmModelAdapter.toLegacyFolderData
+     * if the scan needs that channel, including after a binary write failure.
+     */
+    public static void filterParsedFolder(RawYsmModel model, String source, Consumer<Diagnostic> diagnostics)
+        throws IOException {
+        filterImported(model, source, diagnostics, false);
+    }
+
+    private static void filterImported(RawYsmModel model, String source, Consumer<Diagnostic> diagnostics,
+        boolean updateSourceJson) throws IOException {
+        var profile = builtin();
+        if (profile.profileHash == null) return;
+        // RawModelAssembler.java:471-478,667-669 routes recovered syntax to that model's diagnostics.
+        var writer = new MxcProgramWriter(model.properties, source, diagnostics);
+        profile.filterFiles(writer, model.mainEntity.animationFiles, null, updateSourceJson);
+        profile.filterReplacements(writer, "vehicle", model.vehicles.values(), updateSourceJson);
+        profile.filterReplacements(writer, "projectile", model.projectiles.values(), updateSourceJson);
+    }
+
+    private void filterReplacements(MxcProgramWriter writer, String kind, Iterable<RawSubEntity> targets,
+        boolean updateSourceJson) throws IOException {
         for (var target : targets) {
             if (target.animationFiles.isEmpty() || target.matchIds == null || target.matchIds.length == 0) continue;
-            filterFiles(writer, target.animationFiles, replacementDomain(kind, Arrays.asList(target.matchIds)));
+            String domain = replacementDomain(kind, Arrays.asList(target.matchIds));
+            filterFiles(writer, target.animationFiles, domain, updateSourceJson);
         }
     }
 
-    private void filterFiles(MxcProgramWriter writer, Map<String, RawAnimationFile> files, String replacementDomain)
-        throws IOException {
+    private void filterFiles(MxcProgramWriter writer, Map<String, RawAnimationFile> files, String replacementDomain,
+        boolean updateSourceJson) throws IOException {
         var entries = files.entrySet()
             .iterator();
         while (entries.hasNext()) {
             var entry = entries.next();
             String set = replacementDomain == null ? entry.getKey() : "main";
             String domain = replacementDomain == null ? playerDomain(set) : replacementDomain;
-            filterFile(writer, domain, set, entry.getValue());
+            filterFile(writer, domain, set, entry.getValue(), updateSourceJson);
             if (entry.getValue().animations.isEmpty()) entries.remove();
         }
     }
@@ -127,15 +161,15 @@ public final class DefaultAnimationProfile {
             var file = YSMFolderDeserializer.parseAnimations(source, false);
             file.sourceJson = source;
             String domain = replacementDomain == null ? playerDomain(set) : replacementDomain;
-            profile.filterFile(new MxcProgramWriter(new RawProperties()), domain, set, file);
+            profile.filterFile(new MxcProgramWriter(new RawProperties()), domain, set, file, true);
             return file.animations.isEmpty() ? null : file.sourceJson;
         } catch (IOException | RuntimeException malformed) {
             return source;
         }
     }
 
-    private void filterFile(MxcProgramWriter writer, String domain, String set, RawAnimationFile file)
-        throws IOException {
+    private void filterFile(MxcProgramWriter writer, String domain, String set, RawAnimationFile file,
+        boolean updateSourceJson) throws IOException {
         JsonObject source = null;
         boolean changed = false;
         var clips = file.animations.values()
@@ -145,11 +179,12 @@ public final class DefaultAnimationProfile {
             if (!accepted.containsKey(new Key(domain, clip.name))) continue;
             // AnimationProto has no fields for the 1.7 engine's playback overrides or JSON particle
             // keyframes. Its hash alone cannot establish equivalence for a clip using those extensions.
-            if (clip.animSpeed != null || clip.animTimeUpdate != null) continue;
-            byte[] payload = writer.animation(clip, set + "#animation/" + clip.name)
+            if (clip.animSpeed != null || clip.animTimeUpdate != null || clip.hasParticleEffects) continue;
+            byte[] payload = writer.animation(clip, MxcProgramWriter.animationPath(file, set, clip.name))
                 .encode();
             if (!accepts(domain, clip.name, payload)) continue;
-            if (file.sourceJson != null) {
+            // A general caller may have supplied source JSON independently of the parsed fields.
+            if (updateSourceJson && file.sourceJson != null) {
                 if (source == null) source = json(file.sourceJson);
                 var animations = source.getAsJsonObject("animations");
                 var original = animations.get(clip.name);
@@ -162,8 +197,7 @@ public final class DefaultAnimationProfile {
             clips.remove();
             changed = true;
         }
-        // RawYsmModelAdapter.putAnimationFile preserves source metadata for the JSON channel. Keep
-        // that representation in sync so a mixed file cannot reintroduce a removed clip.
+        // General imports and flat file lists expose these bytes directly to their callers.
         if (changed && source != null) file.sourceJson = source.toString()
             .getBytes(StandardCharsets.UTF_8);
     }
@@ -175,7 +209,7 @@ public final class DefaultAnimationProfile {
     public static void requireCurrent(RawYsmModel model) throws IOException {
         var profile = builtin();
         if (profile.profileHash == null) throw new IOException("Builtin animation index unavailable");
-        var writer = new MxcProgramWriter(model.properties);
+        var writer = new MxcProgramWriter(model);
         for (var entry : model.mainEntity.animationFiles.entrySet()) {
             profile.requireCurrent(writer, playerDomain(entry.getKey()), entry.getKey(), entry.getValue());
         }
@@ -199,7 +233,7 @@ public final class DefaultAnimationProfile {
         throws IOException {
         for (var animation : file.animations.values()) {
             var key = new Key(domain, animation.name);
-            byte[] payload = writer.animation(animation, set + "#animation/" + animation.name)
+            byte[] payload = writer.animation(animation, MxcProgramWriter.animationPath(file, set, animation.name))
                 .encode();
             if (!isCurrent(key, payload)) throw new IOException("Builtin default animation hash mismatch: " + key);
         }
@@ -251,60 +285,79 @@ public final class DefaultAnimationProfile {
 
     private static DefaultAnimationProfile load() {
         try {
-            var manifest = json(resource(DEFAULT + "ysm.json"));
-            var properties = manifest.getAsJsonObject("properties");
-            var raw = new RawProperties();
-            // RawModelAssembler.java:86,127-131 and ModelProperties.java:43-44,63-64.
-            if (properties != null) {
-                var origin = properties.get(properties.has("origin_ver") ? "origin_ver" : "originVer");
-                if (origin != null && !origin.isJsonNull()
-                    && !origin.getAsString()
-                        .isBlank()) {
-                    raw.originVer = origin.getAsString();
-                }
-                var merge = properties.get("merge_multiline_expr");
-                if (merge != null && !merge.isJsonNull()) raw.mergeMultilineExpr = merge.getAsBoolean();
-            }
-            var writer = new MxcProgramWriter(raw);
-            var files = manifest.getAsJsonObject("files");
-            var current = new TreeMap<Key, String>();
-            // RawModelAssembler.java:66-67,256-274 selects only supported sets, just like the folder reader.
-            var animations = files.getAsJsonObject("player")
-                .getAsJsonObject("animation");
-            if (animations != null) {
-                for (String set : YSMFolderDeserializer.PLAYER_MAIN_ANIMATION_TYPES) {
-                    var path = animations.get(set);
-                    if (path == null || path.isJsonNull()) continue;
-                    collect(current, playerDomain(set), path.getAsString(), raw, writer);
-                }
-            }
-            for (String kind : Set.of("vehicle", "projectile")) {
-                var targets = files.get(kind + "s");
-                if (targets == null || targets.isJsonNull()) continue;
-                // ModelFilesWarper.java:58-81,94-101. The object key appends one match, even when
-                // the target already declares a match list. Array elements use only their own list.
-                if (targets.isJsonObject()) {
-                    for (var entry : targets.getAsJsonObject()
-                        .entrySet()) {
-                        collectReplacement(current, kind, entry.getValue(), entry.getKey(), raw, writer);
-                    }
-                } else {
-                    for (var element : targets.getAsJsonArray()) {
-                        collectReplacement(current, kind, element, null, raw, writer);
-                    }
-                }
-            }
-            // RawModelAssembler.java:319-323. The deprecated standalone target has its own match
-            // vector and is additional to the projectiles list, without an implicit object key.
-            if (files.has("arrow")) collectReplacement(current, "projectile", files.get("arrow"), null, raw, writer);
-            var profile = new DefaultAnimationProfile(current, readHistory());
-            ysmu.LOG.info("MXC default animation profile {} ({} clips)", profile.profileHash, current.size());
+            var profile = load(DefaultAnimationProfile.class.getResource(INDEX));
+            ysmu.LOG.info("MXC default animation profile {} ({} clips)", profile.profileHash, profile.current.size());
             return profile;
         } catch (IOException | RuntimeException failure) {
             // Same recovery as the legacy builtin index. No contract means no safe removals.
             ysmu.LOG.warn("Cannot verify built-in animations, disabling remote catalogs and retaining clips", failure);
             return new DefaultAnimationProfile();
         }
+    }
+
+    // ModelSystem.java:55-69. Do not recover from a broken production index by trusting the raw
+    // files it was meant to check. A direct 1.7 IDE launch may skip processResources altogether.
+    private static DefaultAnimationProfile load(URL index) throws IOException {
+        if (index == null) {
+            var manifest = DefaultAnimationProfile.class.getResource(DEFAULT + "ysm.json");
+            if (manifest != null && "file".equals(manifest.getProtocol())) return materialize();
+            throw new IOException("Missing " + INDEX);
+        }
+        try (var reader = new InputStreamReader(index.openStream(), StandardCharsets.UTF_8)) {
+            return readIndex(reader);
+        }
+    }
+
+    // BuiltinModelMaterializer.java:125-145. Only the build and unprocessed resource directories
+    // need to parse and compile the builtin clips to produce the profile.
+    static DefaultAnimationProfile materialize() throws IOException {
+        var manifest = json(resource(DEFAULT + "ysm.json"));
+        var properties = manifest.getAsJsonObject("properties");
+        var raw = new RawProperties();
+        // RawModelAssembler.java:86,127-131 and ModelProperties.java:43-44,63-64.
+        if (properties != null) {
+            var origin = properties.get(properties.has("origin_ver") ? "origin_ver" : "originVer");
+            if (origin != null && !origin.isJsonNull()
+                && !origin.getAsString()
+                    .isBlank()) {
+                raw.originVer = origin.getAsString();
+            }
+            var merge = properties.get("merge_multiline_expr");
+            if (merge != null && !merge.isJsonNull()) raw.mergeMultilineExpr = merge.getAsBoolean();
+        }
+        var writer = new MxcProgramWriter(raw);
+        var files = manifest.getAsJsonObject("files");
+        var current = new TreeMap<Key, String>();
+        // RawModelAssembler.java:66-67,256-274 selects only supported sets, just like the folder reader.
+        var animations = files.getAsJsonObject("player")
+            .getAsJsonObject("animation");
+        if (animations != null) {
+            for (String set : YSMFolderDeserializer.PLAYER_MAIN_ANIMATION_TYPES) {
+                var path = animations.get(set);
+                if (path == null || path.isJsonNull()) continue;
+                collect(current, playerDomain(set), path.getAsString(), raw, writer);
+            }
+        }
+        for (String kind : Set.of("vehicle", "projectile")) {
+            var targets = files.get(kind + "s");
+            if (targets == null || targets.isJsonNull()) continue;
+            // ModelFilesWarper.java:58-81,94-101. The object key appends one match, even when
+            // the target already declares a match list. Array elements use only their own list.
+            if (targets.isJsonObject()) {
+                for (var entry : targets.getAsJsonObject()
+                    .entrySet()) {
+                    collectReplacement(current, kind, entry.getValue(), entry.getKey(), raw, writer);
+                }
+            } else {
+                for (var element : targets.getAsJsonArray()) {
+                    collectReplacement(current, kind, element, null, raw, writer);
+                }
+            }
+        }
+        // RawModelAssembler.java:319-323. The deprecated standalone target has its own match
+        // vector and is additional to the projectiles list, without an implicit object key.
+        if (files.has("arrow")) collectReplacement(current, "projectile", files.get("arrow"), null, raw, writer);
+        return new DefaultAnimationProfile(current, readHistory());
     }
 
     // BuiltinModelIndex.java:317-325. Only the history file is optional. Malformed files still fail.
@@ -369,8 +422,94 @@ public final class DefaultAnimationProfile {
         currentSummary = new byte[0];
     }
 
+    // BuiltinModelIndex.java:99-114,160-172,367-413. Only a canonical, internally consistent
+    // contract can be used to drop clips or advertise the current table to the other endpoint.
+    static DefaultAnimationProfile readIndex(Reader input) throws IOException {
+        JsonElement document;
+        try {
+            document = new JsonParser().parse(input);
+        } catch (JsonParseException failure) {
+            throw new IOException("Invalid builtin animation index JSON", failure);
+        }
+        if (!document.isJsonObject()) throw new IOException("Invalid builtin animation index");
+        var root = document.getAsJsonObject();
+        var version = root.get("formatVersion");
+        var animations = root.get("defaultAnimations");
+        if (root.entrySet()
+            .size() != 3 || version == null
+            || !version.isJsonPrimitive()
+            || !version.getAsJsonPrimitive()
+                .isNumber()
+            || !Integer.toString(FORMAT_VERSION)
+                .equals(version.getAsString())
+            || animations == null
+            || !animations.isJsonArray()) {
+            throw new IOException("Invalid builtin animation index format");
+        }
+        var current = new TreeMap<Key, String>();
+        var entries = new TreeMap<Key, Set<String>>();
+        for (var item : animations.getAsJsonArray()) {
+            if (!item.isJsonObject()) throw new IOException("Invalid builtin animation entry");
+            var entry = item.getAsJsonObject();
+            var key = readKey(entry);
+            if (entry.entrySet()
+                .size() != 4
+                || (!entries.isEmpty() && entries.lastKey()
+                    .compareTo(key) >= 0)) {
+                throw new IOException("Invalid, duplicate or unordered builtin animation " + key);
+            }
+            String hash = string(entry.get("currentPayloadHash"));
+            var hashes = new TreeSet<String>();
+            readHashes(entry.get("acceptedPayloadHashes"), key, hashes, true);
+            if (!hashes.contains(hash)) throw new IOException("Missing current animation hash " + key);
+            current.put(key, hash);
+            entries.put(key, hashes);
+        }
+        var profile = new DefaultAnimationProfile(current, entries);
+        if (!profile.profileHash.equals(string(root.get("dedupProfileHash")))) {
+            throw new IOException("Builtin animation dedup profile hash mismatch");
+        }
+        return profile;
+    }
+
+    // BuiltinModelIndex.java:182-213. Map.copyOf and Set.copyOf do not preserve iteration order.
+    void writeIndex(Writer output) throws IOException {
+        var writer = new JsonWriter(output);
+        writer.setIndent("  ");
+        writer.beginObject();
+        writer.name("formatVersion")
+            .value(FORMAT_VERSION);
+        writer.name("defaultAnimations")
+            .beginArray();
+        for (var entry : new TreeMap<>(current).entrySet()) {
+            var key = entry.getKey();
+            writer.beginObject();
+            writer.name("domain")
+                .value(key.domain());
+            writer.name("name")
+                .value(key.name());
+            writer.name("currentPayloadHash")
+                .value(entry.getValue());
+            writer.name("acceptedPayloadHashes")
+                .beginArray();
+            for (String hash : new TreeSet<>(accepted.get(key))) writer.value(hash);
+            writer.endArray();
+            writer.endObject();
+        }
+        writer.endArray();
+        writer.name("dedupProfileHash")
+            .value(profileHash);
+        writer.endObject();
+        writer.flush();
+        output.write('\n');
+    }
+
     DefaultAnimationProfile(Map<Key, String> current, JsonObject history) throws IOException {
-        this.current = Map.copyOf(current);
+        this(current, mergeHistory(current, history));
+    }
+
+    private static TreeMap<Key, Set<String>> mergeHistory(Map<Key, String> current, JsonObject history)
+        throws IOException {
         var entries = new TreeMap<Key, Set<String>>();
         // BuiltinModelIndex.java:39,343-361,404-413 accepts only canonical lowercase 256-bit hashes.
         for (var item : current.entrySet()) {
@@ -388,31 +527,51 @@ public final class DefaultAnimationProfile {
         for (var item : history.getAsJsonArray("animations")) {
             if (!item.isJsonObject()) throw new IOException("Invalid animation history entry");
             var entry = item.getAsJsonObject();
-            var key = new Key(string(entry.get("domain")), string(entry.get("name")));
+            var key = readKey(entry);
             var hashes = entries.get(key);
             if (entry.entrySet()
-                .size() != 3 || !entry.has("payloadHashes")
-                || !entry.get("payloadHashes")
-                    .isJsonArray()
-                || hashes == null
+                .size() != 3 || hashes == null
                 || (previous != null && previous.compareTo(key) >= 0)) {
                 throw new IOException("Unknown, duplicate or unordered animation history " + key);
             }
             previous = key;
-            for (var hash : entry.getAsJsonArray("payloadHashes")) {
-                String text = string(hash);
-                if (!HASH.matcher(text)
-                    .matches() || !hashes.add(text)) {
-                    throw new IOException("Invalid or duplicate history hash " + key);
-                }
-            }
+            readHashes(entry.get("payloadHashes"), key, hashes, false);
         }
+        current.forEach(
+            (key, hash) -> entries.get(key)
+                .add(hash));
+        return entries;
+    }
+
+    private static Key readKey(JsonObject entry) throws IOException {
+        try {
+            return new Key(string(entry.get("domain")), string(entry.get("name")));
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Invalid default animation key", failure);
+        }
+    }
+
+    private static void readHashes(JsonElement values, Key key, Set<String> hashes, boolean ordered)
+        throws IOException {
+        if (values == null || !values.isJsonArray()) throw new IOException("Invalid animation hashes " + key);
+        String previous = null;
+        for (var value : values.getAsJsonArray()) {
+            String hash = string(value);
+            if (!HASH.matcher(hash)
+                .matches() || !hashes.add(hash) || (ordered && previous != null && previous.compareTo(hash) >= 0)) {
+                throw new IOException("Invalid, duplicate or unordered animation hash " + key);
+            }
+            previous = hash;
+        }
+    }
+
+    private DefaultAnimationProfile(Map<Key, String> current, TreeMap<Key, Set<String>> entries) throws IOException {
+        this.current = Map.copyOf(current);
         var profile = new ByteArrayOutputStream();
         var merged = new HashMap<Key, Set<String>>();
         for (var item : entries.entrySet()) {
             var key = item.getKey();
             var hashes = item.getValue();
-            hashes.add(current.get(key));
             merged.put(key, Set.copyOf(hashes));
             profile.write(
                 key.domain()
@@ -433,7 +592,7 @@ public final class DefaultAnimationProfile {
         if (field == null || !field.isJsonPrimitive()
             || !field.getAsJsonPrimitive()
                 .isString()) {
-            throw new IOException("Invalid animation history text");
+            throw new IOException("Invalid default animation text");
         }
         return field.getAsString();
     }

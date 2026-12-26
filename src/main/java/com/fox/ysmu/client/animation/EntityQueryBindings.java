@@ -130,9 +130,8 @@ public final class EntityQueryBindings {
         parser.setValue("query.body_y_rotation", () -> (double) MathHelper.wrapAngleTo180_float(entity.rotationYaw));
         parser.setValue("query.is_swimming", () -> MolangUtils.booleanToFloat(entity.isInWater()));
         parser.setValue("ysm.is_passenger", () -> MolangUtils.booleanToFloat(entity.isRiding()));
-        // Upstream QueryBinding.java:67 uses the camera position and the context entity's current origin, not
-        // the camera entity's origin. Keep the existing player calculation; sub-entities use the same camera helper.
-        parser.setValue("query.distance_from_camera", () -> CameraDistanceQuery.forEntity(entity, partialTicks));
+        // RenderBuiltins.java:79-84 uses the same camera for players, vehicles and projectiles.
+        parser.setValue("query.distance_from_camera", () -> CameraDistanceQuery.forEntity(entity));
 
         // Movement. The per-tick deltas, because 1.7.10 does not sync motionX/Z for a living entity and the port's
         // own remote-player branch reads the same deltas for exactly that reason

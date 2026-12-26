@@ -69,7 +69,8 @@ import com.fox.ysmu.ysmu;
  *
  * <h3>Safety</h3>
  * <ul>
- * <li>The holder is stored <b>here and only here</b>. Dropping it in {@link #clear} makes it unreachable, so
+ * <li>Until publication the candidate also owns its bindings through {@link UploadBatch}. After commit only
+ * this registry holds them. Dropping a holder in {@link #clear} makes it unreachable, so
  * {@code Cleaner}'s callback fires - the mechanism's own trigger - and the explicit
  * {@link CustomTextureManager#release} in {@link #clear} is upstream's second trigger, not a replacement
  * for it.</li>
@@ -115,6 +116,41 @@ public final class ModelTextureRegistry {
     private ModelTextureRegistry() {}
 
     /**
+     * ModelRenderTargetLoader.java:691-745 and HostTexturePublisher.java:27-54. A candidate owns the
+     * bindings until the target adopts them. The 1.7 uploader may span several ticks and reuses model ids,
+     * so retire only the exact registrations still owned by this candidate, including an unpublished default.
+     */
+    public static final class UploadBatch implements AutoCloseable {
+
+        private final List<TextureHolder> bindings;
+
+        public UploadBatch(int count) {
+            bindings = new ArrayList<>(count);
+        }
+
+        public void register(ResourceLocation id, OuterFileTexture texture) {
+            TextureHolder binding = ModelTextureRegistry.register(id, texture);
+            if (binding == null) throw new IllegalArgumentException("Invalid model texture binding");
+            bindings.add(binding);
+        }
+
+        /** The published target now owns the registrations through TEXTURES. */
+        public void commit() {
+            bindings.clear();
+        }
+
+        @Override
+        public void close() {
+            if (bindings.isEmpty()) return;
+            for (TextureHolder binding : bindings) {
+                Holder current = TEXTURES.get(binding.id());
+                if (current != null && current.holder == binding) release(binding.id(), current);
+            }
+            bindings.clear();
+        }
+    }
+
+    /**
      * Registers one model texture under the model's own texture {@code id}, returning its holder.
      *
      * <p>
@@ -154,9 +190,24 @@ public final class ModelTextureRegistry {
         // The id goes with the texture: the platform must publish this texture under the id every bind site uses
         // (the model's own texture id), not under a synthetic per-registration one - see CustomTextureManager's
         // "The registration id" section.
-        TextureHolder holder = CustomTextureManager.register(texture, id);
-        TEXTURES.put(id, new Holder(texture, holder));
-        return holder;
+        try {
+            TextureHolder holder = CustomTextureManager.register(texture, id);
+            TEXTURES.put(id, new Holder(texture, holder));
+            return holder;
+        } catch (RuntimeException | Error failure) {
+            // HostTexturePublisher.java:82-102. TextureManager.java:87-114 may throw after allocating a
+            // GL name but before installing a mapping. The batch cannot close a binding it never received.
+            try {
+                if (texture instanceof OuterFileTexture outer) {
+                    outer.forgetGpuAccounting();
+                    outer.deleteGlTexture();
+                }
+                CustomTextureManager.release(texture);
+            } catch (RuntimeException | Error cleanupFailure) {
+                if (cleanupFailure != failure) failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
     }
 
     /**

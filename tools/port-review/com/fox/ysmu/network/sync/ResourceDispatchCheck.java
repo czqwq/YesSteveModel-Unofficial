@@ -12,11 +12,24 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.model.preview.PreviewKey;
+import com.fox.ysmu.model.resource.mxc.MxcContainer.Chunk;
+import com.fox.ysmu.network.message.MxcAssetPacket;
+import com.fox.ysmu.network.message.MxcAssetPacket.Identity;
+import com.fox.ysmu.network.message.MxcAssetPacket.Page;
+import com.fox.ysmu.network.message.MxcAssetPacket.Part;
+import com.fox.ysmu.network.message.MxcAssetPacket.Response;
+import com.fox.ysmu.network.message.S2COpenYsmCacheFragment;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Fragment;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Settings;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.TransferJob;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Transport;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Worker;
+
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.ReferenceCountUtil;
 
 /** ResourceDispatchWorker.java:93-158,230-370,441-481,582-616. Visits exercise the production worker. */
 public final class ResourceDispatchCheck {
@@ -26,7 +39,12 @@ public final class ResourceDispatchCheck {
         settings();
         resync();
         atomicAndFair();
+        queuedBytes();
+        mxcEstimates();
+        ServerMxcPrefixCheck.run();
+        openYsmEstimates();
         pressure();
+        estimateAndRecheck();
         lifecycle();
         deferred();
         threaded();
@@ -110,6 +128,88 @@ public final class ResourceDispatchCheck {
         check(denied.closed == 0 && denied.sent == 0, "Rejected jobs never sent or closed by worker");
     }
 
+    // ForgeTransportPort.java:35-39. The 1.7 adapter must read queued bytes before isWritable changes.
+    private static void queuedBytes() {
+        var channel = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+        try {
+            var buffer = channel.unsafe().outboundBuffer();
+            check(ServerModelTransferExecutor.pendingBytes(null) == 0
+                && ServerModelTransferExecutor.pendingBytes(buffer) == 0, "Empty or detached outbound buffer");
+            channel.write(Unpooled.buffer(1234).writeZero(1234));
+            check(channel.isWritable() && ServerModelTransferExecutor.pendingBytes(buffer) >= 1234,
+                "Unflushed bytes on the actual 1.7 transport");
+            channel.flush();
+            check(ServerModelTransferExecutor.pendingBytes(buffer) == 0, "Flush clears the pending count");
+        } finally {
+            channel.finish();
+            Object item;
+            while ((item = channel.readOutbound()) != null) ReferenceCountUtil.release(item);
+        }
+    }
+
+    private static void mxcEstimates() {
+        var key = new PreviewKey("fixture", "o:5:123abc");
+        var identity = new Identity("Tester/Character@1.2.3", "a7".repeat(32), 2048);
+        var prefix = new Page(1, key, identity, List.of());
+        int header = MxcAssetPacket.REPLY_OVERHEAD;
+        int limit = MxcAssetPacket.FRAGMENT_BYTES;
+        check(ServerMxcTransfers.estimateFrameBytes(prefix, 0, 0, header + 50) == header + 50
+            && ServerMxcTransfers.estimateFrameBytes(prefix, 0, 2047, header + 50) == header + 1,
+            "Prefix sizing uses only the known metadata length and the current transport budget");
+        var first = new Chunk("a", "", 0, limit + 9, 0, 0, 0, new byte[32]);
+        var second = new Chunk("b", "", 0, 71, 0, 0, 0, new byte[32]);
+        var page = new Page(2, key, identity, List.of(first, second));
+        check(ServerMxcTransfers.estimateFrameBytes(page, 0, 0, 2 * limit) == header + limit
+            && ServerMxcTransfers.estimateFrameBytes(page, 0, limit, 2 * limit) == header + 9,
+            "MXC fragment cap and short last slice");
+        int estimate = ServerMxcTransfers.estimateFrameBytes(page, 1, 0, 2 * limit);
+        var packet = new Response(new Part(page.id(), 1, 0, true, new byte[71]), new OpenYsmAssetChannel(new byte[56]));
+        check(estimate == header + 71 && packet.framedBytes() <= estimate && packet.framedBytes() > 71,
+            "Next member reserves the longest possible random envelope");
+        check(ServerMxcTransfers.estimateFrameBytes(page, 0, 0, header) == 0,
+            "An unusable transport proceeds to the builder's terminal failure");
+    }
+
+    private static void openYsmEstimates() {
+        int high = 65536;
+        int payload = high - 1024;
+        check(OpenYsmModelSyncServer.onDemandLength(high, 1_000_000) == payload
+            && OpenYsmModelSyncServer.onDemandLength(high, 7) == 7
+            && OpenYsmModelSyncServer.onDemandLength(high * 2, 1_000_000) == high
+            && OpenYsmModelSyncServer.onDemandLength(1024, 7) == 0,
+            "On-demand preflight preserves the original 1.7 slice reserve, cap and short tail");
+        var wire = Unpooled.buffer();
+        try {
+            for (String id : List.of("a", "m".repeat(127), "m".repeat(128), "模".repeat(256), "🌸".repeat(128))) {
+                for (int length : new int[] {0, 7, payload}) {
+                    int status = length == 0 ? S2COpenYsmCacheFragment.STATUS_FAILED : S2COpenYsmCacheFragment.STATUS_DATA;
+                    var message = new S2COpenYsmCacheFragment(1, id, 23, 45, status, length, 0, new byte[length]);
+                    message.toBytes(wire.clear());
+                    int actual = wire.readableBytes() + 1;
+                    check(OpenYsmModelSyncServer.onDemandFrameBytes(id, length) == actual && actual <= high,
+                        "On-demand charge includes discriminator, actual variable UTF-8 header and payload");
+                }
+            }
+        } finally {
+            wire.release();
+        }
+        boolean low = Config.LOW_BANDWIDTH_USAGE;
+        try {
+            Config.LOW_BANDWIDTH_USAGE = false;
+            check(OpenYsmModelSyncServer.packet05Length(high, 1_000_000) == high - 118
+                && OpenYsmModelSyncServer.packet05Length(high, 14) == 14
+                && OpenYsmModelSyncServer.packet05Length(high, 0) == 0
+                && OpenYsmModelSyncServer.packet05Length(118, 100) == 0
+                && OpenYsmModelSyncServer.packet05Length(2_000_000, 3_000_000) == 1_900_000,
+                "Packet 05 preserves the maximum random header reserve, remaining bytes and cap");
+            Config.LOW_BANDWIDTH_USAGE = true;
+            check(OpenYsmModelSyncServer.packet05Length(high, 1_000_000) == 8192,
+                "Packet 05 uses a single low bandwidth slice before touching a file");
+        } finally {
+            Config.LOW_BANDWIDTH_USAGE = low;
+        }
+    }
+
     private static void pressure() {
         var test = new Fixture();
         var a = new Port();
@@ -126,11 +226,14 @@ public final class ResourceDispatchCheck {
             a.writable = true;
             a.pending = a.high - 9;
             worker.dispatchOnce();
-            check(job.built == 1 && job.sent == 0, "Pending bytes block submission");
+            check(job.built == 0 && job.sent == 0, "Pending bytes prevent a read or encoding");
+            test.retry();
+            worker.dispatchOnce();
+            check(job.built == 0 && !worker.dispatchOnce(), "Repeated pressure cannot trigger busy encoding");
             test.retry();
             a.pending = a.high - 10;
             worker.dispatchOnce();
-            check(job.sent == 2 && job.built == 3 && job.closed == 1, "Retry rebuilds same cursor");
+            check(job.sent == 2 && job.built == 2 && job.closed == 1, "Exact fit builds each cursor only once");
             a.high = 9;
             a.pending = 0;
             var over = test.job("oversize", 1);
@@ -139,6 +242,7 @@ public final class ResourceDispatchCheck {
             check(over.failed == 1 && over.closed == 1 && over.sent == 0, "Frame exceeding high mark fails");
             a.high = 100;
             var limited = test.job("rate", 2);
+            limited.estimate = 50;
             test.settings.set(new Settings(2, 3, 100000));
             worker.enqueue(a, List.of(limited));
             worker.enqueue(b, List.of(test.job("next", 1)));
@@ -148,7 +252,60 @@ public final class ResourceDispatchCheck {
             test.clock.addAndGet(99999);
             check(!worker.dispatchOnce(), "Byte clock too early");
             test.clock.incrementAndGet();
-            check(worker.dispatchOnce() && limited.sent == 2, "Clock expires at the computed instant");
+            check(worker.dispatchOnce() && limited.sent == 2, "Clock charges 10 actual bytes despite a 50-byte estimate");
+        }
+    }
+
+    // ResourceDispatchWorker.java:279-324. Limits can change while a producer reads the current slice.
+    private static void estimateAndRecheck() {
+        var test = new Fixture();
+        var port = new Port();
+        try (var worker = test.worker()) {
+            var job = test.job("head", 1);
+            var tail = test.job("tail", 1);
+            job.estimate = -1;
+            worker.enqueue(port, List.of(job, tail));
+            check(worker.dispatchOnce() && job.built == 0 && tail.built == 0 && !worker.dispatchOnce(),
+                "Unavailable estimate yields and holds the FIFO");
+            test.retry();
+            job.estimate = 10;
+            port.pending = -1;
+            check(worker.dispatchOnce() && job.built == 0 && !worker.dispatchOnce(),
+                "Invalid pending count cannot grant a write");
+            test.retry();
+            port.pending = 0;
+            job.afterBuild = () -> port.pending = 91;
+            worker.dispatchOnce();
+            check(job.built == 1 && job.sent == 0 && job.closed == 0 && tail.built == 0,
+                "Pressure rising during a build defers the same cursor");
+            test.retry();
+            job.afterBuild = null;
+            worker.dispatchOnce();
+            check(job.built == 1 && tail.built == 0, "Stable pressure skips subsequent builds");
+            test.retry();
+            port.pending = 90;
+            job.estimate = Long.MAX_VALUE;
+            check(worker.dispatchOnce() && job.sent == 1 && job.built == 2 && tail.built == 0,
+                "An estimate above the entire water mark still gets a real check");
+            check(worker.dispatchOnce() && test.sent.equals(List.of("head", "tail")), "Retry preserves FIFO order");
+
+            var unknown = test.job("unknown", 1);
+            unknown.estimate = 0;
+            port.pending = 91;
+            worker.enqueue(port, List.of(unknown));
+            check(worker.dispatchOnce() && unknown.built == 1 && unknown.sent == 0,
+                "Default unknown estimate still enforces the real frame size");
+            unknown.cancelled = true;
+            test.retry();
+            check(worker.dispatchOnce() && unknown.closed == 1 && unknown.built == 1 && unknown.sent == 0,
+                "Cancellation retires the retry without rebuilding or charging");
+
+            var wide = test.job("wide", 1);
+            port.high = ServerModelTransferExecutor.MAX_FRAME_BYTES + 100;
+            port.pending = port.high - 10;
+            worker.enqueue(port, List.of(wide));
+            check(worker.dispatchOnce() && wide.sent == 1 && wide.limit == ServerModelTransferExecutor.MAX_FRAME_BYTES,
+                "Protocol frame cap does not reduce a larger transport water mark");
         }
     }
 
@@ -210,6 +367,13 @@ public final class ResourceDispatchCheck {
             var files = test.job("file", 1);
             worker.enqueue(port, List.of(reply));
             worker.enqueue(port, List.of(files));
+            port.pending = 91;
+            worker.dispatchOnce();
+            test.server.removeFirst().run();
+            check(reply.built == 0 && files.built == 0 && !worker.dispatchOnce(),
+                "A blocked server visit does not prepare a frame or let a file overtake it");
+            test.retry();
+            port.pending = 0;
             worker.dispatchOnce();
             test.server.removeFirst().run();
             check(reply.sent == 1 && files.built == 0, "Server visit honors soft limit");
@@ -292,7 +456,9 @@ public final class ResourceDispatchCheck {
         final Fixture test;
         final String name;
         final int count;
-        int sent, built, failed, closed;
+        int sent, built, failed, closed, limit;
+        long estimate = 10;
+        Runnable afterBuild;
         boolean cancelled, deferred, failOnSend;
         CountDownLatch entered, resume;
 
@@ -305,9 +471,15 @@ public final class ResourceDispatchCheck {
         @Override public boolean isCancelled() { return cancelled; }
         @Override public boolean onServerThread() { return deferred; }
 
+        @Override public long estimateFrameBytes(int maxFrameBytes) {
+            limit = maxFrameBytes;
+            return estimate == 0 ? TransferJob.super.estimateFrameBytes(maxFrameBytes) : estimate;
+        }
+
         @Override
         public Fragment buildFragment(int maxFrameBytes) throws Exception {
             built++;
+            if (afterBuild != null) afterBuild.run();
             if (entered != null) {
                 entered.countDown();
                 if (!resume.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Blocked");

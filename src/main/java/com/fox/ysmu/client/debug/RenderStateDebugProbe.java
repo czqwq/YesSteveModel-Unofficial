@@ -6,6 +6,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 import javax.vecmath.Matrix3f;
@@ -28,6 +29,7 @@ import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.client.renderer.FirstPersonHandRenderer;
@@ -70,6 +72,7 @@ final class RenderStateDebugProbe {
         check("native traversal emissive batches", () -> emissive(true, true));
         check("native traversal initially unlit", () -> emissive(true, false));
         check("first opaque material state", this::material);
+        check("layered player skin and rejected draw", this::layeredPlayerSkin);
         check("hurt lightmap and nested state", () -> hurt(mc));
         check("hurt visibility and single overlay", () -> visibility(mc));
         check("pending first-person applied model", () -> appliedArm(mc));
@@ -175,6 +178,37 @@ final class RenderStateDebugProbe {
         OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
     }
 
+    private void layeredPlayerSkin() {
+        var abort = new IllegalStateException("stop before tessellation");
+        var fixture = new FixtureRenderer() {
+
+            @Override
+            public void renderLate(GeoModel model, Object entity, float ticks, float r, float g, float b, float a) {
+                require(GL11.glIsEnabled(GL11.GL_BLEND), "keep translucent skin overlays");
+                require(
+                    GL11.glIsEnabled(GL11.GL_ALPHA_TEST)
+                        && GL11.glGetInteger(GL11.GL_ALPHA_TEST_FUNC) == GL11.GL_GREATER
+                        && GL11.glGetFloat(GL11.GL_ALPHA_TEST_REF) == 0.0F,
+                    "discard transparent skin pixels");
+                require(!GL11.glIsEnabled(GL11.GL_CULL_FACE), "preserve cutout model culling");
+                throw abort;
+            }
+        };
+        try {
+            var skin = new ResourceLocation("textures/entity/player/wide/steve.png");
+            fixture.render(new GeoModel(), null, YsmRenderType.layeredSkin(skin, false), 0, 1, 1, 1, 1);
+            throw new AssertionError("expected draw hook rejection");
+        } catch (IllegalStateException failure) {
+            if (failure != abort) throw failure;
+        }
+        require(
+            GL11.glIsEnabled(GL11.GL_ALPHA_TEST) && GL11.glGetInteger(GL11.GL_ALPHA_TEST_FUNC) == GL11.GL_GREATER
+                && Math.abs(GL11.glGetFloat(GL11.GL_ALPHA_TEST_REF) - 0.1F) < 0.005F
+                && !GL11.glIsEnabled(GL11.GL_BLEND)
+                && GL11.glIsEnabled(GL11.GL_CULL_FACE),
+            "restore host material");
+    }
+
     private void material() {
         FixtureTexture texture = new FixtureTexture();
         RecordingTessellator tess = new RecordingTessellator();
@@ -248,6 +282,11 @@ final class RenderStateDebugProbe {
             require(
                 renderer.bodies == 1 && renderer.overlays == 1,
                 "visible body/overlay=" + renderer.bodies + "/" + renderer.overlays);
+            renderer.retireAfterBody = true;
+            renderer.bodies = renderer.overlays = 0;
+            renderer.doRender(mc.thePlayer, 0, 0, 0, 0, 0);
+            require(renderer.bodies == 1 && renderer.overlays == 0, "retired body cannot run the hurt pass");
+            renderer.retireAfterBody = false;
             mc.thePlayer.setInvisible(true);
             renderer.bodies = renderer.overlays = 0;
             renderer.doRender(mc.thePlayer, 0, 0, 0, 0, 0);
@@ -272,13 +311,20 @@ final class RenderStateDebugProbe {
             .orElseThrow();
         Set<ResourceLocation> ready = (Set<ResourceLocation>) field(ClientModelManager.class, "GEOMETRY_READY")
             .get(null);
-        boolean wasReady = ready.remove(pending);
         ExtendedModelInfo eep = ExtendedModelInfo.get(mc.thePlayer);
+        require(eep != null && eep.hasSelection(), "arm probe needs a committed selection");
         ResourceLocation selected = eep.getModelId(), selectedTexture = eep.getSelectTexture();
+        // ModelInfoCapability.java:28-36 and CommittedSelection.java:12-30 keep the publication, location
+        // and producer together. Restoring only the render keys retires the capture's selection intent.
+        var publication = eep.getSelection();
+        var location = eep.getSelectionLocation();
+        long intent = eep.getSelectionIntent();
+        boolean dirty = eep.isDirty();
         int view = mc.gameSettings.thirdPersonView;
         boolean hiddenGui = mc.gameSettings.hideGUI;
         ItemRenderer items = mc.entityRenderer.itemRenderer;
         ItemStack held = items.itemToRender;
+        boolean wasReady = ready.remove(pending);
         try {
             mc.gameSettings.thirdPersonView = 0;
             mc.gameSettings.hideGUI = false;
@@ -302,12 +348,22 @@ final class RenderStateDebugProbe {
                     .equals(field(context.getClass(), "texture").get(context)),
                 "applied texture retained");
         } finally {
-            eep.setModelAndTexture(selected, selectedTexture);
             items.itemToRender = held;
             mc.gameSettings.thirdPersonView = view;
             mc.gameSettings.hideGUI = hiddenGui;
             if (wasReady) ready.add(pending);
+            eep.commitSelection(selected, selectedTexture, publication, location, intent);
+            eep.setDirty(dirty);
+            // The hand lookup also replaced the player's requested target, independently of the applied body.
+            ModelTargetRetention.request(mc.thePlayer, selected);
         }
+        require(
+            selected.equals(eep.getModelId()) && selectedTexture.equals(eep.getSelectTexture())
+                && Objects.equals(publication, eep.getSelection())
+                && Objects.equals(location, eep.getSelectionLocation())
+                && intent == eep.getSelectionIntent()
+                && dirty == eep.isDirty(),
+            "arm probe must preserve the committed selection");
     }
 
     private static GeoCube cube() {
@@ -364,7 +420,7 @@ final class RenderStateDebugProbe {
         }
     }
 
-    private static final class FixtureRenderer implements IGeoRenderer<Object> {
+    private static class FixtureRenderer implements IGeoRenderer<Object> {
 
         @Override
         public GeoModelProvider getGeoModelProvider() {
@@ -442,9 +498,15 @@ final class RenderStateDebugProbe {
     private static final class OverlayRenderer extends GeoReplacedEntityRenderer<CustomPlayerEntity> {
 
         int bodies, overlays;
+        boolean retireAfterBody;
 
         OverlayRenderer() {
             super(new FixtureModel(), new CustomPlayerEntity());
+        }
+
+        @Override
+        protected boolean canConsume(GeoModel model, EntityLivingBase target, CustomPlayerEntity owner) {
+            return !retireAfterBody || bodies == 0;
         }
 
         @Override

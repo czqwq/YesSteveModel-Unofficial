@@ -218,8 +218,11 @@ public class AnimationProcessor<T extends IAnimatable> {
                 controller
                     .process(seekTime, event, currentRegistration.byName, boneSnapshots, parser, crashWhenCantFindBone);
 
-                // Loop through every single bone and lerp each property
-                for (BoneAnimationQueue boneAnimation : controller.getActiveBoneAnimationQueues()) {
+                // Upstream AnimationProcessor.java:102-120, CodedAnimationController.java:183-188 visit
+                // active queues in emission order. Only the point queues are drained during this pass.
+                var activeQueues = controller.getActiveBoneAnimationQueues();
+                for (int i = 0, size = activeQueues.size(); i < size; i++) {
+                    BoneAnimationQueue boneAnimation = activeQueues.get(i);
                     IBone bone = boneAnimation.bone;
                     // 骨名一次取出：下面 boneSnapshots / pointDataGroup / modelTracker 三张表都用它。
                     // 旧的写法每个 (骨骼 × 控制器 × tick) 要 getName() 四次、哈希四次。

@@ -236,10 +236,10 @@ public class ClientEventHandler {
         EntityPlayer localPlayer = Minecraft.getMinecraft().thePlayer;
         ExtendedModelInfo localSelection = localPlayer == null ? null : ExtendedModelInfo.get(localPlayer);
         ResourceLocation selectedModelId = localSelection == null ? null : localSelection.getModelId();
+        // ModelRenderTargetLoader.java:435-446 prepares sounds together with the requested render target.
+        // On 1.7 loadRawModelFromCache already has the sounds. Starting another read on selection would
+        // deserialize the whole model twice, even for a target with no sounds.
         OpenYsmModelSyncClient.updateLocalPlayerSelection(selectedModelId);
-        if (localSelection != null && selectedModelId != null) {
-            YSMSoundManager.prefetchModelSounds(ModelIdUtil.getMainId(selectedModelId));
-        }
         if (selectionTracing) {
             long selectionSampleNanos = System.nanoTime() - selectionSampleStart;
             ClientPerfTimeline.noteSelectionSample(selectionSampleNanos, selectedModelId);
@@ -338,15 +338,13 @@ public class ClientEventHandler {
      * ({@code CustomPlayerRenderer#applyEntityModel}) before it posts the event, and the first-person arm sets its own
      * animatable up the same way, so nothing here has to touch them.
      * <p>
-     * Upstream's second branch - no entry in the skin map, so use that model's own default skin - has no counterpart
-     * here: 1.7.10's {@code AbstractClientPlayer#getLocationSkin} already answers the loaded skin or the vanilla
-     * default ({@code textures/entity/steve.png}, {@code AbstractClientPlayer.java:49-52}), and that default is the
-     * only player default 1.7.10 ships (there is no {@code alex.png} - the slim variant reuses {@code steve.png}).
+     * {@link VanillaPlayerSkin} resolves upstream's per-model default when SimpleSkinBackport supplies it.
      */
     @SubscribeEvent
     public static void onRenderPlayer(SpecialPlayerRenderEvent event) {
-        if (isVanillaPlayer(event.getModelId()) && event.getEntity() instanceof AbstractClientPlayer clientPlayer) {
-            event.setTextureLocationOverride(clientPlayer.getLocationSkin());
+        VanillaPlayerSkin skin = VanillaPlayerSkin.forModel(event.getModelId());
+        if (skin != null && event.getEntity() instanceof AbstractClientPlayer clientPlayer) {
+            event.setTextureLocationOverride(skin.resolve(clientPlayer));
         }
     }
 
@@ -864,10 +862,6 @@ public class ClientEventHandler {
         WheelAnimationLock.reset();
     }
 
-    /** Upstream's two built-in model ids ({@code VanillaPlayerRenderEvent.java:21-22}). */
-    private static final String VANILLA_STEVE = "misc/2_steve";
-    private static final String VANILLA_ALEX = "misc/1_alex";
-
     /**
      * Whether {@code modelId} is one of the built-in models that draw the player's own Minecraft skin.
      * <p>
@@ -883,11 +877,7 @@ public class ClientEventHandler {
      * {@link #shouldShowWelcome()}.
      */
     static boolean isVanillaPlayer(@Nullable ResourceLocation modelId) {
-        if (modelId == null) {
-            return false;
-        }
-        String path = ModelIdUtil.getModelDisplayName(modelId);
-        return VANILLA_STEVE.equals(path) || VANILLA_ALEX.equals(path) || "steve".equals(path) || "alex".equals(path);
+        return VanillaPlayerSkin.forModel(modelId) != null;
     }
 
     private static final class PlayerPreviousRotationSnapshot {

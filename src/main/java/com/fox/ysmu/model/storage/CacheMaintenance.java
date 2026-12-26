@@ -16,6 +16,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -135,6 +136,12 @@ public final class CacheMaintenance implements AutoCloseable {
     public static int finishStartupScan(boolean published,
         @Nullable ModelIndexCache.GlobalPublication globalPublication, ModelScanReport report,
         Map<String, ServerModelInfo> models, Map<String, OpenYsmSyncInfo> syncModels) throws IOException {
+        return finishStartupScan(published, globalPublication, report, models.values(), syncModels.values());
+    }
+
+    public static int finishStartupScan(boolean published,
+        @Nullable ModelIndexCache.GlobalPublication globalPublication, ModelScanReport report,
+        Collection<ServerModelInfo> models, Collection<OpenYsmSyncInfo> syncModels) throws IOException {
         var owner = process;
         // ModelStorageInfra.java:181-198. A worker's ACCESS failure affects only the region it observed.
         for (var issue : report.errors()) {

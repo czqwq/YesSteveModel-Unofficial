@@ -1,6 +1,7 @@
 package com.fox.ysmu.client.debug;
 
 import java.io.File;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -35,6 +36,7 @@ final class PerformanceDebugProbe {
     private final ResourceLocation model;
     private final File output;
     private final String label;
+    private final Method windowMarker;
     private final long[] intervals = new long[131072];
     private final long[] renders = new long[131072];
     private final int savedView;
@@ -54,6 +56,15 @@ final class PerformanceDebugProbe {
         this.model = model;
         this.output = output;
         this.label = "model" + index;
+        // Only capture-isolated.gradle supplies this JDK 25 helper. The shipped Java 8 mod has no JFR dependency.
+        try {
+            windowMarker = Boolean.getBoolean("ysmu.captureJfrMarkers")
+                ? Class.forName("com.fox.ysmu.perf.PerformanceWindowEvent", true, ClassLoader.getSystemClassLoader())
+                    .getMethod("mark", String.class, String.class, String.class, boolean.class)
+                : null;
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Cannot load the isolated JFR window marker", failure);
+        }
         savedView = mc.gameSettings.thirdPersonView;
         savedLimit = mc.gameSettings.limitFramerate;
         savedVsync = mc.gameSettings.enableVsync;
@@ -122,7 +133,7 @@ final class PerformanceDebugProbe {
                 renderStart = 0;
                 startX = mc.thePlayer.posX;
                 startZ = mc.thePlayer.posZ;
-                startEpoch = System.currentTimeMillis();
+                startEpoch = boundary(true);
                 measuring = true;
             }
             if (tick >= WARMUP_TICKS + MEASURE_TICKS) {
@@ -148,8 +159,13 @@ final class PerformanceDebugProbe {
         return done;
     }
 
+    private long boundary(boolean start) throws ReflectiveOperationException {
+        if (windowMarker == null) return System.currentTimeMillis();
+        return (long) windowMarker.invoke(null, label, ModelIdUtil.getModelDisplayName(model), SCENES[scene], start);
+    }
+
     private void report() throws Exception {
-        long endEpoch = System.currentTimeMillis();
+        long endEpoch = boundary(false);
         if (count < 60 || renderCount < 60 || count == intervals.length)
             throw new IllegalStateException("insufficient or overflowing frame capture: " + count);
         double distance = Math.hypot(mc.thePlayer.posX - startX, mc.thePlayer.posZ - startZ);

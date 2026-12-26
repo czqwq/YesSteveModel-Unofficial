@@ -300,7 +300,7 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
     private boolean renderPrepared(GeoModel model, EntityLivingBase target, Object subject, YsmRenderType type,
         AnimationEvent<T> predicate, float ageInTicks, float netHeadYaw, float headPitch, Color color,
         boolean layersFirst) {
-        if (type == null) return false;
+        if (type == null || !canConsume(model, target, predicate.getAnimatable())) return false;
         float partialTicks = predicate.getPartialTick();
         float width = getWidthScale(subject);
         float height = getHeightScale(subject);
@@ -317,6 +317,7 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                 height,
                 type,
                 layersFirst);
+            if (!canConsume(model, target, predicate.getAnimatable())) return false;
         }
 
         // Keep temporary edits through later layers and the 1.7.10 hurt pass
@@ -333,10 +334,12 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             predicate.getRenderContext())) {
             boolean replaced = MinecraftForge.EVENT_BUS.post(event);
             if (!replaced) {
+                if (!canConsume(model, target, predicate.getAnimatable())) return false;
                 // YSM IGeoRenderer.java:42-50 gets the body buffer from its type after hooks. A layer or
                 // listener can bind its own texture on 1.7.10. Restore this draw's selected texture now.
                 ResourceLocation bodyTexture = type.getTexture();
                 if (bodyTexture != null) Minecraft.getMinecraft().renderEngine.bindTexture(bodyTexture);
+                if (!canConsume(model, target, predicate.getAnimatable())) return false;
                 render(
                     model,
                     subject,
@@ -348,6 +351,7 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                     color.getAlpha() / 255f);
             }
             onModelOutput();
+            if (!canConsume(model, target, predicate.getAnimatable())) return true;
             if (!layersFirst) {
                 renderLayers(
                     model,
@@ -361,6 +365,7 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                     height,
                     type,
                     layersFirst);
+                if (!canConsume(model, target, predicate.getAnimatable())) return true;
             }
             if (!replaced) RenderHurtColor.render(this, model, subject, target, partialTicks);
             PhysicsDebug.renderWorld(target, predicate.getRenderContext());
@@ -370,6 +375,15 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
 
     /** Upstream GeoReplacedEntityRenderer.java:157-165 counts listener-owned output as a completed draw. */
     protected void onModelOutput() {}
+
+    /**
+     * Upstream GeoReplacedEntityRenderer.java:144-179,282-291 and IGeoRenderer.java:42-50
+     * recheck the prepared owner after callbacks. The 1.7 replacement renderer shares its
+     * animatable and implements that check here. Standalone renderers own their input directly.
+     */
+    protected boolean canConsume(GeoModel model, EntityLivingBase target, T owner) {
+        return true;
+    }
 
     /**
      * Draws every registered layer (held item, armor, back attachments) for one frame.
@@ -408,6 +422,7 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             predicate.getRenderContext())) {
             if (MinecraftForge.EVENT_BUS.post(event)) return;
             for (GeoLayerRenderer layerRenderer : this.layerRenderers) {
+                if (!canConsume(model, entity, predicate.getAnimatable())) break;
                 layerRenderer.render(
                     entity,
                     limbSwing,

@@ -10,7 +10,23 @@ import java.util.Map;
 /** Output counterpart to MixelMessage. Reuses the CC0 physics wire primitives and preserves explicit zero values. */
 final class MxcProto {
 
-    private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    private final Buffer out = new Buffer();
+
+    // The 1.7 encoder mirrors the nested Quickbuf messages in AnimationBuilder.java:86-127.
+    // Copy an embedded message straight into its parent. Only encode() hands out a byte array.
+    private static final class Buffer extends ByteArrayOutputStream {
+
+        void messageHeader(int tag, int length) {
+            varint(this, ((long) tag << 3) | 2);
+            varint(this, length);
+        }
+
+        void message(int tag, Buffer source) {
+            int length = source.count;
+            messageHeader(tag, length);
+            write(source.buf, 0, length);
+        }
+    }
 
     MxcProto number(int tag, int value) {
         PhysicsWire.number(out, tag, value);
@@ -50,7 +66,19 @@ final class MxcProto {
     }
 
     MxcProto message(int tag, MxcProto value) {
-        return bytes(tag, value.encode());
+        out.message(tag, value.out);
+        return this;
+    }
+
+    // AnimationBuilder.java:119-127. The number arm of ExpressionValue is always present, even
+    // for +0.0. Its nested message consists of a one-byte field-1 key and a fixed32.
+    void numericExpression(int tag, float value) {
+        out.messageHeader(tag, 1 + Float.BYTES);
+        PhysicsWire.scalar(out, 1, value);
+    }
+
+    void reset() {
+        out.reset();
     }
 
     MxcProto append(byte[] fields) {

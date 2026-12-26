@@ -10,10 +10,13 @@ import net.minecraft.util.ResourceLocation;
 
 import org.joml.Matrix4f;
 
+import com.fox.ysmu.client.animation.molang.CameraDistanceQuery;
+import com.fox.ysmu.client.animation.molang.Rot2CameraFunction;
 import com.fox.ysmu.client.render.PhysicsLodScheduler.Camera;
 import com.fox.ysmu.client.render.PhysicsLodScheduler.Candidate;
 import com.fox.ysmu.client.render.PhysicsLodScheduler.Mode;
 import com.fox.ysmu.client.render.PhysicsLodScheduler.Settings;
+import com.fox.ysmu.client.render.PlayerPhysicsSession.FrameCamera;
 import com.fox.ysmu.nativebridge.NativePhysics.Action;
 import com.fox.ysmu.nativebridge.NativePhysics.Root;
 
@@ -76,6 +79,7 @@ public final class PhysicsHistoryCheck {
         check(close(tilted.lookY(), -1) && close(tilted.lookZ(), 0), "tilted view normalized");
         new Matrix4f().zero().get(buffer);
         check(Camera.fromView(buffer, 0, 0, 0) == null, "non-invertible matrix is ignored");
+        checkCameraQueries();
 
         var lod = new PhysicsLodScheduler();
         var result = new ArrayList<Mode>();
@@ -187,6 +191,42 @@ public final class PhysicsHistoryCheck {
         last.publish(world, head);
         manager.dispose();
         check(last.reuse(world) == null, "disposal clears snapshot");
+    }
+
+    private static void checkCameraQueries() {
+        var buffer = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder()).asFloatBuffer();
+        // Vanilla EntityRenderer.orientCamera:592-645. Nonzero pitch, a full yaw turn, and a clipped boom.
+        float pitch = 30, yaw = 450;
+        float halfTurn = (float) Math.PI;
+        double horizontal = Math.cos(Math.toRadians(pitch)) * 1.25;
+        for (boolean front : new boolean[] { false, true }) {
+            var matrix = new Matrix4f();
+            if (front) matrix.rotateY(halfTurn).rotateX(-halfTurn);
+            matrix.translate(0, 0, -1.25f);
+            if (front) matrix.rotateX(halfTurn);
+            matrix.rotateX((float) Math.toRadians(pitch)).rotateY((float) Math.toRadians(yaw + 180)).get(buffer);
+            var pose = Camera.fromView(buffer, 20_000_000, 65.62, 12);
+            var camera = new FrameCamera(null, pose, pitch, yaw, front);
+            int sign = front ? -1 : 1;
+            check(close(pose.x(), 20_000_000 + sign * horizontal) && close(pose.y(), 65.62 + sign * 0.625)
+                && close(pose.z(), 12), "camera position after vanilla F5 transforms");
+            check(close(pose.lookX(), -sign * horizontal / 1.25) && close(pose.lookY(), -sign * 0.5),
+                "matrix facing agrees with the camera angles");
+            check(close(camera.rotationToCamera(0), -sign * pitch)
+                && close(camera.rotationToCamera(1), yaw + (front ? 360 : 180)),
+                "Molang preserves whole turns and applies the front view once");
+            check(close(camera.distanceTo(20_000_000, 64, 12), Math.hypot(horizontal, 1.62 + sign * 0.625)),
+                "local player feet instead of the interpolated eye");
+            check(close(camera.distanceTo(20_000_003, 64, 12), Math.hypot(3 - sign * horizontal, 1.62 + sign * 0.625)),
+                "remote target sees the clipped camera position");
+            check(camera.distanceTo(Double.NaN, 0, 0) == 0 && camera.rotationToCamera(2) == 0,
+                "non-finite distances and invalid axes fall back to zero");
+            var invalid = new FrameCamera(null, pose, Float.NaN, Float.POSITIVE_INFINITY, front);
+            check(invalid.rotationToCamera(0) == 0 && invalid.rotationToCamera(1) == 0, "non-finite camera angles");
+        }
+        PlayerPhysicsSession.endFrame();
+        check(PlayerPhysicsSession.mainCamera() == null && CameraDistanceQuery.forEntity(null) == 0
+            && Rot2CameraFunction.valueForAxis(1) == 0, "no retained camera outside the render frame");
     }
 
     private static boolean close(double actual, double expected) {

@@ -36,10 +36,24 @@ public final class GeoModelProvider implements AssetProvider<ResourceLocation, G
     @Override
     public void apply(ResourceLocation geoId, GeoModel geo) {
         ClientModelManager.bindLocators(geoId, geo);
-        GeckoLibCache.getInstance()
-            .getGeoModels()
-            .put(geoId, geo);
-        ModelResourceDiagnostics.published(geoId, geo);
+        var models = GeckoLibCache.getInstance()
+            .getGeoModels();
+        GeoModel previous = models.get(geoId);
+        try {
+            models.put(geoId, geo);
+            ModelResourceDiagnostics.published(geoId, geo);
+        } catch (RuntimeException | Error failure) {
+            // ModelRenderTargetCache.java:619-624. Undo this port's engine publication before rejecting the candidate.
+            if (previous == null) models.remove(geoId, geo);
+            else models.replace(geoId, geo, previous);
+            throw failure;
+        }
+    }
+
+    @Override
+    public void discard(ResourceLocation geoId, GeoModel geo) {
+        // ModelRenderTargetLoader.java:737-745. This private bake has no renderer or engine registration to retire.
+        ClientModelManager.releaseNativeGeometry(geo);
     }
 
     @Override

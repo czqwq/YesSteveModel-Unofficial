@@ -2155,24 +2155,28 @@ public final class ServerModelManager {
         extractBuiltinModels();
         phaseEnd("builtinExtract", start);
         long extracted = System.nanoTime();
-        // 契约校验刻意放在解压**之后**、且不塞进 extractBuiltinModels 内部：将来"内容未变则跳过整树解压"的优化
-        // 落进那个方法时，被跳过的那一轮照样有人报多余/缺失文件（见 verifyBuiltinModelIndex 的 javadoc）。
-        start = phaseStart();
-        verifyBuiltinModelIndex();
-        phaseEnd("builtinVerify", start);
-        long verified = System.nanoTime();
+        // CatalogReconciler.java:95-119 uses one inventory for coverage and discovery. Finish writing
+        // the 1.7-only notice before capture, including on first extraction or after a notice change.
         start = phaseStart();
         initBuiltNoticeFile(BUILT);
         phaseEnd("notice", start);
+        long noticed = System.nanoTime();
+        // 契约校验刻意放在解压**之后**、且不塞进 extractBuiltinModels 内部：将来"内容未变则跳过整树解压"的优化
+        // 落进那个方法时，被跳过的那一轮照样有人报多余/缺失文件（见 verifyBuiltinModelIndex 的 javadoc）。
         start = phaseStart();
-        rebuildModelCaches();
+        var verifiedBuiltin = verifyBuiltinModelIndex();
+        phaseEnd("builtinVerify", start);
+        long verified = System.nanoTime();
+        start = phaseStart();
+        rebuildModelCaches(verifiedBuiltin);
         phaseEnd("rebuild", start);
         long rebuilt = System.nanoTime();
         ysmu.LOG.info(
             "[YSMU-PERF] reload phases builtinExtractMs={} verifyMs={} scanMs={} totalMs={}",
             (extracted - scanPacksStart) / 1_000_000L,
-            (verified - extracted) / 1_000_000L,
-            (rebuilt - verified) / 1_000_000L,
+            (verified - noticed) / 1_000_000L,
+            // Preserve the aggregate scanMs bucket, which has always included the notice.
+            ((rebuilt - verified) + (noticed - extracted)) / 1_000_000L,
             (rebuilt - scanPacksStart) / 1_000_000L);
         // Live reloads retain old content-addressed files: existing transfers may still hold the old catalog.
         // Startup prunes them before any player can start a transfer. Never do disk pruning on the owner tick.
@@ -2190,12 +2194,20 @@ public final class ServerModelManager {
     private static void pruneCaches(Catalog candidate) {
         long start = phaseStart();
         try {
+            // ManagedContainer.java:198-213,245-265 and ReloadableModelCatalog.java:468-511.
+            // This port prunes before publishing. A replaced model can have the same location
+            // in both catalogs while the live session still needs its previous container.
+            var live = publishedCatalog;
+            var models = new ArrayList<>(candidate.models.values());
+            models.addAll(live.models.values());
+            var syncModels = new ArrayList<>(candidate.syncModels.values());
+            syncModels.addAll(live.syncModels.values());
             int removed = CacheMaintenance.finishStartupScan(
                 candidate.access != null && candidate.indexPublished,
                 candidate.access != null ? candidate.globalPublication : null,
                 candidate.report,
-                candidate.models,
-                candidate.syncModels);
+                models,
+                syncModels);
             SCAN_PHASES.pruneRemoved(removed);
         } catch (Exception | LinkageError e) {
             ysmu.LOG.warn("Failed to prune stale model caches, retaining retired ownership for a future startup", e);
@@ -2685,7 +2697,7 @@ public final class ServerModelManager {
         return normalized.toString();
     }
 
-    private static void rebuildModelCaches() {
+    private static void rebuildModelCaches(@Nullable ModelScanWork.ScanTree verifiedBuiltin) {
         // M-18:单个模型/单个扫描器失败不得让整次 reload 中断；每一步单独兜底。
         // 包清单先扫：它只读 ysm-pack.json/png，既不影响下面的模型登记，也让 GUI 的文件夹格子在模型到达前
         // 就已有名字与封面。
@@ -2718,7 +2730,7 @@ public final class ServerModelManager {
                 if (global != null) cacheRoot("global", global);
                 cacheRoot("custom", CUSTOM);
                 cacheRoot("auth", AUTH);
-                cacheRoot("builtin", BUILT);
+                cacheRoot("builtin", BUILT, verifiedBuiltin);
             }, counts -> {
                 if (discoveryEnd[0] == 0L) {
                     discoveryEnd[0] = System.nanoTime();
@@ -2761,10 +2773,14 @@ public final class ServerModelManager {
      * resolver），只影响日志顺序，不影响同名裁决（见 {@link #registerModel}）。
      */
     private static void cacheRoot(String label, Path root) {
+        cacheRoot(label, root, null);
+    }
+
+    private static void cacheRoot(String label, Path root, @Nullable ModelScanWork.ScanTree verified) {
         // 评审 13：一个根只 capture 一次目录树，五个发现器共享；每个发现器仍按原 visitor 语义回放。
         long start = phaseStart();
         try {
-            ModelScanWork.withScanTree(root, () -> {
+            ModelScanWork.withScanTree(root, verified, () -> {
                 runCacheStep(root, label, "packs", "packs (" + label + ")", () -> PackFormat.cacheAllPacks(root));
                 runCacheStep(root, label, "openysm", "OpenYSM (" + label + ")", () -> {
                     OpenYsmFormat.cacheAllModels(root);
@@ -2984,14 +3000,19 @@ public final class ServerModelManager {
      * 反过来出现在树里就报 {@code LOG.error}——这条同时是"不要把 ARR 资产拷进来"的守卫。
      * </p>
      */
-    private static void verifyBuiltinModelIndex() {
+    @Nullable
+    private static ModelScanWork.ScanTree verifyBuiltinModelIndex() {
         try {
-            BuiltinModelIndex.Report report = BuiltinModelIndex.verifyActual(BUILT);
+            // CatalogReconciler.java:95-119. Pass this reload's verified tree directly to discovery.
+            // ModelScanWork rechecks it after the other roots, before any scanner uses it.
+            var tree = ModelScanWork.ScanTree.capture(BUILT);
+            BuiltinModelIndex.Report report = BuiltinModelIndex.shipped()
+                .verifyActual(BUILT, tree);
             if (!report.contractAvailable()) {
                 if (report.actualPaths()
                     .isEmpty()) {
                     // 裁剪过的资源包：连内置树都没有，缺契约不是问题（与 extractBuiltinModels 的提前 return 同一情形）。
-                    return;
+                    return null;
                 }
                 ysmu.LOG.error(
                     "Built-in model contract {} is unavailable ({}), so the {} built-in models under {} cannot be "
@@ -3001,7 +3022,7 @@ public final class ServerModelManager {
                     report.actualPaths()
                         .size(),
                     BUILT);
-                return;
+                return null;
             }
             if (report.ok()) {
                 ysmu.LOG.info(
@@ -3010,7 +3031,7 @@ public final class ServerModelManager {
                         .size(),
                     BuiltinModelIndex.RESOURCE_PATH,
                     BuiltinModelIndex.fingerprintHex());
-                return;
+                return tree;
             }
             // 以下四项只报不改：扫描链不受影响，模型照常登记。
             if (!report.missing()
@@ -3057,9 +3078,10 @@ public final class ServerModelManager {
                 }
             }
         } catch (Exception | LinkageError e) {
-            // 校验本身失败绝不能影响 reload：模型发现与缓存重建都已经在它之前完成了。
+            // 校验失败仍继续扫描，让发现阶段重新捕获目录。
             ysmu.LOG.warn("Failed to verify the built-in model contract {}", BuiltinModelIndex.RESOURCE_PATH, e);
         }
+        return null;
     }
 
     /**

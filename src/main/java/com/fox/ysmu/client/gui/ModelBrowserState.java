@@ -17,10 +17,12 @@ import java.util.function.Predicate;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.ClientFailedCatalogEntry;
+import com.fox.ysmu.client.ClientModelAccess;
 import com.fox.ysmu.model.catalog.CatalogRoot;
 import com.fox.ysmu.model.catalog.ModelIdentities;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.util.ModelPathUtil;
+import com.fox.ysmu.ysmu;
 
 /**
  * Folder (upstream calls it "pack") browsing state for the model selection GUI, ported from the 1.20 development
@@ -53,8 +55,31 @@ public final class ModelBrowserState {
     private static final String PACK_SEARCH_PREFIX = "#";
     private static final Set<String> MODEL_EXTENSIONS = Set.of(".zip", ".7z", ".ysm", ".mxc");
 
+    // SessionCollectionPublication.java:560-573. The browser also sees presentation-only members.
+    // Keep these out of the 1.7 runtime model, texture and identity registries.
+    static Map<String, ResourceLocation> catalogPaths(Collection<ResourceLocation> runtime) {
+        var paths = new HashMap<String, ResourceLocation>();
+        for (var id : runtime) {
+            if (ClientModelAccess.permitsRuntimeContent(id)) paths.putIfAbsent(displayPath(id), id);
+        }
+        for (var entry : ClientModelAccess.previews()) {
+            var id = new ResourceLocation(
+                ysmu.MODID,
+                entry.key()
+                    .model());
+            paths.putIfAbsent(
+                entry.location()
+                    .value(),
+                id);
+        }
+        return paths;
+    }
+
     // CatalogRecord.java:46-52 and CatalogCardActions.java:12-24 use the same address for search and copying.
     public static String displayPath(ResourceLocation id) {
+        var preview = ClientModelAccess.preview(id);
+        if (preview != null) return preview.location()
+            .value();
         var location = ModelIdentities.location(id);
         return location == null ? ModelIdUtil.getModelDisplayName(id) : location.value();
     }

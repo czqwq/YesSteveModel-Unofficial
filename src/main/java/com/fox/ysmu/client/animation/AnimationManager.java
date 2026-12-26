@@ -852,11 +852,19 @@ public final class AnimationManager {
 
     private PlayState codedPredicate(AnimationEvent<CustomPlayerEntity> event, EntityPlayer player,
         String controllerName, Function<AnimationEvent<CustomPlayerEntity>, PlayState> fallback) {
+        // Upstream CodedAnimationController.java:140-145,113-121,68-76 binds the first program once and
+        // calls the predicate directly when absent. Our shared controllers resolve the current model's
+        // slots at evaluation time. Skip name conversion when neither interpreter can supply a program.
+        if (controllerName == null) return fallback.apply(event);
+        boolean arm = controllerName.startsWith(ControllerUtils.FP_ARM_CATEGORY + ".");
+        boolean hooks = PackUserFunctions.hasBoundEvents();
+        if (!hooks
+            && (arm || !Config.MOLANG_CONTROL_SCRIPTS || !MolangScriptRegistry.hasScripts(getAnimationId(event))))
+            return fallback.apply(event);
         String slot = controlSlotFor(event);
         // An unassigned pool controller has no upstream event name. Its synthetic name must never be dispatched.
         if (slot == null) return fallback.apply(event);
-        boolean arm = controllerName.startsWith(ControllerUtils.FP_ARM_CATEGORY + ".");
-        PackFunctionScript script = PackUserFunctions.scriptForController(arm ? slot : "player." + slot);
+        PackFunctionScript script = hooks ? PackUserFunctions.scriptForController(arm ? slot : "player." + slot) : null;
         if (script == null) {
             // Only use the compatibility interpreter when no compiled hook was selected.
             // CodedAnimationController.java:70-78 delegates bypass directly to the predicate.

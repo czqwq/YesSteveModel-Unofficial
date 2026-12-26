@@ -1,17 +1,28 @@
 package com.fox.ysmu.client;
 
+import java.awt.image.BufferedImage;
+import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.function.Function;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.NetworkManager;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.preview.ClientPreviews;
 import com.fox.ysmu.client.texture.CustomTextureManager;
 import com.fox.ysmu.client.texture.OuterFileTexture;
-import com.fox.ysmu.client.texture.TextureHolder;
+import com.fox.ysmu.model.preview.PackCover;
+import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Maps;
 
@@ -33,47 +44,26 @@ import cpw.mods.fml.relauncher.SideOnly;
 public final class ClientPackRegistry {
 
     private static final Map<String, ClientPackInfo> PACKS = Maps.newConcurrentMap();
-    /**
-     * The published cover textures, keyed by the id they are published under, with the holder that keeps each
-     * registration alive.
-     * <p>
-     * They are registered through {@link CustomTextureManager}, not straight into the platform's texture map, so that
-     * {@link #clear()} can release them: 1.7.10's {@code TextureManager.mapTextureObjects} holds the texture object -
-     * and with it the decoded {@code BufferedImage} - for the rest of the session, so dropping the
-     * {@code ResourceLocation} from {@link ClientPackInfo#icon} alone frees neither the GL texture nor the heap. This
-     * is
-     * the same lifecycle {@code ClientModelMetadataRegistry} gives its author avatars; upstream's GUI textures use the
-     * same owner (its {@code CustomTextureManager} registers them and its pages release them when they close).
-     * <p>
-     * The holder is kept as a field of {@link PackIcon}: dropping it is what arms {@code CustomTextureManager}'s
-     * delayed release, so it must stay reachable for exactly as long as the cover is wanted.
-     */
-    private static final Map<ResourceLocation, PackIcon> ICONS = new LinkedHashMap<>();
+    private static final Function<PackCover, CompletableFuture<byte[]>> LOAD_COVER = cover -> ClientPreviews.INSTANCE
+        .cover(cover);
+    private static NetworkManager owner;
+    private static long generation;
     private static volatile int version;
-
-    /** One published pack-cover texture; see {@link #ICONS}. */
-    private static final class PackIcon {
-
-        private final OuterFileTexture texture;
-        private final TextureHolder holder;
-
-        private PackIcon(OuterFileTexture texture, TextureHolder holder) {
-            this.texture = texture;
-            this.holder = holder;
-        }
-    }
 
     private ClientPackRegistry() {}
 
-    /**
-     * Publishes the packs of one sync round. Must run on the client thread: it uploads the cover textures.
-     */
+    /** Publishes descriptors on the client thread. Only visible folders will request their images. */
     public static void accept(List<ClientPackInfo> packs) {
-        // The previous round's covers belong to the previous round; release them (and their platform registrations)
-        // before publishing this round's, exactly as clear() does. This round publishes none: 评审 07 keeps the
-        // compressed cover bytes until a model-selection page actually asks for them.
-        releaseIcons();
-        PACKS.clear();
+        accept(packs, null, ClientModelManager.currentGeneration());
+    }
+
+    // ClientAssetRepository.java:367-373. In 1.7 a connection outlives dimension changes and a queued
+    // disconnect callback can run after a new catalog has already been published.
+    public static void accept(List<ClientPackInfo> packs, NetworkManager connection, long catalogGeneration) {
+        if (catalogGeneration != ClientModelManager.currentGeneration()) return;
+        retire();
+        owner = connection;
+        generation = catalogGeneration;
         if (packs != null) {
             for (ClientPackInfo pack : packs) {
                 PACKS.put(pack.hierarchy, pack);
@@ -83,15 +73,27 @@ public final class ClientPackRegistry {
         ysmu.LOG.info("YSM client registered {} model pack(s): {}", PACKS.size(), PACKS.keySet());
     }
 
-    public static void clear() {
-        releaseIcons();
+    public static void disconnected(NetworkManager connection) {
+        if (connection != null && connection == owner) clear();
+    }
+
+    private static void retire() {
+        for (ClientPackInfo pack : PACKS.values()) {
+            release(pack);
+            pack.resident = null;
+        }
         PACKS.clear();
+        owner = null;
+    }
+
+    public static void clear() {
+        retire();
         version++;
     }
 
     /** The pack that owns a folder, or {@code null} when the server announced none for it. */
     public static ClientPackInfo get(String hierarchy) {
-        return hierarchy == null ? null : PACKS.get(hierarchy);
+        return hierarchy == null || generation != ClientModelManager.currentGeneration() ? null : PACKS.get(hierarchy);
     }
 
     /**
@@ -104,6 +106,7 @@ public final class ClientPackRegistry {
     /** Localized pack names by folder hierarchy; the value is empty when the manifest declares none. */
     public static Map<String, String> names() {
         Map<String, String> names = new LinkedHashMap<>();
+        if (generation != ClientModelManager.currentGeneration()) return names;
         for (ClientPackInfo pack : PACKS.values()) {
             names.put(pack.hierarchy, localized(pack, "name", pack.name));
         }
@@ -113,70 +116,90 @@ public final class ClientPackRegistry {
     /** Localized pack descriptions by folder hierarchy; empty when the manifest declares none. */
     public static Map<String, String> descriptions() {
         Map<String, String> descriptions = new LinkedHashMap<>();
+        if (generation != ClientModelManager.currentGeneration()) return descriptions;
         for (ClientPackInfo pack : PACKS.values()) {
             descriptions.put(pack.hierarchy, localized(pack, "description", pack.description));
         }
         return descriptions;
     }
 
-    /** Texture id of a pack's cover; deterministic from the hierarchy so tiles can be built before the upload. */
+    /** ClientAssetRepository.java:368-369. Preserve the full hierarchy, even for equal Java string hashes. */
     public static ResourceLocation iconId(String hierarchy) {
-        return new ResourceLocation(ysmu.MODID, "pack_icon/" + Integer.toHexString(hierarchy.hashCode()));
+        return new ResourceLocation(ysmu.MODID, "pack_icon/" + ModelIdUtil.getInternalModelId(hierarchy));
     }
 
     /**
-     * The pack's cover texture, uploading it on first request. Client thread only (GUI drawing).
-     * <p>
-     * 评审 07：注册同步包时不再提前解码/上传封面；只有打开模型选择页、真正要画文件夹格子时才走这里。
-     * 失败/不可解码的结果会被记住，避免每帧重试同一条坏图片。
-     * </p>
+     * PageImages.java:176-225,271-305. Advance a visible slot without waiting. The client thread alone can
+     * publish a prepared image. Loading, absent and failed covers all use PackButton.java:47-61's default icon.
      */
     public static ResourceLocation icon(ClientPackInfo pack) {
-        if (pack == null || pack.iconData == null) {
-            return null;
+        return icon(pack, LOAD_COVER, ThreadTools.THREAD_POOL);
+    }
+
+    static ResourceLocation icon(ClientPackInfo pack, Function<PackCover, CompletableFuture<byte[]>> acquire,
+        Executor worker) {
+        if (pack == null || get(pack.hierarchy) != pack || pack.cover == null && pack.iconData == null) return null;
+        if (pack.iconAttempted && pack.prepared == null) return pack.icon;
+        try {
+            if (!pack.iconAttempted) {
+                pack.iconAttempted = true;
+                var existing = pack.resident == null ? null : pack.resident.get();
+                if (existing != null) return publish(pack, existing);
+                var cover = pack.cover;
+                pack.request = pack.iconData != null ? CompletableFuture.completedFuture(pack.iconData)
+                    : acquire.apply(cover);
+                if (pack.request == null) return null;
+                pack.prepared = pack.request.thenApplyAsync(bytes -> prepare(cover, bytes), worker);
+            }
+            if (!pack.prepared.isDone()) return null;
+            var prepared = pack.prepared;
+            pack.prepared = null;
+            pack.request = null;
+            var pixels = prepared.getNow(null);
+            if (pixels != null && get(pack.hierarchy) == pack) return publish(pack, new OuterFileTexture(pixels));
+        } catch (RuntimeException failure) {
+            pack.request = null;
+            pack.prepared = null;
+            ysmu.LOG.warn("Failed to load cover of model pack {}", pack.hierarchy, failure);
         }
-        if (pack.icon != null || pack.iconAttempted) {
-            return pack.icon;
+        return null;
+    }
+
+    // ClientAssetRepository.java:693-699,884-895 and ResidentImages.java:230-257. Verification and bounded
+    // decoding run together on a worker. Remote pack covers have no on-disk PreviewStore entry.
+    private static BufferedImage prepare(PackCover cover, byte[] bytes) {
+        if (bytes == null) return null;
+        try {
+            if (cover != null) cover.verify(bytes);
+            return OuterFileTexture.decode(bytes);
+        } catch (IOException failure) {
+            throw new CompletionException(failure);
         }
-        pack.iconAttempted = true;
-        registerIcon(pack);
+    }
+
+    // ResidentImages.java:72-86,119-143,195-203. The 1.7 manager retains registrations for 200 ticks
+    // after release. A weak association lets a returning page reacquire the same texture without pinning its pixels.
+    private static ResourceLocation publish(ClientPackInfo pack, OuterFileTexture texture) {
+        pack.holder = CustomTextureManager.register(texture, iconId(pack.hierarchy));
+        pack.icon = pack.holder.id();
+        pack.resident = new WeakReference<>(texture);
         return pack.icon;
     }
 
-    private static void registerIcon(ClientPackInfo pack) {
-        if (pack.iconData == null) {
-            return;
+    /** PageImages.java:123-151,329-342. Page teardown cancels the source as well as the dependent decode. */
+    public static void release(ClientPackInfo pack) {
+        if (pack == null) return;
+        if (pack.prepared != null) pack.prepared.cancel(false);
+        if (pack.request != null) pack.request.cancel(false);
+        pack.request = null;
+        pack.prepared = null;
+        if (pack.holder != null) {
+            var texture = pack.resident.get();
+            if (texture != null) CustomTextureManager.release(texture);
+            pack.holder = null;
         }
-        try {
-            pack.icon = iconId(pack.hierarchy);
-            // Idempotent, like the avatar registry: a cover re-registered under the same id releases the previous
-            // registration first, so its GL texture and decoded image do not stay reachable from the platform's map.
-            releaseIcon(pack.icon);
-            OuterFileTexture texture = new OuterFileTexture(pack.iconData);
-            ICONS.put(pack.icon, new PackIcon(texture, CustomTextureManager.register(texture, pack.icon)));
-        } catch (RuntimeException e) {
-            pack.icon = null;
-            ysmu.LOG.warn("Failed to upload cover of model pack {}", pack.hierarchy, e);
-        }
-    }
-
-    /** Starts the delayed release of every published cover and forgets them; client thread only. */
-    private static void releaseIcons() {
-        for (PackIcon icon : ICONS.values()) {
-            CustomTextureManager.release(icon.texture);
-        }
-        ICONS.clear();
-    }
-
-    /** Starts the delayed release of one published cover and forgets it; a {@code null} or unknown id is a no-op. */
-    private static void releaseIcon(ResourceLocation id) {
-        if (id == null) {
-            return;
-        }
-        PackIcon icon = ICONS.remove(id);
-        if (icon != null) {
-            CustomTextureManager.release(icon.texture);
-        }
+        pack.icon = null;
+        pack.iconAttempted = false;
     }
 
     /**

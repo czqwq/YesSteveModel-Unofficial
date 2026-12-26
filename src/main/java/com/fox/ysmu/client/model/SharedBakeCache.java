@@ -9,17 +9,16 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.Semaphore;
 
 import javax.annotation.Nullable;
 
 import com.fox.ysmu.diagnostics.ResourceTrace;
 import com.fox.ysmu.diagnostics.StorageTrace;
+import com.fox.ysmu.model.storage.DerivedStorageWork;
+import com.fox.ysmu.model.storage.DerivedStorageWork.Job;
 import com.fox.ysmu.model.storage.GlobalCache;
 import com.fox.ysmu.nativebridge.NativeCacheIndex.Role;
 import com.fox.ysmu.util.Md5Utils;
-import com.fox.ysmu.util.ThreadTools;
 
 /**
  * BakedModelCache.java:55-94,103-135 and AnimationInputStore.java:98-130,147-183. The global bake index
@@ -29,17 +28,14 @@ import com.fox.ysmu.util.ThreadTools;
 record SharedBakeCache(String scope, String key, String version, String container) {
 
     static final int LIMIT = 64 * 1024 * 1024;
-    // DerivedStorageWork.java:25-26,65-90. Reuse the port's I/O pool, with bounded, non-blocking admission.
-    private static final Semaphore WRITES = new Semaphore(16);
 
     static SharedBakeCache of(String scope, String version, String identity, String target, String input) {
         MessageDigest digest = sha256();
+        ByteBuffer length = ByteBuffer.allocate(Integer.BYTES);
         for (String part : new String[] { scope, version, identity, target, input }) {
             byte[] bytes = part.getBytes(StandardCharsets.UTF_8);
-            digest.update(
-                ByteBuffer.allocate(Integer.BYTES)
-                    .putInt(bytes.length)
-                    .array());
+            length.putInt(0, bytes.length);
+            digest.update(length.array());
             digest.update(bytes);
         }
         return new SharedBakeCache(scope, Md5Utils.toHexString(digest.digest()), version, identity);
@@ -75,32 +71,53 @@ record SharedBakeCache(String scope, String key, String version, String containe
         }
     }
 
-    void store(Writer writer) {
+    @Nullable
+    Job store(Writer writer) {
+        return store(writer, false);
+    }
+
+    // AnimationInputStore.java:100-122. The worker may retain unbound, immutable clip texts for encoding.
+    @Nullable
+    Job storeImmutable(Writer writer) {
+        return store(writer, true);
+    }
+
+    // ModelStorageInfra.java:28,38-45,285-299 and BakedModelCache.java:67-88. The process owns the same
+    // derived work queue for remote chunks, geometry and unbound animation inputs.
+    @Nullable
+    private Job store(Writer writer, boolean deferEncoding) {
         var trace = ResourceTrace.client();
         String event = GlobalCache.GEOMETRY.equals(scope) ? "geometry_cache_write" : "animation_set_write";
-        if (!WRITES.tryAcquire()) {
+        var work = GlobalCache.derivedWork();
+        // The 1.7 GeoModel becomes mutable on publication. Skip an expensive synchronous snapshot when
+        // the process queue is already full. Only submit decides admission if another producer races us.
+        var state = work == null || deferEncoding ? null : work.snapshot();
+        if (work == null
+            || state != null && (state.closed() || state.jobs() >= DerivedStorageWork.DEFAULT_MAXIMUM_JOBS)) {
             ResourceTrace.info(trace, event, key, "rejected");
-            return;
+            return null;
         }
-        boolean accepted = false;
-        try {
-            // A GeoModel becomes mutable on publication. Only the snapshot can outlive this loader call.
-            byte[] snapshot = encode(writer);
-            ThreadTools.THREAD_POOL.execute(() -> {
-                try (var binding = StorageTrace.use(trace)) {
-                    boolean committed = GlobalCache.publishBytes(Role.BAKE, scope, key, version, snapshot, container);
-                    ResourceTrace.info(trace, event, key, committed ? "committed" : "failed");
-                } finally {
-                    WRITES.release();
+        var origin = StorageTrace.capture();
+        try (var binding = origin == null ? StorageTrace.use(trace) : StorageTrace.bind(origin)) {
+            byte[] snapshot = deferEncoding ? null : encode(writer);
+            Writer deferred = deferEncoding ? writer : null;
+            var job = work.submit(gate -> {
+                try {
+                    byte[] bytes = deferred == null ? snapshot : encode(deferred);
+                    GlobalCache.publishBake(scope, key, version, bytes, container, gate);
+                    ResourceTrace.info(trace, event, key, "committed");
+                } catch (IOException | RuntimeException | LinkageError failure) {
+                    ResourceTrace.error(trace, event, key, failure);
+                    // A missing optional JNI entry point must not shut down the process queue.
+                    if (failure instanceof LinkageError) throw new IOException("Shared bake unavailable", failure);
+                    throw failure;
                 }
             });
-            accepted = true;
-        } catch (RejectedExecutionException closed) {
-            ResourceTrace.info(trace, event, key, "rejected");
+            if (job == null) ResourceTrace.info(trace, event, key, "rejected");
+            return job;
         } catch (IOException | RuntimeException failure) {
             ResourceTrace.error(trace, event, key, failure);
-        } finally {
-            if (!accepted) WRITES.release();
+            return null;
         }
     }
 

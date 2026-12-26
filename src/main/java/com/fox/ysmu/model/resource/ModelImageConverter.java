@@ -15,6 +15,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.imageio.ImageIO;
 
+import com.fox.ysmu.model.format.BuiltinAvatar;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawImage;
 import com.fox.ysmu.nativebridge.NativeImages;
 import com.fox.ysmu.ysmu;
 
@@ -41,8 +43,11 @@ public final class ModelImageConverter {
 
     /** Format id used by the model formats: 1=BMP, 2=PNG, 3=JPEG, 4=WEBP, 5=AVIF. */
     public static final int FORMAT_PNG = 2;
+    public static final int FORMAT_AVIF = 5;
+    private static final int FORMAT_RGBA = -1;
     private static final int FORMAT_WEBP = 4;
     private static final int FORMAT_ZTX = 6;
+    private static final int MAX_DIMENSION = 4096;
 
     /**
      * Deflate effort for the RGBA-to-PNG bridge. Its output can be written into a serialized model, so a
@@ -110,9 +115,9 @@ public final class ModelImageConverter {
      */
     public static byte[] validateHistoricalImage(byte[] data, int width, int height, int encoding, int frames,
         boolean convert) {
-        if (data == null || width <= 0 || height <= 0 || width > 4096 || height > 4096 || frames != 1)
+        if (data == null || width <= 0 || height <= 0 || width > MAX_DIMENSION || height > MAX_DIMENSION || frames != 1)
             throw new IllegalArgumentException("Invalid historical image dimensions or frame count");
-        if (encoding == -1 || encoding == 1) {
+        if (encoding == FORMAT_RGBA || encoding == 1) {
             if ((long) width * height * 4 != data.length)
                 throw new IllegalArgumentException("Inconsistent RGBA image length");
             return null;
@@ -152,6 +157,50 @@ public final class ModelImageConverter {
                 throw new IllegalArgumentException("Historical image cannot be decoded", failure);
             }
         }
+        return convertEncodedImage(data, width, height, encoding, convert);
+    }
+
+    /**
+     * ClientAssetRepository.java:218-240 and ChunkImageSource.java:78-87,101-136. An author's avatar
+     * and both GUI layers are image blobs with declared format and dimensions. MXC resolves ZTX to
+     * RGBA before this point. Even the PNG signature can occur in uncompressed pixels.
+     * The 1.7.10 texture bridge accepts PNG up to 4096 pixels per axis (OuterFileTexture.decode).
+     * Call only while projecting GUI images or preparing a visible avatar. The source stays unchanged.
+     */
+    public static byte[] presentationPng(RawImage image) throws IOException {
+        if (image == null || image.data == null
+            || image.data.length == 0
+            || image.width <= 0
+            || image.height <= 0
+            || image.width > MAX_DIMENSION
+            || image.height > MAX_DIMENSION
+            || image.unknownFlag != 1) throw new IOException("Invalid presentation image dimensions or frame count");
+        byte[] png;
+        if (image.format == FORMAT_RGBA) {
+            if (image.data.length != (long) image.width * image.height * 4)
+                throw new IOException("Inconsistent presentation RGBA byte count");
+            png = rgbaToPng(image.data, image.width, image.height);
+        } else {
+            if (image.format <= 0 || YSMFolderDeserializer.detectFormat(image.data) != image.format)
+                throw new IOException("Inconsistent presentation image format");
+            png = image.format == FORMAT_PNG ? image.data : image.convertedPngData;
+            if (png == null) {
+                try {
+                    png = convertEncodedImage(image.data, image.width, image.height, image.format, true);
+                } catch (IllegalArgumentException failure) {
+                    throw new IOException("Cannot decode presentation image", failure);
+                }
+            }
+        }
+        if (YSMFolderDeserializer.detectFormat(png) != FORMAT_PNG)
+            throw new IOException("Cannot encode presentation image as PNG");
+        int[] size = pngSize(png);
+        if (size[0] != image.width || size[1] != image.height)
+            throw new IOException("Inconsistent presentation image dimensions");
+        return png;
+    }
+
+    private static byte[] convertEncodedImage(byte[] data, int width, int height, int encoding, boolean convert) {
         if (convert && encoding == FORMAT_WEBP) {
             // VP8L lossless is the format the shipped target textures use. The native path decodes the bitstream and
             // writes PNG in one call, avoiding the BufferedImage/getRGB/encode round trip; lossy, animated and
@@ -208,6 +257,15 @@ public final class ModelImageConverter {
      * @param sourceName resource name, for the "cannot be decoded" warning only
      */
     public static Result toPng(byte[] data, String sourceName) {
+        return toPng(data, false);
+    }
+
+    /** ModelInfoBuilder.java:132-135. The author image is the only role with predecoded AVIF samples. */
+    public static Result avatarToPng(byte[] data) {
+        return toPng(data, true);
+    }
+
+    private static Result toPng(byte[] data, boolean avatar) {
         if (data == null || data.length == 0) {
             return new Result(data, 0, 0, 0);
         }
@@ -227,7 +285,8 @@ public final class ModelImageConverter {
             return new Result(data, FORMAT_PNG, size[0], size[1]);
         }
 
-        BufferedImage image = decode(data, format);
+        BufferedImage image = avatar && format == FORMAT_AVIF ? BuiltinAvatar.read(data) : null;
+        if (image == null) image = decode(data, format);
         if (image == null) {
             return new Result(data, format, 0, 0);
         }
@@ -250,7 +309,7 @@ public final class ModelImageConverter {
                     return new JpegDecoder().read(data); // JPEG
                 case 4:
                     return new WebpDecoder().read(data); // WEBP
-                case 5:
+                case FORMAT_AVIF:
                     return new AvifDecoder().read(data); // AVIF
                 default:
                     warnOnce(format, "the format is not recognised");

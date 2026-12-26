@@ -1,5 +1,7 @@
 package com.fox.ysmu.network.message;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -161,18 +163,24 @@ public abstract class PreviewPacket implements IMessage {
             .writeBytes(frame.bytes);
     }
 
-    private static void putString(ByteBuf out, String text) {
+    static void putString(ByteBuf out, String text) {
         byte[] value = text.getBytes(StandardCharsets.UTF_8);
         out.writeShort(value.length)
             .writeBytes(value);
     }
 
-    private static String string(ByteBuf in, int limit) {
+    static String string(ByteBuf in, int limit) {
         int length = in.readUnsignedShort();
         if (length == 0 || length > limit || length > in.readableBytes()) throw new IllegalArgumentException();
         byte[] value = new byte[length];
         in.readBytes(value);
-        return new String(value, StandardCharsets.UTF_8);
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                .decode(ByteBuffer.wrap(value))
+                .toString();
+        } catch (CharacterCodingException invalid) {
+            throw new IllegalArgumentException("Invalid UTF-8 presentation identity", invalid);
+        }
     }
 
     @Override

@@ -7,9 +7,8 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.TreeMap;
 
-import org.apache.commons.codec.digest.Blake3;
-
 import com.fox.ysmu.model.catalog.ModelId;
+import com.fox.ysmu.model.storage.ModelHashing;
 import com.fox.ysmu.util.Md5Utils;
 
 /**
@@ -24,6 +23,18 @@ public final class ModelHashCanonicalizer {
     private long size = Integer.BYTES;
 
     public void add(String role, String portablePath, byte[] original) {
+        add(role, portablePath, original, false);
+    }
+
+    /**
+     * Upstream ModelHashCanonicalizer.java:16-34 gives addOwned a private snapshot of the VFS buffer.
+     * The 1.7 folder reader already has that snapshot. Keep it read-only until this import finishes.
+     */
+    void addOwned(String role, String portablePath, byte[] original) {
+        add(role, portablePath, original, true);
+    }
+
+    private void add(String role, String portablePath, byte[] original, boolean owned) {
         Objects.requireNonNull(original, "original");
         var key = new RecordKey(asciiRole(role), portablePath(portablePath));
         byte[] previous = items.get(key);
@@ -33,7 +44,7 @@ public final class ModelHashCanonicalizer {
             return;
         }
         size += 2L * Integer.BYTES + Long.BYTES + key.role.length + key.path.length + original.length;
-        items.put(key, original.clone());
+        items.put(key, owned ? original : original.clone());
     }
 
     public String modelId() {
@@ -41,16 +52,16 @@ public final class ModelHashCanonicalizer {
             .toString();
     }
 
-    // The port already ships the Commons Codec streaming implementation for MXC. Avoid a second model-sized
-    // allocation on the parallel folder scanner while preserving the exact little-endian byte sequence.
+    // ModelHashCanonicalizer.java:36-56 writes count, header, original bytes in sorted order. The
+    // 1.7 scanner already owns the files. Pass references instead of another model-sized allocation.
     private byte[] aggregate() {
         if (size > MAX_SIZE) throw new IllegalArgumentException("Canonical model source is too large");
-        var digest = Blake3.initHash();
-        var count = ByteBuffer.allocate(Integer.BYTES)
-            .order(ByteOrder.LITTLE_ENDIAN);
-        digest.update(
-            count.putInt(items.size())
-                .array());
+        var segments = new byte[1 + 2 * items.size()][];
+        segments[0] = ByteBuffer.allocate(Integer.BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(items.size())
+            .array();
+        int next = 1;
         for (var entry : items.entrySet()) {
             var key = entry.getKey();
             byte[] data = entry.getValue();
@@ -61,10 +72,10 @@ public final class ModelHashCanonicalizer {
             header.putInt(key.path.length)
                 .put(key.path);
             header.putLong(data.length);
-            digest.update(header.array())
-                .update(data);
+            segments[next++] = header.array();
+            segments[next++] = data;
         }
-        return digest.doFinalize(32);
+        return ModelHashing.blake3Segments(segments);
     }
 
     private static byte[] asciiRole(String role) {

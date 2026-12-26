@@ -19,6 +19,7 @@ import com.fox.ysmu.model.resource.RawSoundFile;
 import com.fox.ysmu.model.resource.SoundMediaGeneration;
 import com.fox.ysmu.model.resource.SupportedAudioProbe;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawDataFile;
+import com.fox.ysmu.model.storage.ModelHashing;
 
 /**
  * SoundMedia.java:43-104,253-264. MXC keeps its verified page boundaries and chunk identifiers. For unchunked
@@ -153,9 +154,8 @@ final class ModelSoundAsset {
             for (int i = 0; i < parts.length; i++) {
                 int size = file.chunks.get(i)
                     .size();
-                parts[i] = ByteBuffer.wrap(file.data, offset, size)
-                    .slice()
-                    .asReadOnlyBuffer();
+                // describe hashes the original array range before exposing a read-only view.
+                parts[i] = ByteBuffer.wrap(file.data, offset, size);
                 offset += size;
             }
             // All payload buffers are zero-copy views of the original MXC representation.
@@ -194,30 +194,32 @@ final class ModelSoundAsset {
             .putInt(header.remaining())
             .put(header.duplicate())
             .putInt(parts.length);
-        var scratch = new byte[8192];
+        byte[] scratch = null;
         for (int i = 0; i < parts.length; i++) {
-            var data = parts[i].slice()
-                .asReadOnlyBuffer();
+            var data = parts[i].slice();
             var id = manifest == null ? i + 1
                 : manifest.get(i)
                     .id();
             var size = data.remaining();
-            buffers.add(data);
+            buffers.add(data.asReadOnlyBuffer());
             sizes.add(size);
-            var digest = Blake3.initHash();
-            var input = data.duplicate();
-            while (input.hasRemaining()) {
-                int length = Math.min(input.remaining(), scratch.length);
-                input.get(scratch, 0, length);
-                digest.update(scratch, 0, length);
-            }
             identity.putInt(size)
-                .putInt(("blob-" + Integer.toUnsignedLong(id)).hashCode())
-                .put(digest.doFinalize(32));
+                .putInt(("blob-" + Integer.toUnsignedLong(id)).hashCode());
+            // SoundMedia.java:253-264 and BufferHash.java:12-25. Legacy buffers may hide their backing array.
+            if (data.hasArray()) {
+                identity.put(ModelHashing.blake3(data.array(), data.arrayOffset(), size));
+            } else {
+                if (scratch == null) scratch = new byte[8192];
+                var digest = Blake3.initHash();
+                while (data.hasRemaining()) {
+                    int length = Math.min(data.remaining(), scratch.length);
+                    data.get(scratch, 0, length);
+                    digest.update(scratch, 0, length);
+                }
+                identity.put(digest.doFinalize(32));
+            }
         }
-        var hash = Blake3.initHash()
-            .update(identity.array())
-            .doFinalize(32);
+        var hash = ModelHashing.blake3(identity.array());
         var media = new AudioBackend.Media(hash, channels, frames, preSkip, gain, header, sizes);
         return new Prepared(media, List.copyOf(buffers), remoteContainer);
     }
