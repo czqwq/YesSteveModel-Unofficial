@@ -18,20 +18,24 @@ import io.netty.buffer.ByteBuf;
  * 服务端到客户端（phase55）：LgeacyYSM 模型管理 GUI 的列表数据——{@code config/ysmu/custom} 与
  * {@code config/ysmu/auth} 的顶层条目（名字、类型、字节数）。
  *
- * <p>这个 id（10）在 phase7 的 `N-09` 里是"注册但无发送方"的占位；所有者本轮要求移植 Lgeacy 的模型管理
+ * <p>
+ * 这个 id（10）在 phase7 的 `N-09` 里是"注册但无发送方"的占位；所有者本轮要求移植 Lgeacy 的模型管理
  * GUI 后它有了真正的两端：服务端由 {@code /ysm manage} 与 {@link RefreshModelManage} 的处理器发送，客户端
- * {@link Handler} 打开 {@code client/gui/ModelManageScreen}。</p>
+ * {@link Handler} 打开 {@code client/gui/ModelManageScreen}。
+ * </p>
  *
- * <p>端口版与 Lgeacy 的差异：</p>
+ * <p>
+ * 端口版与 Lgeacy 的差异：
+ * </p>
  * <ul>
- *   <li>两个列表（custom / auth），Lgeacy 的 ManageCommand 也分两个根；参考分支的 1.7.10 副本只有
- *       custom 一个列表。</li>
- *   <li>条目类型是三值 {@code FOLDER} / {@code YSM} / {@code ZIP}（{@link com.fox.ysmu.model.format.Type}）：本仓
- *       扫描器自 ZIP 模型包移植后也加载 {@code .zip}，与 Lgeacy 的 Type 对齐；{@code UNKNOWN} 在解码时兜底，不用于
- *       正常列表。</li>
- *   <li>解码按本仓 N-10 软失败：条目数与字符串长度先校验，畸形包解成 null 列表、处理器不打开 GUI，不抛异常
- *       （抛出去会被 FML 当成协议错误断开玩家）。</li>
- *   <li>打开 GUI 经 {@code Minecraft.func_152344_a} 回客户端线程（1.7.10 的 handler 在 Netty 线程）。</li>
+ * <li>两个列表（custom / auth），Lgeacy 的 ManageCommand 也分两个根；参考分支的 1.7.10 副本只有
+ * custom 一个列表。</li>
+ * <li>条目类型是三值 {@code FOLDER} / {@code YSM} / {@code ZIP}（{@link com.fox.ysmu.model.format.Type}）：本仓
+ * 扫描器自 ZIP 模型包移植后也加载 {@code .zip}，与 Lgeacy 的 Type 对齐；{@code UNKNOWN} 在解码时兜底，不用于
+ * 正常列表。</li>
+ * <li>解码按本仓 N-10 软失败：条目数与字符串长度先校验，畸形包解成 null 列表、处理器不打开 GUI，不抛异常
+ * （抛出去会被 FML 当成协议错误断开玩家）。</li>
+ * <li>打开 GUI 经 {@code Minecraft.func_152344_a} 回客户端线程（1.7.10 的 handler 在 Netty 线程）。</li>
  * </ul>
  */
 public class RequestServerModelInfo implements IMessage {

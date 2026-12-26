@@ -5,10 +5,9 @@ import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
-import com.fox.ysmu.eep.ExtendedStarModels;
 import com.fox.ysmu.network.NetworkHandler;
-import com.fox.ysmu.network.message.SetModelAndTexture;
 import com.fox.ysmu.network.message.SetNpcModelAndTexture;
 
 /**
@@ -64,8 +63,8 @@ final class PlayerModelTarget implements ModelSelectionTarget {
         if (player == null) {
             return false;
         }
-        ExtendedStarModels stars = ExtendedStarModels.get(player);
-        return stars != null && modelId != null && stars.containModel(modelId);
+        return isLocalPlayer() && ClientSelectionOwner.get()
+            .isStarred(modelId);
     }
 
     @Override
@@ -78,15 +77,21 @@ final class PlayerModelTarget implements ModelSelectionTarget {
         if (player == null) {
             return;
         }
+        if (isLocalPlayer()) {
+            if (modelId.equals(getModelId())) {
+                ClientSelectionOwner.get()
+                    .select(modelId, textureId);
+            } else {
+                ClientSelectionOwner.get()
+                    .selectCard(modelId, textureId);
+            }
+            return;
+        }
         ExtendedModelInfo eep = ExtendedModelInfo.get(player);
         if (eep != null) {
             eep.setModelAndTexture(modelId, textureId);
         }
-        if (isLocalPlayer()) {
-            NetworkHandler.CHANNEL.sendToServer(new SetModelAndTexture(modelId, textureId));
-        } else {
-            NetworkHandler.CHANNEL.sendToServer(new SetNpcModelAndTexture(modelId, textureId, npcId));
-        }
+        NetworkHandler.CHANNEL.sendToServer(new SetNpcModelAndTexture(modelId, textureId, npcId));
     }
 
     private boolean isLocalPlayer() {

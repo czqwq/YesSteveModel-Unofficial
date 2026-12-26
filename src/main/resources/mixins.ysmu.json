@@ -7,14 +7,25 @@
   "compatibilityLevel": "JAVA_8",
   "mixins": [
     "MixinEntityArrow",
+    "MixinEntityProjectileOwner",
+    "MixinEntityFireballOwner",
+    "MixinEntityFishHook",
     "MixinEntityMount",
+    "MixinEntityModelRecovery",
+    "MixinServerPlayerBinding",
     "MixinMessageRanks"
   ],
   "client": [
     "MixinItemRenderer",
     "MixinEffectRenderer",
-    "client.MixinRenderArrow",
     "client.MixinRenderManager",
+    "client.MixinSoundManager",
+    "client.MixinRemotePlayerPhysics",
+    "client.MixinPlayerPhysicsPackets",
+    "client.MixinClientPlayerBinding",
+    "client.MixinPhysicsCamera",
+    "client.EntitySubjectSampleMixin",
+    "client.TessellatorDrawAccess",
     "client.RenderLivingInvoker",
     "client.RendererLivingEntityInvoker",
     "MixinMinecraft"

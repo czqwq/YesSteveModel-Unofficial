@@ -1,141 +1,145 @@
 package com.fox.ysmu.data;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.IntPredicate;
 
 import javax.annotation.Nullable;
 
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.projectile.EntityArrow;
+import net.minecraft.entity.projectile.EntityFireball;
+import net.minecraft.entity.projectile.EntityFishHook;
+import net.minecraft.entity.projectile.EntityThrowable;
+import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.network.RuntimePermissionPublication.WorldUse;
+import com.fox.ysmu.util.IProjectileModelArrow;
+
 /**
- * Registry of vehicle model overrides keyed by tracked entity id - the port's counterpart of upstream's
- * {@code VehicleModelInfoCapability}.
- *
- * <p>Upstream hangs a capability on <b>every</b> entity that is neither a player nor a projectile
- * ({@code event/CapabilityEvent.java:78-81}), writes the <em>owner's</em> model hash into it when the owner starts
- * riding ({@code mixin/ServerPlayerMixin.java:14-29} → {@code CapabilityEvent.onVehicleSetModel:244-258}), and never
- * clears it: {@code capability/VehicleModelInfoCapability.java:7-34} has only {@code update}/{@code copyFrom}/getters,
- * and a repository-wide search for {@code stopRiding|dismount|clearVehicle} finds no clear path. A vehicle therefore
- * keeps the model of whoever owned it, after they dismount. This table is that fact.
- *
- * <p>Entity id, not UUID, is the key, for the reason {@link NPCData} documents at its own lines 13-17: 1.7.10 gives
- * non-player entities a fresh random {@code entityUniqueID} on each side and never syncs it, while the tracked entity
- * id travels with the spawn packet and is identical on both sides. Entity ids are allocated from one JVM-wide counter
- * and never reused, so a stale entry can never point at a different entity - which is also why entries are not pruned
- * on dismount or death: the model is meant to outlive both.
- *
- * <p><b>The one removal point is the entity ceasing to exist.</b> Upstream's state lives on the entity, so it is
- * collected with it; this static table would otherwise keep one entry per vehicle ever mounted for the server's whole
- * uptime. {@link #retainAll} is the same "no longer exists in any loaded world, after a grace period" prune
- * {@link NPCData#retainAll} performs, and both are driven from the single server-tick prune in
- * {@code event/CommonEventHandler}.
- *
- * <p>The value carries the owner as well, because upstream needs it twice more: a client that starts tracking the
- * vehicle is resent the state ({@code EntityTrackerEntry:456} → {@code PlayerEvent.StartTracking}), and when the owner
- * changes model while riding the state is rewritten ({@code CapabilityEvent.java:198-211}).
- *
- * <p>The backing map is concurrent because a client writes it from a packet thread while the render thread reads it,
- * exactly like {@link NPCData}.
+ * EntityModelInfoCapability.java:25-54,73-111. An assignment lives with its exact entity instance.
+ * The client and the integrated server must never share a mutable entry via the numeric entity id.
  */
 public final class VehicleModelStates {
 
-    /** One vehicle's override: the owner's model id at the moment they mounted, and who that owner was. */
+    private VehicleModelStates() {}
+
+    public interface Host {
+
+        @Nullable
+        State ysmu$getAssignment();
+
+        void ysmu$setAssignment(@Nullable State value);
+    }
+
     public static final class State {
 
-        private final ResourceLocation modelId;
+        private final EntityModelSnapshot snapshot;
         private final UUID ownerId;
+        private Map<String, Double> roaming;
+        private final WorldUse use;
 
-        State(ResourceLocation modelId, @Nullable UUID ownerId) {
-            this.modelId = modelId;
+        public State(EntityModelSnapshot snapshot, @Nullable UUID ownerId) {
+            this(snapshot, ownerId, new WorldUse());
+        }
+
+        private State(EntityModelSnapshot snapshot, @Nullable UUID ownerId, WorldUse use) {
+            this.snapshot = snapshot;
             this.ownerId = ownerId;
+            this.roaming = snapshot.roaming();
+            this.use = use;
+        }
+
+        public EntityModelSnapshot snapshot() {
+            return snapshot;
         }
 
         public ResourceLocation getModelId() {
-            return modelId;
+            return snapshot.resource();
         }
 
         @Nullable
         public UUID getOwnerId() {
             return ownerId;
         }
-    }
 
-    private static final Map<Integer, State> DATA = new ConcurrentHashMap<>();
-    /** entityId -> last write time in milliseconds, for {@link #retainAll}'s grace window. */
-    private static final Map<Integer, Long> TOUCHED = new ConcurrentHashMap<>();
-
-    private VehicleModelStates() {}
-
-    public static void put(int entityId, ResourceLocation modelId, @Nullable UUID ownerId) {
-        if (modelId == null) {
-            return;
+        public Map<String, Double> roaming() {
+            return roaming;
         }
-        DATA.put(entityId, new State(modelId, ownerId));
-        TOUCHED.put(entityId, System.currentTimeMillis());
-    }
 
-    public static void put(Entity vehicle, ResourceLocation modelId, @Nullable UUID ownerId) {
-        if (vehicle != null) {
-            put(vehicle.getEntityId(), modelId, ownerId);
+        /**
+         * VehicleAnimatableCapability.java:51-63 merges the matching passenger's exports into this selection.
+         * Dismounting ends projection, while the last values remain with the vehicle.
+         */
+        public void adoptRoamingChanges(UUID passenger, Map<String, Double> values) {
+            if (ownerId == null || !ownerId.equals(passenger)
+                || values == roaming
+                || values.isEmpty()
+                || roaming.entrySet()
+                    .containsAll(values.entrySet()))
+                return;
+            var merged = new LinkedHashMap<>(roaming);
+            merged.putAll(values);
+            roaming = Collections.unmodifiableMap(merged);
+        }
+
+        public WorldUse use() {
+            return use;
         }
     }
 
     @Nullable
-    public static State get(int entityId) {
-        return DATA.get(entityId);
+    public static State get(Entity entity) {
+        return entity instanceof Host host ? host.ysmu$getAssignment() : null;
     }
 
-    @Nullable
-    public static State get(Entity vehicle) {
-        return vehicle == null ? null : get(vehicle.getEntityId());
+    public static void assign(Entity entity, @Nullable EntityModelSnapshot snapshot, @Nullable UUID owner) {
+        if (!(entity instanceof Host host) || entity instanceof EntityPlayer) return;
+        var previous = host.ysmu$getAssignment();
+        // ProjectileAnimatableCapability.java:29-37 and VehicleAnimatableCapability.java:33-41.
+        // Another FULL for the same selection replaces the values without losing its installed use.
+        State next = snapshot == null ? null
+            : previous != null && snapshot.samePublication(previous.snapshot) ? new State(snapshot, owner, previous.use)
+                : new State(snapshot, owner);
+        host.ysmu$setAssignment(next);
+        if (entity instanceof IProjectileModelArrow arrow && entity.worldObj != null && !entity.worldObj.isRemote)
+            arrow.ysmu$setProjectileModelId(snapshot == null ? "" : snapshot.model());
     }
 
-    public static boolean contains(int entityId) {
-        return DATA.containsKey(entityId);
+    /** EntityRenderDispatcherMixin.java:32-44. 1.7 has no common Projectile base class carrying an owner. */
+    public static boolean isProjectile(Entity entity) {
+        return entity instanceof EntityArrow || entity instanceof EntityThrowable
+            || entity instanceof EntityFireball
+            || entity instanceof EntityFishHook;
     }
 
-    public static void remove(int entityId) {
-        DATA.remove(entityId);
-        TOUCHED.remove(entityId);
+    private static String tag(Entity entity) {
+        return isProjectile(entity) ? "ysmu_projectile" : "ysmu_vehicle";
     }
 
-    public static void clear() {
-        DATA.clear();
-        TOUCHED.clear();
-    }
-
-    public static int size() {
-        return DATA.size();
-    }
-
-    /**
-     * Drops entries whose entity no longer exists in any loaded world, the same prune {@link NPCData#retainAll}
-     * performs for the NPC override table and for the same reason: a static, entity-id-keyed table has no lifetime
-     * tied to the entity, so the server tick has to supply one.
-     *
-     * @param now         current time in milliseconds
-     * @param alive       tests whether an entity id still exists in some loaded world
-     * @param graceMillis how long an untracked entry is protected from pruning, so a temporarily chunk-unloaded
-     *                    vehicle does not lose the model it is meant to keep
-     * @return the number of entries dropped
-     */
-    public static int retainAll(long now, IntPredicate alive, long graceMillis) {
-        int removed = 0;
-        for (Integer entityId : DATA.keySet()) {
-            Long touched = TOUCHED.get(entityId);
-            if (touched != null && now - touched < graceMillis) {
-                continue;
-            }
-            if (alive == null || !alive.test(entityId)) {
-                if (DATA.remove(entityId) != null) {
-                    removed++;
-                }
-                TOUCHED.remove(entityId);
-            }
+    public static void write(Entity entity, NBTTagCompound parent) {
+        State state = get(entity);
+        if (state == null || entity.worldObj == null || entity.worldObj.isRemote) return;
+        var data = new NBTTagCompound();
+        state.snapshot.write(data);
+        if (state.ownerId != null) {
+            data.setLong("owner_most", state.ownerId.getMostSignificantBits());
+            data.setLong("owner_least", state.ownerId.getLeastSignificantBits());
         }
-        return removed;
+        parent.setTag(tag(entity), data);
+    }
+
+    public static void read(Entity entity, NBTTagCompound parent) {
+        if (entity.worldObj == null || entity.worldObj.isRemote || entity instanceof EntityPlayer) return;
+        String key = tag(entity);
+        if (!parent.hasKey(key, 10) && get(entity) == null) return;
+        var data = parent.getCompoundTag(key);
+        UUID owner = data.hasKey("owner_most", 4) && data.hasKey("owner_least", 4)
+            ? new UUID(data.getLong("owner_most"), data.getLong("owner_least"))
+            : null;
+        assign(entity, EntityModelSnapshot.read(data), owner);
     }
 }

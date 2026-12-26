@@ -1,38 +1,39 @@
 package rip.ysm.imagestream.webp.data;
 
 class ColorMap {
-   private final int[] colors;
-   private final int shift;
-   private static final long HASHMULTY = 506832829L;
 
-   private static int hashPix(int argb, int shift) {
-      return (int)((argb * 506832829L & 4294967295L) >> shift);
-   }
+    private final int[] colors;
+    private final int shift;
+    private static final long HASHMULTY = 506832829L;
 
-   ColorMap(int hashBits) {
-      int hashSize = 1 << hashBits;
-      this.colors = new int[hashSize];
-      this.shift = 32 - hashBits;
-   }
+    private static int hashPix(int argb, int shift) {
+        return (int) ((argb * 506832829L & 4294967295L) >> shift);
+    }
 
-   int lookup(int key) {
-      return this.colors[key];
-   }
+    ColorMap(int hashBits) {
+        int hashSize = 1 << hashBits;
+        this.colors = new int[hashSize];
+        this.shift = 32 - hashBits;
+    }
 
-   void set(int key, int argb) {
-      this.colors[key] = argb;
-   }
+    int lookup(int key) {
+        return this.colors[key];
+    }
 
-   void insert(int argb) {
-      this.colors[this.index(argb)] = argb;
-   }
+    void set(int key, int argb) {
+        this.colors[key] = argb;
+    }
 
-   int index(int argb) {
-      return hashPix(argb, this.shift);
-   }
+    void insert(int argb) {
+        this.colors[this.index(argb)] = argb;
+    }
 
-   int contains(int argb) {
-      int key = this.index(argb);
-      return this.colors[key] == argb ? key : -1;
-   }
+    int index(int argb) {
+        return hashPix(argb, this.shift);
+    }
+
+    int contains(int argb) {
+        int key = this.index(argb);
+        return this.colors[key] == argb ? key : -1;
+    }
 }

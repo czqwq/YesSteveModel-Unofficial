@@ -15,7 +15,8 @@ import com.fox.ysmu.network.message.SyncPlayerMotionState;
  * flags (1.7.10 does not sync {@code onGround} for a remote player), plus the food level and experience level that
  * 1.7.10 only sends to the player themself.
  *
- * <p><b>Why the last two are here.</b> {@code S06PacketUpdateHealth} (food) and {@code S1FPacketSetExperience} are
+ * <p>
+ * <b>Why the last two are here.</b> {@code S06PacketUpdateHealth} (food) and {@code S1FPacketSetExperience} are
  * addressed to their own player; a remote player's client-side {@code FoodStats}/{@code experienceLevel} never change.
  * Upstream keeps both as synced state on its server-driven tracker
  * ({@code capability/ServerDrivenPlayerPropertiesTracker.java:32-36,59-78,151-183}) and its bindings read them from

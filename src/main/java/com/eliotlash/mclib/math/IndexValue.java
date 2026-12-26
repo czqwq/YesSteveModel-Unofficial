@@ -1,12 +1,12 @@
 package com.eliotlash.mclib.math;
 
 import java.io.Serializable;
-
 import java.util.List;
 
 import org.apache.logging.log4j.Logger;
 
 import com.eliotlash.mclib.math.functions.UserFunctionArguments;
+
 import software.bernie.geckolib3.GeckoLib;
 
 /**
@@ -42,7 +42,10 @@ public class IndexValue implements IValue, Serializable {
             return UserFunctionArguments.get(slot);
         }
         if (WARNED_NAMES.add(this.name)) {
-            LOG.warn("Molang indexed value '{}[{}]' is not supported; only '{}' is", this.name, slot,
+            LOG.warn(
+                "Molang indexed value '{}[{}]' is not supported; only '{}' is",
+                this.name,
+                slot,
                 UserFunctionArguments.ARRAY_NAME);
         }
         return 0;

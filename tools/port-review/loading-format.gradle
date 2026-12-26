@@ -1,0 +1,19 @@
+// Keep validation formatting limited to this change; the branch deliberately disables global Spotless.
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    root.extensions.getByName('spotless').java {
+        target root.files(
+            'src/main/java/com/fox/ysmu/data/EncryptTools.java',
+            'src/main/java/com/fox/ysmu/model/ServerModelManager.java',
+            'src/main/java/com/fox/ysmu/model/format/ModelIndexCache.java',
+            'src/main/java/com/fox/ysmu/model/format/ModelScanWork.java',
+            'src/main/java/com/fox/ysmu/model/resource/RawYsmModelAdapter.java',
+            'src/main/java/com/fox/ysmu/model/resource/YSMBinarySerializer.java',
+            'src/main/java/com/fox/ysmu/nativebridge/NativeLoader.java',
+            'src/main/java/com/fox/ysmu/nativebridge/NativeModel.java',
+            'src/main/java/com/fox/ysmu/util/DeflateUtil.java')
+    }
+    root.tasks.matching { task -> task.name.startsWith('spotless') &&
+        !task.name.startsWith('spotlessJava') && task.name != 'spotlessApply' && task.name != 'spotlessCheck'
+    }.configureEach { enabled = false }
+}

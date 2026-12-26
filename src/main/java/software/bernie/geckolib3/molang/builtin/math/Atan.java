@@ -4,6 +4,7 @@ import software.bernie.geckolib3.molang.runtime.ExecutionContext;
 import software.bernie.geckolib3.molang.runtime.Function;
 
 public class Atan implements Function {
+
     @Override
     public Object evaluate(ExecutionContext<?> context, ArgumentCollection arguments) {
         return Math.atan(arguments.getAsDouble(context, 0));

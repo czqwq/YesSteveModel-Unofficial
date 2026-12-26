@@ -46,7 +46,8 @@ public class AnimationPoint {
      * keyframe before the segment's start ({@code controlLeft}) and of the keyframe after its end
      * ({@code controlRight}).
      *
-     * <p>Upstream keeps them on the keyframe object itself: {@code CatmullRomKeyFrame} holds
+     * <p>
+     * Upstream keeps them on the keyframe object itself: {@code CatmullRomKeyFrame} holds
      * {@code leftPoint}/{@code beginPoint}/{@code endPoint}/{@code rightPoint} and interpolates with
      * {@code MathUtil.catmullRom(percent, left, begin, end, right)}
      * ({@code tmp/YesSteveModel-dev-1.20 .../geckolib3/core/keyframe/bone/CatmullRomKeyFrame.java:13-34};
@@ -54,11 +55,14 @@ public class AnimationPoint {
      * {@code keyFrames[max(0,i-2)].post} / {@code [i-1].post} / {@code [i].pre} / {@code [min(size-1,i+1)].pre}
      * ({@code .../core/keyframe/bone/EasingType.java:45-55}). This engine has one keyframe type for every easing
      * mode, so the two outer values ride on the point that carries the segment, and they are only read when the
-     * resolved easing is {@link software.bernie.geckolib3.core.easing.EasingType#Catmullrom}.</p>
+     * resolved easing is {@link software.bernie.geckolib3.core.easing.EasingType#Catmullrom}.
+     * </p>
      *
-     * <p>{@link #obtain} leaves {@link #hasControlPoints} false, so every other easing mode - and every point
+     * <p>
+     * {@link #obtain} leaves {@link #hasControlPoints} false, so every other easing mode - and every point
      * built for a transition or for the concurrent fold, which carry no segment at all - behaves exactly as
-     * before; the two extra doubles live in an object that is pooled anyway.</p>
+     * before; the two extra doubles live in an object that is pooled anyway.
+     * </p>
      */
     public double controlLeft;
     /** See {@link #controlLeft}. */
@@ -100,8 +104,8 @@ public class AnimationPoint {
     private static final ThreadLocal<ArrayDeque<AnimationPoint>> POOL = ThreadLocal.withInitial(ArrayDeque::new);
 
     /** Obtain an AnimationPoint from the pool, or create new if pool is empty. */
-    public static AnimationPoint obtain(KeyFrame<IValue> keyframe, double currentTick,
-        double animationEndTick, double animationStartValue, double animationEndValue) {
+    public static AnimationPoint obtain(KeyFrame<IValue> keyframe, double currentTick, double animationEndTick,
+        double animationStartValue, double animationEndValue) {
         AnimationPoint p = take();
         p.keyframe = keyframe;
         p.currentTick = currentTick;

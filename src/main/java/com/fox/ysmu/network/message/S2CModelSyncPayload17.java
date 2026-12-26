@@ -62,7 +62,11 @@ public class S2CModelSyncPayload17 implements IMessage {
         public IMessage onMessage(S2CModelSyncPayload17 message, MessageContext ctx) {
             if (ctx.side == Side.CLIENT && message.data != null) {
                 try {
-                    OpenYsmModelSyncClient.handlePayload(message.sessionId, message.data);
+                    OpenYsmModelSyncClient.handlePayload(
+                        ctx.getClientHandler()
+                            .getNetworkManager(),
+                        message.sessionId,
+                        message.data);
                 } catch (Exception e) {
                     ysmu.LOG.warn("Failed to handle OpenYSM server sync payload", e);
                 }

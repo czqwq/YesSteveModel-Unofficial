@@ -14,18 +14,24 @@ import cpw.mods.fml.relauncher.SideOnly;
 /**
  * 音效命名空间转译层。
  *
- * <p>YSM 模型动画中引用的高版本音效名（如 {@code minecraft:entity.player.attack.crit}）
+ * <p>
+ * YSM 模型动画中引用的高版本音效名（如 {@code minecraft:entity.player.attack.crit}）
  * 在 1.7.10 中不存在。该层将原始音效名翻译到可用的命名空间下（如 Et-Futurum 的
  * {@code minecraft_1.21.10} 命名空间），使高版本音效能够通过 {@link
- * net.minecraft.client.audio.SoundHandler} 播放。</p>
+ * net.minecraft.client.audio.SoundHandler} 播放。
+ * </p>
  *
- * <p>命名空间提供者按注册顺序排列。调用 {@link #resolve(String)} 时会依次尝试
+ * <p>
+ * 命名空间提供者按注册顺序排列。调用 {@link #resolve(String)} 时会依次尝试
  * 每个提供者，返回第一个提供者的翻译结果。如果没有任何提供者能解析，
- * 则返回 {@code null}。</p>
+ * 则返回 {@code null}。
+ * </p>
  *
- * <p>扩展方式：调用 {@link #registerProvider(NamespaceProvider)} 注册新的命名空间提供者。
+ * <p>
+ * 扩展方式：调用 {@link #registerProvider(NamespaceProvider)} 注册新的命名空间提供者。
  * 将来如需自建音效下载器，只需实现 {@link NamespaceProvider} 接口并注册即可，
- * 无需修改 {@code YSMSoundManager}。</p>
+ * 无需修改 {@code YSMSoundManager}。
+ * </p>
  */
 @SideOnly(Side.CLIENT)
 public final class SoundNamespaceCompat {
@@ -60,9 +66,11 @@ public final class SoundNamespaceCompat {
     /**
      * 解析音效名，返回对应命名空间下的 {@link ResourceLocation}。
      *
-     * <p>遍历所有注册的提供者，返回第一个提供者的翻译结果。
+     * <p>
+     * 遍历所有注册的提供者，返回第一个提供者的翻译结果。
      * 音效是否实际存在于 {@code SoundHandler} 中不由本层验证——
-     * {@code SoundHandler} 对未注册的音效会静默跳过，调用方无需额外检查。</p>
+     * {@code SoundHandler} 对未注册的音效会静默跳过，调用方无需额外检查。
+     * </p>
      *
      * @param soundName 原始音效名（如 {@code "minecraft:entity.player.attack.crit"}）
      * @return 翻译后的 ResourceLocation，或 {@code null}
@@ -113,6 +121,7 @@ public final class SoundNamespaceCompat {
 
     /** 命名空间提供者接口。实现此接口可添加新的音效命名空间来源。 */
     public interface NamespaceProvider {
+
         /** 提供者的唯一标识，用于调试和日志 */
         String id();
 
@@ -125,6 +134,7 @@ public final class SoundNamespaceCompat {
 
     /** 一次翻译尝试的结果，包含提供者信息和 ResourceLocation。 */
     public static final class TranslatedSound {
+
         public final String providerId;
         public final ResourceLocation location;
 
@@ -139,11 +149,14 @@ public final class SoundNamespaceCompat {
     /**
      * Et-Futurum-Requiem 命名空间提供者。
      *
-     * <p>将 {@code minecraft:xxx} 翻译为 Et-Futurum 的高版本命名空间
+     * <p>
+     * 将 {@code minecraft:xxx} 翻译为 Et-Futurum 的高版本命名空间
      * （如 {@code minecraft_1.21.10:xxx}），使其能通过 Minecraft 的
-     * {@code SoundHandler} 播放 AssetDirector 已下载的音效。</p>
+     * {@code SoundHandler} 播放 AssetDirector 已下载的音效。
+     * </p>
      */
     static class EtFuturumProvider implements NamespaceProvider {
+
         private final String namespace;
 
         EtFuturumProvider(String namespace) {

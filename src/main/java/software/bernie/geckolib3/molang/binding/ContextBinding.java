@@ -1,23 +1,13 @@
 package software.bernie.geckolib3.molang.binding;
 
-import software.bernie.geckolib3.molang.context.IContext;
-import software.bernie.geckolib3.molang.variable.IValueEvaluator;
-import software.bernie.geckolib3.molang.variable.LambdaVariable;
-import software.bernie.geckolib3.molang.variable.block.AbstractBlockVariable;
-import software.bernie.geckolib3.molang.variable.block.BlockStateVariable;
-import software.bernie.geckolib3.molang.variable.block.BlockVariable;
-import software.bernie.geckolib3.molang.variable.entity.*;
-import software.bernie.geckolib3.molang.variable.item.ItemStackVariable;
-import software.bernie.geckolib3.molang.variable.item.ItemVariable;
-import software.bernie.geckolib3.molang.parser.ast.StringExpression;
-import software.bernie.geckolib3.molang.runtime.Function;
-import software.bernie.geckolib3.molang.runtime.binding.ObjectBinding;
-import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
+import java.util.Set;
+
+import net.minecraft.block.Block;
 import net.minecraft.client.entity.AbstractClientPlayer;
 import net.minecraft.client.entity.EntityPlayerSP;
 import net.minecraft.entity.Entity;
-import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.EntityLiving;
+import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.passive.EntityTameable;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.projectile.EntityArrow;
@@ -25,11 +15,34 @@ import net.minecraft.entity.projectile.EntityFishHook;
 import net.minecraft.entity.projectile.EntityThrowable;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
-import net.minecraft.block.Block;
 
-import java.util.Set;
+import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
+import software.bernie.geckolib3.molang.context.IContext;
+import software.bernie.geckolib3.molang.parser.ast.StringExpression;
+import software.bernie.geckolib3.molang.runtime.Function;
+import software.bernie.geckolib3.molang.runtime.binding.ObjectBinding;
+import software.bernie.geckolib3.molang.variable.IValueEvaluator;
+import software.bernie.geckolib3.molang.variable.LambdaVariable;
+import software.bernie.geckolib3.molang.variable.block.AbstractBlockVariable;
+import software.bernie.geckolib3.molang.variable.block.BlockStateVariable;
+import software.bernie.geckolib3.molang.variable.block.BlockVariable;
+import software.bernie.geckolib3.molang.variable.entity.AbstractArrowVariable;
+import software.bernie.geckolib3.molang.variable.entity.ArrowVariable;
+import software.bernie.geckolib3.molang.variable.entity.ClientPlayerVariable;
+import software.bernie.geckolib3.molang.variable.entity.EntityVariable;
+import software.bernie.geckolib3.molang.variable.entity.FishingHookVariable;
+import software.bernie.geckolib3.molang.variable.entity.LivingEntityVariable;
+import software.bernie.geckolib3.molang.variable.entity.LocalPlayerVariable;
+import software.bernie.geckolib3.molang.variable.entity.MobEntityVariable;
+import software.bernie.geckolib3.molang.variable.entity.PlayerVariable;
+import software.bernie.geckolib3.molang.variable.entity.ProjectileVariable;
+import software.bernie.geckolib3.molang.variable.entity.TamableEntityVariable;
+import software.bernie.geckolib3.molang.variable.entity.ThrowableItemProjectileVariable;
+import software.bernie.geckolib3.molang.variable.item.ItemStackVariable;
+import software.bernie.geckolib3.molang.variable.item.ItemVariable;
 
 public class ContextBinding implements ObjectBinding {
+
     protected final Object2ReferenceOpenHashMap<String, Object> bindings = new Object2ReferenceOpenHashMap<>();
 
     @Override

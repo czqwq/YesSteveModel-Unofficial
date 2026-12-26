@@ -16,6 +16,7 @@ import software.bernie.geckolib3.molang.value.MolangValue;
  * rest of the 1.7.10 engine still uses is a different implementation and is kept alongside it.
  */
 public class MolangParser {
+
     private final MolangEngine engine;
     private final PrimaryBinding primaryBinding;
 
@@ -38,7 +39,9 @@ public class MolangParser {
     }
 
     public IValue parseExpressionUnsafe(String molangExpression, boolean isUserFunc) throws ParseException {
-        MolangValue value = new MolangValue(engine.parse(isUserFunc ? filterComment(molangExpression) : molangExpression), isUserFunc);
+        MolangValue value = new MolangValue(
+            engine.parse(isUserFunc ? filterComment(molangExpression) : molangExpression),
+            isUserFunc);
         primaryBinding.resetTransient();
         return value;
     }

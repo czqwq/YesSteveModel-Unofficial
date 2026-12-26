@@ -7,7 +7,9 @@ import java.util.Map;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.GuiButton;
+import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.util.EnumChatFormatting;
+import net.minecraft.util.ResourceLocation;
 
 import org.lwjgl.opengl.GL11;
 
@@ -38,17 +40,31 @@ public class AuthorButton extends GuiButton {
     private static final int COMMENT_COLOR = 0xFF_FFFFFF;
 
     private final ClientModelMetadataRegistry.Author author;
+    private final ResourceLocation modelId;
+    private final int authorIndex;
     /** Contacts as pre-formatted tooltip lines; the screen renders them while hovered. */
     public final List<String> tooltips = new ArrayList<>();
     /** Set by the screen after it copied a contact, so the tooltip can say so. */
     public String copiedContact;
 
     public AuthorButton(int id, int pX, int pY, ClientModelMetadataRegistry.Author author) {
+        this(id, pX, pY, author, null, 0);
+    }
+
+    public AuthorButton(int id, int pX, int pY, ClientModelMetadataRegistry.Author author, ResourceLocation modelId,
+        int authorIndex) {
         super(id, pX, pY, WIDTH, HEIGHT, "");
         this.author = author;
+        this.modelId = modelId;
+        this.authorIndex = authorIndex;
         if (author != null) {
             for (Map.Entry<String, String> contact : author.contacts.entrySet()) {
-                tooltips.add(EnumChatFormatting.GRAY + contact.getKey() + ": " + EnumChatFormatting.WHITE + contact.getValue());
+                String key = "contact." + contact.getKey();
+                tooltips.add(
+                    EnumChatFormatting.GRAY + localized(key + ".label", contact.getKey())
+                        + ": "
+                        + EnumChatFormatting.WHITE
+                        + localized(key + ".value", contact.getValue()));
             }
         }
     }
@@ -82,32 +98,50 @@ public class AuthorButton extends GuiButton {
             && mouseY < this.yPosition + this.height;
 
         int background = this.field_146123_n ? HOVER_BACKGROUND : BACKGROUND;
-        this.drawGradientRect(this.xPosition, this.yPosition, this.xPosition + this.width, this.yPosition + this.height, background, background);
+        this.drawGradientRect(
+            this.xPosition,
+            this.yPosition,
+            this.xPosition + this.width,
+            this.yPosition + this.height,
+            background,
+            background);
 
-        if (author != null && author.avatar != null) {
+        ResourceLocation avatar = ClientModelMetadataRegistry.ensureAvatar(author);
+        if (avatar != null) {
             boolean blending = GL11.glGetBoolean(GL11.GL_BLEND);
             GL11.glEnable(GL11.GL_BLEND);
             GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
             GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
             mc.getTextureManager()
-                .bindTexture(author.avatar);
+                .bindTexture(avatar);
             drawScaledAvatar(this.xPosition + 3, this.yPosition + 3);
+            author.recordAvatarDelivery();
             if (!blending) {
                 GL11.glDisable(GL11.GL_BLEND);
             }
         }
 
         if (author == null) {
-            this.drawCenteredString(font, "......", this.xPosition + this.width / 2, this.yPosition + this.height / 2, 0xAA_AAAA);
+            this.drawCenteredString(
+                font,
+                "......",
+                this.xPosition + this.width / 2,
+                this.yPosition + this.height / 2,
+                0xAA_AAAA);
             return;
         }
 
-        String name = trim(font, author.name);
+        String name = trim(font, localized("name", author.name));
         this.drawCenteredString(font, name, this.xPosition + this.width / 2, this.yPosition + 72, NAME_COLOR);
-        this.drawCenteredString(font, trim(font, author.role), this.xPosition + this.width / 2, this.yPosition + 83, ROLE_COLOR);
+        this.drawCenteredString(
+            font,
+            trim(font, localized("role", author.role)),
+            this.xPosition + this.width / 2,
+            this.yPosition + 83,
+            ROLE_COLOR);
 
         int lineY = this.yPosition + 95;
-        for (String line : font.listFormattedStringToWidth(author.comment, AVATAR_SIZE)) {
+        for (String line : font.listFormattedStringToWidth(localized("comment", author.comment), AVATAR_SIZE)) {
             if (lineY + font.FONT_HEIGHT > this.yPosition + this.height) {
                 break;
             }
@@ -122,13 +156,25 @@ public class AuthorButton extends GuiButton {
      * 256x256 atlas and would show a scaled-down corner of a larger image.
      */
     private void drawScaledAvatar(int x, int y) {
-        net.minecraft.client.renderer.Tessellator tessellator = net.minecraft.client.renderer.Tessellator.instance;
+        Tessellator tessellator = Tessellator.instance;
         tessellator.startDrawingQuads();
         tessellator.addVertexWithUV(x, y + AVATAR_SIZE, this.zLevel, 0.0D, 1.0D);
         tessellator.addVertexWithUV(x + AVATAR_SIZE, y + AVATAR_SIZE, this.zLevel, 1.0D, 1.0D);
         tessellator.addVertexWithUV(x + AVATAR_SIZE, y, this.zLevel, 1.0D, 0.0D);
         tessellator.addVertexWithUV(x, y, this.zLevel, 0.0D, 0.0D);
         tessellator.draw();
+    }
+
+    /** Upstream AuthorButton.java:82-85,140-146 uses per-key English fallback only for contacts. */
+    private String localized(String suffix, String fallback) {
+        ClientModelMetadataRegistry.Metadata metadata = modelId == null ? null
+            : ClientModelMetadataRegistry.get(modelId);
+        if (metadata == null || author == null) return fallback;
+        String key = author.key(authorIndex, suffix);
+        String locale = ClientModelMetadataRegistry.currentLocale();
+        if (!suffix.startsWith("contact.")) return metadata.localizedOr(key, locale, fallback);
+        String value = metadata.localized(key, locale);
+        return value == null ? fallback : value;
     }
 
     private static String trim(FontRenderer font, String text) {

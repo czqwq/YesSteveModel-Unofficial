@@ -1,26 +1,40 @@
 package software.bernie.geckolib3.core.processor;
 
+import software.bernie.geckolib3.core.molang.MolangStringPool;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 
-public interface IBone {
+public interface IBone extends BoneView {
 
-    float getRotationX();
+    // AnimatedGeoBone.java:70-77,162-199. Keep the existing name pool used by ysm.bone_*.
+    @Override
+    default int getPooledName() {
+        return MolangStringPool.intern(getName());
+    }
 
-    float getRotationY();
+    @Override
+    default float getInitialRotationX() {
+        return getInitialSnapshot() == null ? getRotationX() : getInitialSnapshot().rotationValueX;
+    }
 
-    float getRotationZ();
+    @Override
+    default float getInitialRotationY() {
+        return getInitialSnapshot() == null ? getRotationY() : getInitialSnapshot().rotationValueY;
+    }
 
-    float getPositionX();
+    @Override
+    default float getInitialRotationZ() {
+        return getInitialSnapshot() == null ? getRotationZ() : getInitialSnapshot().rotationValueZ;
+    }
 
-    float getPositionY();
+    @Override
+    default boolean areCubesHidden() {
+        return isHidden() || cubesAreHidden();
+    }
 
-    float getPositionZ();
-
-    float getScaleX();
-
-    float getScaleY();
-
-    float getScaleZ();
+    @Override
+    default boolean areChildrenHidden() {
+        return childBonesAreHiddenToo();
+    }
 
     void setRotationX(float value);
 
@@ -46,12 +60,6 @@ public interface IBone {
 
     void setPivotZ(float value);
 
-    float getPivotX();
-
-    float getPivotY();
-
-    float getPivotZ();
-
     boolean isHidden();
 
     boolean cubesAreHidden();
@@ -73,6 +81,4 @@ public interface IBone {
     default BoneSnapshot saveSnapshot() {
         return new BoneSnapshot(this);
     }
-
-    String getName();
 }

@@ -1,0 +1,165 @@
+package com.fox.ysmu.client.gui.overlay;
+
+import java.text.BreakIterator;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.FontRenderer;
+import net.minecraft.client.gui.Gui;
+import net.minecraft.util.MathHelper;
+
+import org.apache.logging.log4j.Level;
+import org.lwjgl.opengl.GL11;
+
+import com.fox.ysmu.client.gui.overlay.TraceOverlayRecords.DisplayRecord;
+
+/** Client HUD and layout editor with a shared buffer for cross-thread host deliveries. */
+public final class TraceOverlay extends EditableOverlay {
+
+    private static final int PADDING = 3;
+    private static final int MAX_LINES = 12;
+    private static final int BACKGROUND = 0x4C000000;
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT)
+        .withZone(ZoneId.systemDefault());
+    private static final TraceOverlay INSTANCE = new TraceOverlay();
+
+    private final TraceOverlayRecords records = new TraceOverlayRecords();
+    private boolean manualVisible;
+
+    private TraceOverlay() {
+        super(0.875F);
+    }
+
+    public static TraceOverlay get() {
+        return INSTANCE;
+    }
+
+    public boolean manualVisible() {
+        return manualVisible;
+    }
+
+    public void setManualVisible(boolean visible) {
+        manualVisible = visible;
+        if (visible) show();
+        else hide();
+    }
+
+    @Override
+    protected void visibilityChanged(boolean visible) {
+        // A later panel exit must not reclaim the HUD after physics was selected.
+        if (!visible) manualVisible = false;
+        records.setVisible(visible);
+    }
+
+    public void clear() {
+        records.clear();
+    }
+
+    public void accept(long timeMillis, Level level, String scope, String content) {
+        records.accept(timeMillis, level, scope, content);
+    }
+
+    @Override
+    protected Bounds defaultBounds(int screenWidth, int screenHeight) {
+        int width = MathHelper.clamp_int(screenWidth * 2 / 3, MIN_WIDTH, 360);
+        int height = 138;
+        return new Bounds(screenWidth - width - 6, screenHeight - height - 40, width, height);
+    }
+
+    @Override
+    protected Bounds drawPanel(Bounds bounds) {
+        var font = Minecraft.getMinecraft().fontRenderer;
+        if (font == null) return bounds;
+        int lineHeight = font.FONT_HEIGHT + 2;
+        int textAreaWidth = bounds.width() - 2 * PADDING;
+        int textAreaHeight = bounds.height() - 2 * PADDING;
+        if (textAreaWidth < 1 || textAreaHeight < 1) return bounds;
+
+        var snapshot = records.latest(MAX_LINES);
+        if (snapshot.length == 0) return bounds;
+
+        var prefixes = new String[snapshot.length];
+        int widestPrefix = 1;
+        for (int index = 0; index < snapshot.length; index++) {
+            var prefix = prefix(snapshot[index]);
+            prefixes[index] = prefix;
+            widestPrefix = Math.max(widestPrefix, font.getStringWidth(prefix));
+        }
+        // The whole prefix must fit on its first row even when the selected scale would split it.
+        float scale = Math.min(fontScale, textAreaWidth / (float) widestPrefix);
+        int textWidth = Math.max(widestPrefix, (int) (textAreaWidth / scale));
+        int lineLimit = Math.min(MAX_LINES, (int) (textAreaHeight / (lineHeight * scale)));
+        if (lineLimit < 1) return bounds;
+
+        var lines = new ArrayList<Line>(lineLimit);
+        var breaks = BreakIterator.getLineInstance(Locale.ROOT);
+        for (int index = 0; index < snapshot.length; index++) {
+            lines.addAll(0, wrap(font, breaks, snapshot[index], prefixes[index], textWidth, lineLimit - lines.size()));
+            if (lines.size() == lineLimit) break;
+        }
+        int widest = 0;
+        for (var line : lines) widest = Math.max(widest, font.getStringWidth(line.text));
+
+        int x = bounds.x() + PADDING;
+        int y = bounds.y() + PADDING;
+        int bottom = y + MathHelper.ceiling_float_int(lines.size() * lineHeight * scale);
+        Gui.drawRect(
+            x,
+            y,
+            x + Math.min(textAreaWidth, MathHelper.ceiling_float_int(widest * scale)),
+            bottom,
+            BACKGROUND);
+        beginClip(x, y, textAreaWidth, bottom - y);
+        try {
+            GL11.glTranslatef(x, y, 0);
+            GL11.glScalef(scale, scale, 1);
+            for (int index = 0; index < lines.size(); index++) {
+                var line = lines.get(index);
+                font.drawString(line.text, 0, index * lineHeight, line.color);
+            }
+        } finally {
+            endClip();
+        }
+        return bounds;
+    }
+
+    private static String prefix(DisplayRecord record) {
+        return "[" + TIME.format(Instant.ofEpochMilli(record.timeMillis())) + "] [" + record.scope() + "]";
+    }
+
+    private static List<Line> wrap(FontRenderer font, BreakIterator breaks, DisplayRecord record, String prefix,
+        int width, int lineLimit) {
+        String text = prefix + " "
+            + record.content()
+                .replace('\u00a7', '\ufffd');
+        int color = record.level() == Level.ERROR ? 0xFFFF5555 : 0xFFFFFFFF;
+        var lines = new ArrayList<Line>();
+        breaks.setText(text);
+        int start = 0;
+        while (start < text.length() && lines.size() < lineLimit) {
+            int end = start + font.trimStringToWidth(text.substring(start), width)
+                .length();
+            if (end == start) {
+                end += Character.charCount(text.codePointAt(start));
+            } else if (end < text.length() && text.charAt(end) != ' ') {
+                int boundary = breaks.preceding(end + 1);
+                if (boundary > start) end = boundary;
+            }
+            if (start == 0) end = Math.max(end, prefix.length());
+            // Use the literal glyphs so business text cannot override the report color with legacy formatting.
+            var literal = text.substring(start, end)
+                .stripTrailing();
+            lines.add(new Line(literal, color));
+            start = end;
+            while (start < text.length() && text.charAt(start) == ' ') start++;
+        }
+        return lines;
+    }
+
+    private record Line(String text, int color) {}
+}

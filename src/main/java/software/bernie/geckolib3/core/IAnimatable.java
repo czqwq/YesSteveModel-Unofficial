@@ -21,7 +21,8 @@ public interface IAnimatable {
      * Whether this animatable's state is fixed for the whole frame in {@code context}, i.e. whether a second draw of
      * it inside one frame must reuse the pose the frame already produced instead of advancing the animation again.
      *
-     * <p>Upstream asks the same question of its animatable ({@code tmp/YesSteveModel-dev-1.20
+     * <p>
+     * Upstream asks the same question of its animatable ({@code tmp/YesSteveModel-dev-1.20
      * .../geckolib3/model/AnimatableEntity.java:456-461}, resolved into the context at {@code :452-454}), and its GUI
      * preview entity answers {@code true} ({@code .../client/gui/CustomGuiPlayerEntity.java:43-46}) so a preview
      * presents one stable pose per frame. Its own default reads the three flags this port does not model

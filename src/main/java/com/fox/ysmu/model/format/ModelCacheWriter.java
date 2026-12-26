@@ -8,15 +8,23 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.data.EncryptTools;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.model.preview.PreviewKey;
+import com.fox.ysmu.model.preview.PreviewStore;
 import com.fox.ysmu.model.resource.YSMBinarySerializer;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.storage.StorageFile;
 import com.fox.ysmu.util.Md5Utils;
 import com.fox.ysmu.ysmu;
 
@@ -26,6 +34,34 @@ import rip.ysm.security.YsmCrypt;
 public final class ModelCacheWriter {
 
     private static final int OPEN_YSM_SYNC_FORMAT = 32;
+    private static final AtomicLong LEGACY_WRITES = new AtomicLong();
+    private static final AtomicLong LEGACY_REUSES = new AtomicLong();
+    private static final AtomicLong OPEN_YSM_WRITES = new AtomicLong();
+    private static final AtomicLong OPEN_YSM_REUSES = new AtomicLong();
+
+    /** 评审 13：每轮 reload 的冷烘焙统计；reset 由 reload 起点调用，日志在发布后输出。 */
+    public static void resetBakeStats() {
+        LEGACY_WRITES.set(0L);
+        LEGACY_REUSES.set(0L);
+        OPEN_YSM_WRITES.set(0L);
+        OPEN_YSM_REUSES.set(0L);
+    }
+
+    public static long legacyWrites() {
+        return LEGACY_WRITES.get();
+    }
+
+    public static long legacyReuses() {
+        return LEGACY_REUSES.get();
+    }
+
+    public static long openYsmWrites() {
+        return OPEN_YSM_WRITES.get();
+    }
+
+    public static long openYsmReuses() {
+        return OPEN_YSM_REUSES.get();
+    }
 
     /**
      * Bump this whenever the baked payload changes meaning - the serializer, {@code RawYsmModelAdapter}, or which
@@ -37,12 +73,14 @@ public final class ModelCacheWriter {
      * hashes match as well, so a model can stay invisible across reloads and restarts even after the bug that baked
      * it was fixed. Bumping the value changes every hash, which re-bakes the payload and makes the client miss.
      *
-     * <p>3 -> 4: {@code YSMBinarySerializer.writeAnimationFileContent} now appends Bedrock's per-animation
+     * <p>
+     * 3 -> 4: {@code YSMBinarySerializer.writeAnimationFileContent} now appends Bedrock's per-animation
      * {@code anim_speed} / {@code anim_time_update} to every animation record of a baked payload. A payload baked
      * before this change does not carry them and the reader would read the next animation's name as a flag byte, so
      * every cache written by bake version 3 has to be re-baked rather than served.
      *
-     * <p>4 -> 5: {@code RawYsmModelAdapter.getExtraAnimationNames} now fills the wheel labels for a pack whose
+     * <p>
+     * 4 -> 5: {@code RawYsmModelAdapter.getExtraAnimationNames} now fills the wheel labels for a pack whose
      * {@code extra_animation} uses <b>named</b> keys (LaPluma 2.5.3's {@code HI}/{@code WHAT}/{@code Bird}/… and the
      * {@code #} sub-menus) instead of the {@code extra0..extra7} slots; before it, such a pack produced an empty
      * array. On the OpenYSM channel the labels are computed by the client from the raw model it just received, so
@@ -51,7 +89,8 @@ public final class ModelCacheWriter {
      * payload baked by an older build keeps carrying the empty array and the named pack's roulette stays empty no
      * matter what the client does.
      *
-     * <p>5 -> 6: {@code RawYsmModelAdapter} now forwards {@code raw.vehicles} as well - the {@code vehicle_<matchId>}
+     * <p>
+     * 5 -> 6: {@code RawYsmModelAdapter} now forwards {@code raw.vehicles} as well - the {@code vehicle_<matchId>}
      * geometry, its {@code vehicle_<matchId>_<file>.png} textures, the {@code vehicle_<matchId>} animation set and the
      * {@code vehicle_ctrl_<matchId>} controller. A payload baked before this change carries none of those keys, so the
      * vehicle renderer would find no geometry for a vehicle the pack does declare and fall back to drawing the host
@@ -81,7 +120,26 @@ public final class ModelCacheWriter {
     // avatars are no longer baked into the player texture list - they are baked as the authors' avatars instead
     // (YSMBinaryDeserializer.assignLegacyAvatars), so an old payload carries them on the wrong side entirely. Both
     // are baked-payload meanings, so every cache has to be re-baked rather than served.
-    static final int OPEN_YSM_BAKE_VERSION = 11;
+    // 11 -> 12: flat legacy sources now carry their arrow render target, including its optional animation.
+    // 12 -> 13: MXC targets carry body/arm numeric types and animation-domain types into the existing sync format.
+    // 13 -> 15: preserve source origin and default-animation provenance. Version 14 was an intermediate
+    // rejected payload with a duplicate legacy origin field; invalidate it as well as pre-origin caches.
+    // 15 -> 16: historical decoder now follows upstream v1..32 layouts, property order,
+    // nullable resources and replacement match vectors; old baked meanings must be rebuilt.
+    // 16 stays: the Jackson boolean-coercion acceptance fix only widened the validation gate, while the folder bake
+    // keeps Gson's getBool for `mirror` (YSMFolderDeserializer.parseGeometry/parseCube). That makes the baked mirror
+    // geometry byte-identical to 86c8923 again; the intermediate Jackson-valued bake existed only on this unmerged
+    // branch, so a salt bump would force a full re-bake for no payload difference.
+    // 19 preserves repeated controller entries in folder and MXC conversions and rebuilds MAIN roaming declarations.
+    // 20 carries the canonical source identity for models without an explicit declaration.
+    // 20 -> 21: Vector3v.java:24-41 and Animation.java:153-178,194-202. Rebuild stale scalar channels,
+    // inferred durations and same-time sound lists, even if a development build used the same source hash.
+    // 22 carries the resolved default texture and source version for projectile and vehicle geometry.
+    // 23 filters raw animation clips before either channel bakes a payload. An older sidecar can
+    // contain local copies that change the fallback flag even when the source bytes are identical.
+    // 24: ModelManifestLookup.java:13-28. Older v32 caches can hold the first projectile or vehicle
+    // texture even when the target declares a different default, including its material components.
+    static final int OPEN_YSM_BAKE_VERSION = 24;
 
     /**
      * M-19:传统缓存容器的最小长度 = 幻数/版本(8) + 载荷 MD5(16) + 至少一个 AES 分组(16)。
@@ -102,10 +160,14 @@ public final class ModelCacheWriter {
     static ServerModelInfo write(ModelData data) throws Exception {
         // Legacy cache identity is the COMPLETE freshly baked container, not the source model hash. The v2 -> v3
         // model header and dedicated GUI map therefore change its MD5 even when the source pack is unchanged:
-        // reload writes the new file, clients miss the new name, and pruneUnregisteredCaches removes the old file.
+        // reload writes the new file, clients miss the new name, and a qualified startup can reclaim the retired file.
         // PASSWORD stays v2 (same AES key/IV); no key rotation or OpenYSM bake-salt bump is needed for this container.
         byte[] dataBytes = EncryptTools.assembleEncryptModels(data);
-        data.setMd5(Md5Utils.md5Hex(dataBytes).toUpperCase(Locale.US));
+        data.getInfo()
+            .setMd5(
+                Md5Utils.md5Hex(dataBytes)
+                    .toUpperCase(Locale.US),
+                dataBytes.length);
 
         // M-19:写完之前的自检 —— 容器结构合法、头部 MD5 与载荷一致。
         if (dataBytes.length < MIN_CACHE_FILE_LENGTH) {
@@ -118,36 +180,56 @@ public final class ModelCacheWriter {
             .toFile();
         // M-09:文件名就是内容 MD5,磁盘上已有同名且内容一致的文件时直接复用,不再重写。
         if (isStoredLegacyCacheValid(target, md5)) {
+            LEGACY_REUSES.incrementAndGet();
             return data.getInfo();
         }
 
         writeAtomically(target, dataBytes);
+        LEGACY_WRITES.incrementAndGet();
         return data.getInfo();
     }
 
-    static OpenYsmSyncInfo writeOpenYsm(RawYsmModel raw, String modelId) throws Exception {
+    static OpenYsmSyncInfo writeOpenYsm(RawYsmModel raw, String modelId, Path scanRoot) throws Exception {
+        return writeOpenYsm(raw, modelId, scanRoot, null);
+    }
+
+    static OpenYsmSyncInfo writeOpenYsm(RawYsmModel raw, String modelId, Path scanRoot,
+        MxcCatalogSource.Production production) throws Exception {
         if (OPEN_YSM_SERVER_KEY == null || OPEN_YSM_SERVER_KEY.length != 56) {
             throw new IllegalStateException("OpenYSM server key is not initialized");
         }
 
-        String hashSource = hashSourceFor(raw, modelId);
+        String hashSource = production == null ? hashSourceFor(raw, modelId, scanRoot)
+            : hashSourceForProduction(production);
         long[] hashes = YsmCrypt.calculateModelHashes(hashSource, OPEN_YSM_SERVER_KEY);
         String cacheFileName = String.format(Locale.US, "%016x%016x", hashes[0], hashes[1]);
+        // RawModelAssembler.java:420-430. Folder/ZIP conversion binds its own verified thumbnail
+        // alongside ServerModelInfo. Direct MXC already owns the chunk, so only prime its local card.
+        if (raw.previewImage != null && raw.formatVersion != 65535) {
+            var key = new PreviewKey(modelId, "o:" + Long.toHexString(hashes[0]) + ":" + Long.toHexString(hashes[1]));
+            PreviewStore.server(scanRoot)
+                .embedded(key, raw.previewImage);
+        }
         File target = CACHE_SERVER.resolve(cacheFileName)
             .toFile();
 
         // M-09:复用磁盘上已通过签名校验(rip.ysm.security.YsmCrypt#verifyServerCache)的缓存,
         // 而不是每次 reload 都重算重写。
         if (isStoredOpenYsmCacheValid(target, hashes[0], hashes[1])) {
+            OPEN_YSM_REUSES.incrementAndGet();
             return new OpenYsmSyncInfo(modelId, cacheFileName, hashes[0], hashes[1], OPEN_YSM_SYNC_FORMAT, false);
         }
 
-        byte[] clearBytes = serializeForOpenYsmSync(raw);
-        if (clearBytes.length < MIN_OPEN_YSM_PAYLOAD_LENGTH) {
-            throw new IOException("Refusing to write a truncated OpenYSM cache for " + modelId);
+        byte[] cacheBytes;
+        try (YSMByteBuf serialized = serializeForOpenYsmSync(raw)) {
+            if (serialized.getRawBuf()
+                .readableBytes() < MIN_OPEN_YSM_PAYLOAD_LENGTH) {
+                throw new IOException("Refusing to write a truncated OpenYSM cache for " + modelId);
+            }
+            cacheBytes = YsmCrypt.encryptServerCacheBuffer(serialized, OPEN_YSM_SERVER_KEY, hashes[0], hashes[1]);
         }
-        byte[] cacheBytes = YsmCrypt.encryptServerCache(clearBytes, OPEN_YSM_SERVER_KEY, hashes[0], hashes[1]);
         writeAtomically(target, cacheBytes);
+        OPEN_YSM_WRITES.incrementAndGet();
         return new OpenYsmSyncInfo(modelId, cacheFileName, hashes[0], hashes[1], OPEN_YSM_SYNC_FORMAT, false);
     }
 
@@ -161,15 +243,14 @@ public final class ModelCacheWriter {
         if (expectedMd5 == null || !target.isFile()) {
             return false;
         }
-        if (!ServerModelInfo.hasWellFormedCacheFileName(target.getName())
-            || !target.getName()
-                .equalsIgnoreCase(expectedMd5)) {
+        if (!ServerModelInfo.hasWellFormedCacheFileName(target.getName()) || !target.getName()
+            .equalsIgnoreCase(expectedMd5)) {
             return false;
         }
         try {
             return ServerModelInfo.matchesCacheContent(
                 target.getName(),
-                Files.readAllBytes(target.toPath()));
+                StorageFile.readAllBytes(target.toPath(), StorageFile.Target.CACHE));
         } catch (IOException e) {
             ysmu.LOG.warn("Failed to verify existing model cache {}", target, e);
             return false;
@@ -182,7 +263,8 @@ public final class ModelCacheWriter {
             return false;
         }
         try {
-            return YsmCrypt.verifyServerCache(Files.readAllBytes(target.toPath()), hash1, hash2);
+            return YsmCrypt
+                .verifyServerCache(StorageFile.readAllBytes(target.toPath(), StorageFile.Target.CACHE), hash1, hash2);
         } catch (IOException e) {
             ysmu.LOG.warn("Failed to verify existing OpenYSM cache {}", target, e);
             return false;
@@ -211,14 +293,12 @@ public final class ModelCacheWriter {
      * 换成空表再换回来,任何并发的读者都可能看到一个被临时清空的模型)。
      * 这里改为写一个只替换 {@code soundFiles} 的浅拷贝。
      */
-    private static byte[] serializeForOpenYsmSync(RawYsmModel raw) {
+    private static YSMByteBuf serializeForOpenYsmSync(RawYsmModel raw) {
         RawYsmModel model = raw;
         if (!Config.ACCEPT_SOUND_FX && raw.soundFiles != null && !raw.soundFiles.isEmpty()) {
             model = copyWithoutSoundFiles(raw);
         }
-        try (YSMByteBuf serialized = YSMBinarySerializer.serialize(model, OPEN_YSM_SYNC_FORMAT, true)) {
-            return serialized.toArray();
-        }
+        return YSMBinarySerializer.serialize(model, OPEN_YSM_SYNC_FORMAT, true);
     }
 
     private static RawYsmModel copyWithoutSoundFiles(RawYsmModel raw) {
@@ -245,8 +325,13 @@ public final class ModelCacheWriter {
      * model instead of reusing the older payload.
      */
     static String hashSourceFor(RawYsmModel raw, String modelId) {
+        return hashSourceFor(raw, modelId, null);
+    }
+
+    static String hashSourceFor(RawYsmModel raw, String modelId, Path scanRoot) {
         String content;
-        if (raw != null && raw.properties != null && raw.properties.sha256 != null
+        if (raw != null && raw.properties != null
+            && raw.properties.sha256 != null
             && !raw.properties.sha256.isEmpty()) {
             content = raw.properties.sha256;
         } else if (raw != null && raw.modelId != null && !raw.modelId.isEmpty()) {
@@ -254,15 +339,53 @@ public final class ModelCacheWriter {
         } else {
             content = modelId;
         }
-        return OPEN_YSM_BAKE_VERSION + "|" + OPEN_YSM_SYNC_FORMAT + "|" + content;
+        // 评审 03：声音开关会改变最终载荷（serializeForOpenYsmSync 按它剥离 soundFiles），但它此前不在
+        // 缓存身份里。把策略值加进 hash source，开关切换后文件名随之变化，第二层缓存不会再返回旧包。
+        // BuiltinModelIndexTool.java:202-203 and BuiltinModelIndex.java:415-427. Identical folder
+        // bytes can produce a complete intrinsic default or a deduplicated copy. The 1.7 cache is
+        // keyed before serialization, so fence those policies here without changing stableModelId.
+        // The null-raw call is the source index and must also observe changes to accepted history.
+        String policy = "compiled";
+        if (raw == null || raw.formatVersion == 65535) {
+            policy = OpenYsmFormat.intrinsicDefault(scanRoot, modelId) ? "intrinsic"
+                : DefaultAnimationProfile.importProfileHash();
+        }
+        // ModelSourceResolver.java:116-164 and ConvertedSourceIndexStore.java:53-79. The
+        // source fingerprint also tracks the conversion contract. Leave unrelated baked
+        // payloads alone when it changes.
+        if (raw == null) policy += MANAGED_VERSION;
+        return hashSource(content, policy);
+    }
+
+    private static final String MANAGED_VERSION = "|managed=1";
+
+    // ManagedContainer.java:61-97. The port still exposes the original folder revision to
+    // config/roaming and exports. Bind both identities to its v32 cache, independently of
+    // which archive, directory or random local object name supplied the accepted bytes.
+    static String hashSourceForProduction(MxcCatalogSource.Production production) {
+        return hashSource(
+            production.sourceRevision(),
+            "compiled" + MANAGED_VERSION + "|container=" + production.containerId());
+    }
+
+    private static String hashSource(String content, String policy) {
+        return OPEN_YSM_BAKE_VERSION + "|"
+            + OPEN_YSM_SYNC_FORMAT
+            + "|sound="
+            + Config.ACCEPT_SOUND_FX
+            + "|animations="
+            + policy
+            + '|'
+            + content;
     }
 
     /** M-09:供 {@code ServerModelManager.reloadPacks()} 判断某个缓存文件本次是否仍被登记。 */
     public static boolean isRegisteredCacheFile(String fileName, Map<String, ServerModelInfo> legacy,
         Map<String, OpenYsmSyncInfo> openYsm) {
         for (ServerModelInfo info : legacy.values()) {
-            if (info != null && info.getMd5() != null && info.getMd5()
-                .equalsIgnoreCase(fileName)) {
+            if (info != null && info.getMd5() != null
+                && info.getMd5()
+                    .equalsIgnoreCase(fileName)) {
                 return true;
             }
         }
@@ -275,45 +398,26 @@ public final class ModelCacheWriter {
     }
 
     /**
-     * M-09:按本次 reload 的登记结果清理 {@code cache/server} 里的陈旧缓存,保留密码文件。
-     * 只删除"32 位十六进制"这一种缓存命名,以及本类自己产生的 {@code *.tmp} 写入产物;
-     * 其余文件可能是用户的其它数据,一律不动。
-     *
-     * @return 被删除的文件数
+     * 本轮登记的有效缓存文件名（小写）。{@link #isRegisteredCacheFile(String, Map, Map)} 保留给单文件查询；
+     * 清理整目录时先用这个集合，避免每个文件都全表扫一遍（评审 13）。
      */
-    public static int pruneUnregisteredCaches(Map<String, ServerModelInfo> legacy,
-        Map<String, OpenYsmSyncInfo> openYsm) {
-        File[] files = CACHE_SERVER.toFile()
-            .listFiles();
-        if (files == null) {
-            return 0;
-        }
-        int removed = 0;
-        for (File file : files) {
-            String name = file.getName();
-            if (!file.isFile()) {
-                continue;
-            }
-            boolean staleTempFile = name.endsWith(TEMP_FILE_SUFFIX);
-            if (!staleTempFile) {
-                if ("PASSWORD".equals(name) || !ServerModelInfo.hasWellFormedCacheFileName(name)) {
-                    continue;
-                }
-                if (isRegisteredCacheFile(name, legacy, openYsm)) {
-                    continue;
-                }
-            }
-            try {
-                if (Files.deleteIfExists(file.toPath())) {
-                    removed++;
-                }
-            } catch (IOException e) {
-                ysmu.LOG.warn("Failed to delete stale model cache {}", file, e);
+    static Set<String> registeredCacheFileNames(Collection<ServerModelInfo> legacy,
+        Collection<OpenYsmSyncInfo> openYsm) {
+        Set<String> names = new HashSet<>();
+        for (ServerModelInfo info : legacy) {
+            if (info != null && info.getMd5() != null) {
+                names.add(
+                    info.getMd5()
+                        .toLowerCase(Locale.ROOT));
             }
         }
-        if (removed > 0) {
-            ysmu.LOG.info("Removed {} stale model cache file(s) from {}", removed, CACHE_SERVER);
+        for (OpenYsmSyncInfo info : openYsm) {
+            if (info != null && info.getCacheFileName() != null) {
+                names.add(
+                    info.getCacheFileName()
+                        .toLowerCase(Locale.ROOT));
+            }
         }
-        return removed;
+        return names;
     }
 }

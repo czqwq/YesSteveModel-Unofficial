@@ -8,9 +8,6 @@ import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
-import com.fox.ysmu.client.compat.touhoulittlemaid.TlmCompat;
-import com.fox.ysmu.client.entity.CustomPlayerEntity;
-import com.fox.ysmu.compat.EtFuturumCompat;
 import com.fox.ysmu.client.animation.molang.BonePivotAbsFunction;
 import com.fox.ysmu.client.animation.molang.CtrlArmorFunction;
 import com.fox.ysmu.client.animation.molang.CtrlHoldFunction;
@@ -22,6 +19,7 @@ import com.fox.ysmu.client.animation.molang.MolangFrameContext;
 import com.fox.ysmu.client.animation.molang.PackUserFunctions;
 import com.fox.ysmu.client.animation.molang.ParticleFunction;
 import com.fox.ysmu.client.animation.molang.PerlinNoiseFunction;
+import com.fox.ysmu.client.animation.molang.ProjectileQueries;
 import com.fox.ysmu.client.animation.molang.QueryBlockTagFunction;
 import com.fox.ysmu.client.animation.molang.QueryDebugOutputFunction;
 import com.fox.ysmu.client.animation.molang.QueryDurabilityFunction;
@@ -30,18 +28,26 @@ import com.fox.ysmu.client.animation.molang.QueryItemNameAnyFunction;
 import com.fox.ysmu.client.animation.molang.QueryItemTagFunction;
 import com.fox.ysmu.client.animation.molang.QueryPositionDeltaFunction;
 import com.fox.ysmu.client.animation.molang.QueryPositionFunction;
+import com.fox.ysmu.client.animation.molang.RenderQueryFunction;
 import com.fox.ysmu.client.animation.molang.Rot2CameraFunction;
 import com.fox.ysmu.client.animation.molang.YsmDebugDumpFunction;
 import com.fox.ysmu.client.animation.molang.YsmDeferFunction;
 import com.fox.ysmu.client.animation.molang.YsmEffectLevelFunction;
 import com.fox.ysmu.client.animation.molang.YsmEntityQueries;
 import com.fox.ysmu.client.animation.molang.YsmModVersionFunction;
+import com.fox.ysmu.client.animation.molang.YsmRelativeBlockNameFunction;
+import com.fox.ysmu.client.animation.molang.YsmRequireResetFunction;
 import com.fox.ysmu.client.animation.molang.YsmSoundFunction;
 import com.fox.ysmu.client.animation.molang.YsmSyncFunction;
-import com.fox.ysmu.client.animation.molang.YsmRelativeBlockNameFunction;
 import com.fox.ysmu.client.animation.molang.YsmWorldQueries;
+import com.fox.ysmu.client.audio.MolangSoundContext;
+import com.fox.ysmu.client.compat.touhoulittlemaid.TlmCompat;
+import com.fox.ysmu.client.entity.CustomPlayerEntity;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
 import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
+import com.fox.ysmu.compat.EtFuturumCompat;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
+import com.fox.ysmu.expression.host.builtin.ControllerPredicateBuiltins;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.core.builder.ILoopType;
@@ -99,12 +105,19 @@ public class AnimationRegister {
     }
 
     private static void registerHighPriorityStates() {
-        register("death", ILoopType.EDefaultLoopTypes.PLAY_ONCE, Priority.HIGHEST, (player, event) -> player.isDead);
+        register(
+            "death",
+            ILoopType.EDefaultLoopTypes.PLAY_ONCE,
+            Priority.HIGHEST,
+            (player, event) -> !player.isEntityAlive());
         // S-03: 1.7.10 has no `Pose`, so the modern `Pose.SLEEPING` / `Pose.SWIMMING` distinctions (standing sleep,
         // swimming/climbing) cannot be derived from a pose. `sleep` uses the vanilla sleeping flag and `climb`/
         // `climbing` are mapped onto the ladder; those are deliberate 1.7.10 adaptations, not missing work.
         register("sleep", Priority.HIGHEST, (player, event) -> player.isPlayerSleeping());
-        register("swim", Priority.HIGHEST, (player, event) -> player.isInWater() && Math.abs(event.getLimbSwingAmount()) > MIN_SPEED);
+        register(
+            "swim",
+            Priority.HIGHEST,
+            (player, event) -> player.isInWater() && Math.abs(event.getLimbSwingAmount()) > MIN_SPEED);
         // The three directed ladder states are registered BEFORE `climb`/`climbing`, and that order carries the fix:
         // `climbing` matches every frame on a ladder, and `predicateMain` returns the first match whose animation the
         // model declares, so anything registered after it can never be reached while the player is on a ladder.
@@ -114,10 +127,22 @@ public class AnimationRegister {
         // A model that declares no `ladder_*` still falls through to `climb`/`climbing`, because `predicateMain` only
         // accepts a state the model actually defines; the directed clips are no longer dead for the packs that have
         // both, which is every shipped pack.
-        register("ladder_up", Priority.HIGHEST, (player, event) -> player.isOnLadder() && motionYState(player, 0.1D) == 1);
-        register("ladder_stillness", Priority.HIGHEST, (player, event) -> player.isOnLadder() && motionYState(player, 0.1D) == 0);
-        register("ladder_down", Priority.HIGHEST, (player, event) -> player.isOnLadder() && motionYState(player, 0.1D) == -1);
-        register("climb", Priority.HIGHEST, (player, event) -> player.isOnLadder() && Math.abs(event.getLimbSwingAmount()) > MIN_SPEED);
+        register(
+            "ladder_up",
+            Priority.HIGHEST,
+            (player, event) -> player.isOnLadder() && ControllerPredicateBuiltins.verticalSpeed(player) > 0);
+        register(
+            "ladder_stillness",
+            Priority.HIGHEST,
+            (player, event) -> player.isOnLadder() && ControllerPredicateBuiltins.verticalSpeed(player) == 0);
+        register(
+            "ladder_down",
+            Priority.HIGHEST,
+            (player, event) -> player.isOnLadder() && ControllerPredicateBuiltins.verticalSpeed(player) < 0);
+        register(
+            "climb",
+            Priority.HIGHEST,
+            (player, event) -> player.isOnLadder() && Math.abs(event.getLimbSwingAmount()) > MIN_SPEED);
         register("climbing", Priority.HIGHEST, (player, event) -> player.isOnLadder());
     }
 
@@ -140,19 +165,30 @@ public class AnimationRegister {
         // without it the model played the treading-water clip there where upstream plays walk or idle. The other half
         // of A-08 - `swim`, which upstream gates on `isSwimming()` (:26) - is left as it is: `isSwimming()` is a 1.20
         // vanilla method whose definition is not in this workspace, so copying it here would be a guess, not a port.
-        register("swim_stand", Priority.NORMAL, (player, event) -> player.isInWater() && !player.onGround);
+        register("swim_stand", Priority.NORMAL, (player, event) -> player.isInWater() && !isPlayerOnGround(player));
     }
 
     private static void registerDamageJumpSneakStates() {
-        register("attacked", ILoopType.EDefaultLoopTypes.PLAY_ONCE, Priority.NORMAL, (player, event) -> player.hurtTime > 0);
+        register(
+            "attacked",
+            ILoopType.EDefaultLoopTypes.PLAY_ONCE,
+            Priority.NORMAL,
+            (player, event) -> player.hurtTime > 0);
         register("jump", Priority.NORMAL, (player, event) -> isPlayerJumping(player));
-        register("sneak", Priority.NORMAL, (player, event) -> isPlayerOnGround(player) && player.isSneaking() && Math.abs(event.getLimbSwingAmount()) > MIN_SPEED);
+        register(
+            "sneak",
+            Priority.NORMAL,
+            (player, event) -> isPlayerOnGround(player) && player.isSneaking()
+                && Math.abs(event.getLimbSwingAmount()) > MIN_SPEED);
         register("sneaking", Priority.NORMAL, (player, event) -> isPlayerOnGround(player) && player.isSneaking());
     }
 
     private static void registerMovementStates() {
         register("run", Priority.LOW, (player, event) -> isPlayerOnGround(player) && player.isSprinting());
-        register("walk", Priority.LOW, (player, event) -> isPlayerOnGround(player) && event.getLimbSwingAmount() > MIN_SPEED);
+        register(
+            "walk",
+            Priority.LOW,
+            (player, event) -> isPlayerOnGround(player) && event.getLimbSwingAmount() > MIN_SPEED);
     }
 
     private static void registerIdleFallback() {
@@ -188,13 +224,15 @@ public class AnimationRegister {
      * and the third-party mod names that are registered whether or not the mod is installed (A-6,
      * {@link #registerThirdPartyCompatPlaceholders}).
      *
-     * <p>Why registering matters even for the names whose value is a constant: an unknown <em>variable</em> is not an
+     * <p>
+     * Why registering matters even for the names whose value is a constant: an unknown <em>variable</em> is not an
      * error in this legacy parser - {@code MolangParser#getVariable} creates it as a silent 0 - so a missing name and a
      * name that is legitimately false are indistinguishable to a pack author. Registering each one with its upstream
      * default makes "this name is answered" explicit, and the audit's §3 table is the list of names that were silently
      * reading 0 while upstream answered something real.
      *
-     * <p>Two kinds of value live here, and the difference is the input they need:
+     * <p>
+     * Two kinds of value live here, and the difference is the input they need:
      * <ul>
      * <li>values that belong to the <em>frame entity</em> (or its world) are bound once with a supplier reading
      * {@link MolangFrameContext}, which is published per frame for players and sub-entities alike - so these work on
@@ -204,7 +242,8 @@ public class AnimationRegister {
      * they are registered here and bound per frame in {@link #setYsmValues}.</li>
      * </ul>
      *
-     * <p>Package-private rather than private, like {@code EntityQueryBindings#PUBLISHED_NAMES} is public: a unit test
+     * <p>
+     * Package-private rather than private, like {@code EntityQueryBindings#PUBLISHED_NAMES} is public: a unit test
      * registers this group onto a fresh parser and checks the names and defaults without the once-per-JVM
      * {@link #registerVariables} guard getting in the way.
      */
@@ -217,8 +256,8 @@ public class AnimationRegister {
 
         // ---- A-5: values whose source is the frame entity's world or the local client's crosshair ---------
         // SOURCE(上游 1.20): YSMBinding.java:89 (weather), :90 (dimension_name), :101 (block_light),
-        //   :102 (sky_light), :108 (is_open_air), :109 (eye_in_water), :126 (ladder_facing),
-        //   :177-178 (hit_target_id / hit_target_type). Every method in YsmWorldQueries names its own substitute.
+        // :102 (sky_light), :108 (is_open_air), :109 (eye_in_water), :126 (ladder_facing),
+        // :177-178 (hit_target_id / hit_target_type). Every method in YsmWorldQueries names its own substitute.
         parser.register(new LazyVariable("ysm.weather", 0));
         parser.setValue("ysm.weather", YsmWorldQueries::weather);
         parser.register(new LazyVariable("ysm.dimension_name", MolangStringPool.EMPTY_ID));
@@ -240,9 +279,9 @@ public class AnimationRegister {
 
         // ---- A-5: values whose source is the frame entity itself ------------------------------------------
         // SOURCE(上游 1.20): YSMBinding.java:111 (air_supply), :149 (attack_time), :158 (attack_damage),
-        //   :161 (movement_speed), :162 (knockback_resistance), :135-137 (xxa / yya / zza),
-        //   :97 (input_horizontal), :94 (ground_speed2), :92 (time_delta), :129-130 (entity_type / is_player).
-        //   See YsmEntityQueries.
+        // :161 (movement_speed), :162 (knockback_resistance), :135-137 (xxa / yya / zza),
+        // :97 (input_horizontal), :94 (ground_speed2), :92 (time_delta), :129-130 (entity_type / is_player).
+        // See YsmEntityQueries.
         parser.register(new LazyVariable("ysm.air_supply", 0));
         parser.setValue("ysm.air_supply", YsmEntityQueries::airSupply);
         parser.register(new LazyVariable("ysm.attack_time", 0));
@@ -278,10 +317,11 @@ public class AnimationRegister {
 
         // ---- A-5: values that belong to which render pass this frame is (bound per frame in setYsmValues) -----
         // SOURCE(上游 1.20): YSMBinding.java:151 (texture_name), :99 (rendering_in_paperdoll),
-        //   :100 (rendering_in_inventory). See FrameRenderQueries for the pass rules and the one residual.
+        // :100 (rendering_in_inventory). See FrameRenderQueries for the pass rules.
         parser.register(new LazyVariable("ysm.texture_name", MolangStringPool.EMPTY_ID));
         parser.register(new LazyVariable("ysm.rendering_in_inventory", MolangUtils.FALSE));
         parser.register(new LazyVariable("ysm.rendering_in_paperdoll", MolangUtils.FALSE));
+        parser.register(new LazyVariable("ysm.rendering_in_shadow", MolangUtils.FALSE));
 
         // ---- A-6: the two animation-completion queries on the keyframe path -------------------------------
         // Upstream binds them at QueryBinding.java:55-56 (`var`, from the controller context). The controller path
@@ -299,7 +339,8 @@ public class AnimationRegister {
      * A-6: the 40 names belonging to optional mods (24 {@code ctrl.*} and 16 {@code tlm.*}), registered as the
      * constants upstream registers when the mod is absent.
      *
-     * <p><b>Why register names for mods that may not be installed.</b> Upstream does it for exactly that reason:
+     * <p>
+     * <b>Why register names for mods that may not be installed.</b> Upstream does it for exactly that reason:
      * {@code CarryOnCompat#addEmptyBinding} carries the comment "没有安装此模组时，这些 molang 应该存在，否则会报错"
      * ({@code client/compat/carryon/CarryOnCompat.java:49-54}) and {@code TLMBinding}'s class comment says the same
      * for the maid mod's names ("为了兼容女仆新增的 molang，即使女仆模组未安装，也应该存在，否则动画会报错",
@@ -308,7 +349,8 @@ public class AnimationRegister {
      * bundled assets - {@code builtin/default/animations/im.animation.json} reads {@code ctrl.im_delta} and
      * {@code ctrl.im_pitch} in keyframe expressions - so "no 1.7.10 mod has them" does not mean "nothing reads them".
      *
-     * <p>Types and defaults are upstream's, name by name, from the {@code addEmptyBinding} bodies: the type
+     * <p>
+     * Types and defaults are upstream's, name by name, from the {@code addEmptyBinding} bodies: the type
      * ({@code var} / {@code entityVar} / {@code livingEntityVar} / {@code playerVar} / {@code clientPlayerVar}) is
      * recorded because it is part of the contract (upstream answers the registered default when the context entity is
      * not of that type), but this legacy parser has a single flat variable table, so what is registered here is the
@@ -316,7 +358,8 @@ public class AnimationRegister {
      * literals, and the string defaults are {@code StringUtils.EMPTY}, whose pooled id is
      * {@link MolangStringPool#EMPTY_ID} - the same 0 a string comparison against {@code ''} lands on.
      *
-     * <p>These are the <em>fallback</em> values, not the live ones. With the corresponding mod installed, its adapter
+     * <p>
+     * These are the <em>fallback</em> values, not the live ones. With the corresponding mod installed, its adapter
      * rebinds the names it owns in this same parser table: TacZ on the line above, and the 1.7.10 Touhou Little Maid
      * through {@code TlmCompat#addBinding} -> {@code TlmBindingInner} (the 16 {@code tlm.*} names then read the maid
      * of the current frame instead of these constants; same shape as the TACZ sentence in the body). For a mod that
@@ -414,8 +457,7 @@ public class AnimationRegister {
         // （ExpressionEvaluatorImpl.java:58-69；`projectile_owner` 就是一个 context），本引擎的值只有 double，
         // 所以由宿主把左侧解释成上下文句柄、在右侧求值期间换掉 subject（见 MolangStructContextAccess）。
         // 与上面的函数表同理，必须是静态钩子：引擎里任何一处 `new MolangParser()` 都要看到它。
-        com.eliotlash.mclib.math.MathBuilder.structAccessHost =
-            com.fox.ysmu.client.animation.molang.MolangStructContextAccess.INSTANCE;
+        com.eliotlash.mclib.math.MathBuilder.structAccessHost = com.fox.ysmu.client.animation.molang.MolangStructContextAccess.INSTANCE;
     }
 
     /**
@@ -425,7 +467,8 @@ public class AnimationRegister {
      * parser 上，{@link #registerMolangHooks()} 把它装到 registrar 上，于是每个新建的 MolangParser 也都
      * 继承同一张表。不要再把这张表内联到任何地方。
      */
-    private static void registerFunctions(java.util.Map<String, Class<? extends com.eliotlash.mclib.math.functions.Function>> functions) {
+    private static void registerFunctions(
+        java.util.Map<String, Class<? extends com.eliotlash.mclib.math.functions.Function>> functions) {
         // YSMU 特有 Molang 函数注册（registrar 让每个新构造的 MolangParser 都执行一次）。
         // ctrl.* / query.* / ysm.* 说明见原 vendored doCoreRemaps()（已迁移至此）。
         functions.put("query.position_delta", QueryPositionDeltaFunction.class);
@@ -433,6 +476,8 @@ public class AnimationRegister {
         // query.relative_block_has_any_tag：只支持能原生回答的标签（minecraft:replaceable），
         // 其余返回 false —— 1.7.10 没有数据驱动的方块标签。
         functions.put("query.relative_block_has_any_tag", QueryBlockTagFunction.class);
+        functions.put("query.relative_block_has_all_tags", QueryBlockTagFunction.class);
+        functions.put("query.cape_flap_amount", RenderQueryFunction.class);
         // query.is_item_name_any：按槽位取物品注册名匹配（物品标签类查询仍不支持）。
         functions.put("query.is_item_name_any", QueryItemNameAnyFunction.class);
         // query.max_durability / query.remaining_durability(slotType)：YSM-wiki molang/ref 2.2.1。
@@ -446,7 +491,12 @@ public class AnimationRegister {
         // query.debug_output(...)：调试输出（YSM-wiki molang/ref，1.2.0）。函数名必须注册：解析期按字面名
         // 查表，查不到会抛 Function 'q.debug_output' couldn't be found!，整条关键帧表达式失效
         // （MolangQueryAbbreviationTest 覆盖）。未开动画调试模式时 MolangDebugOutput 静默丢弃。
+        functions.put("ysm.require_reset", YsmRequireResetFunction.class);
         functions.put("query.debug_output", QueryDebugOutputFunction.class);
+        functions.put("query.debug_output_enabled", QueryDebugOutputFunction.Enabled.class);
+        functions.put("query.debug_output_begin", QueryDebugOutputFunction.Begin.class);
+        functions.put("query.debug_output_append", QueryDebugOutputFunction.Append.class);
+        functions.put("query.debug_output_end", QueryDebugOutputFunction.End.class);
         // ysm.dump_equipped_item(slotType) / ysm.dump_relative_block(x,y,z)：调试转储，恒返回 0，只在动画调试
         // 模式下输出。另三个 dump_* 由 wiki/上游写成**裸变量**，注册在 registerYsmVariables
         // （YsmDebugDumpFunction.registerDumpVariables）。五个名字都必须存在，否则按 wiki 写的调用是一条
@@ -498,8 +548,9 @@ public class AnimationRegister {
         // 参考分支注册的是恒 0 桩（.../perf-previewUI/.../AnimationRegister.java:160-161），
         // 理由是"1.7.10 模组版本是字符串、无统一数字语义" —— 那正是池化 id 要解决的问题，不是绕过它的理由。
         // SOURCE(上游 1.20): YSMBinding.java:73 `function("mod_version", new ModVersion())`,
-        //   ModVersion.java:14-28（返回 Maven 版本字符串，validateArgumentSize == 1）。
+        // ModVersion.java:14-28（返回 Maven 版本字符串，validateArgumentSize == 1）。
         functions.put("ysm.mod_version", YsmModVersionFunction.class);
+        for (String name : FrameRenderQueries.FUNCTIONS) functions.put(name, RenderQueryFunction.class);
         // A pack's own sound instructions. Upstream registers all three in YSMBinding.java:185-187; without them a
         // pack's `sound_effects` timeline entry is a parse failure, not a silent no-op.
         functions.put("ysm.play_sound", YsmSoundFunction.Play.class);
@@ -521,7 +572,7 @@ public class AnimationRegister {
         // 关键帧/时间轴查的是这张表，表里没有这个名字 —— 于是 ctrl.ride(...) 在关键帧里是解析失败、整条通道被丢弃。
         // 参考分支注册的是恒 0 的 CtrlHoldFunction 桩（恒 0 桩，不能照抄）；这里按上游的真机制：
         // SOURCE(上游 1.20): CtrlBinding.java:82 `function("ride", RideCheck.rideCheck())`,
-        //   functions/RideCheck.java:28-72（type = vehicle/passenger，matcher = $实体ID / #实体标签）。
+        // functions/RideCheck.java:28-72（type = vehicle/passenger，matcher = $实体ID / #实体标签）。
         // 1.7.10 没有实体标签管理器，所以只有 $ 那一半能回答（见 CtrlRideFunction 的类注释）。
         functions.put("ctrl.ride", CtrlRideFunction.class);
         // A-4: the three per-bone render functions upstream registers under the `ysm.` prefix
@@ -565,6 +616,7 @@ public class AnimationRegister {
         parser.register(new LazyVariable("query.ground_speed", 0));
 
         parser.register(new LazyVariable("query.has_cape", MolangUtils.FALSE));
+        parser.register(new LazyVariable("query.cape_flap_amount", MolangUtils.FALSE));
         parser.register(new LazyVariable("query.has_rider", MolangUtils.FALSE));
         parser.register(new LazyVariable("query.head_x_rotation", 0));
         parser.register(new LazyVariable("query.head_y_rotation", 0));
@@ -652,33 +704,18 @@ public class AnimationRegister {
         // A-15: see the assignment in setYsmValues for what this is and why it was missing.
         parser.register(new LazyVariable("ysm.input_vertical", 0));
 
-        // G: upstream `entityVar("person_view", PersonView::getPersonView)` (client/animation/molang/YSMBinding.java:98).
+        // G: upstream `entityVar("person_view", PersonView::getPersonView)`
+        // (client/animation/molang/YSMBinding.java:98).
         // The value is the modern CameraType ordinal, and 1.7.10's gameSettings.thirdPersonView shares that numbering
         // (0 = first person, 1 = third person back, 2 = third person front - the constants on PersonView say so).
         // Every frame that is not the local player's own body drawn in the world answers THIRD_PERSON_FRONT, which is
-        // upstream's fallback too; see personView() for the two conditions behind that.
+        // upstream's fallback too; see FrameRenderQueries.personView() for the two conditions behind that.
         parser.register(new LazyVariable("ysm.person_view", PersonView.THIRD_PERSON_FRONT));
 
-        // Projectile (sub-entity) values, published per frame by the projectile renderer. They are registered here
-        // rather than only written at render time because an animation file is parsed once, when its model is
-        // installed: a name that does not exist yet at that moment is not a variable the keyframe expression can
-        // resolve, and every projectile animation that reads one would parse to a constant.
-        //   ysm.in_ground            - the arrow is stuck in the ground this frame
-        //   ysm.on_ground_time       - ticks it has been stuck (YSM-wiki: unit is ticks, reset when moved)
-        //   ysm.delta_movement_length- the distance it moved this frame, for speed-driven effects
-        //   ysm.shoot_item_id        - pooled string id of the firing item, so a pack can pick its bow/crossbow model
-        parser.register(new LazyVariable("ysm.in_ground", MolangUtils.FALSE));
-        parser.register(new LazyVariable("ysm.on_ground_time", 0));
+        // ProjectileBuiltins.java:14-64. Live lookups also clear the prior arrow's values
+        // when this shared parser evaluates a vehicle or humanoid next.
+        ProjectileQueries.register(parser);
         parser.register(new LazyVariable("ysm.delta_movement_length", 0));
-        parser.register(new LazyVariable("ysm.shoot_item_id", 0));
-        // H: upstream `projectileVar("projectile_owner", ctx -> ctx.createChild(ctx.entity().getOwner()))`
-        // (client/animation/molang/YSMBinding.java:193) - the value is a *context*, so a pack reaches the shooter
-        // through the `->` operator (`ysm.projectile_owner->query.health`). The legacy mclib parser this port
-        // evaluates animation files with has no `->` at all (com/eliotlash/mclib/math/Operation.java registers only
-        // `+ - * / && || < <= >= >` and `== !=`), so a chained form cannot even be tokenised, let alone resolved.
-        // What is published instead is the flat question the port can answer from the wire: 1 when the projectile
-        // was fired by a player, 0 otherwise. See ArrowProjectileRenderer's owner publish for what that rests on.
-        parser.register(new LazyVariable("ysm.projectile_owner", MolangUtils.FALSE));
 
         // ysm.fps：注册前它在关键帧路径上会落进 newVariable() 的默认 0，而控制器路径返回 60，
         // 同一条表达式在两条路径读到不同的值（见 FpsQuery）。显式注册（与其他 ysm.* 常量变量
@@ -690,7 +727,7 @@ public class AnimationRegister {
         // 读一次转储一次。它们不属于函数表，所以在这里注册（与 ysm.dump_equipped_item/dump_relative_block
         // 那两个带参函数共用 YsmDebugDumpFunction 的一份实现）。
         // SOURCE(上游 1.20): YSMBinding.java:69-71 `var("dump_mods", …)` / `entityVar("dump_effects", …)` /
-        //   `entityVar("dump_biome", …)`.
+        // `entityVar("dump_biome", …)`.
         YsmDebugDumpFunction.registerDumpVariables(parser);
 
         // ysm.first_person_mod_hide used to be the commented-out constant below; it is registered (with a real value)
@@ -717,25 +754,27 @@ public class AnimationRegister {
             return;
         }
         // A-05 / A-06③: publish the frame's subject before anything is evaluated. The engine opens its own MoLang
-        // scope in CustomPlayerModel#setMolangQueries, but it exposes no accessor for the animatable, so
+        // scope in CustomPlayerModel#preAnimationSetup, but it exposes no accessor for the animatable, so
         // query.position_delta(axis) and the animation-file ctrl.hold read the entity from here. The model id
         // travels with it so ysm.play_sound resolves a sound name against the model that declared it.
         MolangFrameContext.begin(
             player,
             animationEvent.getAnimatable() == null ? null
                 : animationEvent.getAnimatable()
-                    .getMainModel());
+                    .getMainModel(),
+            animationEvent.getRenderContext());
         // 粒子 Molang 函数（particle/abs_particle）的实体上下文：mclib Function
         // 无状态，粒子函数在 get() 时刻从这里读取当前渲染帧的玩家。
         ParticleEffectUtil.setCurrentEntity(player);
         // Same reason, for the pack's own scripts: fn.<name> resolves against the model being rendered.
         PackUserFunctions.begin(
-            animationEvent.getAnimatable() == null ? null : animationEvent.getAnimatable()
-                .getMainModel());
+            animationEvent.getAnimatable() == null ? null
+                : animationEvent.getAnimatable()
+                    .getMainModel());
         RemotePlayerAnimationQueries.QueryValues queryValues = RemotePlayerAnimationQueries
             .get(animationEvent, player, data.netHeadYaw);
         setEntityQueryValues(parser, data, player, mc, queryValues, animationEvent.getPartialTick());
-        setStateQueryValues(parser, player, mc);
+        setStateQueryValues(parser, player);
         setWorldQueryValues(parser, player, mc);
         setYsmValues(animationEvent, parser, data, player, queryValues, humanoidHooks);
     }
@@ -757,9 +796,12 @@ public class AnimationRegister {
             "query.head_y_rotation",
             () -> MolangFrameContext.getPlayer() == null ? 0.0D : (double) data.headPitch);
         // 同上：相机 roll，且只对本机玩家（远程玩家的 roll 无同步字段）。详见 CameraRollQuery。
-        parser.setValue("query.head_z_rotation", () -> MolangFrameContext.getPlayer() == null ? 0.0d
-            : com.fox.ysmu.client.animation.molang.CameraRollQuery
-                .isLocalPlayer(player) ? com.fox.ysmu.client.animation.molang.CameraRollQuery.interpolatedRoll() : 0.0d);
+        parser.setValue(
+            "query.head_z_rotation",
+            () -> MolangFrameContext.getPlayer() == null ? 0.0d
+                : com.fox.ysmu.client.animation.molang.CameraRollQuery.isLocalPlayer(player)
+                    ? com.fox.ysmu.client.animation.molang.CameraRollQuery.interpolatedRoll()
+                    : 0.0d);
         // 本仓对远程玩家的平滑/夹取是**精化**，叠在 EntityQueryBindings 的通用原值之上（上游没有这层）；
         // 本机玩家的 groundSpeed 走 motionX/Z，与通用表的位置差分同值。
         parser.setValue("query.ground_speed", queryValues.groundSpeed());
@@ -767,20 +809,20 @@ public class AnimationRegister {
         parser.setValue("query.yaw_speed", queryValues.yawSpeed());
     }
 
-    private static void setStateQueryValues(MolangParser parser, EntityPlayer player, Minecraft mc) {
-        parser.setValue("query.is_first_person", () -> MolangUtils.booleanToFloat(mc.gameSettings.thirdPersonView == 0));
+    private static void setStateQueryValues(MolangParser parser, EntityPlayer player) {
         // Player refinement of the shared binding: isPlayerJumping is an airborne predicate, NOT jump input.
         // Upstream QueryBinding.java:102 is playerVar with the same exclusions; non-player frames are reset by
         // EntityQueryBindings. Preserve the port's remote flying/onGround handling here.
         parser.setValue(
             "query.is_jumping",
-            () -> MolangFrameContext.getPlayer() == null ? 0.0D
-                : MolangUtils.booleanToFloat(isPlayerJumping(player)));
+            () -> MolangFrameContext.getPlayer() == null ? 0.0D : MolangUtils.booleanToFloat(isPlayerJumping(player)));
         // 1.7.10 不同步远程玩家的 onGround，本仓的 isPlayerOnGround 对它做外推——这是叠在通用值之上的精化
         // （EntityQueryBindings 里 query.is_on_ground 是 entity.onGround），子实体取通用值，与上游一致。
         parser.setValue("query.is_on_ground", () -> MolangUtils.booleanToFloat(isPlayerOnGround(player)));
         // 同上：精化（isPlayerOnGround 的远程外推）。
-        parser.setValue("query.is_sneaking", () -> MolangUtils.booleanToFloat(isPlayerOnGround(player) && player.isSneaking()));
+        parser.setValue(
+            "query.is_sneaking",
+            () -> MolangUtils.booleanToFloat(isPlayerOnGround(player) && player.isSneaking()));
     }
 
     private static void setWorldQueryValues(MolangParser parser, EntityPlayer player, Minecraft mc) {
@@ -813,13 +855,10 @@ public class AnimationRegister {
         parser.setValue(
             "ysm.head_yaw",
             () -> MolangFrameContext.getPlayer() == null ? 0.0D : (double) queryValues.headYaw());
-        parser.setValue(
-            "ysm.head_pitch",
-            () -> MolangFrameContext.getPlayer() == null ? 0.0D : (double) data.headPitch);
-        // G: the per-frame half of ysm.person_view; see the registration in registerYsmVariables for the upstream
-        // source and the numbering. 相机状态，与实体类型无关（上游 entityVar 读的也是相机，YSMBinding.java:98），
-        // 所以子实体帧照旧取值，不设守卫。
-        parser.setValue("ysm.person_view", () -> personView(player));
+        parser
+            .setValue("ysm.head_pitch", () -> MolangFrameContext.getPlayer() == null ? 0.0D : (double) data.headPitch);
+        FrameRenderQueries.bind(parser, player, animationEvent);
+        parser.setValue("ysm.first_person_mod_hide", () -> FirstPersonModHideVariable.value(animationEvent));
         // A-16: the two per-frame hooks upstream fires from preAnimationSetup
         // (client/entity/CustomHumanoidEntity.java:205-218). `player_init` runs once after a model loads;
         // PackUserFunctions#clear (called when the model caches are rebuilt) re-arms it. `player_update` runs every
@@ -834,10 +873,10 @@ public class AnimationRegister {
                 .toString();
             ResourceLocation hookModelId = animationEvent.getAnimatable()
                 .getMainModel();
-            boolean ui = com.fox.ysmu.client.renderer.CustomPlayerRenderer.isPreviewRendering();
+            boolean ui = CustomPlayerRenderer.isPreviewRendering();
             Object soundOwner = ui ? animationEvent.getAnimatable() : player;
-            try (AutoCloseable soundScope = com.fox.ysmu.client.audio.MolangSoundContext.push(
-                soundOwner, ui ? null : player, hookModelId, null, ui, true)) {
+            try (AutoCloseable soundScope = MolangSoundContext
+                .push(soundOwner, ui ? null : player, hookModelId, null, ui, true)) {
                 if (PackUserFunctions.consumeInitPending(hookPlayerKey, hookModelId)) {
                     PackUserFunctions.fireHook("player_init", hookModelId);
                 }
@@ -846,7 +885,8 @@ public class AnimationRegister {
                     hookModelId,
                     PackUserFunctions.frameTicked(hookPlayerKey, animationEvent.getAnimationTick()) ? 1.0D : 0.0D);
             } catch (Exception failure) {
-                com.fox.ysmu.ysmu.LOG.warn("Failed to execute player MoLang hook in its sound scope", failure);
+                MolangExecutionFailures.rethrowIfExtensionFailure(failure);
+                ysmu.LOG.warn("Failed to execute player MoLang hook in its sound scope", failure);
             }
         }
 
@@ -872,10 +912,11 @@ public class AnimationRegister {
         // (YSMBinding.java:124)，子实体帧按"不适用"返回 0。
         parser.setValue(
             "ysm.is_close_eyes",
-            () -> MolangFrameContext.getPlayer() == null ? 0.0D
-                : getEyeCloseState(animationEvent, player));
+            () -> MolangFrameContext.getPlayer() == null ? 0.0D : getEyeCloseState(animationEvent, player));
         // 同 query.is_sneaking：isPlayerOnGround 的远程外推是精化，通用值在 EntityQueryBindings 里。
-        parser.setValue("ysm.is_sneak", () -> MolangUtils.booleanToFloat(isPlayerOnGround(player) && player.isSneaking()));
+        parser.setValue(
+            "ysm.is_sneak",
+            () -> MolangUtils.booleanToFloat(isPlayerOnGround(player) && player.isSneaking()));
         // ysm.is_sleep / on_ladder / swinging / swing_time / swinging_arm / mainhand_charged_crossbow /
         // offhand_charged_crossbow / armor_value / hurt_time / food_level are bound by EntityQueryBindings now, each
         // with upstream's guard (livingEntityVar / playerVar / clientPlayerVar): a boat answers false/0 for them
@@ -893,48 +934,14 @@ public class AnimationRegister {
         // and the controller the engine is currently processing. Nothing else carries that, so unlike the
         // MolangFrameContext-backed A-5 names (bound once at registration) these are rebound every frame. Their rules
         // and their upstream sources live in FirstPersonModHideVariable, FrameRenderQueries and finishedAnimation().
-        parser.setValue("ysm.first_person_mod_hide", () -> FirstPersonModHideVariable.value(animationEvent));
-        parser.setValue("ysm.texture_name", () -> FrameRenderQueries.textureName(animationEvent));
-        parser.setValue("ysm.rendering_in_inventory", () -> FrameRenderQueries.renderingInInventory(animationEvent));
-        parser.setValue("ysm.rendering_in_paperdoll", () -> FrameRenderQueries.renderingInPaperdoll(animationEvent));
-        parser.setValue("query.any_animation_finished", () -> finishedAnimation(animationEvent));
-        parser.setValue("query.all_animations_finished", () -> finishedAnimation(animationEvent));
+        parser.setValue("query.any_animation_finished", () -> finishedAnimation(animationEvent, false));
+        parser.setValue("query.all_animations_finished", () -> finishedAnimation(animationEvent, true));
     }
 
-    /**
-     * A-6: whether the controller the engine is processing right now has finished its animation - the value behind
-     * {@code query.any_animation_finished} / {@code query.all_animations_finished} on the keyframe path.
-     *
-     * <p>Upstream binds both as {@code var}s read from the controller context
-     * ({@code geckolib3/core/molang/builtin/QueryBinding.java:55-56}) and documents the two as the same answer, because
-     * a controller plays a single animation at a time ("目前控制器只能同时播放单一动画，所以两个 molang 都是一样的结果",
-     * {@code :54}); its coded controller sets both from the one {@code animationPlayer.currentAnimFinished()}
-     * ({@code geckolib3/core/controller/CodedAnimationController.java:103-104}). This port has that one flag on the
-     * engine's controller: {@code AnimationController#hasCurrentAnimationFinished()} ({@code AnimationController.java:370-371},
-     * set at {@code :1292}/{@code :1301} when the clip passes its end).
-     *
-     * <p>Why the <em>event's</em> controller: {@code AnimationProcessor} sets it to each controller immediately before
-     * that controller processes ({@code AnimationProcessor.java:196}), and keyframe {@code IValue}s are evaluated
-     * inside that processing ({@code AnimationController#getAnimationPointAtTick:1593-1617}), so the field is the
-     * controller whose animation file is being sampled. The event published here is the same object the processor
-     * mutates - {@code AnimatedGeoModel#setLivingAnimations:80-89} hands its {@code predicate} to
-     * {@code tickAnimation} - so a supplier closing over it reads the live field.
-     *
-     * <p><b>One gap, recorded rather than papered over:</b> a concurrent (Bedrock state machine) playback evaluates
-     * its children's keyframes with a <em>child</em> event the engine creates per child
-     * ({@code AnimationController#processConcurrent:1084-1091}), so during concurrent playback this reads the parent
-     * controller's flag - which the parent does not set, because it delegates instead of running its own animation.
-     * A faithful answer there needs the child's completion state, which the engine does not expose to the keyframe
-     * evaluator; the controller path's own answer for the same name
-     * ({@code OpenYsmControllerExpressionEvaluator#finishedAnimations}) is about the Bedrock runtime's states, not
-     * about this controller.
-     */
-    private static double finishedAnimation(AnimationEvent<?> animationEvent) {
+    /** CodedAnimationController.java:122-126 and BedrockAnimationController.java:292-306. */
+    private static double finishedAnimation(AnimationEvent<?> animationEvent, boolean all) {
         AnimationController<?> controller = animationEvent == null ? null : animationEvent.getController();
-        if (controller == null) {
-            return MolangUtils.FALSE;
-        }
-        return MolangUtils.booleanToFloat(controller.hasCurrentAnimationFinished());
+        return controller == null ? MolangUtils.FALSE : MolangUtils.booleanToFloat(controller.animationsFinished(all));
     }
 
     /**
@@ -942,7 +949,8 @@ public class AnimationRegister {
      * ({@code :314-321}) has a player answer whether a fish hook is out, and every other living entity ask the maid
      * compat ({@code TlmClientCompat.isMaidFishing}).
      *
-     * <p>Why this is a frame-context supplier rather than one of {@code EntityQueryBindings}' entity-parameterised
+     * <p>
+     * Why this is a frame-context supplier rather than one of {@code EntityQueryBindings}' entity-parameterised
      * names: that table has one supplier per name serving every frame, so the player/maid branch has to read the
      * frame subject when the expression is evaluated - which is also upstream's shape ({@code ctx.entity()} is the
      * entity being evaluated). {@link MolangFrameContext} is published for a player frame by {@link #setParserValue}
@@ -990,7 +998,8 @@ public class AnimationRegister {
      * remote player, so the port extrapolates it through {@link RemotePlayerMotionStates} - the same refinement the
      * entity-query table documents.
      *
-     * <p>Public because the controller-path evaluator asks the very same question
+     * <p>
+     * Public because the controller-path evaluator asks the very same question
      * ({@code OpenYsmControllerExpressionEvaluator#isOnGround}) and a second copy of this rule is how
      * {@code ctrl.fly} / {@code query.is_jumping} drifted from the keyframe path's states in the first place. The null
      * guard is for the detached evaluation the evaluator also supports (a condition with no actor), which upstream's
@@ -1043,13 +1052,13 @@ public class AnimationRegister {
      * ({@code tmp/YesSteveModel-dev-1.20 .../client/animation/AnimationRegister.java:36}): the <b>whole</b> airborne
      * phase, rising and falling alike. This port keeps that duration and adds two exclusions, each for a 1.7.10 reason:
      * <ul>
-     *   <li>{@code isPlayerFlying} - {@code fly} is a {@code HIGH} state and {@code jump} is {@code NORMAL}, so a
-     *       flying player already prefers {@code fly} whenever the model declares it; this exclusion only decides the
-     *       fallback for a model that declares no {@code fly} clip (which would otherwise play the airborne clip while
-     *       hovering).</li>
-     *   <li>{@code isRiding} - the riding states live in this port's {@code player.vehicle} controller
-     *       ({@code VehiclePredicate}), not in this table (B-04, see {@link #registerFlyingStates}), so a rider must
-     *       not also match the main table's airborne clip.</li>
+     * <li>{@code isPlayerFlying} - {@code fly} is a {@code HIGH} state and {@code jump} is {@code NORMAL}, so a
+     * flying player already prefers {@code fly} whenever the model declares it; this exclusion only decides the
+     * fallback for a model that declares no {@code fly} clip (which would otherwise play the airborne clip while
+     * hovering).</li>
+     * <li>{@code isRiding} - the riding states live in this port's {@code player.vehicle} controller
+     * ({@code VehiclePredicate}), not in this table (B-04, see {@link #registerFlyingStates}), so a rider must
+     * not also match the main table's airborne clip.</li>
      * </ul>
      * <p>
      * <b>Removed: the local player's {@code motionYState(player, 0.0) != 0} condition.</b> That was not upstream's
@@ -1069,11 +1078,7 @@ public class AnimationRegister {
         if (player == null) {
             return false;
         }
-        return isPlayerJumping(
-            isPlayerFlying(player),
-            player.isRiding(),
-            isPlayerOnGround(player),
-            player.isInWater());
+        return isPlayerJumping(isPlayerFlying(player), player.isRiding(), isPlayerOnGround(player), player.isInWater());
     }
 
     /**
@@ -1083,50 +1088,5 @@ public class AnimationRegister {
      */
     static boolean isPlayerJumping(boolean flying, boolean riding, boolean onGround, boolean inWater) {
         return !flying && !riding && !onGround && !inWater;
-    }
-
-    /**
-     * 获取玩家的垂直移动状态
-     * 返回值: 0=静止/未知, 1=向上, -1=向下
-     */
-    private static int motionYState(EntityPlayer player, double threshold) {
-        double motionY;
-        if (player == Minecraft.getMinecraft().thePlayer) {
-            motionY = player.motionY;
-        } else {
-            motionY = (player.posY - player.prevPosY) * 2.0D;
-        }
-        if (motionY > threshold) {
-            return 1;
-        } else if (motionY < -threshold) {
-            return -1;
-        } else {
-            return 0;
-        }
-    }
-
-    /**
-     * G: the value {@code ysm.person_view} reports for one frame.
-     *
-     * <p>
-     * Upstream answers the camera mode only for the local player's own body while the world is being drawn, and
-     * {@code CameraType.THIRD_PERSON_FRONT} for everything else - another player, and any frame that is not the world
-     * pass ({@code PersonView#getPersonView}, client/animation/molang/YSMBinding.java:98). The port has the same two
-     * inputs: the identity of the frame's player, and whether this pass is the world or a preview. The preview signal
-     * is {@link CustomPlayerRenderer#isPreviewRendering()}, which the renderer already maintains for the GUI preview
-     * grid and the HUD paper doll - both are the local player, and both are exactly "not the world" passes, which is
-     * what upstream's {@code renderContext.level()} answers.
-     *
-     * <p>
-     * The ordinal itself is read straight from {@code gameSettings.thirdPersonView}: 1.7.10 numbers the three modes
-     * the way the modern enum does (0 = first person, 1 = third person back, 2 = third person front), which is what
-     * {@link PersonView}'s constants record.
-     */
-    private static double personView(EntityPlayer player) {
-        Minecraft mc = Minecraft.getMinecraft();
-        if (player != null && player == mc.thePlayer && !CustomPlayerRenderer.isPreviewRendering()) {
-            return mc.gameSettings.thirdPersonView;
-        }
-        return PersonView.THIRD_PERSON_FRONT;
     }
 }

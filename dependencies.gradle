@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+
 dependencies {
     elytraModpackVersion {
         // 在这配置的gtnh版本 用于自动拉取依赖版本
@@ -24,6 +26,25 @@ dependencies {
     shadowImplementation("com.fasterxml.jackson.core:jackson-databind:2.9.0")
     shadowImplementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.9.0")
     compileOnly("it.unimi.dsi:fastutil:8.5.18")
+    // Upstream NativeArchive's 7z reader, adapted to the port's bounded JVM staging path.
+    implementation("org.apache.commons:commons-compress:1.28.0")
+    shadowImplementation("org.apache.commons:commons-compress:1.28.0")
+    implementation("org.tukaani:xz:1.9")
+    shadowImplementation("org.tukaani:xz:1.9")
+    implementation("commons-codec:commons-codec:1.19.0")
+    shadowImplementation("commons-codec:commons-codec:1.19.0")
+    // Pure Java Opus; upstream's mono 48 kHz PCM contract is adapted through the host ICodec API.
+    implementation("io.github.jaredmdobson:concentus:1.0.2")
+    shadowImplementation("io.github.jaredmdobson:concentus:1.0.2")
+
+    // Upstream 9f11443 build.gradle:174-192,387-389. File dependencies do not resolve Janino's POM.
+    // Keep the paired compiler and its API with the engine for both development and offline release builds.
+    def expressionRuntime = files(
+        "libs/semaweave-engine-0.1.0-SNAPSHOT.jar",
+        "libs/janino-3.1.12-semaweave.jar",
+        "libs/commons-compiler-3.1.12.jar")
+    implementation expressionRuntime
+    shadowImplementation expressionRuntime
 
     //Optional Addon
     devOnlyNonPublishable("com.github.czqwq:TacZ:1.0:dev") {transitive=false}
@@ -33,5 +54,16 @@ dependencies {
 
 @SuppressWarnings('GrMethodMayBeStatic')
 String gtnhDev(String name, String classifier = "dev") {
+    // Elytra ManifestUtils.kt:40-41,72-102 can refresh even with Gradle offline.
+    // Use the same cached release and coordinates as ModpackVersionHandler.kt:24-31.
+    if (gradle.startParameter.offline) {
+        def release = elytraModpackVersion.getGtnhVersion()
+        def file = layout.buildDirectory.file("elytra_conventions/${release}.json").get().asFile
+        if (!file.isFile()) throw new GradleException("Missing cached GTNH manifest ${file}")
+        def manifest = new JsonSlurper().parse(file, 'UTF-8')
+        def version = (manifest.external_mods?.get(name) ?: manifest.github_mods?.get(name))?.version
+        if (manifest.version != release || !version) throw new GradleException("Invalid GTNH manifest for ${name}")
+        return "com.github.GTNewHorizons:${name}:${version}:${classifier}"
+    }
     return elytraModpackVersion.gtnh(name, classifier)
 }

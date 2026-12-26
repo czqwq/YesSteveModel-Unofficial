@@ -1,6 +1,7 @@
 package com.fox.ysmu.client.animation.store;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import javax.annotation.Nullable;
@@ -10,8 +11,7 @@ import com.fox.ysmu.client.animation.AnimationDomain;
 import software.bernie.geckolib3.file.AnimationFile;
 
 /**
- * The built-in default model's two pinned animation stores, one per {@link AnimationDomain domain}, shared by every
- * model store as its fallback.
+ * The built-in default model's pinned animation stores, shared as fallbacks by models in the same domain.
  *
  * <p>
  * Upstream's counterpart is {@code DefaultAnimationRuntime}
@@ -19,9 +19,9 @@ import software.bernie.geckolib3.file.AnimationFile;
  * a holder of one source per domain, published once after a default target has fully bound its animations
  * ({@code :11}, {@code :25-34}), read as the fallback of every model store
  * ({@code ModelRenderTargetLoader.java:529-541}), and never released with the model list
- * ({@code .agent/perf-audit-memory.md:265-270}). The port has the same two domains as
- * {@link AnimationDomain#ALL} - the model proper and the first-person arm - because the fallback is resolved per
- * domain ({@code ModelRenderTargetLoader.java:375-379}).
+ * ({@code .agent/perf-audit-memory.md:265-270}). {@link AnimationDomain#ALL} enumerates the player's two
+ * domains. Each projectile and vehicle target supplies a separate domain derived from its entire match list
+ * ({@code DefaultAnimationKey.java:31-39}, {@code ModelRenderTargetLoader.java:481-503}).
  *
  * <p>
  * <b>The published stores are eager and read-only.</b> The default's clips are parsed once and shared by reference;
@@ -75,11 +75,27 @@ public final class DefaultAnimationStores {
     }
 
     /**
+     * DefaultAnimationRuntime.java:42-61. The shipped source is immutable. Multiple 1.7 entity ids belonging to
+     * a single match list resolve to one resident source, including a target declaring zero clips.
+     */
+    public AnimationStore publishReplacement(String domain, AnimationFile file,
+        List<AnimationStore.ExpressionWarning> warnings) {
+        if (AnimationDomain.ALL.contains(domain)) throw new IllegalArgumentException("Expected a replacement domain");
+        return pinned.computeIfAbsent(domain, ignored -> AnimationStore.eager(file.animations, warnings));
+    }
+
+    /** A missing target must never inherit either of the two player stores. */
+    @Nullable
+    public AnimationStore replacementSource(String domain) {
+        return AnimationDomain.ALL.contains(domain) ? null : pinned.get(domain);
+    }
+
+    /**
      * The pinned, read-only store for one domain - what a model store takes as its fallback.
      *
-     * @param domain {@link AnimationDomain#MAIN} or {@link AnimationDomain#FIRST_PERSON}
+     * @param domain {@link AnimationDomain#MAIN}, {@link AnimationDomain#FIRST_PERSON} or a published replacement
      * @throws IllegalArgumentException for any other domain string, so a wiring mistake is reported rather than served
-     *         as an empty fallback
+     *                                  as an empty fallback
      */
     public AnimationStore store(String domain) {
         AnimationStore store = this.pinned.get(domain);
@@ -95,14 +111,18 @@ public final class DefaultAnimationStores {
      * are bound once and shared.
      *
      * @param domain {@link AnimationDomain#MAIN} or {@link AnimationDomain#FIRST_PERSON}
-     * @param file the default model's animation file for that domain, as installed; {@code null} publishes nothing
+     * @param file   the default model's animation file for that domain, as installed; {@code null} publishes nothing
      * @throws IllegalArgumentException for an unknown domain string
      */
     public void publish(String domain, @Nullable AnimationFile file) {
-        if (!this.pinned.containsKey(domain)) {
+        publish(domain, file, List.of());
+    }
+
+    public void publish(String domain, @Nullable AnimationFile file, List<AnimationStore.ExpressionWarning> warnings) {
+        if (!AnimationDomain.ALL.contains(domain)) {
             throw new IllegalArgumentException("Unknown animation domain: " + domain);
         }
-        this.pinned.put(domain, AnimationStore.eager(file == null ? null : file.animations));
+        this.pinned.put(domain, AnimationStore.eager(file == null ? null : file.animations, warnings));
     }
 
     /** Whether one domain has clips - i.e. whether the built-in default has been published there yet. */

@@ -1,30 +1,32 @@
 package com.fox.ysmu.model.resource;
 
-import static com.fox.ysmu.model.ServerModelManager.ARM_ANIMATION_FILE_NAME;
-import static com.fox.ysmu.model.ServerModelManager.EXTRA_ANIMATION_FILE_NAME;
-import static com.fox.ysmu.model.ServerModelManager.MAIN_ANIMATION_FILE_NAME;
-import static com.fox.ysmu.model.ServerModelManager.defaultAnimationFile;
-
-import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-
-import javax.imageio.ImageIO;
+import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.data.WheelDeclarations;
+import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.ysmu;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -42,6 +44,21 @@ import software.bernie.geckolib3.geo.raw.pojo.PolysUnion;
 import software.bernie.geckolib3.geo.raw.pojo.RawGeoModel;
 
 public final class RawYsmModelAdapter {
+
+    // Upstream projector.cc:1216-1224 exports binary resources. Legacy 1.7.10 still needs JSON;
+    // keep it compact and stream UTF-8 instead of creating another whole UTF-16 string.
+    private static final Gson RESOURCE_GSON = new GsonBuilder().disableHtmlEscaping()
+        .create();
+
+    private static byte[] resourceJson(JsonObject root) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (Writer writer = new OutputStreamWriter(bytes, StandardCharsets.UTF_8)) {
+            RESOURCE_GSON.toJson(root, writer);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Failed to serialize model resource", failure);
+        }
+        return bytes.toByteArray();
+    }
 
     private static final byte[] EMPTY_ANIMATION = "{\"animations\":{}}".getBytes(StandardCharsets.UTF_8);
     private static final String ANIMATION_FORMAT_VERSION = "1.8.0";
@@ -61,19 +78,25 @@ public final class RawYsmModelAdapter {
             return false;
         }
         if (!hasGeometry(raw.mainEntity.mainModel)) {
-            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG.info("[YSMU-MODEL] isBridgeable false: no mainModel geometry for {}", raw.modelId);
+            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE)
+                ysmu.LOG.info("[YSMU-MODEL] isBridgeable false: no mainModel geometry for {}", raw.modelId);
             return false;
         }
         if (!hasGeometry(raw.mainEntity.armModel)) {
-            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG.info("[YSMU-MODEL] isBridgeable false: no armModel geometry for {}", raw.modelId);
+            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE)
+                ysmu.LOG.info("[YSMU-MODEL] isBridgeable false: no armModel geometry for {}", raw.modelId);
             return false;
         }
         for (RawYsmModel.RawTexture texture : raw.mainEntity.textures.values()) {
             if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
-                ysmu.LOG.info("[YSMU-MODEL]   check texture {}: format={}, dataLen={}, w={}, h={}, ok={}",
-                    texture.name, texture.imageFormat,
+                ysmu.LOG.info(
+                    "[YSMU-MODEL]   check texture {}: format={}, dataLen={}, w={}, h={}, ok={}",
+                    texture.name,
+                    texture.imageFormat,
                     texture.data == null ? 0 : texture.data.length,
-                    texture.width, texture.height, hasLegacyTextureData(texture));
+                    texture.width,
+                    texture.height,
+                    hasLegacyTextureData(texture));
             }
             if (hasLegacyTextureData(texture)) {
                 return true;
@@ -105,8 +128,61 @@ public final class RawYsmModelAdapter {
         return false;
     }
 
+    /**
+     * Builds only the server-side directory metadata for a model that is sent through the OpenYSM channel.
+     * The legacy cache requires JSON geometry, but OpenYSM transports the decoded structured model; generating that
+     * unused representation made cold scans walk every native bone twice. Keep the exact legacy skin-name filtering
+     * and order without constructing geometry, animation JSON, or a legacy cache container.
+     *
+     * <p>
+     * Upstream keeps decoded model data structured in RawModelAssembler.java:200-206; it does not create a
+     * second legacy JSON cache for the same model.
+     * </p>
+     */
+    public static ServerModelInfo toServerModelInfo(RawYsmModel raw, String modelId) throws IOException {
+        if (raw == null || raw.mainEntity == null) {
+            throw new IOException("RawYsmModel cannot provide server model metadata");
+        }
+        Set<String> textures = new LinkedHashSet<>();
+        for (RawYsmModel.RawTexture texture : raw.mainEntity.textures.values()) {
+            if (texture == null || texture.data == null) continue;
+            if (getLegacyTextureData(texture) == null) {
+                ysmu.LOG.warn(
+                    "Skipping unsupported OpenYSM texture {} (format {}) in model {}",
+                    textureName(texture),
+                    texture.imageFormat,
+                    modelId);
+                continue;
+            }
+            String fileName = playerTextureKey(texture, true);
+            if (!ModelData.isSubEntityTextureKey(fileName)) textures.add(fileName);
+        }
+        return new ServerModelInfo(textures, Type.FOLDER, declaredDefaultTexture(raw, true));
+    }
+
+    /**
+     * RawModelAssembler.java:290-298,719-735 keys textures by basename without extension. This port uses file
+     * names as texture ids. The binary wire stores only the logical name (YSMBinarySerializer.writeTextureFiles),
+     * so its receiver builds a PNG key even for a converted WebP. The legacy container keeps the source file name.
+     */
+    private static String playerTextureKey(RawYsmModel.RawTexture texture, boolean binary) {
+        if (!binary && StringUtils.isNotBlank(texture.sourceFileName)) return texture.sourceFileName;
+        return playerTextureKey(texture.name);
+    }
+
+    private static String playerTextureKey(String name) {
+        return name.endsWith(".png") ? name : name + ".png";
+    }
+
+    private static String declaredDefaultTexture(RawYsmModel raw, boolean binary) {
+        if (raw.properties == null || raw.mainEntity.textures.isEmpty()) return "";
+        var texture = targetDefaultTexture(raw.properties.defaultTexture, raw.mainEntity.textures);
+        return texture == null ? "" : playerTextureKey(texture, binary);
+    }
+
     /** 已烘焙(可直接序列化)的面数;只看 bones/cubes/faces,与 sourceJson 无关。 */
     public static int countBakedFaces(RawYsmModel.RawGeometry geometry) {
+        if (geometry != null && geometry.nativeResource != null) return geometry.nativeResource.faceCount();
         if (geometry == null) {
             return 0;
         }
@@ -124,6 +200,43 @@ public final class RawYsmModelAdapter {
     }
 
     /**
+     * RemoteCatalogActivation.java:249-255 and CatalogModelMetadata.java:21-32. Keep the 1.7
+     * publication's address, type and skin keys, even when an alias shares the same verified MXC
+     * manifest. Empty texture values are the existing catalog placeholders.
+     */
+    public static ModelData toCatalogModelData(RawYsmModel raw, String modelId, Type type, List<String> textureNames) {
+        return toCatalogModelData(raw, modelId, type, textureNames, null);
+    }
+
+    // RemoteCatalogActivation.java:249-255. Multiple 1.7 folder revisions can compile to
+    // the same MXC. Bind the published revision to this row without changing its shared manifest.
+    public static ModelData toCatalogModelData(RawYsmModel raw, String modelId, Type type, List<String> textureNames,
+        String sourceRevision) {
+        Map<String, byte[]> textures = new LinkedHashMap<>();
+        for (String name : textureNames) textures.put(name, new byte[0]);
+        String selected = playerTextureKey(raw.properties.defaultTexture);
+        // ModelFileView.java:102-106. Only the player declaration is known at this point. In particular
+        // an older model without it cannot build a roaming inventory before its programs arrive.
+        List<String> fields = raw.properties.hasRoamingDeclaration ? raw.properties.roamingFields : List.of();
+        // ModelInfoView.java:111-117. Missing metadata must not advertise a synthetic license.
+        ExtraInfo info = raw.metadata.declared ? createExtraInfoPojo(raw, true) : null;
+        return new ModelData(
+            modelId,
+            type,
+            Map.of(),
+            textures,
+            Map.of(),
+            Map.of(),
+            WheelDeclarations.from(raw.properties, fields, info, Map.of(), sourceRevision),
+            Map.of(),
+            raw.metadata.links,
+            raw.properties.previewAnimation,
+            raw.properties.disablePreviewRotation,
+            languageFiles(raw),
+            textures.containsKey(selected) ? selected : "");
+    }
+
+    /**
      * Bridges a parsed model into the client payload, optionally keeping the binary channel's structured geometry
      * instead of flattening it to JSON and parsing it back.
      * <p>
@@ -138,54 +251,52 @@ public final class RawYsmModelAdapter {
      * Callers that write a container ({@code EncryptTools}, {@code OpenYsmFormat}) or that need bytes for any other
      * reason keep using the two-argument overload.
      */
-    public static ModelData toLegacyModelData(RawYsmModel raw, String modelId, boolean structured)
-        throws IOException {
+    public static ModelData toLegacyModelData(RawYsmModel raw, String modelId, boolean structured) throws IOException {
+        return toLegacyModelData(raw, modelId, structured ? AnimationMode.STRUCTURED : AnimationMode.SOURCE);
+    }
+
+    /**
+     * The scanner may reach the legacy channel after attempting a binary write. Its fresh folder
+     * still carries original JSON alongside the clip map retained by DefaultAnimationProfile.filterParsedFolder.
+     * Generic callers of toLegacyModelData may supply source bytes and parsed entries independently.
+     */
+    public static ModelData toLegacyFolderData(RawYsmModel raw, String modelId) throws IOException {
+        return toLegacyModelData(raw, modelId, AnimationMode.FOLDER);
+    }
+
+    private enum AnimationMode {
+        SOURCE,
+        STRUCTURED,
+        FOLDER
+    }
+
+    private static ModelData toLegacyModelData(RawYsmModel raw, String modelId, AnimationMode mode) throws IOException {
+        boolean structured = mode == AnimationMode.STRUCTURED;
         if (!isBridgeable(raw)) {
             throw new IOException("RawYsmModel cannot be bridged to legacy ModelData");
         }
 
         Map<String, byte[]> model = new LinkedHashMap<>();
         Map<String, RawGeoModel> preParsed = new LinkedHashMap<>();
-        putGeometry(model, preParsed, raw, raw.mainEntity.mainModel, "main", true, structured);
-        putGeometry(model, preParsed, raw, raw.mainEntity.armModel, "arm", false, structured);
+        Map<String, String> replacementDomains = new LinkedHashMap<>();
+        putGeometry(model, preParsed, raw, raw.mainEntity.mainModel, "main", true, structured, "");
+        putGeometry(model, preParsed, raw, raw.mainEntity.armModel, "arm", false, structured, "");
 
-        // Projectile sub-entity geometry (a pack's files.projectiles entry, e.g. #arrow). The key is
-        // "projectile_<matchId>" and ClientModelManager turns it back into the sub-model id
-        // "<model>/projectile_<matchId>" that the renderer looks up.
-        for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.projectiles.entrySet()) {
-            RawYsmModel.RawSubEntity sub = entry.getValue();
-            if (sub == null || sub.model == null) {
-                continue;
-            }
-            for (String matchId : matchIdsOf(sub)) {
-                try {
-                    putGeometry(model, preParsed, raw, sub.model, "projectile_" + matchId, false,
-                        structured);
-                } catch (Exception e) {
-                    ysmu.LOG.warn("Failed to convert projectile geometry {} for model {}", matchId, modelId, e);
-                }
-            }
-        }
-
-        // Vehicle sub-entity geometry (a pack's files.vehicles entry, e.g. #minecraft:boat). Same key shape as the
-        // projectile block above - "vehicle_<matchId>" - and ClientModelManager turns it back into the sub-model id
-        // "<model>/vehicle_<matchId>" that VehicleRenderer looks up.
-        //
-        // Upstream carries the same data as a render target of kind RENDER_TARGET_KIND_VEHICLE
-        // (RawModelAssembler.java:224-228) and bakes it into the same "main" geometry/animation domain as a
-        // projectile (ModelRenderTargetLoader.java:259-271). This port has no render-target kind, so the sub-model id
-        // is the whole carrier - exactly as it is for projectiles.
-        for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.vehicles.entrySet()) {
-            RawYsmModel.RawSubEntity sub = entry.getValue();
-            if (sub == null || sub.model == null) {
-                continue;
-            }
-            for (String matchId : matchIdsOf(sub)) {
-                try {
-                    putGeometry(model, preParsed, raw, sub.model, "vehicle_" + matchId, false, structured);
-                } catch (Exception e) {
-                    ysmu.LOG.warn("Failed to convert vehicle geometry {} for model {}", matchId, modelId, e);
-                }
+        // ClientCatalogProjection.java:79-91 chooses the first textured target per kind and entity.
+        // Resolve once so a later overlapping target cannot contribute any part of the selected one.
+        var replacements = new LinkedHashMap<String, Replacement>();
+        collectReplacements(replacements, raw.projectiles, "projectile", ModelData.PROJECTILE_KEY_PREFIX);
+        collectReplacements(replacements, raw.vehicles, "vehicle", ModelData.VEHICLE_KEY_PREFIX);
+        for (var entry : replacements.entrySet()) {
+            var replacement = entry.getValue();
+            var sub = replacement.target();
+            if (sub.model == null) continue;
+            String key = entry.getKey();
+            try {
+                putGeometry(model, preParsed, raw, sub.model, key, false, structured, subTexture(raw, sub));
+                if (replacement.domain() != null) replacementDomains.put(key, replacement.domain());
+            } catch (Exception e) {
+                ysmu.LOG.warn("Failed to convert replacement geometry {} for model {}", key, modelId, e);
             }
         }
 
@@ -204,74 +315,27 @@ public final class RawYsmModelAdapter {
                     modelId);
                 continue;
             }
-            String fileName = texture.sourceFileName;
-            if (StringUtils.isBlank(fileName)) {
-                fileName = texture.name.endsWith(".png") ? texture.name : texture.name + ".png";
-            }
+            String fileName = playerTextureKey(texture, false);
             textures.put(fileName, textureData);
             components.put(fileName, pbrComponents(texture));
         }
-        // Projectile sub-entity textures. The key carries the matchId as well as the file name, because the renderer
-        // picks a projectile's texture by searching for "projectile_<matchId>_" in the id. That prefix is also what
-        // ModelData classifies by to decide which payload textures the player may pick as a skin
-        // (ModelData#isSubEntityTextureKey), so it is spelled from the same constant rather than twice.
-        for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.projectiles.entrySet()) {
-            RawYsmModel.RawSubEntity sub = entry.getValue();
-            if (sub == null) {
-                continue;
-            }
-            for (String matchId : matchIdsOf(sub)) {
-                for (RawYsmModel.RawTexture texture : sub.textures.values()) {
-                    if (texture.data == null) {
-                        continue;
-                    }
-                    byte[] textureData = getLegacyTextureData(texture);
-                    if (textureData == null) {
-                        ysmu.LOG.warn(
-                            "Skipping unsupported projectile texture {} (format {}) for {}",
-                            textureName(texture),
-                            texture.imageFormat,
-                            matchId);
-                        continue;
-                    }
-                    String textureKey = ModelData.PROJECTILE_KEY_PREFIX + matchId + "_" + texture.name;
-                    if (!textureKey.endsWith(".png")) {
-                        textureKey += ".png";
-                    }
-                    textures.put(textureKey, textureData);
-                    components.put(textureKey, pbrComponents(texture));
+        // ModelManifestLookup.java:13-28. Keep the selected target's texture sets and PBR components together.
+        for (var entry : replacements.entrySet()) {
+            for (var texture : entry.getValue()
+                .target().textures.values()) {
+                if (texture.data == null) continue;
+                byte[] textureData = getLegacyTextureData(texture);
+                if (textureData == null) {
+                    ysmu.LOG.warn(
+                        "Skipping unsupported replacement texture {} (format {}) for {}",
+                        textureName(texture),
+                        texture.imageFormat,
+                        entry.getKey());
+                    continue;
                 }
-            }
-        }
-        // Vehicle sub-entity textures, keyed like the projectile ones: "vehicle_<matchId>_<file>". VehicleRenderer
-        // picks a vehicle's texture by searching for "vehicle_<matchId>_" in the registered texture ids, so the key
-        // carries the matchId as well as the file name.
-        for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.vehicles.entrySet()) {
-            RawYsmModel.RawSubEntity sub = entry.getValue();
-            if (sub == null) {
-                continue;
-            }
-            for (String matchId : matchIdsOf(sub)) {
-                for (RawYsmModel.RawTexture texture : sub.textures.values()) {
-                    if (texture.data == null) {
-                        continue;
-                    }
-                    byte[] textureData = getLegacyTextureData(texture);
-                    if (textureData == null) {
-                        ysmu.LOG.warn(
-                            "Skipping unsupported vehicle texture {} (format {}) for {}",
-                            textureName(texture),
-                            texture.imageFormat,
-                            matchId);
-                        continue;
-                    }
-                    String textureKey = ModelData.VEHICLE_KEY_PREFIX + matchId + "_" + texture.name;
-                    if (!textureKey.endsWith(".png")) {
-                        textureKey += ".png";
-                    }
-                    textures.put(textureKey, textureData);
-                    components.put(textureKey, pbrComponents(texture));
-                }
+                String textureKey = entry.getKey() + "_" + playerTextureKey(texture, true);
+                textures.put(textureKey, textureData);
+                components.put(textureKey, pbrComponents(texture));
             }
         }
         if (textures.isEmpty()) {
@@ -280,70 +344,27 @@ public final class RawYsmModelAdapter {
 
         Map<String, byte[]> animations = new LinkedHashMap<>();
         Map<String, RawYsmModel.RawAnimationFile> preParsedAnimations = new LinkedHashMap<>();
-        putAnimation(animations, preParsedAnimations, raw, "main", MAIN_ANIMATION_FILE_NAME, structured);
-        putAnimation(animations, preParsedAnimations, raw, "arm", ARM_ANIMATION_FILE_NAME, structured);
-        putAnimation(animations, preParsedAnimations, raw, "extra", EXTRA_ANIMATION_FILE_NAME, structured);
+        putAnimation(animations, preParsedAnimations, raw, "main", mode);
+        putAnimation(animations, preParsedAnimations, raw, "arm", mode);
+        putAnimation(animations, preParsedAnimations, raw, "extra", mode);
         for (Map.Entry<String, RawYsmModel.RawAnimationFile> entry : raw.mainEntity.animationFiles.entrySet()) {
-            if (!animations.containsKey(entry.getKey())
-                && !preParsedAnimations.containsKey(entry.getKey())) {
-                putAnimationFile(animations, preParsedAnimations, entry.getKey(), entry.getValue(), structured);
+            if (!animations.containsKey(entry.getKey()) && !preParsedAnimations.containsKey(entry.getKey())) {
+                putAnimationFile(animations, preParsedAnimations, entry.getKey(), entry.getValue(), mode);
             }
         }
-        // Projectile animations and controllers. Both are complete data on a sub-entity
-        // (RawSubEntity.animationFiles / animationControllerFiles) and were previously thrown away here - the only
-        // place that handled them was the server-sync path. Losing them is not "one animation fewer": with no
-        // AnimationFile for the projectile the renderer returns before sampling anything, the geometry stays in its
-        // bind pose, and every sub-model the pack hides by scaling a bone (bow, crossbow, the effect boxes) is drawn
-        // at once.
-        //
-        // The keys match FolderFormat's: animation "projectile_<matchId>", controller "projectile_ctrl_<matchId>".
-        // ClientModelManager resolves both to the same sub-model id, so the local and synced paths agree.
-        for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.projectiles.entrySet()) {
-            RawYsmModel.RawSubEntity sub = entry.getValue();
-            if (sub == null) {
-                continue;
+        // RawModelAssembler.java:350-365. Clips and controllers belong to that same replacement,
+        // including a target that inherits every clip or declares no controller.
+        for (var entry : replacements.entrySet()) {
+            var replacement = entry.getValue();
+            var sub = replacement.target();
+            for (var animationFile : sub.animationFiles.values()) {
+                putAnimationFile(animations, preParsedAnimations, entry.getKey(), animationFile, mode);
             }
-            for (String matchId : matchIdsOf(sub)) {
-                for (RawYsmModel.RawAnimationFile animationFile : sub.animationFiles.values()) {
-                    putAnimationFile(animations, preParsedAnimations, "projectile_" + matchId, animationFile,
-                        structured);
-                }
-                for (RawYsmModel.RawAnimationControllerFile controllerFile : sub.animationControllerFiles) {
-                    if (controllerFile == null) {
-                        continue;
-                    }
-                    byte[] data = controllerFile.sourceJson == null ? createControllerJson(controllerFile)
-                        : controllerFile.sourceJson;
-                    if (data != null && data.length > 0) {
-                        animations.put("projectile_ctrl_" + matchId, data);
-                    }
-                }
-            }
-        }
-        // Vehicle animations and controllers, keyed like the projectile ones: animation "vehicle_<matchId>",
-        // controller "vehicle_ctrl_<matchId>". They must NOT merge into the player's animation namespace - a pack's
-        // boat set and its player set can both define a clip name, and merging lets one overwrite the other - so
-        // ClientModelManager registers each under the vehicle's own sub-model id, exactly as it does for projectiles.
-        for (Map.Entry<String, RawYsmModel.RawSubEntity> entry : raw.vehicles.entrySet()) {
-            RawYsmModel.RawSubEntity sub = entry.getValue();
-            if (sub == null) {
-                continue;
-            }
-            for (String matchId : matchIdsOf(sub)) {
-                for (RawYsmModel.RawAnimationFile animationFile : sub.animationFiles.values()) {
-                    putAnimationFile(animations, preParsedAnimations, "vehicle_" + matchId, animationFile,
-                        structured);
-                }
-                for (RawYsmModel.RawAnimationControllerFile controllerFile : sub.animationControllerFiles) {
-                    if (controllerFile == null) {
-                        continue;
-                    }
-                    byte[] data = controllerFile.sourceJson == null ? createControllerJson(controllerFile)
-                        : controllerFile.sourceJson;
-                    if (data != null && data.length > 0) {
-                        animations.put("vehicle_ctrl_" + matchId, data);
-                    }
-                }
+            for (var controllerFile : sub.animationControllerFiles) {
+                if (controllerFile == null) continue;
+                byte[] data = controllerFile.sourceJson == null ? createControllerJson(controllerFile)
+                    : controllerFile.sourceJson;
+                if (data != null && data.length > 0) animations.put(replacement.controllerKey(), data);
             }
         }
         putAnimationControllers(animations, raw);
@@ -355,10 +376,8 @@ public final class RawYsmModelAdapter {
         // card requests them per model (client/gui/button/CatalogModelCardState.java:238-246); the port has no
         // manifest, so they travel beside the payload in ModelData#getGuiImages and the selection tile draws them.
         //
-        // They are normalised to PNG here, like the model textures above: the folder parser already did it
-        // (YSMFolderDeserializer.parseImage:1091-1104), but a binary .ysm keeps the pack's own image format and
-        // upstream normalises those while mapping the model for the client (YSMClientMapper.buildExtraTextures:634-644
-        // calls its toPng over exactly these background images).
+        // ClientAssetRepository.java:182-194,218-241 resolves each presentation independently. A bad GUI image
+        // must not discard the model or the other layer. The 1.7.10 ModelData bridge carries PNG bytes.
         //
         // Deliberately NOT the two maps next door: `textures` is the model's texture *list* - ServerModelInfo is
         // built from its key set (ModelData's constructor) and the selection screen offers it as selectable skins, so
@@ -369,14 +388,15 @@ public final class RawYsmModelAdapter {
             if (image == null || image.data == null || StringUtils.isBlank(image.name)) {
                 continue;
             }
-            guiImages.put(image.name, toLegacyImageData(image));
+            try {
+                guiImages.put(image.name, ModelImageConverter.presentationPng(image));
+            } catch (IOException failure) {
+                ysmu.LOG.warn("Skipping GUI image {} of model {}: {}", image.name, modelId, failure.getMessage());
+            }
         }
 
-        // The model's metadata links travel beside the wheel declarations for the same reason they do: this bridge is
-        // the only place a parsed RawYsmModel becomes a client payload, so both sync channels get them here - the
-        // OpenYSM channel calls this from OpenYsmModelSyncClient, and the legacy container is written from the
-        // ModelData this returns (EncryptTools.LINKS_MODEL_VERSION carries the field on that channel).
-        // Upstream draws the first two on its information screen (client/gui/ModelInfoScreen.java:111-124).
+        // ModelInfoScreen.java:111-124. Both sync channels carry the model's metadata links beside the
+        // wheel declarations. The legacy container uses EncryptTools.LINKS_MODEL_VERSION for this field.
         //
         // The GUI preview declaration rides here for the same reason, and because this bridge is also the route the
         // built-in default's payload takes: `loadDefaultModel` reads `builtin/default` with YSMFolderDeserializer and
@@ -384,30 +404,25 @@ public final class RawYsmModelAdapter {
         // which declares `"preview_animation": "gui"` - would reach the GUI registration with nothing to register.
         // Upstream has both values in the loaded model's settings and reads them off it where the card needs them
         // (client/gui/button/CatalogModelCardState.java:228, :160).
-        //
-        // The language tables ride here too, and for the same reason: this is the only place a parsed RawYsmModel
-        // becomes a client payload, so both sync channels get them - the OpenYSM channel calls this from
-        // OpenYsmModelSyncClient, and the legacy container is written from the ModelData this returns. Upstream
-        // resolves a name at display time against the tables it collected from the pack
-        // (format/schema/model/views/ModelInfoView.java:45-58 collects them, :95-111 translate() = requested locale
-        // else en_us). Only the table is carried: RawLanguageFile.hash is never read upstream, and the client display
-        // layer stores the plain nested map.
-        Map<String, Map<String, String>> languageFiles = new LinkedHashMap<>();
-        if (raw.languageFiles != null) {
-            for (Map.Entry<String, RawYsmModel.RawLanguageFile> entry : raw.languageFiles.entrySet()) {
-                RawYsmModel.RawLanguageFile file = entry.getValue();
-                if (entry.getKey() == null || file == null || file.data == null || file.data.isEmpty()) {
-                    continue;
-                }
-                languageFiles.put(entry.getKey(), new LinkedHashMap<>(file.data));
-            }
-        }
-        ModelData data = new ModelData(modelId, Type.FOLDER, model, textures, animations, guiImages,
-            com.fox.ysmu.data.WheelDeclarations.from(raw.properties), components,
+        ModelData data = new ModelData(
+            modelId,
+            Type.FOLDER,
+            model,
+            textures,
+            animations,
+            guiImages,
+            WheelDeclarations.from(
+                raw.properties,
+                RoamingFieldsClosure.main(raw),
+                raw.metadata == null ? null : createExtraInfoPojo(raw, true),
+                replacementDomains),
+            components,
             raw.metadata == null ? null : raw.metadata.links,
             raw.properties == null ? null : raw.properties.previewAnimation,
             raw.properties != null && raw.properties.disablePreviewRotation,
-            languageFiles);
+            languageFiles(raw),
+            declaredDefaultTexture(raw, false));
+        data.setPlayerPhysics(raw.mainEntity.physics);
         if (!preParsed.isEmpty()) {
             data.setPreParsedGeometry(preParsed);
         }
@@ -415,6 +430,16 @@ public final class RawYsmModelAdapter {
             data.setPreParsedAnimations(preParsedAnimations);
         }
         return data;
+    }
+
+    // ModelInfoView.java:55-67,96-109. Both catalog and runtime retain every locale for later lookup.
+    // ModelData makes the defensive copy of each nonempty language table.
+    private static Map<String, Map<String, String>> languageFiles(RawYsmModel raw) {
+        Map<String, Map<String, String>> languages = new LinkedHashMap<>();
+        if (raw.languageFiles != null) {
+            raw.languageFiles.forEach((locale, file) -> { if (file != null) languages.put(locale, file.data); });
+        }
+        return languages;
     }
 
     /**
@@ -425,13 +450,69 @@ public final class RawYsmModelAdapter {
      * {@link #toLegacyModelData(RawYsmModel, String, boolean)}.
      */
     private static void putGeometry(Map<String, byte[]> bytes, Map<String, RawGeoModel> pojos, RawYsmModel raw,
-        RawYsmModel.RawGeometry geometry, String key, boolean includeModelInfo, boolean structured)
+        RawYsmModel.RawGeometry geometry, String key, boolean includeModelInfo, boolean structured, String subTexture)
         throws IOException {
         if (structured && geometry.sourceJson == null) {
-            pojos.put(key, createGeometryPojo(raw, geometry, includeModelInfo));
+            var model = createGeometryPojo(raw, geometry, includeModelInfo);
+            if (!subTexture.isEmpty()) model.getMinecraftGeometry()[0].getProperties()
+                .setDefaultTexture(subTexture);
+            pojos.put(key, model);
         } else {
-            bytes.put(key, toGeometryJson(raw, geometry, includeModelInfo));
+            bytes.put(key, toGeometryJson(raw, geometry, includeModelInfo, subTexture));
         }
+    }
+
+    // ModelManifestLookup.java:13-28. Resolve the name against each target's own ordered map before the
+    // 1.7 bridge flattens the keys or the sync writer reduces a replacement to its single texture set.
+    static RawYsmModel.RawTexture targetDefaultTexture(String declared, Map<String, RawYsmModel.RawTexture> textures) {
+        var selected = StringUtils.isEmpty(declared) ? null : textures.get(declared);
+        if (selected != null) return selected;
+        return textures.values()
+            .iterator()
+            .next();
+    }
+
+    private static String subTexture(RawYsmModel raw, RawYsmModel.RawSubEntity sub) {
+        if (sub.textures.isEmpty()) return "";
+        return playerTextureKey(targetDefaultTexture(raw.properties.defaultTexture, sub.textures), true);
+    }
+
+    private record Replacement(RawYsmModel.RawSubEntity target, String domain, String controllerKey) {}
+
+    // ModelFileView.java:102-116 and ClientCatalogProjection.java:79-91. Only a target's matching
+    // names compete. Keep every other name in declaration order, including aliases of the winner.
+    private static void collectReplacements(Map<String, Replacement> result,
+        Map<String, RawYsmModel.RawSubEntity> targets, String kind, String prefix) {
+        if (targets.isEmpty()) return;
+        Map<String, RawYsmModel.RawSubEntity> owners = new HashMap<>();
+        for (var target : targets.values()) {
+            if (target == null || target.textures.isEmpty()) continue;
+            // DefaultAnimationKey.java:31-39 hashes the entire original list, including any shadowed matches.
+            String domain = replacementDomain(kind, target);
+            for (String match : matchIdsOf(target)) {
+                var owner = owners.putIfAbsent(replacementEntityId(match), target);
+                if (owner != null && owner != target) continue;
+                result.putIfAbsent(prefix + match, new Replacement(target, domain, prefix + "ctrl_" + match));
+            }
+        }
+    }
+
+    // ModelIdUtil.java:64-85. Bare ResourceLocations use minecraft. 1.7 has no entity tag registry,
+    // so keep the port's literal tag spelling fallback. Resource keys retain the original declaration.
+    public static String replacementEntityId(String declared) {
+        String name = declared.startsWith("#") ? declared.substring(1) : declared;
+        name = name.toLowerCase(Locale.ROOT);
+        int colon = name.indexOf(':');
+        if (colon < 0) return "minecraft:" + name;
+        return colon == 0 ? "minecraft" + name : name;
+    }
+
+    // RawModelAssembler.java:334-336,350-358 uses the complete declared match list. In particular
+    // matchIdsOf's legacy identifier fallback can select geometry but cannot identify a default domain.
+    private static String replacementDomain(String kind, RawYsmModel.RawSubEntity sub) {
+        if (sub.matchIds == null || sub.matchIds.length == 0) return null;
+        var matches = Arrays.asList(sub.matchIds);
+        return matches.contains(null) ? null : DefaultAnimationProfile.replacementDomain(kind, matches);
     }
 
     /**
@@ -445,8 +526,8 @@ public final class RawYsmModelAdapter {
      * no data-driven entity tags, so the consumer strips it and compares the rest - the id written here stays exactly
      * as the pack wrote it.
      */
-    private static java.util.List<String> matchIdsOf(RawYsmModel.RawSubEntity sub) {
-        java.util.List<String> ids = new java.util.ArrayList<>();
+    private static List<String> matchIdsOf(RawYsmModel.RawSubEntity sub) {
+        List<String> ids = new ArrayList<>();
         if (sub.matchIds != null && sub.matchIds.length > 0) {
             for (String matchId : sub.matchIds) {
                 if (StringUtils.isNotBlank(matchId)) {
@@ -468,6 +549,7 @@ public final class RawYsmModelAdapter {
         if (geometry.sourceJson != null) {
             return true;
         }
+        if (geometry.nativeResource != null) return geometry.nativeResource.faceCount() > 0;
         for (RawYsmModel.RawBone bone : geometry.bones) {
             for (RawYsmModel.RawCube cube : bone.cubes) {
                 if (!cube.faces.isEmpty()) {
@@ -480,11 +562,13 @@ public final class RawYsmModelAdapter {
 
     private static boolean hasLegacyTextureData(RawYsmModel.RawTexture texture) {
         if (texture == null || texture.data == null) {
-            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG.info("[YSMU-MODEL]   hasLegacyTextureData: texture null or data null");
+            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE)
+                ysmu.LOG.info("[YSMU-MODEL]   hasLegacyTextureData: texture null or data null");
             return false;
         }
         if (texture.imageFormat == PNG_FORMAT) {
-            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG.info("[YSMU-MODEL]   hasLegacyTextureData: PNG format, OK");
+            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE)
+                ysmu.LOG.info("[YSMU-MODEL]   hasLegacyTextureData: PNG format, OK");
             return true;
         }
         if (texture.imageFormat == RGBA_FORMAT) {
@@ -502,7 +586,10 @@ public final class RawYsmModelAdapter {
         // is then rejected as "cannot be bridged to legacy ModelData" (Endfield_Rossi_v1.1.ysm).
         boolean convertible = isConvertibleImageFormat(texture.imageFormat);
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
-            ysmu.LOG.info("[YSMU-MODEL]   hasLegacyTextureData: format {} normalisable to PNG={}", texture.imageFormat, convertible);
+            ysmu.LOG.info(
+                "[YSMU-MODEL]   hasLegacyTextureData: format {} normalisable to PNG={}",
+                texture.imageFormat,
+                convertible);
         }
         return convertible;
     }
@@ -526,20 +613,32 @@ public final class RawYsmModelAdapter {
             component.imageFormat = sub.imageFormat;
             component.width = sub.width;
             component.height = sub.height;
+            component.convertedPngData = sub.convertedPngData;
             byte[] png = getLegacyTextureData(component);
+            sub.convertedPngData = component.convertedPngData;
             if (png != null) output.put(sub.specularType, png);
         }
         return output;
     }
 
-    private static byte[] getLegacyTextureData(RawYsmModel.RawTexture texture) {
+    static byte[] getLegacyTextureData(RawYsmModel.RawTexture texture) {
+        if (texture == null || texture.data == null) {
+            return null;
+        }
         if (texture.imageFormat == PNG_FORMAT) {
-            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG.info("[YSMU-MODEL]   getLegacyTextureData: PNG, returning as-is ({} bytes)", texture.data.length);
+            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG
+                .info("[YSMU-MODEL]   getLegacyTextureData: PNG, returning as-is ({} bytes)", texture.data.length);
             return texture.data;
         }
+        if (texture.convertedPngData != null) {
+            return texture.convertedPngData;
+        }
         if (texture.imageFormat == RGBA_FORMAT && canConvertRgba(texture)) {
-            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) ysmu.LOG.info("[YSMU-MODEL]   getLegacyTextureData: RGBA->PNG ({}x{})", texture.width, texture.height);
-            return convertRgbaToPng(texture.data, texture.width, texture.height);
+            if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE)
+                ysmu.LOG.info("[YSMU-MODEL]   getLegacyTextureData: RGBA->PNG ({}x{})", texture.width, texture.height);
+            byte[] png = convertRgbaToPng(texture.data, texture.width, texture.height);
+            if (png != null) texture.convertedPngData = png;
+            return png;
         }
         if (!isConvertibleImageFormat(texture.imageFormat)) {
             return null;
@@ -554,10 +653,44 @@ public final class RawYsmModelAdapter {
         if (!converted.isPng()) {
             return null;
         }
+        texture.convertedPngData = converted.data;
         if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
-            ysmu.LOG.info("[YSMU-MODEL]   getLegacyTextureData: format {} -> PNG ({} bytes)", texture.imageFormat, converted.data.length);
+            ysmu.LOG.info(
+                "[YSMU-MODEL]   getLegacyTextureData: format {} -> PNG ({} bytes)",
+                texture.imageFormat,
+                converted.data.length);
         }
         return converted.data;
+    }
+
+    /** 序列化器复用 {@link RawYsmModel.RawTexture#convertedPngData} 的只读入口；{@code null} 表示还没转过。 */
+    public static byte[] convertedPngFor(RawYsmModel.RawTexture texture) {
+        return texture == null ? null : texture.convertedPngData;
+    }
+
+    /** 评审 08：二进制 RGBA 在序列化器里转换一次并缓存，后面的目录/桥接直接复用。 */
+    static byte[] rgbaPngFor(RawYsmModel.RawTexture texture) {
+        if (texture == null || texture.data == null) return null;
+        if (texture.convertedPngData != null) return texture.convertedPngData;
+        try {
+            byte[] png = ModelImageConverter.rgbaToPng(texture.data, texture.width, texture.height);
+            if (png != null) texture.convertedPngData = png;
+            return png;
+        } catch (IOException failure) {
+            return null;
+        }
+    }
+
+    static byte[] rgbaPngFor(RawYsmModel.RawTexture.SubTexture texture) {
+        if (texture == null || texture.data == null) return null;
+        if (texture.convertedPngData != null) return texture.convertedPngData;
+        try {
+            byte[] png = ModelImageConverter.rgbaToPng(texture.data, texture.width, texture.height);
+            if (png != null) texture.convertedPngData = png;
+            return png;
+        } catch (IOException failure) {
+            return null;
+        }
     }
 
     private static boolean canConvertRgba(RawYsmModel.RawTexture texture) {
@@ -566,46 +699,16 @@ public final class RawYsmModelAdapter {
     }
 
     private static byte[] convertRgbaToPng(byte[] rgbaData, int width, int height) {
-        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-        int[] pixels = new int[width * height];
-        for (int i = 0; i < pixels.length; i++) {
-            int r = rgbaData[i * 4] & 0xFF;
-            int g = rgbaData[i * 4 + 1] & 0xFF;
-            int b = rgbaData[i * 4 + 2] & 0xFF;
-            int a = rgbaData[i * 4 + 3] & 0xFF;
-            pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
-        }
-        image.setRGB(0, 0, width, height, pixels, 0, width);
-        try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            if (ImageIO.write(image, "PNG", output)) {
-                return output.toByteArray();
-            }
-        } catch (IOException e) {
-            ysmu.LOG.warn("Failed to convert OpenYSM RGBA texture to PNG", e);
-        }
-        return null;
-    }
-
-    /**
-     * The bytes of a GUI presentation image to ship: PNG whenever the image can be decoded, the original bytes
-     * otherwise - exactly {@link ModelImageConverter#toPng}'s contract.
-     * <p>
-     * A folder model's images are already normalised while the folder is parsed
-     * ({@code YSMFolderDeserializer.parseImage:1091-1104}), so this is mostly a pass-through for them; a binary
-     * {@code .ysm} keeps the pack's own image format, and upstream normalises those while mapping the model for the
-     * client ({@code YSMClientMapper.buildExtraTextures:634-644} calls its {@code toPng} over the same
-     * {@code backgroundImages}). Without it a binary model whose background is WebP would hand the client's PNG-only
-     * texture path a WebP payload.
-     */
-    private static byte[] toLegacyImageData(RawYsmModel.RawImage image) {
-        if (image == null || image.data == null) {
+        try {
+            return ModelImageConverter.rgbaToPng(rgbaData, width, height);
+        } catch (IOException failure) {
+            ysmu.LOG.warn("Failed to convert OpenYSM RGBA texture to PNG", failure);
             return null;
         }
-        return ModelImageConverter.toPng(image.data, StringUtils.defaultIfBlank(image.name, "gui_image")).data;
     }
 
-    private static byte[] toGeometryJson(RawYsmModel raw, RawYsmModel.RawGeometry geometry, boolean includeModelInfo)
-        throws IOException {
+    private static byte[] toGeometryJson(RawYsmModel raw, RawYsmModel.RawGeometry geometry, boolean includeModelInfo,
+        String subTexture) throws IOException {
         JsonObject root;
         if (geometry.sourceJson != null) {
             root = parseJsonObject(geometry.sourceJson, geometry.identifier);
@@ -615,11 +718,14 @@ public final class RawYsmModelAdapter {
 
         JsonObject description = getOrCreateDescription(root);
         // RawModelAssembler:204,270 gives player/arm and replacement targets the same active settings.
-        if (raw != null) description.addProperty("ysm_all_cutout", raw.properties.allCutout);
+        description.addProperty("ysm_all_cutout", raw.properties.allCutout);
+        description.addProperty("ysm_origin_version", ModelOriginVersion.fromModVersion(raw.properties.originVer));
+        description.addProperty("ysm_origin_release", raw.properties.originVer);
+        if (!subTexture.isEmpty()) description.addProperty("ysm_default_texture", subTexture);
         if (includeModelInfo) {
             applyOpenYsmModelInfo(raw, description);
         }
-        return ysmu.GSON.toJson(root).getBytes(StandardCharsets.UTF_8);
+        return resourceJson(root);
     }
 
     private static JsonObject parseJsonObject(byte[] bytes, String sourceName) throws IOException {
@@ -641,9 +747,8 @@ public final class RawYsmModelAdapter {
         JsonArray geometries = new JsonArray();
         JsonObject model = new JsonObject();
         JsonObject description = new JsonObject();
-        description.addProperty(
-            "identifier",
-            StringUtils.defaultIfBlank(geometry.identifier, "geometry.ysmu.generated"));
+        description
+            .addProperty("identifier", StringUtils.defaultIfBlank(geometry.identifier, "geometry.ysmu.generated"));
         description.addProperty("texture_width", (double) defaultPositive(geometry.textureWidth, 64f));
         description.addProperty("texture_height", (double) defaultPositive(geometry.textureHeight, 64f));
         if (geometry.visibleBoundsWidth > 0f) {
@@ -746,6 +851,13 @@ public final class RawYsmModelAdapter {
         MinecraftGeometry model = new MinecraftGeometry();
         model.setProperties(createModelPropertiesPojo(raw, geometry, includeModelInfo));
 
+        if (geometry.nativeResource != null) {
+            root.nativeResource = geometry.nativeResource;
+            root.nativeIncludeModelInfo = includeModelInfo;
+            root.setMinecraftGeometry(new MinecraftGeometry[] { model });
+            return root;
+        }
+
         Bone[] bones = new Bone[geometry.bones.size()];
         for (int index = 0; index < geometry.bones.size(); index++) {
             bones[index] = createBonePojo(geometry.bones.get(index));
@@ -759,6 +871,9 @@ public final class RawYsmModelAdapter {
     private static ModelProperties createModelPropertiesPojo(RawYsmModel raw, RawYsmModel.RawGeometry geometry,
         boolean includeModelInfo) {
         ModelProperties properties = new ModelProperties();
+        properties.setOriginVersion(ModelOriginVersion.fromModVersion(raw.properties.originVer));
+        properties.setOriginRelease(raw.properties.originVer);
+        properties.setStableModelId(raw.properties.stableModelId);
         properties.setIdentifier(StringUtils.defaultIfBlank(geometry.identifier, "geometry.ysmu.generated"));
         properties.setTextureWidth((double) defaultPositive(geometry.textureWidth, 64f));
         properties.setTextureHeight((double) defaultPositive(geometry.textureHeight, 64f));
@@ -777,32 +892,34 @@ public final class RawYsmModelAdapter {
         }
         // Written for every geometry (main, arm, projectile, vehicle), like the JSON writer does at :556.
         properties.setForceCulling(raw.properties.allCutout);
+        properties.setIndividualExtraPlayerUpdate(raw.properties.individualExtraPlayerUpdate);
+        properties.setIndividualShadowPlayerUpdate(raw.properties.individualShadowPlayerUpdate);
         if (includeModelInfo) {
             properties.setHeightScale((double) raw.properties.heightScale);
             properties.setWidthScale((double) raw.properties.widthScale);
             properties.setRenderLayersFirst(raw.properties.renderLayersFirst);
-            if (raw.properties.defaultTexture != null && !raw.properties.defaultTexture.isEmpty()) {
-                properties.setDefaultTexture(raw.properties.defaultTexture);
-            }
-            properties.setExtraInfo(createExtraInfoPojo(raw));
+            String defaultTexture = declaredDefaultTexture(raw, false);
+            if (!defaultTexture.isEmpty()) properties.setDefaultTexture(defaultTexture);
+            properties.setExtraInfo(createExtraInfoPojo(raw, false));
         }
         return properties;
     }
 
-    private static ExtraInfo createExtraInfoPojo(RawYsmModel raw) {
+    private static ExtraInfo createExtraInfoPojo(RawYsmModel raw, boolean catalog) {
         ExtraInfo info = new ExtraInfo();
         info.setName(raw.metadata.name);
         info.setTips(raw.metadata.tips);
-        String[] extraAnimationNames = getExtraAnimationNames(raw);
-        if (extraAnimationNames.length > 0) {
-            info.setExtraAnimationNames(extraAnimationNames);
+        if (!catalog) {
+            String[] extraAnimationNames = getExtraAnimationNames(raw);
+            if (extraAnimationNames.length > 0) info.setExtraAnimationNames(extraAnimationNames);
         }
         List<String> authors = new ArrayList<>();
         for (RawYsmModel.RawMetadata.Author author : raw.metadata.authors) {
             if (StringUtils.isBlank(author.name)) {
                 continue;
             }
-            if (StringUtils.isBlank(author.role)) {
+            // The browser matches the author's name. Roles belong to the legacy geometry label only.
+            if (catalog || StringUtils.isBlank(author.role)) {
                 authors.add(author.name);
             } else {
                 authors.add(author.name + " (" + author.role + ")");
@@ -886,9 +1003,11 @@ public final class RawYsmModelAdapter {
         return mesh;
     }
 
-    private static JsonObject getOrCreateDescription(JsonObject root) {        JsonObject geometry = getOrCreateGeometry(root);
+    private static JsonObject getOrCreateDescription(JsonObject root) {
+        JsonObject geometry = getOrCreateGeometry(root);
         JsonObject description;
-        if (geometry.has("description") && geometry.get("description").isJsonObject()) {
+        if (geometry.has("description") && geometry.get("description")
+            .isJsonObject()) {
             description = geometry.getAsJsonObject("description");
         } else {
             description = new JsonObject();
@@ -899,14 +1018,17 @@ public final class RawYsmModelAdapter {
 
     private static JsonObject getOrCreateGeometry(JsonObject root) {
         JsonArray geometries;
-        if (root.has("minecraft:geometry") && root.get("minecraft:geometry").isJsonArray()) {
+        if (root.has("minecraft:geometry") && root.get("minecraft:geometry")
+            .isJsonArray()) {
             geometries = root.getAsJsonArray("minecraft:geometry");
         } else {
             geometries = new JsonArray();
             root.add("minecraft:geometry", geometries);
         }
-        if (geometries.size() > 0 && geometries.get(0).isJsonObject()) {
-            return geometries.get(0).getAsJsonObject();
+        if (geometries.size() > 0 && geometries.get(0)
+            .isJsonObject()) {
+            return geometries.get(0)
+                .getAsJsonObject();
         }
         JsonObject geometry = new JsonObject();
         geometries.add(geometry);
@@ -914,6 +1036,13 @@ public final class RawYsmModelAdapter {
     }
 
     private static void applyOpenYsmModelInfo(RawYsmModel raw, JsonObject description) {
+        if (raw.properties.individualExtraPlayerUpdate != null) {
+            description.addProperty("ysm_individual_extra_player_update", raw.properties.individualExtraPlayerUpdate);
+        }
+        if (raw.properties.individualShadowPlayerUpdate != null) {
+            description.addProperty("ysm_individual_shadow_player_update", raw.properties.individualShadowPlayerUpdate);
+        }
+        description.addProperty("ysm_model_id", raw.properties.stableModelId);
         description.addProperty("ysm_height_scale", (double) raw.properties.heightScale);
         description.addProperty("ysm_width_scale", (double) raw.properties.widthScale);
         // The renderer orders its layer pass by this, and the packed payload is the only place the client can read it
@@ -925,17 +1054,8 @@ public final class RawYsmModelAdapter {
         // travels with the other host-specific properties, exactly like render_layers_first above. The client still
         // validates it against the model's own texture list before binding it, the way upstream's containsTexture
         // does, so the field's own "default" sentinel and a stale name fall through instead of binding nothing.
-        if (raw.properties.defaultTexture != null && !raw.properties.defaultTexture.isEmpty()) {
-            description.addProperty("ysm_default_texture", raw.properties.defaultTexture);
-        }
-        // Upstream's forceCulling, which it parses from the pack's "all_cutout"
-        // (format/parser/pojo/manifest/settings/ModelProperties.java:35-36 names the field forceCulling and gives it
-        // @SerializedName("all_cutout")) and feeds to its bake. The port parses and syncs that field already
-        // (YSMFolderDeserializer:174, YSMBinarySerializer:491 / YSMBinaryDeserializer:620) and carries it here under a
-        // ysm_ name like the other host-specific properties, so the client holds what upstream's client holds.
-        // Nothing consumes it yet: upstream's only consumer is the native bake, so that is recorded as a divergence
-        // rather than filled with an invented consumer.
-        description.addProperty("ysm_all_cutout", raw.properties.allCutout);
+        String defaultTexture = declaredDefaultTexture(raw, false);
+        if (!defaultTexture.isEmpty()) description.addProperty("ysm_default_texture", defaultTexture);
 
         JsonObject extraInfo = new JsonObject();
         extraInfo.addProperty("name", raw.metadata.name);
@@ -970,28 +1090,32 @@ public final class RawYsmModelAdapter {
     /**
      * The wheel's flat, baked label array: element {@code i} is the label of the {@code i}-th entry the pack declared.
      *
-     * <p>Two shapes are handled, and the first one is byte-for-byte what this method always produced:</p>
+     * <p>
+     * Two shapes are handled, and the first one is byte-for-byte what this method always produced:
+     * </p>
      * <ul>
-     *   <li><b>Legacy</b> - the pack's keys are literally {@code extra0..extra7}. Then slot {@code i} is
-     *       {@code extra<i>}, which is also the animation name the play path uses, so labels and actions line up with
-     *       no further mapping (M-14: only up to the last defined slot, trailing slots trimmed, a {@code '#'}-prefixed
-     *       value not used as a label).</li>
-     *   <li><b>Named</b> (YSM 2.3.0+) - the keys are the animation names themselves, in declaration order, and the
-     *       <em>values</em> are the labels. LaPluma 2.5.3 declares exactly this: {@code HI}, {@code WHAT}, {@code Bird},
-     *       {@code Illustration0}, {@code Illustration1} plus three {@code '#...'} sub-page markers, and its
-     *       {@code extra.animation.json} really defines those named clips. Upstream's roulette works from the same
-     *       ordered pairs and shows {@code LanguageManager.getI18n(model, "properties.extra_animation." + key, value)}
-     *       ({@code tmp/YesSteveModel-dev-1.20/.../client/gui/AnimationRouletteScreen.java:719-750}), which is the rule
-     *       {@link #extraAnimationLabel} applies here.</li>
+     * <li><b>Legacy</b> - the pack's keys are literally {@code extra0..extra7}. Then slot {@code i} is
+     * {@code extra<i>}, which is also the animation name the play path uses, so labels and actions line up with
+     * no further mapping (M-14: only up to the last defined slot, trailing slots trimmed, a {@code '#'}-prefixed
+     * value not used as a label).</li>
+     * <li><b>Named</b> (YSM 2.3.0+) - the keys are the animation names themselves, in declaration order, and the
+     * <em>values</em> are the labels. LaPluma 2.5.3 declares exactly this: {@code HI}, {@code WHAT}, {@code Bird},
+     * {@code Illustration0}, {@code Illustration1} plus three {@code '#...'} sub-page markers, and its
+     * {@code extra.animation.json} really defines those named clips. Upstream's roulette works from the same
+     * ordered pairs and shows {@code LanguageManager.getI18n(model, "properties.extra_animation." + key, value)}
+     * ({@code tmp/YesSteveModel-dev-1.20/.../client/gui/AnimationRouletteScreen.java:719-750}), which is the rule
+     * {@link #extraAnimationLabel} applies here.</li>
      * </ul>
      *
-     * <p>The declaration order is the slot order on purpose: it is the order the rich table arrives in
+     * <p>
+     * The declaration order is the slot order on purpose: it is the order the rich table arrives in
      * ({@code ModelConfigRegistry.wheelEntriesFor}, filled from the same map by the sync path), so element {@code i}
      * here is the label of entry {@code i} there. Both are backed by a {@code LinkedHashMap} that the folder parser
      * fills in JSON order and the binary serializer/deserializer round-trips in that order
      * ({@code YSMBinarySerializer:468-469} writes the entries in iteration order, {@code YSMBinaryDeserializer:687-689}
      * reads them back into a {@code LinkedHashMap}), so the mapping is stable across both channels and across
-     * restarts.</p>
+     * restarts.
+     * </p>
      */
     private static String[] getExtraAnimationNames(RawYsmModel raw) {
         if (raw.properties.extraAnimations.isEmpty()) {
@@ -1055,8 +1179,7 @@ public final class RawYsmModelAdapter {
             String configured = raw.properties.extraAnimations.get(key);
             if (StringUtils.isNotBlank(configured)) {
                 if (configured.startsWith("#")) {
-                    RawYsmModel.ExtraAnimationButton button =
-                        findExtraAnimationButton(raw, configured.substring(1));
+                    RawYsmModel.ExtraAnimationButton button = findExtraAnimationButton(raw, configured.substring(1));
                     label = button != null && StringUtils.isNotBlank(button.name) ? button.name : configured;
                 } else {
                     label = configured;
@@ -1148,27 +1271,37 @@ public final class RawYsmModelAdapter {
     }
 
     private static void putAnimation(Map<String, byte[]> animations,
-        Map<String, RawYsmModel.RawAnimationFile> preParsed, RawYsmModel raw, String key, String defaultFileName,
-        boolean structuredMode) throws IOException {
-        if (putAnimationFile(animations, preParsed, key, raw.mainEntity.animationFiles.get(key), structuredMode)) {
+        Map<String, RawYsmModel.RawAnimationFile> preParsed, RawYsmModel raw, String key, AnimationMode mode)
+        throws IOException {
+        if (putAnimationFile(animations, preParsed, key, raw.mainEntity.animationFiles.get(key), mode)) {
             return;
         }
-        animations.put(key, readDefaultAnimation(defaultFileName));
+        // Upstream ModelRenderTargetLoader.java:375-379 / AnimationStore.java:223-228 resolves defaults
+        // through the domain's fallback store. Copying them here loses Resolution.fallback and changes old hand loops.
+        animations.put(key, EMPTY_ANIMATION);
     }
 
     private static boolean putAnimationFile(Map<String, byte[]> animations,
-        Map<String, RawYsmModel.RawAnimationFile> preParsed, String key,
-        RawYsmModel.RawAnimationFile animationFile, boolean structuredMode) throws IOException {
+        Map<String, RawYsmModel.RawAnimationFile> preParsed, String key, RawYsmModel.RawAnimationFile animationFile,
+        AnimationMode mode) throws IOException {
         if (animationFile == null) {
             return false;
         }
         if (animationFile.sourceJson != null) {
-            // Preserve unknown source metadata, replacing only timeline with parser-normalized statements (G06).
+            // Preserve unknown source metadata and normalize the retained clips' timelines (G06).
             try {
-                JsonObject root = new com.google.gson.JsonParser().parse(
-                    new String(animationFile.sourceJson, StandardCharsets.UTF_8)).getAsJsonObject();
+                JsonObject root = new JsonParser().parse(new String(animationFile.sourceJson, StandardCharsets.UTF_8))
+                    .getAsJsonObject();
                 JsonObject sourceAnimations = root.getAsJsonObject("animations");
                 if (sourceAnimations != null) {
+                    // RawModelAssembler.java:256-272,350-365 and BuiltinModelIndex.java:251-267.
+                    // The folder parser put every original key in the map. Project the retained keys
+                    // here so mixed files never reintroduce inherited clips on the 1.7 JSON channel.
+                    if (mode == AnimationMode.FOLDER && sourceAnimations.entrySet()
+                        .size() != animationFile.animations.size()) {
+                        sourceAnimations.entrySet()
+                            .removeIf(entry -> !animationFile.animations.containsKey(entry.getKey()));
+                    }
                     for (RawYsmModel.RawAnimation animation : animationFile.animations.values()) {
                         JsonElement entry = sourceAnimations.get(animation.name);
                         if (entry != null && entry.isJsonObject()) {
@@ -1178,14 +1311,14 @@ public final class RawYsmModelAdapter {
                         }
                     }
                 }
-                animations.put(key, ysmu.GSON.toJson(root).getBytes(StandardCharsets.UTF_8));
+                animations.put(key, resourceJson(root));
             } catch (RuntimeException failure) {
                 throw new IOException("Could not normalize source animation timelines for " + key, failure);
             }
             return true;
         }
         if (!animationFile.animations.isEmpty()) {
-            if (structuredMode) {
+            if (mode == AnimationMode.STRUCTURED) {
                 // The binary channel: the client builds the engine Animation objects straight from these structures
                 // (RawAnimationBuilder), so no JSON text is produced here at all.
                 preParsed.put(key, animationFile);
@@ -1208,7 +1341,7 @@ public final class RawYsmModelAdapter {
             animations.add(animation.name, createAnimationJson(animation));
         }
         root.add("animations", animations);
-        return ysmu.GSON.toJson(root).getBytes(StandardCharsets.UTF_8);
+        return resourceJson(root);
     }
 
     private static JsonObject createAnimationJson(RawYsmModel.RawAnimation animation) {
@@ -1245,11 +1378,13 @@ public final class RawYsmModelAdapter {
             putChannel(bone, "rotation", boneAnimation.rotation);
             putChannel(bone, "position", boneAnimation.position);
             putChannel(bone, "scale", boneAnimation.scale);
-            if (!bone.entrySet().isEmpty()) {
+            if (!bone.entrySet()
+                .isEmpty()) {
                 bones.add(boneAnimation.boneName, bone);
             }
         }
-        if (!bones.entrySet().isEmpty()) {
+        if (!bones.entrySet()
+            .isEmpty()) {
             json.add("bones", bones);
         }
 
@@ -1278,12 +1413,14 @@ public final class RawYsmModelAdapter {
      * a MoLang expression, and the engine's own fields are Strings, so a number that came in as text stays text.
      */
     private static void putOptionalText(JsonObject json, String key, String value) {
-        if (value != null && !value.trim().isEmpty()) {
+        if (value != null && !value.trim()
+            .isEmpty()) {
             json.addProperty(key, value);
         }
     }
 
-    private static void putChannel(JsonObject bone, String channelName, List<RawYsmModel.RawKeyframe> keyframes) {        if (keyframes.isEmpty()) {
+    private static void putChannel(JsonObject bone, String channelName, List<RawYsmModel.RawKeyframe> keyframes) {
+        if (keyframes.isEmpty()) {
             return;
         }
         if (keyframes.size() == 1) {
@@ -1333,6 +1470,10 @@ public final class RawYsmModelAdapter {
 
     private static JsonArray molangArray(Object[] values) {
         JsonArray array = new JsonArray();
+        if (values != null && values.length == 1) {
+            array.add(molangValue(values[0]));
+            return array;
+        }
         for (int i = 0; i < 3; i++) {
             array.add(molangValue(values != null && values.length > i ? values[i] : Float.valueOf(0f)));
         }
@@ -1362,11 +1503,14 @@ public final class RawYsmModelAdapter {
             if (event.events.size() == 1 && !timeline.has(key)) {
                 timeline.addProperty(key, event.events.get(0));
             } else {
-                JsonArray array = timeline.has(key) && timeline.get(key).isJsonArray()
-                    ? timeline.getAsJsonArray(key)
-                    : new JsonArray();
-                if (timeline.has(key) && timeline.get(key).isJsonPrimitive()) {
-                    array.add(new JsonPrimitive(timeline.get(key).getAsString()));
+                JsonArray array = timeline.has(key) && timeline.get(key)
+                    .isJsonArray() ? timeline.getAsJsonArray(key) : new JsonArray();
+                if (timeline.has(key) && timeline.get(key)
+                    .isJsonPrimitive()) {
+                    array.add(
+                        new JsonPrimitive(
+                            timeline.get(key)
+                                .getAsString()));
                 }
                 for (String instruction : event.events) {
                     array.add(new JsonPrimitive(instruction));
@@ -1374,7 +1518,8 @@ public final class RawYsmModelAdapter {
                 timeline.add(key, array);
             }
         }
-        if (!timeline.entrySet().isEmpty()) {
+        if (!timeline.entrySet()
+            .isEmpty()) {
             animationJson.add("timeline", timeline);
         }
     }
@@ -1390,9 +1535,23 @@ public final class RawYsmModelAdapter {
             }
             JsonObject frame = new JsonObject();
             frame.addProperty("effect", effect.effectName);
-            soundEffects.add(timeKey(effect.timestamp), frame);
+            // Animation.java:153-178. The single-object syntax is also accepted as an array.
+            String key = timeKey(effect.timestamp);
+            JsonElement previous = soundEffects.get(key);
+            if (previous == null) {
+                soundEffects.add(key, frame);
+            } else if (previous.isJsonArray()) {
+                previous.getAsJsonArray()
+                    .add(frame);
+            } else {
+                var group = new JsonArray();
+                group.add(previous);
+                group.add(frame);
+                soundEffects.add(key, group);
+            }
         }
-        if (!soundEffects.entrySet().isEmpty()) {
+        if (!soundEffects.entrySet()
+            .isEmpty()) {
             animationJson.add("sound_effects", soundEffects);
         }
     }
@@ -1407,18 +1566,6 @@ public final class RawYsmModelAdapter {
 
     private static boolean isFinite(float value) {
         return !Float.isNaN(value) && !Float.isInfinite(value);
-    }
-
-    private static byte[] readDefaultAnimation(String fileName) throws IOException {
-        // SOURCE 在这里（:1238-1249）加的回退是 BUILT/default/<fileName>，那条路径在本仓永远不命中：内置
-        // default 现在是现代 ysm.json 包，动画在 builtin/default/animations/ 下，根目录只有 ysm.json 与
-        // models|textures|avatar|lang。实际解析见 ServerModelManager.defaultAnimationFile（先 custom/default，
-        // 再 builtin/default/animations）。
-        Path defaultPath = defaultAnimationFile(fileName);
-        if (Files.isRegularFile(defaultPath)) {
-            return Files.readAllBytes(defaultPath);
-        }
-        return EMPTY_ANIMATION;
     }
 
     private static void putAnimationControllers(Map<String, byte[]> animations, RawYsmModel raw) {
@@ -1442,7 +1589,7 @@ public final class RawYsmModelAdapter {
             controllers.add(controller.animationName, createControllerJson(controller));
         }
         root.add("animation_controllers", controllers);
-        return ysmu.GSON.toJson(root).getBytes(StandardCharsets.UTF_8);
+        return resourceJson(root);
     }
 
     private static JsonObject createControllerJson(RawYsmModel.RawAnimationController controller) {
@@ -1461,12 +1608,13 @@ public final class RawYsmModelAdapter {
     private static JsonObject createStateJson(RawYsmModel.RawControllerState state) {
         JsonObject json = new JsonObject();
         JsonArray animations = new JsonArray();
-        for (Map.Entry<String, String> entry : state.animations.entrySet()) {
-            if (StringUtils.isBlank(entry.getValue())) {
-                animations.add(new JsonPrimitive(entry.getKey()));
+        for (RawYsmModel.RawEntry entry : YSMBinarySerializer
+            .orderedEntries(state.animationEntries, state.animations)) {
+            if (StringUtils.isBlank(entry.value)) {
+                animations.add(new JsonPrimitive(entry.name));
             } else {
                 JsonObject conditional = new JsonObject();
-                conditional.addProperty(entry.getKey(), entry.getValue());
+                conditional.addProperty(entry.name, entry.value);
                 animations.add(conditional);
             }
         }
@@ -1475,9 +1623,10 @@ public final class RawYsmModelAdapter {
         }
 
         JsonArray transitions = new JsonArray();
-        for (Map.Entry<String, String> entry : state.transitions.entrySet()) {
+        for (RawYsmModel.RawEntry entry : YSMBinarySerializer
+            .orderedEntries(state.transitionEntries, state.transitions)) {
             JsonObject transition = new JsonObject();
-            transition.addProperty(entry.getKey(), entry.getValue());
+            transition.addProperty(entry.name, entry.value);
             transitions.add(transition);
         }
         if (transitions.size() > 0) {

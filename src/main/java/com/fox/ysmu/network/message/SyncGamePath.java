@@ -50,7 +50,8 @@ public class SyncGamePath implements IMessage {
     }
 
     /**
-     * The reference's framing: a 4-byte big-endian byte length followed by UTF-8 bytes ({@code SyncGamePath.java:30-51}).
+     * The reference's framing: a 4-byte big-endian byte length followed by UTF-8 bytes
+     * ({@code SyncGamePath.java:30-51}).
      * Kept rather than replaced by {@code ByteBufUtils}, because the layout is what the two sides agree on.
      */
     private static String readString(ByteBuf buf) {

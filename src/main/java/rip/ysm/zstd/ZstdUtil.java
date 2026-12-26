@@ -1,10 +1,10 @@
 package rip.ysm.zstd;
 
+import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-
-import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
 
 @SuppressWarnings("removal")
 public final class ZstdUtil {
@@ -25,9 +25,11 @@ public final class ZstdUtil {
 
         long output = outputAddress;
         output += ZstdFrameCompressor.writeMagic(buffer, output, outputLimit);
-        output += ZstdFrameCompressor.writeFrameHeader(buffer, output, outputLimit, input.length, parameters.getWindowSize());
-        output += ZstdFrameCompressor.compressFrame(input, inputAddress, inputLimit, buffer, output, outputLimit, parameters);
-//        output += ZstdFrameCompressor.writeChecksum(buffer, output, outputLimit, input, inputAddress, inputLimit);
+        output += ZstdFrameCompressor
+            .writeFrameHeader(buffer, output, outputLimit, input.length, parameters.getWindowSize());
+        output += ZstdFrameCompressor
+            .compressFrame(input, inputAddress, inputLimit, buffer, output, outputLimit, parameters);
+        // output += ZstdFrameCompressor.writeChecksum(buffer, output, outputLimit, input, inputAddress, inputLimit);
 
         int compressedSize = (int) (output - outputAddress);
         byte[] result = new byte[compressedSize];

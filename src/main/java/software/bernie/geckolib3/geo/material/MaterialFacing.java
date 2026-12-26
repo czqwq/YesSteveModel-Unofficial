@@ -6,6 +6,7 @@ import javax.vecmath.Vector3f;
 
 /** Native render_state_impl.inc:35-50 and cube/transform_common.h:36-59,84-90. */
 public final class MaterialFacing {
+
     private MaterialFacing() {}
 
     /** Cofactors of clip-space x/y/w rows; accepts perspective and orthographic transforms. */
@@ -29,8 +30,7 @@ public final class MaterialFacing {
         out[3] = -determinant(x0, x1, x2, y0, y1, y2, w0, w1, w2);
     }
 
-    private static float determinant(float a, float b, float c, float d, float e, float f,
-        float g, float h, float i) {
+    private static float determinant(float a, float b, float c, float d, float e, float f, float g, float h, float i) {
         return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
     }
 
@@ -89,12 +89,12 @@ public final class MaterialFacing {
      */
     public static boolean backFace(BakedFace face, float[] coefficient) {
         float facing = (face.normal(0) * coefficient[0] + face.normal(1) * coefficient[1]
-            + face.normal(2) * coefficient[2] + face.planeD * coefficient[3]) * face.windingSign;
+            + face.normal(2) * coefficient[2]
+            + face.planeD * coefficient[3]) * face.windingSign;
         return facing <= 0;
     }
 
-    public static Vector3f normal(BakedFace face, Matrix3f inverseTranspose, boolean uniformScale,
-        boolean backFace) {
+    public static Vector3f normal(BakedFace face, Matrix3f inverseTranspose, boolean uniformScale, boolean backFace) {
         Vector3f normal = new Vector3f(face.normal(0), face.normal(1), face.normal(2));
         inverseTranspose.transform(normal);
         if (!uniformScale) {

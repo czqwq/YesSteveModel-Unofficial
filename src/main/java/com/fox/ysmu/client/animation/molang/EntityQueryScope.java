@@ -12,7 +12,8 @@ import software.bernie.geckolib3.core.molang.MolangParser;
 /**
  * The <b>lifetime</b> of the entity-scoped {@code query.*} / {@code ysm.*} values.
  *
- * <p>{@link EntityQueryBindings#apply} writes 61 names into the engine's one shared table
+ * <p>
+ * {@link EntityQueryBindings#apply} writes 61 names into the engine's one shared table
  * ({@code MolangParser.VARIABLES}, {@code MolangParser.java:53}), each as a supplier closing over the entity of that
  * draw. Inside a draw that is exactly right: {@code CustomPlayerModel#setLivingAnimations} publishes before
  * {@code super.setLivingAnimations} evaluates anything ({@code CustomPlayerModel.java:185} and {@code :208} then
@@ -22,10 +23,12 @@ import software.bernie.geckolib3.core.molang.MolangParser;
  * {@code @sync} script - answered with whatever was drawn last: a vehicle or an arrow rather than the player it asked
  * about.
  *
- * <p>This class is the port's answer, and it is the answer {@link MolangFrameContext} already gives for the host
+ * <p>
+ * This class is the port's answer, and it is the answer {@link MolangFrameContext} already gives for the host
  * context it owns: a record published for the duration of a frame that answers the neutral default outside one
  * ("Outside a published frame ... the accessors answer 0/null <b>rather than a previous entity's values</b>",
- * {@code MolangFrameContext.java:38-41}). The 61 names never had that property. Two operations give it to them:</p>
+ * {@code MolangFrameContext.java:38-41}). The 61 names never had that property. Two operations give it to them:
+ * </p>
  * <ul>
  * <li>{@link #beginFrame()} / {@link #endFrame()} - the render-tick pair ({@code EntityQueryFrameEvents}). The values
  * the table holds when the frame opens - the values {@code AnimationRegister}'s registrations left there, e.g.
@@ -40,7 +43,8 @@ import software.bernie.geckolib3.core.molang.MolangParser;
  * is about, so there is no "last published entity" to leak from.</li>
  * </ul>
  *
- * <p><b>What this deliberately does not cover.</b> The frame-data and camera names {@code AnimationRegister}
+ * <p>
+ * <b>What this deliberately does not cover.</b> The frame-data and camera names {@code AnimationRegister}
  * <em>also</em> binds per frame ({@code query.head_x_rotation} / {@code ysm.head_yaw} / {@code ysm.person_view} / the
  * world-clock trio, ...) keep their last frame's supplier, because they are not entity state and have no registered
  * default to fall back to. {@code v.*} is not touched at all: a pack's variable deliberately outlives a frame
@@ -48,7 +52,8 @@ import software.bernie.geckolib3.core.molang.MolangParser;
  * {@link EntityQueryBindings#PUBLISHED_NAMES} - the exact set that class documents as its own - is snapshotted and
  * restored.
  *
- * <p>Render thread only, like every other frame-scoped piece of this path ({@code MolangFrameContext} is the same
+ * <p>
+ * Render thread only, like every other frame-scoped piece of this path ({@code MolangFrameContext} is the same
  * shape with a {@code ThreadLocal}); no synchronization is taken here.
  */
 public final class EntityQueryScope {
@@ -56,7 +61,8 @@ public final class EntityQueryScope {
     /**
      * The exact set {@link EntityQueryBindings#apply} writes, in the canonical form the table is keyed by.
      *
-     * <p>Canonicalised here once rather than on every access: {@code apply} writes through
+     * <p>
+     * Canonicalised here once rather than on every access: {@code apply} writes through
      * {@code parser.setValue} → {@code getVariable}, which lower-cases and folds {@code q.} into {@code query.}
      * ({@code MolangParser.java:248-251}, {@code :275-288}), so a snapshot keyed by any other spelling could miss an
      * entry the publication created.
@@ -96,9 +102,11 @@ public final class EntityQueryScope {
      * Snapshots the un-published values and opens the frame. Called from the render tick's START phase
      * ({@code EntityQueryFrameEvents#onRenderTick}).
      *
-     * <p>An already-open frame is left alone. If a previous frame's {@link #endFrame()} never ran - the render path
+     * <p>
+     * An already-open frame is left alone. If a previous frame's {@link #endFrame()} never ran - the render path
      * threw - the snapshot those values came from is still the one that has to be put back, and re-snapshotting here
-     * would capture the half-finished frame's values instead and make the poisoning permanent.</p>
+     * would capture the half-finished frame's values instead and make the poisoning permanent.
+     * </p>
      */
     public static void beginFrame() {
         if (frameOpen) {
@@ -134,19 +142,24 @@ public final class EntityQueryScope {
      * Publishes {@code entity}'s {@link EntityQueryBindings#PUBLISHED_NAMES} for the duration of one read, and puts
      * the table back when the returned publication is closed.
      *
-     * <p>This is the read half: a reader outside a frame that knows which entity its read is about announces it here
+     * <p>
+     * This is the read half: a reader outside a frame that knows which entity its read is about announces it here
      * instead of trusting whatever the last draw left behind. Closing puts back what the table held, so an off-frame
-     * read leaves no entity behind either - the leak and its repair are both scoped to the read.</p>
+     * read leaves no entity behind either - the leak and its repair are both scoped to the read.
+     * </p>
      *
-     * <p>The partial tick is 0, because there is no frame to interpolate within. The two bindings that read it are
-     * {@code ysm.input_vertical} (the body yaw it interpolates) and {@code query.distance_from_camera} (the camera
-     * position it interpolates); with 0 both answer from the entity's <em>current</em> position and yaw, which is the
-     * honest answer for a read that happens between frames.</p>
+     * <p>
+     * Between frames the entity interpolation uses a partial tick of zero. The main camera is already
+     * interpolated when the render frame opens. Camera queries return zero outside that frame, where there
+     * is no world view to measure against.
+     * </p>
      *
-     * <p>A read that happens while a frame is open (the debug overlay, which draws after every draw) restores the
+     * <p>
+     * A read that happens while a frame is open (the debug overlay, which draws after every draw) restores the
      * values the frame's own table held, not the frame entity's suppliers. That is safe for the one caller of that
      * shape: every draw that reads these names publishes its own values before it evaluates anything, and the overlay
-     * is the last reader of the frame.</p>
+     * is the last reader of the frame.
+     * </p>
      *
      * @return the publication to close; {@link #NOTHING} when there is nothing to publish, so a caller may always use
      *         try-with-resources

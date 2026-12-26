@@ -1,9 +1,11 @@
 package com.fox.ysmu.client.animation.store;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
@@ -48,7 +50,8 @@ import software.bernie.geckolib3.file.AnimationFile;
  * <b>Answers.</b> {@link #resolve(String)} is the one operation; {@link #get(String)} is its animation and
  * {@link #contains(String)} its existence. The ladder is upstream's line by line: local first (bind on first ask,
  * cache), then {@link #throughFallback}; a name that failed to bind, and a name whose payload is not attached yet, go
- * through the fallback too and are answered <em>unstable</em> - upstream's {@code Resolution#unstable} ({@code :411-416})
+ * through the fallback too and are answered <em>unstable</em> - upstream's {@code Resolution#unstable}
+ * ({@code :411-416})
  * - so a controller's resolution cache does not turn "not knowable yet" into "absent forever"
  * ({@code geckolib3/core/controller/ControllerAnimationCache.java:32-45}).
  *
@@ -63,7 +66,8 @@ import software.bernie.geckolib3.file.AnimationFile;
  * <li>The engine's built-in {@code empty} hook is applied to the answer ({@link #applyBuiltinFallback}), because the
  * port has a hook upstream does not: {@code AnimationFile#getAnimation} substitutes the built-in no-op clip for a name
  * the model does not define ({@code AnimationFile.java:28-37}, installed by
- * {@code client/animation/YsmBuiltinAnimations#registerHooks}). Anything that replaces {@code AnimationFile#getAnimation}
+ * {@code client/animation/YsmBuiltinAnimations#registerHooks}). Anything that replaces
+ * {@code AnimationFile#getAnimation}
  * as the lookup surface must keep answering the same way, or every controller that plays {@code "empty"} loses its
  * clip again. The same class's write-side filter is applied to declared names ({@link #isRejectedName}).</li>
  * </ul>
@@ -78,6 +82,9 @@ import software.bernie.geckolib3.file.AnimationFile;
  */
 public final class AnimationStore implements AutoCloseable {
 
+    /** RenderTargetExpressionModule.java:84-86,215-216. The 1.7 binder learns warnings lazily, one clip at a time. */
+    public record ExpressionWarning(String modelPath, String sourceLocation, String detail) {}
+
     @Nullable
     private AnimationBinder binder;
     @Nullable
@@ -86,6 +93,8 @@ public final class AnimationStore implements AutoCloseable {
     private final Map<String, Animation> local = new LinkedHashMap<>();
     /** Names whose bind threw, or which the payload turned out not to define. Never retried. */
     private final Set<String> failures = new LinkedHashSet<>();
+    private final List<ExpressionWarning> warnings = new ArrayList<>();
+    private final List<ExpressionWarning> warningView = Collections.unmodifiableList(warnings);
     private boolean closed;
 
     private AnimationStore(@Nullable AnimationBinder binder, @Nullable AnimationStore fallback) {
@@ -101,12 +110,12 @@ public final class AnimationStore implements AutoCloseable {
      * the binder collapsed into one {@link AnimationBinder}: the names are the payload's own (a JSON file's animation
      * keys, or the structures' names), which the port enumerates instead of reading them from a baked manifest.
      *
-     * @param names every animation name this store owns; duplicates are a caller bug and throw, as upstream's
-     *        {@code lazyBound} does ({@code :71-79})
-     * @param binder binds one of those names on demand, or {@code null} while the payload is not attached: the store
-     *        then declares the names but answers them through the fallback as not cacheable
+     * @param names    every animation name this store owns; duplicates are a caller bug and throw, as upstream's
+     *                 {@code lazyBound} does ({@code :71-79})
+     * @param binder   binds one of those names on demand, or {@code null} while the payload is not attached: the store
+     *                 then declares the names but answers them through the fallback as not cacheable
      * @param fallback the store to delegate names this one does not define to - normally
-     *        {@link DefaultAnimationStores#store}, never this store itself
+     *                 {@link DefaultAnimationStores#store}, never this store itself
      */
     public static AnimationStore lazy(Collection<String> names, @Nullable AnimationBinder binder,
         @Nullable AnimationStore fallback) {
@@ -137,7 +146,12 @@ public final class AnimationStore implements AutoCloseable {
      * @param animations the clips, normally {@link AnimationFile#animations}; {@code null} means the empty store
      */
     public static AnimationStore eager(@Nullable Map<String, Animation> animations) {
+        return eager(animations, List.of());
+    }
+
+    static AnimationStore eager(@Nullable Map<String, Animation> animations, List<ExpressionWarning> warnings) {
         AnimationStore store = new AnimationStore(null, null);
+        store.warnings.addAll(warnings);
         if (animations != null) {
             animations.forEach((name, animation) -> {
                 if (name == null || animation == null || isRejectedName(name)) {
@@ -220,6 +234,11 @@ public final class AnimationStore implements AutoCloseable {
         return this.closed;
     }
 
+    /** Like AnimationStore.java:206-207, these belong to this execution only, never its default fallback. */
+    public List<ExpressionWarning> statementWarnings() {
+        return warningView;
+    }
+
     /**
      * Releases every bound clip and drops the payload reference, after which the store answers absence - upstream's
      * {@code close} ({@code :324-331}).
@@ -236,6 +255,7 @@ public final class AnimationStore implements AutoCloseable {
         this.closed = true;
         this.local.clear();
         this.failures.clear();
+        this.warnings.clear();
         this.binder = null;
         this.fallback = null;
     }
@@ -268,7 +288,7 @@ public final class AnimationStore implements AutoCloseable {
         }
         Animation built;
         try {
-            built = this.binder.bind(name);
+            built = this.binder.bind(name, warnings::add);
         } catch (Exception failure) {
             this.failures.add(name);
             reportFailure(name, failure);
@@ -297,7 +317,9 @@ public final class AnimationStore implements AutoCloseable {
         // The nested store is asked without its own built-in-empty substitution: the hook is applied once, at this
         // store's exit, so the answer a caller sees is exactly what AnimationFile#getAnimation would have produced.
         AnimationResolution resolved = this.fallback.resolveUnhooked(name);
-        return new AnimationResolution(resolved.animation(), resolved.animation() != null,
+        return new AnimationResolution(
+            resolved.animation(),
+            resolved.animation() != null,
             cacheable && resolved.cacheable());
     }
 
@@ -319,12 +341,18 @@ public final class AnimationStore implements AutoCloseable {
         return new AnimationResolution(substituted, resolution.fallback(), resolution.cacheable());
     }
 
-    /** The write-side half of the same hooks: a name {@code AnimationFile#putAnimation:43-48} would refuse is not declared. */
+    /**
+     * The write-side half of the same hooks: a name {@code AnimationFile#putAnimation:43-48} would refuse is not
+     * declared.
+     */
     private static boolean isRejectedName(String name) {
         return AnimationFile.rejectedAnimationNames != null && AnimationFile.rejectedAnimationNames.test(name);
     }
 
-    /** The same per-clip containment and message the whole-file rule had ({@code ClientModelManager#animationFileFromJson}). */
+    /**
+     * The same per-clip containment and message the whole-file rule had
+     * ({@code ClientModelManager#animationFileFromJson}).
+     */
     private static void reportFailure(String name, Exception failure) {
         ysmu.LOG.warn(
             "Failed to register animation {}: {}: {}",

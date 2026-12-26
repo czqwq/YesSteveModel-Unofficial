@@ -1,5 +1,7 @@
 package software.bernie.geckolib3.geo;
 
+import static com.eliotlash.mclib.utils.MathHelper.wrapDegrees;
+
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -20,8 +22,12 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.MathHelper;
 import net.minecraft.util.ResourceLocation;
+import net.minecraftforge.common.MinecraftForge;
 
 import com.eliotlash.mclib.utils.Interpolations;
+import com.fox.ysmu.api.rendering.event.RenderLayerEvent;
+import com.fox.ysmu.api.rendering.event.RenderModelEvent;
+import com.fox.ysmu.model.resource.mxc.PhysicsDebug;
 import com.google.common.collect.Lists;
 import com.mojang.realmsclient.gui.ChatFormatting;
 
@@ -35,8 +41,6 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.model.AnimatedGeoModel;
 import software.bernie.geckolib3.model.DummyVanilaModel;
 import software.bernie.geckolib3.model.provider.data.EntityModelData;
-
-import static com.eliotlash.mclib.utils.MathHelper.wrapDegrees;
 
 @SuppressWarnings({ "rawtypes", "unchecked" })
 public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends RendererLivingEntity
@@ -86,18 +90,17 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             GlStateManager.translate(x, y, z);
 
             AnimationEvent predicate = buildAnimationEvent(entity, partialTicks, this.animatable);
-            // The four locals the layer pass below needs are the event's own inputs. The two head values are carried
-            // negated inside the entity data (see buildAnimationEvent, which keeps the engine's signs), so they are
-            // negated back here rather than computed a second time.
+            // The head values are negated in buildAnimationEvent. Recover them for the layer pass.
             EntityModelData entityModelData = (EntityModelData) predicate.getExtraData()
                 .get(0);
-            float limbSwing = predicate.getLimbSwing();
-            float limbSwingAmount = predicate.getLimbSwingAmount();
             float netHeadYaw = -entityModelData.netHeadYaw;
             float headPitch = -entityModelData.headPitch;
 
             float f7 = this.handleRotationFloat(entity, partialTicks);
-            this.applyRotations(entity, f7, this.resolveBodyYaw(entity, partialTicks, entityModelData.isSitting),
+            this.applyRotations(
+                entity,
+                f7,
+                this.resolveBodyYaw(entity, partialTicks, entityModelData.isSitting),
                 partialTicks);
 
             GeoModel model = modelProvider.getModel(modelProvider.getModelLocation(animatable));
@@ -113,10 +116,10 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                 Color renderColor = getRenderColor(entity, partialTicks);
                 boolean layersFirst = shouldRenderLayersFirst(animatable);
                 // Upstream computes bodyVisible here and hands it to getRenderType:
-                //   var bodyVisible = this.isBodyVisible(entity) && !entity.isInvisibleTo(mc.player);
-                //   var renderType = getRenderType(texture, bodyVisible, glowing, translucent);
-                //   if (renderType != null) { ... draw model and layers ... }
-                // (com/elfmcys/ysm/geckolib3/geo/GeoReplacedEntityRenderer.java:86-128). 1.7.10's
+                // var bodyVisible = this.isBodyVisible(entity) && !entity.isInvisibleTo(mc.player);
+                // var renderType = getRenderType(texture, bodyVisible, glowing, translucent);
+                // if (renderType != null) { ... draw model and layers ... }
+                // (com/elfmcys/ysm/geckolib3/geo/GeoReplacedEntityRenderer.java:137-173). 1.7.10's
                 // RendererLivingEntity#isBodyVisible(Entity) is simply !entity.isInvisible(), and this engine's
                 // getRenderType answers null for visible=false ("return glowing ? outline : null"; 1.7.10 has no
                 // outline pass, so the glowing branch does not exist here). Moving the layers inside the gate is
@@ -129,35 +132,23 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
                     bodyVisible,
                     false,
                     hasTranslucentVertices(animatable));
-                if (renderType != null) {
-                    if (layersFirst) {
-                        renderLayers(model, entity, limbSwing, limbSwingAmount, partialTicks, f7, netHeadYaw, headPitch,
-                            renderColor);
-                    }
-
-                    render(
-                        model,
-                        entity,
-                        renderType,
-                        partialTicks,
-                        (float) renderColor.getRed() / 255f,
-                        (float) renderColor.getGreen() / 255f,
-                        (float) renderColor.getBlue() / 255f,
-                        (float) renderColor.getAlpha() / 255);
-
-                    if (!layersFirst) {
-                        renderLayers(model, entity, limbSwing, limbSwingAmount, partialTicks, f7, netHeadYaw, headPitch,
-                            renderColor);
-                    }
-                    RenderHurtColor.render(this, model, entity, entity, partialTicks);
-                }
+                renderPrepared(
+                    model,
+                    entity,
+                    entity,
+                    renderType,
+                    predicate,
+                    f7,
+                    netHeadYaw,
+                    headPitch,
+                    renderColor,
+                    layersFirst);
                 if (entity instanceof EntityLiving) {
                     Entity leashHolder = ((EntityLiving) entity).getLeashedToEntity();
                     if (leashHolder != null) {
                         this.renderLeash((EntityLiving) entity, x, y, z, entityYaw, partialTicks);
                     }
                 }
-                RenderHurtColor.render(this, model, entity, entity, partialTicks);
             } catch (Exception e) {
                 // Report instead of swallowing: a failure here leaves the entity with no GeckoLib frame at all, and
                 // the debug flag alone used to make that indistinguishable from an empty model.
@@ -191,6 +182,10 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
      * {@code .agent/phase22-first-person-arm-pose.md} and {@code PROVENANCE.md}.
      */
     protected float resolveBodyYaw(EntityLivingBase entity, float partialTicks, boolean shouldSit) {
+        return bodyYaw(entity, partialTicks, shouldSit);
+    }
+
+    public static float bodyYaw(EntityLivingBase entity, float partialTicks, boolean shouldSit) {
         float f = Interpolations.lerpYaw(entity.prevRenderYawOffset, entity.renderYawOffset, partialTicks);
         if (!shouldSit || !(entity.ridingEntity instanceof EntityLivingBase livingentity)) {
             return f;
@@ -283,6 +278,114 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
     }
 
     /**
+     * GUI previews and thumbnail captures already own their animated model and view transform.
+     * Upstream RenderUtil.java:268-291 and GeoReplacedEntityRenderer.java:77-117,147-173 share
+     * the body and layer hooks with the world draw. The event target is the preview's fake player.
+     */
+    public boolean renderPreparedReplacement(GeoModel model, EntityLivingBase target, YsmRenderType type,
+        AnimationEvent<T> predicate, boolean layersFirst) {
+        return renderPrepared(
+            model,
+            target,
+            predicate.getAnimatable(),
+            type,
+            predicate,
+            handleRotationFloat(target, predicate.getPartialTick()),
+            0,
+            0,
+            Color.WHITE,
+            layersFirst);
+    }
+
+    private boolean renderPrepared(GeoModel model, EntityLivingBase target, Object subject, YsmRenderType type,
+        AnimationEvent<T> predicate, float ageInTicks, float netHeadYaw, float headPitch, Color color,
+        boolean layersFirst) {
+        if (type == null || !canConsume(model, target, predicate.getAnimatable())) return false;
+        float partialTicks = predicate.getPartialTick();
+        float width = getWidthScale(subject);
+        float height = getHeightScale(subject);
+        if (layersFirst) {
+            renderLayers(
+                model,
+                target,
+                predicate,
+                ageInTicks,
+                netHeadYaw,
+                headPitch,
+                color,
+                width,
+                height,
+                type,
+                layersFirst);
+            if (!canConsume(model, target, predicate.getAnimatable())) return false;
+        }
+
+        // Keep temporary edits through later layers and the 1.7.10 hurt pass
+        // (MoreAnimation YsmRendererMixin.java:46-52,63-69).
+        try (RenderModelEvent event = new RenderModelEvent(
+            target,
+            model,
+            type,
+            partialTicks,
+            width,
+            height,
+            color.getColor(),
+            layersFirst,
+            predicate.getRenderContext())) {
+            boolean replaced = MinecraftForge.EVENT_BUS.post(event);
+            if (!replaced) {
+                if (!canConsume(model, target, predicate.getAnimatable())) return false;
+                // YSM IGeoRenderer.java:42-50 gets the body buffer from its type after hooks. A layer or
+                // listener can bind its own texture on 1.7.10. Restore this draw's selected texture now.
+                ResourceLocation bodyTexture = type.getTexture();
+                if (bodyTexture != null) Minecraft.getMinecraft().renderEngine.bindTexture(bodyTexture);
+                if (!canConsume(model, target, predicate.getAnimatable())) return false;
+                render(
+                    model,
+                    subject,
+                    type,
+                    partialTicks,
+                    color.getRed() / 255f,
+                    color.getGreen() / 255f,
+                    color.getBlue() / 255f,
+                    color.getAlpha() / 255f);
+            }
+            onModelOutput();
+            if (!canConsume(model, target, predicate.getAnimatable())) return true;
+            if (!layersFirst) {
+                renderLayers(
+                    model,
+                    target,
+                    predicate,
+                    ageInTicks,
+                    netHeadYaw,
+                    headPitch,
+                    color,
+                    width,
+                    height,
+                    type,
+                    layersFirst);
+                if (!canConsume(model, target, predicate.getAnimatable())) return true;
+            }
+            if (!replaced) RenderHurtColor.render(this, model, subject, target, partialTicks);
+            PhysicsDebug.renderWorld(target, predicate.getRenderContext());
+            return true;
+        }
+    }
+
+    /** Upstream GeoReplacedEntityRenderer.java:157-165 counts listener-owned output as a completed draw. */
+    protected void onModelOutput() {}
+
+    /**
+     * Upstream GeoReplacedEntityRenderer.java:144-179,282-291 and IGeoRenderer.java:42-50
+     * recheck the prepared owner after callbacks. The 1.7 replacement renderer shares its
+     * animatable and implements that check here. Standalone renderers own their input directly.
+     */
+    protected boolean canConsume(GeoModel model, EntityLivingBase target, T owner) {
+        return true;
+    }
+
+    /**
      * Draws every registered layer (held item, armor, back attachments) for one frame.
      * <p>
      * 附加层（手持物、护甲等）不再只对玩家开放：穿 YSM 模型的女仆不是 EntityPlayer，但同样需要
@@ -292,14 +395,44 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
      * <p>
      * Called before or after the model depending on {@link #shouldRenderLayersFirst(Object)}.
      */
-    private void renderLayers(GeoModel model, EntityLivingBase entity, float limbSwing, float limbSwingAmount,
-        float partialTicks, float ageInTicks, float netHeadYaw, float headPitch, Color renderColor) {
+    private void renderLayers(GeoModel model, EntityLivingBase entity, AnimationEvent<T> predicate, float ageInTicks,
+        float netHeadYaw, float headPitch, Color renderColor, float width, float height, YsmRenderType type,
+        boolean layersFirst) {
         if (animatable == null || model == null) {
             return;
         }
-        for (GeoLayerRenderer layerRenderer : this.layerRenderers) {
-            layerRenderer.render(entity, limbSwing, limbSwingAmount, partialTicks, ageInTicks, netHeadYaw, headPitch,
-                renderColor);
+        float limbSwing = predicate.getLimbSwing();
+        float limbSwingAmount = predicate.getLimbSwingAmount();
+        float partialTicks = predicate.getPartialTick();
+        // YSM dev/1.20 GeoReplacedEntityRenderer.java:282-291. This hook is independent from
+        // RenderModelEvent, so cancelling body output never suppresses layer notification.
+        try (RenderLayerEvent event = new RenderLayerEvent(
+            entity,
+            model,
+            limbSwing,
+            limbSwingAmount,
+            partialTicks,
+            ageInTicks,
+            netHeadYaw,
+            headPitch,
+            width,
+            height,
+            type,
+            layersFirst,
+            predicate.getRenderContext())) {
+            if (MinecraftForge.EVENT_BUS.post(event)) return;
+            for (GeoLayerRenderer layerRenderer : this.layerRenderers) {
+                if (!canConsume(model, entity, predicate.getAnimatable())) break;
+                layerRenderer.render(
+                    entity,
+                    limbSwing,
+                    limbSwingAmount,
+                    partialTicks,
+                    ageInTicks,
+                    netHeadYaw,
+                    headPitch,
+                    renderColor);
+            }
         }
     }
 
@@ -326,6 +459,39 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
         return this.heightScale;
     }
 
+    public static float playerSleepRotation(EntityLivingBase entityLiving, float rotationYaw) {
+        float sleepRotation = 0.0F;
+        if (entityLiving instanceof EntityPlayer player) {
+            if (player.playerLocation != null) {
+                try {
+                    int direction = player.worldObj.getBlockMetadata(
+                        player.playerLocation.posX,
+                        player.playerLocation.posY,
+                        player.playerLocation.posZ) & 3;
+                    // 床的方向
+                    switch (direction) {
+                        case 0:
+                            sleepRotation = 180.0F;
+                            break;
+                        case 1:
+                            sleepRotation = 90.0F;
+                            break;
+                        case 2:
+                            sleepRotation = 0.0F;
+                            break;
+                        case 3:
+                            sleepRotation = 270.0F;
+                            break;
+                    }
+
+                } catch (Exception e) {
+                    sleepRotation = 180.0F - rotationYaw;
+                }
+            }
+        }
+        return sleepRotation;
+    }
+
     protected void applyRotations(EntityLivingBase entityLiving, float ageInTicks, float rotationYaw,
         float partialTicks) {
         if (!entityLiving.isPlayerSleeping()) {
@@ -340,36 +506,12 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             }
 
             GlStateManager.rotate(f * this.getDeathMaxRotation(entityLiving), 0, 0, 1);
-        }
-        else if (entityLiving.isPlayerSleeping()) {
-            float sleepRotation = 0.0F;
-            if (entityLiving instanceof EntityPlayer player) {
-                if (player.playerLocation != null) {
-                    try {
-                        int direction = player.worldObj.getBlockMetadata(
-                            player.playerLocation.posX,
-                            player.playerLocation.posY,
-                            player.playerLocation.posZ
-                        ) & 3;
-                        // 床的方向
-                        switch (direction) {
-                            case 0: sleepRotation = 180.0F; break;
-                            case 1: sleepRotation = 90.0F; break;
-                            case 2: sleepRotation = 0.0F; break;
-                            case 3: sleepRotation = 270.0F; break;
-                        }
-
-                    } catch (Exception e) {
-                        sleepRotation = 180.0F - rotationYaw;
-                    }
-                }
-            }
-
+        } else if (entityLiving.isPlayerSleeping()) {
+            float sleepRotation = playerSleepRotation(entityLiving, rotationYaw);
             GlStateManager.rotate(sleepRotation, 0, 1, 0);
-            GlStateManager.rotate(-90.0F, 1.0F, 0.0F, 0.0F);//旋转玩家
-            GlStateManager.translate(0.0F, -1.8F, 0.0F); //向后偏移1.8
-        }
-        else if ((entityLiving instanceof EntityLiving && ((EntityLiving) entityLiving).hasCustomNameTag())
+            GlStateManager.rotate(-90.0F, 1.0F, 0.0F, 0.0F);// 旋转玩家
+            GlStateManager.translate(0.0F, -1.8F, 0.0F); // 向后偏移1.8
+        } else if ((entityLiving instanceof EntityLiving && ((EntityLiving) entityLiving).hasCustomNameTag())
             || entityLiving instanceof EntityPlayer) {
                 String s = ChatFormatting.stripFormatting(entityLiving.getCommandSenderName());
                 if (("Dinnerbone".equals(s) || "Grumm".equals(s)) && (!(entityLiving instanceof EntityPlayer))) {

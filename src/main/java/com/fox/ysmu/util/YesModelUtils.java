@@ -6,7 +6,12 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
-import java.util.*;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Map;
+import java.util.Random;
 import java.util.zip.DataFormatException;
 
 import javax.crypto.SecretKey;
@@ -62,14 +67,16 @@ public final class YesModelUtils {
      * 上传可以在服务端解出数 GB。上传校验走这个重载；磁盘扫描仍走 {@link #input(File)}（无限上限），
      * 所以既有模型库的行为不变。
      * </p>
-     * <p>单个条目损坏时跳过并继续（与磁盘扫描的容忍一致）；上传校验请用 {@link #inputStrict}。</p>
+     * <p>
+     * 单个条目损坏时跳过并继续（与磁盘扫描的容忍一致）；上传校验请用 {@link #inputStrict}。
+     * </p>
      *
-     * @param sourceLabel 只用于日志的来源名（文件路径或"网络上传"）
+     * @param sourceLabel          只用于日志的来源名（文件路径或"网络上传"）
      * @param maxDecompressedBytes 所有条目解压后字节数的总预算
-     * @param maxEntries 条目数上限
+     * @param maxEntries           条目数上限
      */
-    public static Map<String, byte[]> input(byte[] data, String sourceLabel, long maxDecompressedBytes,
-        int maxEntries) throws IOException {
+    public static Map<String, byte[]> input(byte[] data, String sourceLabel, long maxDecompressedBytes, int maxEntries)
+        throws IOException {
         return inputInternal(data, sourceLabel, maxDecompressedBytes, maxEntries, false);
     }
 

@@ -1,18 +1,19 @@
 package rip.ysm.imagestream.webp.enc;
 
 final class EntropyPlanes {
-   final FullGetSetPointer panes;
 
-   EntropyPlanes() {
-      this.panes = new FullGetSetPointer(9);
-      this.reset();
-   }
+    final FullGetSetPointer panes;
 
-   void reset() {
-      CUtils.vp8_zero(this.panes);
-   }
+    EntropyPlanes() {
+        this.panes = new FullGetSetPointer(9);
+        this.reset();
+    }
 
-   EntropyPlanes(EntropyPlanes other) {
-      this.panes = other.panes.deepCopy();
-   }
+    void reset() {
+        CUtils.vp8_zero(this.panes);
+    }
+
+    EntropyPlanes(EntropyPlanes other) {
+        this.panes = other.panes.deepCopy();
+    }
 }

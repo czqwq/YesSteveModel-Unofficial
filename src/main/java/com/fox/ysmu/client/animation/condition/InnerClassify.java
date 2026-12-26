@@ -56,11 +56,6 @@ public final class InnerClassify {
 
     private InnerClassify() {}
 
-    static String doClassifyTest(String prefix, EntityPlayer player, boolean isMainHand) {
-        String itemType = getItemType(BackhandCompat.getItemInHand(player, isMainHand));
-        return itemType.isEmpty() ? "" : prefix + itemType;
-    }
-
     public static String getItemType(ItemStack stack) {
         if (stack == null || stack.getItem() == null) {
             return "";
@@ -78,14 +73,11 @@ public final class InnerClassify {
         if (matchesModItem(stack, "gohei")) {
             return "gohei";
         }
-        // The tools follow upstream's order (InnerClassify.java:34-45: axe, pickaxe, shovel, hoe) rather than the
-        // port's earlier one, so a modded item that carries two of these names classifies the same way on both.
-        if (item instanceof ItemAxe || matchesName(stack, "axe")) {
-            return "axe";
-        }
-        if (item instanceof ItemPickaxe || matchesName(stack, "pickaxe")) {
-            return "pickaxe";
-        }
+        // InnerClassify.java:30-35 checks distinct item classes and tags. On 1.7 the existing keyword
+        // fallback also sees "axe" inside "pickaxe". Resolve a concrete axe and the specific pickaxe first.
+        if (item instanceof ItemAxe) return "axe";
+        if (item instanceof ItemPickaxe || matchesName(stack, "pickaxe")) return "pickaxe";
+        if (matchesName(stack, "axe")) return "axe";
         if (item instanceof ItemSpade || matchesName(stack, "shovel") || matchesName(stack, "spade")) {
             return "shovel";
         }
@@ -202,7 +194,9 @@ public final class InnerClassify {
             return false;
         }
         if (matcher.startsWith("$")) {
-            return registryId(stack).equals(matcher.substring(1).toLowerCase(Locale.ROOT));
+            return registryId(stack).equals(
+                matcher.substring(1)
+                    .toLowerCase(Locale.ROOT));
         }
         if (matcher.startsWith("#")) {
             return matchesOreName(stack, matcher.substring(1));
@@ -259,7 +253,9 @@ public final class InnerClassify {
         // 1.20.1's HandRenderFunction also matches the item's use animation name (:eat/:bow/...); 1.7.10's
         // counterpart is the EnumAction name.
         EnumAction action = stack.getItemUseAction();
-        if (action != null && category.equals(action.name().toLowerCase(Locale.ROOT))) {
+        if (action != null && category.equals(
+            action.name()
+                .toLowerCase(Locale.ROOT))) {
             return true;
         }
         if (isKnownTypeKeyword(category)) {
@@ -313,7 +309,8 @@ public final class InnerClassify {
         int[] oreIds = OreDictionary.getOreIDs(stack);
         for (int oreId : oreIds) {
             String oreName = OreDictionary.getOreName(oreId);
-            if (oreName != null && oreName.toLowerCase(Locale.ROOT).contains(normalizedNeedle)) {
+            if (oreName != null && oreName.toLowerCase(Locale.ROOT)
+                .contains(normalizedNeedle)) {
                 return true;
             }
         }

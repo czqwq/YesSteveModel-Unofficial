@@ -58,8 +58,14 @@ public class SyncNpcDataMessage implements IMessage {
         for (Map.Entry<Integer, EntityModelData> entry : this.data.entrySet()) {
             EntityModelData value = entry.getValue();
             buf.writeInt(entry.getKey());
-            ByteBufUtils.writeUTF8String(buf, value.getModelId().toString());
-            ByteBufUtils.writeUTF8String(buf, value.getTextureId().toString());
+            ByteBufUtils.writeUTF8String(
+                buf,
+                value.getModelId()
+                    .toString());
+            ByteBufUtils.writeUTF8String(
+                buf,
+                value.getTextureId()
+                    .toString());
         }
     }
 

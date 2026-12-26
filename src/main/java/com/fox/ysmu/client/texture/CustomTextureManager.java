@@ -4,23 +4,32 @@ import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 import javax.annotation.Nullable;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.ITextureObject;
+import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.util.ResourceLocation;
+
+import com.fox.ysmu.diagnostics.TextureTrace;
+import com.fox.ysmu.util.ResourceDiagnostics;
+import com.fox.ysmu.ysmu;
 
 /**
  * The mod's own texture release mechanism, ported from upstream's
  * {@code tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/client/texture/CustomTextureManager.java}.
  *
- * <p>One paragraph, the same as upstream's: a texture is registered with the <em>platform's</em> texture manager and
+ * <p>
+ * One paragraph, the same as upstream's: a texture is registered with the <em>platform's</em> texture manager and
  * the mod hands out a holder. When the holder becomes unreachable, or is released explicitly, the registration enters
  * a <b>delayed</b> release - {@link #DEFAULT_REMOVAL_DELAY_TICKS} ticks (upstream {@code :18}) - and only after that
  * does the manager perform the platform's physical release. {@link #tick()} runs on the render thread, polls the
@@ -28,33 +37,55 @@ import net.minecraft.util.ResourceLocation;
  * {@code :44}, {@code :99-131}). So the trigger is <b>reachability plus a grace delay</b>, never an idle-time
  * timestamp.
  *
- * <p>The class structure is upstream's, member for member:
+ * <p>
+ * The class structure is upstream's, member for member:
  * <table>
- *   <caption>Upstream -&gt; this port</caption>
- *   <tr><td>{@code CustomTextureManager.register/release/tick} ({@code :24-41})</td>
- *       <td>the same three public entry points</td></tr>
- *   <tr><td>{@code Registry} with {@code registrations}/{@code cleanupEvents}/{@code pendingRemovals}/{@code counter}
- *       ({@code :43-146})</td><td>the same, same names</td></tr>
- *   <tr><td>{@code Host} + {@code MinecraftHost} ({@code :148-164})</td>
- *       <td>the same seam; {@link MinecraftHost} substitutes each platform call (see below)</td></tr>
- *   <tr><td>{@code TextureRegistration} holding a weak holder ({@code :166-185})</td>
- *       <td>the same</td></tr>
- *   <tr><td>{@code CleanupEvent}/{@code RemovalEvent} ({@code :187-191})</td><td>the same</td></tr>
- *   <tr><td>{@code TextureHolderImpl} ({@code :193-196})</td><td>the same</td></tr>
- *   <tr><td>{@code CleanerUtil.ref(holder, event, cleanupEvents::add)} ({@code :86})</td>
- *       <td>{@link CleanerUtil#ref} - the same {@code java.lang.ref.Cleaner} API, unchanged (see below)</td></tr>
- *   <tr><td>{@code host.register}/{@code host.release} ({@code :73}, {@code :122})</td>
- *       <td>the same two calls, except that this port's {@code release} also carries the texture (see "The
- *       registration id" below); only <em>what</em> they do differs (substitution, below)</td></tr>
+ * <caption>Upstream -&gt; this port</caption>
+ * <tr>
+ * <td>{@code CustomTextureManager.register/release/tick} ({@code :24-41})</td>
+ * <td>the same three public entry points</td>
+ * </tr>
+ * <tr>
+ * <td>{@code Registry} with {@code registrations}/{@code cleanupEvents}/{@code pendingRemovals}/{@code counter}
+ * ({@code :43-146})</td>
+ * <td>the same, same names</td>
+ * </tr>
+ * <tr>
+ * <td>{@code Host} + {@code MinecraftHost} ({@code :148-164})</td>
+ * <td>the same seam; {@link MinecraftHost} substitutes each platform call (see below)</td>
+ * </tr>
+ * <tr>
+ * <td>{@code TextureRegistration} holding a weak holder ({@code :166-185})</td>
+ * <td>the same</td>
+ * </tr>
+ * <tr>
+ * <td>{@code CleanupEvent}/{@code RemovalEvent} ({@code :187-191})</td>
+ * <td>the same</td>
+ * </tr>
+ * <tr>
+ * <td>{@code TextureHolderImpl} ({@code :193-196})</td>
+ * <td>the same</td>
+ * </tr>
+ * <tr>
+ * <td>{@code CleanerUtil.ref(holder, event, cleanupEvents::add)} ({@code :86})</td>
+ * <td>{@link CleanerUtil#ref} - the same {@code java.lang.ref.Cleaner} API, unchanged (see below)</td>
+ * </tr>
+ * <tr>
+ * <td>{@code host.register}/{@code host.release} ({@code :73}, {@code :122})</td>
+ * <td>the same two calls, except that this port's {@code release} also carries the texture (see "The
+ * registration id" below); only <em>what</em> they do differs (substitution, below)</td>
+ * </tr>
  * </table>
  *
  * <h3>The registration id, and why the release carries the texture</h3>
- * <p>Upstream registers every texture under a <b>fresh synthetic id</b>, {@code ysmu:textures/<counter>}, and its
+ * <p>
+ * Upstream registers every texture under a <b>fresh synthetic id</b>, {@code ysmu:textures/<counter>}, and its
  * callers bind {@code holder.id()} (upstream {@code :142-145}; its callers are the GUI tiles and pack covers). A
  * fresh id per registration is also what makes upstream's {@code release(id)} unambiguous: an id can only ever name
  * the one registration that created it.
  *
- * <p>This port's model textures cannot work that way: every bind site binds the <b>model's own</b> texture id
+ * <p>
+ * This port's model textures cannot work that way: every bind site binds the <b>model's own</b> texture id
  * ({@code CustomPlayerModel.textureFor} -> {@code TextureManager.bindTexture}, e.g.
  * {@code GeoReplacedEntityRenderer:112}), so that is the id the platform's texture map has to carry, and every
  * release-side lookup ({@code TextureMapAccess.remove}, {@code MinecraftHost.ownsGlTexture}) is keyed by it. The id
@@ -62,7 +93,8 @@ import net.minecraft.util.ResourceLocation;
  * {@link Registry#register}) and is not allocated here. {@link Registry#nextId()} survives for the callers that have
  * no id of their own - the shape upstream uses, and the one {@link Registry}'s own test drives.
  *
- * <p>Sharing an id across registrations has one consequence upstream does not have to think about: a delayed release
+ * <p>
+ * Sharing an id across registrations has one consequence upstream does not have to think about: a delayed release
  * belonging to an <em>older</em> registration of id X can still be pending when a newer registration takes X over.
  * Upstream's {@code release(id)} would then hit the newer texture, so this port's {@link Host#release} takes the
  * texture as well and releases only while the platform still holds <em>that</em> object under the id
@@ -70,23 +102,28 @@ import net.minecraft.util.ResourceLocation;
  * free from its per-registration ids.
  *
  * <h3>{@code java.lang.ref.Cleaner} is used as upstream uses it</h3>
- * <p>No substitution here. {@link CleanerUtil} is upstream's class on the same API, and it works because the build is
+ * <p>
+ * No substitution here. {@link CleanerUtil} is upstream's class on the same API, and it works because the build is
  * on JVM Downgrader ({@code gradle.properties}: {@code enableModernJavaSyntax = jvmDowngrader},
  * {@code downgradeTargetVersion = 8}): the source may use Java 9+ stdlib APIs, the downgrader rewrites them onto its
  * stubs, and the produced jar still carries JVM 8 class files. The mod's normal runtime is a modern JVM where
  * {@code Cleaner} is native. See {@link CleanerUtil} for the runtime-stub caveat.
  *
  * <h3>Substitution - what "physical release" is on 1.7.10</h3>
- * <p>Upstream's {@code MinecraftHost} is two calls into 1.20's {@code TextureManager}:
+ * <p>
+ * Upstream's {@code MinecraftHost} is two calls into 1.20's {@code TextureManager}:
  * {@code register(id, texture)} and {@code release(id)} (upstream {@code :156-163}). 1.7.10's
  * {@code net.minecraft.client.renderer.texture.TextureManager} has no {@code release}: its nearest call is
- * {@code deleteTexture(ResourceLocation)} ({@code build/rfg/minecraft-src/java/net/minecraft/client/renderer/texture/TextureManager.java:153-161},
+ * {@code deleteTexture(ResourceLocation)}
+ * ({@code build/rfg/minecraft-src/java/net/minecraft/client/renderer/texture/TextureManager.java:153-161},
  * SRG {@code func_147645_c}), which frees the GL texture through
- * {@code TextureUtil.deleteTexture(glTextureId)} ({@code .../TextureUtil.java:38-41}, i.e. {@code GL11.glDeleteTextures})
+ * {@code TextureUtil.deleteTexture(glTextureId)} ({@code .../TextureUtil.java:38-41}, i.e.
+ * {@code GL11.glDeleteTextures})
  * but <b>leaves the id in {@code mapTextureObjects}</b> and leaves the object's own {@code glTextureId} positive,
  * whose next read regenerates a fresh GL name ({@code .../AbstractTexture.java:12-20}).
  *
- * <p>What this port uses instead is the platform's own per-texture release,
+ * <p>
+ * What this port uses instead is the platform's own per-texture release,
  * {@link AbstractTexture#deleteGlTexture()} ({@code .../AbstractTexture.java:22-29}), which is the same GL call
  * followed by resetting the id to {@code -1} - i.e. the same call {@code OuterFileTexture} already relied on before
  * this change ({@code OuterFileTexture.java:59}) and the exact GL-touching step vanilla's own
@@ -98,7 +135,8 @@ import net.minecraft.util.ResourceLocation;
  * replaced the reflection an earlier revision of this port used there.
  *
  * <h3>What this class does <em>not</em> do</h3>
- * <p>No idle-time eviction: no {@code TEXTURE_LAST_USED} table, no {@code unloadIdleTextures}, no idle timestamp, no
+ * <p>
+ * No idle-time eviction: no {@code TEXTURE_LAST_USED} table, no {@code unloadIdleTextures}, no idle timestamp, no
  * {@code freeData()}/{@code setData()} on {@code OuterFileTexture} (the heap-byte release and its re-decrypt restore
  * path, {@code Config.TEXTURE_RELEASE_BYTES_ON_IDLE}). Release is driven by the holder becoming unreachable or by an
  * explicit {@link #release}, exactly as upstream drives it. The GPU-only half of that reference design - a VRAM
@@ -118,7 +156,8 @@ public final class CustomTextureManager {
     /**
      * Registers a texture under the id the caller binds, returning its holder; see {@link Registry#register}.
      *
-     * <p><b>This is the overload a model texture must use.</b> The port's render sites bind the model's own texture
+     * <p>
+     * <b>This is the overload a model texture must use.</b> The port's render sites bind the model's own texture
      * id - {@code ysmu:<model>/<file>}, resolved by {@code CustomPlayerModel.textureFor} and bound by
      * {@code TextureManager.bindTexture} ({@code GeoReplacedEntityRenderer:112}, {@code FirstPersonHandRenderer:308},
      * {@code RenderUtil:486}) - so that is the id the platform's texture map has to carry, which is also the id every
@@ -182,7 +221,9 @@ public final class CustomTextureManager {
             this.host = host;
         }
 
-        /** Registers with no caller-supplied id: the registration allocates the synthetic one (see {@link #nextId()}). */
+        /**
+         * Registers with no caller-supplied id: the registration allocates the synthetic one (see {@link #nextId()}).
+         */
         TextureHolder register(AbstractTexture texture, int removingDelayTicks) {
             return register(texture, null, removingDelayTicks);
         }
@@ -190,7 +231,8 @@ public final class CustomTextureManager {
         /**
          * Ensures {@code texture} is registered with the platform under {@code id} and returns its holder.
          *
-         * <p>Re-registering <b>while the previous holder is still reachable</b> returns that same holder and performs
+         * <p>
+         * Re-registering <b>while the previous holder is still reachable</b> returns that same holder and performs
          * no second platform registration (upstream {@code :57-68}); once the holder is unreachable (or was released
          * explicitly) a fresh activation is handed out and the platform registration is re-issued.
          *
@@ -208,6 +250,7 @@ public final class CustomTextureManager {
             } else {
                 TextureHolderImpl current = registration.holder();
                 if (current != null && registration.state.isActive(current.nonce())) {
+                    if (texture instanceof ResourceTexture resource) resource.report(TextureTrace.RESIDENT_REUSED);
                     return current;
                 }
             }
@@ -220,14 +263,13 @@ public final class CustomTextureManager {
             TextureRegistrationState.Activation activation = registration.state.activate(removingDelayTicks);
             if (!activation.registered()) {
                 try {
+                    if (texture instanceof ResourceTexture resource) resource.identity = registration.state.id();
                     host.register(registration.state.id(), texture);
                 } catch (RuntimeException | Error failure) {
                     // Upstream :71-78: a failed platform registration must not leave the slot active, and a slot
                     // nothing was registered for is discarded rather than waiting out a delay.
-                    discardIfUnregistered(
-                        texture,
-                        registration,
-                        registration.state.release(activation.token()));
+                    if (texture instanceof ResourceTexture resource) resource.registerFailed(failure);
+                    discardIfUnregistered(texture, registration, registration.state.release(activation.token()));
                     throw failure;
                 }
                 if (!registration.state.markRegistered(activation.token())) {
@@ -243,10 +285,8 @@ public final class CustomTextureManager {
             // (see Registry#runCleanerCallback). Keeping it does not make the holder reachable: the Cleaner holds a
             // phantom reference to the referent, and the action it carries captures only the event queue and the
             // CleanupEvent, never the holder.
-            registration.cleanerRegistration = CleanerUtil.ref(
-                holder,
-                new CleanupEvent(texture, activation.token()),
-                cleanupEvents::add);
+            registration.cleanerRegistration = CleanerUtil
+                .ref(holder, new CleanupEvent(texture, activation.token()), cleanupEvents::add);
             return holder;
         }
 
@@ -280,15 +320,12 @@ public final class CustomTextureManager {
             while ((cleanup = cleanupEvents.poll()) != null) {
                 TextureRegistration registration = registrations.get(cleanup.texture());
                 if (registration != null) {
-                    discardIfUnregistered(
-                        cleanup.texture(),
-                        registration,
-                        registration.state.release(cleanup.token()));
+                    discardIfUnregistered(cleanup.texture(), registration, registration.state.release(cleanup.token()));
                 }
             }
 
             // 1. Count every inactive registration's delay down by one tick and queue the ones that reached zero.
-            //    Iterated over a copy because step 2 removes from the map.
+            // Iterated over a copy because step 2 removes from the map.
             List<AbstractTexture> known = new ArrayList<>(registrations.keySet());
             for (AbstractTexture texture : known) {
                 TextureRegistration registration = registrations.get(texture);
@@ -333,7 +370,8 @@ public final class CustomTextureManager {
         /**
          * Runs, synchronously, the cleanup action the Cleaner registered for {@code texture}'s current activation.
          *
-         * <p><b>Test seam.</b> Upstream discards the {@link java.lang.ref.Cleaner.Cleanable} that
+         * <p>
+         * <b>Test seam.</b> Upstream discards the {@link java.lang.ref.Cleaner.Cleanable} that
          * {@link CleanerUtil#ref} returns and lets the cleaner thread fire the action once the holder becomes
          * unreachable - which a unit JVM cannot schedule reliably. {@code System.gc()} clears the <em>weak</em>
          * holder reference a test can watch, but nothing guarantees a further collection in which the cleaner's
@@ -354,6 +392,8 @@ public final class CustomTextureManager {
 
         private void discardIfUnregistered(AbstractTexture texture, TextureRegistration registration,
             TextureRegistrationState.ReleaseResult result) {
+            if (result == TextureRegistrationState.ReleaseResult.DELAYED && texture instanceof ResourceTexture resource)
+                resource.report(TextureTrace.RETIRED);
             if (result == TextureRegistrationState.ReleaseResult.DISCARD
                 && registrations.get(texture) == registration) {
                 registrations.remove(texture);
@@ -385,7 +425,8 @@ public final class CustomTextureManager {
      * The platform seam (upstream {@code :148-152}): everything 1.7.10-specific is behind these two methods, so the
      * registry itself is testable against a fake platform.
      *
-     * <p>{@code release} takes the texture as well as the id, which upstream's one-argument form does not need. The
+     * <p>
+     * {@code release} takes the texture as well as the id, which upstream's one-argument form does not need. The
      * reason is in the class javadoc ("The registration id"): this port's ids are the model's own and are therefore
      * reused by later registrations, so "release id X" is only well-defined together with the object that is being
      * released - the host must not release an id that a newer registration now owns.
@@ -406,7 +447,8 @@ public final class CustomTextureManager {
     /**
      * 1.7.10's platform calls (upstream {@code :154-164}).
      *
-     * <p>{@code register} is {@code TextureManager.loadTexture}, which uploads immediately and returns {@code false}
+     * <p>
+     * {@code register} is {@code TextureManager.loadTexture}, which uploads immediately and returns {@code false}
      * when it substituted the game's shared missing texture. The return value is tracked as
      * {@code ownsGlTexture}, because that is exactly the "is this id ours to delete" question the old
      * {@code ClientModelManager.UPLOADED_TEXTURES} set answered: deleting the shared missing texture's GL name would
@@ -414,11 +456,13 @@ public final class CustomTextureManager {
      * by construction. This mirrors upstream's {@code MinecraftHost} delegating to a platform whose {@code release}
      * only ever sees textures it registered.
      *
-     * <p>{@code release} is {@code AbstractTexture.deleteGlTexture} plus the map-entry removal described in the class
+     * <p>
+     * {@code release} is {@code AbstractTexture.deleteGlTexture} plus the map-entry removal described in the class
      * javadoc. It is idempotent: the first call removes the map entry, so a second one finds no entry for the id and
      * does nothing at all.
      *
-     * <p>Both methods are guarded by the same identity question the id raises: {@code release} first checks that the
+     * <p>
+     * Both methods are guarded by the same identity question the id raises: {@code release} first checks that the
      * id still resolves to the object whose delayed release is due, and does nothing at all when it does not - that
      * is the case where a newer registration has taken the id over, and its texture, ownership flag and map entry are
      * not this removal's to touch.
@@ -426,15 +470,15 @@ public final class CustomTextureManager {
     static final class MinecraftHost implements Host {
 
         /** Whether the id currently in the platform map holds a GL texture this mod uploaded. */
-        private final java.util.Set<ResourceLocation> ownsGlTexture = new java.util.HashSet<>();
+        private final Set<ResourceLocation> ownsGlTexture = new HashSet<>();
 
         @Override
         public void register(ResourceLocation id, AbstractTexture texture) {
-            net.minecraft.client.Minecraft minecraft = net.minecraft.client.Minecraft.getMinecraft();
+            Minecraft minecraft = Minecraft.getMinecraft();
             if (minecraft == null) {
                 return;
             }
-            net.minecraft.client.renderer.texture.TextureManager manager = minecraft.getTextureManager();
+            TextureManager manager = minecraft.getTextureManager();
             if (ownsGlTexture.contains(id)) {
                 // Re-registering an id replaces the map entry, so the previous GL texture would leak. With a
                 // caller-supplied id (a model texture) this is the ordinary re-registration path; upstream's ids are
@@ -450,12 +494,22 @@ public final class CustomTextureManager {
                 ITextureObject previous = manager.getTexture(id);
                 if (previous instanceof AbstractTexture previousTexture) {
                     previousTexture.deleteGlTexture();
+                    ResourceDiagnostics.untrack(ResourceDiagnostics.Kind.TEXTURE, previousTexture);
+                    if (previousTexture instanceof ResourceTexture resource) resource.report(TextureTrace.HOST_CLOSED);
                 } else {
                     manager.deleteTexture(id);
                 }
             }
             if (manager.loadTexture(id, texture)) {
                 ownsGlTexture.add(id);
+                // TextureManagerMixin.java:29-35. Only an actual YSMU installation counts, never missingTexture.
+                if (ysmu.MODID.equals(id.getResourceDomain()) && manager.getTexture(id) == texture) {
+                    ResourceDiagnostics.track(ResourceDiagnostics.Kind.TEXTURE, texture, id.toString());
+                    if (texture instanceof ResourceTexture resource) {
+                        resource.report(TextureTrace.REGISTERED);
+                        resource.report(TextureTrace.PUBLISHED);
+                    }
+                }
             } else {
                 ownsGlTexture.remove(id);
             }
@@ -463,12 +517,12 @@ public final class CustomTextureManager {
 
         @Override
         public void release(ResourceLocation id, AbstractTexture texture) {
-            net.minecraft.client.Minecraft minecraft = net.minecraft.client.Minecraft.getMinecraft();
+            Minecraft minecraft = Minecraft.getMinecraft();
             if (minecraft == null) {
                 return;
             }
-            net.minecraft.client.renderer.texture.TextureManager manager = minecraft.getTextureManager();
-            net.minecraft.client.renderer.texture.ITextureObject current = manager.getTexture(id);
+            TextureManager manager = minecraft.getTextureManager();
+            ITextureObject current = manager.getTexture(id);
             if (current != texture) {
                 // The id has been taken over (or already released) since this removal was queued: the entry belongs
                 // to another registration, and so does the ownership flag it set. Leave both alone.
@@ -479,6 +533,8 @@ public final class CustomTextureManager {
                 texture.deleteGlTexture();
             }
             TextureMapAccess.remove(manager, id);
+            ResourceDiagnostics.untrack(ResourceDiagnostics.Kind.TEXTURE, texture);
+            if (texture instanceof ResourceTexture resource) resource.report(TextureTrace.HOST_CLOSED);
         }
     }
 

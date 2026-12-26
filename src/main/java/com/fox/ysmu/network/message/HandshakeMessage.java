@@ -3,6 +3,11 @@ package com.fox.ysmu.network.message;
 import net.minecraft.entity.player.EntityPlayerMP;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.event.CommonEventHandler;
+import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.upload.ServerModelUploadManager;
+import com.fox.ysmu.network.ModelGrantSync;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
@@ -22,11 +27,21 @@ import io.netty.buffer.ByteBuf;
 public class HandshakeMessage implements IMessage {
 
     private int protocol;
+    private boolean localSession;
 
     public HandshakeMessage() {}
 
     public HandshakeMessage(int protocol) {
+        this(protocol, false);
+    }
+
+    public HandshakeMessage(int protocol, boolean localSession) {
         this.protocol = protocol;
+        this.localSession = localSession;
+    }
+
+    public boolean isLocalSession() {
+        return localSession;
     }
 
     @Override
@@ -35,6 +50,13 @@ public class HandshakeMessage implements IMessage {
         // handshake becomes a sentinel version that fails the comparison below instead.
         try {
             this.protocol = buf.readInt();
+            if (protocol != NetworkHandler.NETWORK_PROTOCOL) return;
+            int decision = buf.readUnsignedByte();
+            if (decision > 1 || buf.isReadable()) {
+                protocol = -1;
+                return;
+            }
+            this.localSession = decision == 1;
         } catch (RuntimeException e) {
             ysmu.LOG.warn("Ignoring truncated YSM network handshake: {}", e.toString());
             this.protocol = -1;
@@ -44,6 +66,18 @@ public class HandshakeMessage implements IMessage {
     @Override
     public void toBytes(ByteBuf buf) {
         buf.writeInt(this.protocol);
+        buf.writeBoolean(this.localSession);
+    }
+
+    /** SessionProtocolHandler.java:62-74. This port advertises its session options in S2CServerConfig. */
+    public static void sendServerHello(EntityPlayerMP player) {
+        if (!ModelSession.active(player)) return;
+        NetworkHandler.sendToClientPlayer(
+            new S2CServerConfig(
+                Config.CAN_SWITCH_MODEL,
+                ModelSession.syncRoaming(player),
+                Config.CLIENT_NOT_DISPLAY_MODEL_PATHS),
+            player);
     }
 
     public static class Handler implements IMessageHandler<HandshakeMessage, IMessage> {
@@ -52,35 +86,31 @@ public class HandshakeMessage implements IMessage {
         public IMessage onMessage(HandshakeMessage message, MessageContext ctx) {
             // N-10: the kick itself runs through DeferredWork (whose drain catches Throwable); guard onMessage too.
             try {
-                EntityPlayerMP sender = ctx.getServerHandler().playerEntity;
-                if (sender == null) {
-                    return null;
-                }
+                var connection = ctx.getServerHandler();
                 int protocol = message.protocol;
-                // phase55: a matching handshake is the one reliable "this player's client runs YSMU" signal. The
-                // /ysm upload command reads it to tell "the client will respond to the upload request" apart from
-                // "this is a vanilla client, so the local path cannot be read" - without waiting for a timeout.
-                if (protocol == NetworkHandler.NETWORK_PROTOCOL) {
-                    com.fox.ysmu.model.upload.ServerModelUploadManager.markClientHandshake(sender);
-                    // The server-side switches a client has to know, at the moment upstream's Forge config sync
-                    // happens (login). See S2CServerConfig: 1.7.10's Configuration has no such exchange, so the
-                    // CanSwitchModel flag two client key handlers read and the roaming-report switch (phase78 review
-                    // RB-6: upstream reads ServerConfig.LOW_BANDWIDTH_USAGE as a SERVER config through its session
-                    // hello, not the client's own file) travel in answer to this handshake, which is re-sent after
-                    // every world load or dimension change and therefore re-establishes them per world.
-                    NetworkHandler.sendToClientPlayer(
-                        new S2CServerConfig(Config.CAN_SWITCH_MODEL, !Config.LOW_BANDWIDTH_USAGE),
-                        sender);
-                }
-                // Kick from the server thread; disconnect handling touches connection state, not the Netty pipeline.
+                boolean local = message.isLocalSession();
+                // SessionProtocolHandler.java:412-435. Only an initial response enters a business session. A
+                // dimension change can replace the EntityPlayerMP while this task is queued, not the connection.
                 DeferredWork.server(() -> {
+                    EntityPlayerMP sender = ServerModelManager.currentPlayerFor(connection);
+                    if (sender == null) return;
                     if (protocol != NetworkHandler.NETWORK_PROTOCOL) {
-                        sender.playerNetServerHandler.kickPlayerFromServer(
+                        connection.kickPlayerFromServer(
                             "YSMU network protocol mismatch (server " + NetworkHandler.NETWORK_PROTOCOL
                                 + ", client "
                                 + protocol
                                 + "). Install matching Yes Steve Model Unofficial versions.");
+                        return;
                     }
+                    if (!ModelSession.negotiate(sender, local)) return;
+                    ServerModelUploadManager.markClientHandshake(sender);
+                    if (local) {
+                        ModelGrantSync.send(sender);
+                    } else {
+                        sendServerHello(sender);
+                        CommonEventHandler.onModelSessionActivated(sender);
+                    }
+                    if (!ServerModelManager.isStartupReloading()) S2CVehicleModelState.replayTo(sender);
                 });
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to handle YSMU network handshake", e);

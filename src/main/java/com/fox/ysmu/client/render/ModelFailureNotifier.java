@@ -19,18 +19,21 @@ import com.fox.ysmu.ysmu;
  * {@code ModelFailureNotificationAggregator} does it
  * ({@code tmp/YesSteveModel-dev-1.20/.../model/resource/client/failure/ModelFailureNotificationAggregator.java:16-101}).
  *
- * <p>Upstream's shape, kept here: reports are collected for {@code DELAY_MILLIS} (1500 ms) after the first one, a
+ * <p>
+ * Upstream's shape, kept here: reports are collected for {@code DELAY_MILLIS} (1500 ms) after the first one, a
  * given model is announced <b>once</b> per outcome, several failures collapse into a single chat line carrying the
  * count, the line uses the worst outcome of the batch, and a model that is later loaded successfully is forgotten on
  * both sides ({@code recovered}, {@code :42-46}). What differs is only the plumbing: upstream schedules the flush on a
  * {@code ScheduledExecutorService} and hops to the render thread, while this port has a client tick it already runs
  * timers from and 1.7.10's chat has to be touched there anyway, so {@link #tick()} drains it.
  *
- * <p>The message keys are upstream's ({@code :84-88}), and the count is passed as a string: 1.7.10's
+ * <p>
+ * The message keys are upstream's ({@code :84-88}), and the count is passed as a string: 1.7.10's
  * {@code ChatComponentTranslation} rejects every conversion but {@code %s} (AGENTS.md, "ChatComponentTranslation
  * 消费的翻译字符串只能使用 %s").
  *
- * <p>The fourth entry point, {@link #reportFallbackUnavailable()}, has no upstream counterpart because upstream's
+ * <p>
+ * The fourth entry point, {@link #reportFallbackUnavailable()}, has no upstream counterpart because upstream's
  * built-in default is a startup requirement whose failure is exceptional
  * ({@code docs/product-decisions/decisions/model-fallback.md:29-39,49-53}). This port keeps running in that state and
  * hands the entities back to the vanilla renderer, so it says so once - loudly and to the player - instead of leaving
@@ -181,8 +184,7 @@ public final class ModelFailureNotifier {
             return;
         }
         minecraft.thePlayer.addChatMessage(
-            count == null ? new ChatComponentTranslation(translationKey) : new ChatComponentTranslation(
-                translationKey,
-                count));
+            count == null ? new ChatComponentTranslation(translationKey)
+                : new ChatComponentTranslation(translationKey, count));
     }
 }

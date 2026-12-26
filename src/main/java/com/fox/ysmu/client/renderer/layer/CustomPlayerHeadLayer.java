@@ -13,8 +13,8 @@ import net.minecraft.init.Items;
 import net.minecraft.item.ItemArmor;
 import net.minecraft.item.ItemBlock;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTUtil;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTUtil;
 import net.minecraftforge.client.IItemRenderer;
 import net.minecraftforge.client.MinecraftForgeClient;
 
@@ -27,6 +27,7 @@ import software.bernie.geckolib3.core.IAnimatable;
 import software.bernie.geckolib3.core.util.Color;
 import software.bernie.geckolib3.geo.GeoLayerRenderer;
 import software.bernie.geckolib3.geo.IGeoRenderer;
+import software.bernie.geckolib3.geo.RiderPose;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.util.RenderUtils;
@@ -97,6 +98,8 @@ public class CustomPlayerHeadLayer<T extends EntityLivingBase & IAnimatable> ext
         try {
             GL11.glEnable(GL12.GL_RESCALE_NORMAL);
             for (GeoBone headBone : headBones) {
+                // YSM CustomPlayerHeadLayer.java:46 visits only active locators in this draw.
+                if (!RiderPose.isActiveLocator(headBone)) continue;
                 // One matrix per head: the transform below is relative to the current matrix, so without this every
                 // extra head would be drawn on top of the previous one's accumulated chain.
                 GL11.glPushMatrix();
@@ -143,7 +146,9 @@ public class CustomPlayerHeadLayer<T extends EntityLivingBase & IAnimatable> ext
                 IItemRenderer.ItemRenderType.EQUIPPED,
                 head,
                 IItemRenderer.ItemRendererHelper.BLOCK_3D);
-            if (is3D || RenderBlocks.renderItemIn3d(Block.getBlockFromItem(head.getItem()).getRenderType())) {
+            if (is3D || RenderBlocks.renderItemIn3d(
+                Block.getBlockFromItem(head.getItem())
+                    .getRenderType())) {
                 float scale = 0.625F;
                 GL11.glTranslatef(0.0F, -0.25F, 0.0F);
                 GL11.glRotatef(90.0F, 0.0F, 1.0F, 0.0F);

@@ -17,7 +17,9 @@ import io.netty.buffer.ByteBuf;
  * 客户端收到后调用 MolangParser 解析并求值（MolangParser 为客户端单例），
  * 结果直接在本地聊天框输出，无需服务端回包。
  *
- * <p>整套消费者挂在默认关闭的 {@link Config#DEBUG_MOLANG_OVERLAY} 之后：开关关闭时这里直接丢弃消息。</p>
+ * <p>
+ * 整套消费者挂在默认关闭的 {@link Config#DEBUG_MOLANG_OVERLAY} 之后：开关关闭时这里直接丢弃消息。
+ * </p>
  */
 public class PacketEvalMolang implements IMessage {
 
@@ -44,6 +46,7 @@ public class PacketEvalMolang implements IMessage {
     }
 
     public static class Handler implements IMessageHandler<PacketEvalMolang, IMessage> {
+
         @Override
         public IMessage onMessage(PacketEvalMolang msg, MessageContext ctx) {
             if (ctx.side != Side.CLIENT) return null;
@@ -52,13 +55,15 @@ public class PacketEvalMolang implements IMessage {
 
             // 调度到主线程执行，确保求值在客户端主线程进行
             final String expr = msg.expression;
-            net.minecraft.client.Minecraft.getMinecraft().func_152344_a(new Runnable() {
-                @Override
-                public void run() {
-                    if (net.minecraft.client.Minecraft.getMinecraft().thePlayer == null) return;
-                    MolangDebugSnapshot.evalToChat(expr);
-                }
-            });
+            net.minecraft.client.Minecraft.getMinecraft()
+                .func_152344_a(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        if (net.minecraft.client.Minecraft.getMinecraft().thePlayer == null) return;
+                        MolangDebugSnapshot.evalToChat(expr);
+                    }
+                });
             return null;
         }
     }

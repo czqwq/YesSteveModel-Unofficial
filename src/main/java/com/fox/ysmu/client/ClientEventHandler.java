@@ -1,9 +1,37 @@
 package com.fox.ysmu.client;
 
-import java.util.List;
-
 import javax.annotation.Nullable;
 
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.entity.AbstractClientPlayer;
+import net.minecraft.client.entity.EntityClientPlayerMP;
+import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.renderer.ItemRenderer;
+import net.minecraft.client.renderer.entity.RenderManager;
+import net.minecraft.client.settings.GameSettings;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.event.ClickEvent;
+import net.minecraft.network.NetworkManager;
+import net.minecraft.util.ChatComponentTranslation;
+import net.minecraft.util.MovementInput;
+import net.minecraft.util.ResourceLocation;
+import net.minecraft.world.World;
+import net.minecraftforge.client.MinecraftForgeClient;
+import net.minecraftforge.client.event.RenderGameOverlayEvent;
+import net.minecraftforge.client.event.RenderHandEvent;
+import net.minecraftforge.client.event.RenderLivingEvent;
+import net.minecraftforge.client.event.RenderPlayerEvent;
+import net.minecraftforge.client.event.TextureStitchEvent;
+import net.minecraftforge.event.entity.EntityJoinWorldEvent;
+
+import com.fox.ysmu.Config;
+import com.fox.ysmu.Tags;
+import com.fox.ysmu.client.animation.AnimationManager;
+import com.fox.ysmu.client.animation.MovementSpeedMatcher;
+import com.fox.ysmu.client.animation.RemotePlayerAnimationQueries;
+import com.fox.ysmu.client.animation.RemotePlayerMotionStates;
 import com.fox.ysmu.client.animation.controller.ProjectileTimelineRuntime;
 import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.gui.ConfigScreen;
@@ -13,55 +41,42 @@ import com.fox.ysmu.client.gui.ModelConfigScreen;
 import com.fox.ysmu.client.gui.OpenModelFolderScreen;
 import com.fox.ysmu.client.gui.PlayerModelScreen;
 import com.fox.ysmu.client.gui.PlayerTextureScreen;
+import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
+import com.fox.ysmu.client.gui.overlay.EditableOverlay;
+import com.fox.ysmu.client.gui.overlay.LoadingStateScreen;
+import com.fox.ysmu.client.input.KeyInputMatcher;
+import com.fox.ysmu.client.input.PlayerModelScreenKey;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.input.WheelAnimationLock;
+import com.fox.ysmu.client.render.AnimationFrameRate;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.client.render.ModelFailureNotifier;
+import com.fox.ysmu.client.render.PlayerPhysicsSession;
+import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
 import com.fox.ysmu.client.renderer.FirstPersonHandRenderer;
 import com.fox.ysmu.client.renderer.HudPreviewCache;
+import com.fox.ysmu.client.renderer.VehicleRenderer;
 import com.fox.ysmu.client.roaming.ClientRoamingStore;
 import com.fox.ysmu.client.roaming.ClientRoamingSync;
 import com.fox.ysmu.client.roaming.ModelFormExecution;
-import com.fox.ysmu.util.RenderUtil;
-import com.fox.ysmu.util.TickScheduler;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.entity.AbstractClientPlayer;
-import net.minecraft.client.entity.EntityClientPlayerMP;
-import net.minecraft.client.entity.EntityPlayerSP;
-import net.minecraft.client.gui.Gui;
-import net.minecraft.client.gui.GuiScreen;
-import net.minecraft.client.renderer.ItemRenderer;
-import net.minecraft.client.renderer.entity.RenderManager;
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.event.ClickEvent;
-import net.minecraft.util.ChatComponentTranslation;
-import net.minecraft.util.MovementInput;
-import net.minecraft.util.ResourceLocation;
-import net.minecraft.util.StatCollector;
-import net.minecraft.world.World;
-import net.minecraftforge.client.event.*;
-import net.minecraftforge.event.entity.EntityJoinWorldEvent;
-
-import com.fox.ysmu.Config;
-import com.fox.ysmu.Tags;
-import com.fox.ysmu.client.animation.AnimationManager;
-import com.fox.ysmu.client.animation.MovementSpeedMatcher;
-import com.fox.ysmu.client.animation.RemotePlayerAnimationQueries;
-import com.fox.ysmu.client.animation.RemotePlayerMotionStates;
-import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
 import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
+import com.fox.ysmu.client.upload.UploadManager;
+import com.fox.ysmu.command.CacheCommand;
 import com.fox.ysmu.data.EntityClips;
 import com.fox.ysmu.data.NPCData;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.event.api.SpecialPlayerRenderEvent;
 import com.fox.ysmu.event.api.UpdateRemoteStructEvent;
+import com.fox.ysmu.model.resource.mxc.PhysicsDebug;
+import com.fox.ysmu.model.storage.GlobalCache;
+import com.fox.ysmu.network.ClientKeepAlive;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.HandshakeMessage;
-import com.fox.ysmu.network.message.RequestLoadModel;
-import com.fox.ysmu.network.message.SetPlayAnimation;
-import software.bernie.geckolib3.core.molang.RemoteAnimationVariables;
-import software.bernie.geckolib3.geo.RenderContext;
+import com.fox.ysmu.network.message.SyncModelInfo;
 import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.RenderUtil;
 import com.fox.ysmu.util.SessionScope;
+import com.fox.ysmu.util.TickScheduler;
 import com.gtnewhorizon.gtnhlib.eventbus.EventBusSubscriber;
 
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -69,9 +84,22 @@ import cpw.mods.fml.common.gameevent.PlayerEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import cpw.mods.fml.common.network.FMLNetworkEvent;
 import cpw.mods.fml.relauncher.Side;
+import software.bernie.geckolib3.core.manager.AnimationData;
+import software.bernie.geckolib3.core.molang.RemoteAnimationVariables;
+import software.bernie.geckolib3.geo.RenderContext;
 
 @EventBusSubscriber(side = Side.CLIENT)
 public class ClientEventHandler {
+
+    @SubscribeEvent
+    public static synchronized void onClientConnected(FMLNetworkEvent.ClientConnectedToServerEvent event) {
+        // ClientModelService.java:365-381. A replacement can arrive before the previous logout.
+        var previous = ServerSwitchState.beginConnection(event.manager);
+        if (previous != null) clearClosedConnection(previous);
+        ClientReloadProgress.reset();
+        ClientKeepAlive.install(event.manager);
+        OpenYsmModelSyncClient.beginConnection(event.manager);
+    }
 
     private static boolean EXTRA_PLAYER = false;
     private static boolean pendingModelLoad;
@@ -159,17 +187,28 @@ public class ClientEventHandler {
      */
     @SubscribeEvent
     public static void onRenderTick(TickEvent.RenderTickEvent event) {
-        if (event.phase != TickEvent.Phase.START) {
+        VehicleRenderer.clearFrames();
+        if (event.phase == TickEvent.Phase.START) {
+            PlayerPhysicsSession.beginFrame(Minecraft.getMinecraft());
+            ClientPerfTimeline.beginFrame();
+            ProjectileTimelineRuntime.beginRenderFrame();
             return;
         }
-       ProjectileTimelineRuntime.beginRenderFrame();
+        PlayerPhysicsSession.endFrame();
+        ClientPerfTimeline.endFrame();
     }
 
     @SubscribeEvent
     public static void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END) {
+            AnimationFrameRate.updateRefreshRate();
             return;
         }
+        DebugAnimationScreen.tick();
+        CacheCommand.CLIENT.tick();
+        // ModelSystem.java:140, ModelStorageInfra.java:124-127. The usage batch runs on the database worker.
+        GlobalCache.tick(System.nanoTime());
+        PhysicsDebug.tick();
         // The extra-animation movement lock's stop path. Upstream stops the wheel/extra animation as soon as the
         // player is moving and reads that from the movement input every tick, not from key events: its own comment on
         // that handler says the tick shape replaced a key-event one because a key event misses the key state with
@@ -178,7 +217,8 @@ public class ClientEventHandler {
         // was already held kept playing until that key was pressed again.
         tickExtraAnimationMovementStop();
         // Reference ClientEventHandler.java:134-137: drive existing password/entity waits without a pool worker.
-        TickScheduler.client().runDueTasks();
+        TickScheduler.client()
+            .runDueTasks();
         // Sample and report the local player's roaming-variable namespace (the model 模型设置 panel and animation scripts
         // write v.roaming.* into the real scope). Same trigger as upstream: every client tick, not the settings screen.
         ClientRoamingSync.tick();
@@ -188,6 +228,28 @@ public class ClientEventHandler {
         // Record this as the client thread, so the model manager can refuse to install animations from anywhere else
         // (a host mod may query clips from the server thread).
         ClientModelManager.markClientThread();
+        OpenYsmModelSyncClient.tickOnDemandDownloads();
+        // 评审 09：把本地玩家的当前选择缓存成包线程可读的路径；同步 packet 03 的优先级排序不直接触碰
+        // Minecraft/EEP，避免工作线程读客户端实体状态。
+        boolean selectionTracing = ClientPerfTimeline.perfTraceEnabled();
+        long selectionSampleStart = selectionTracing ? System.nanoTime() : 0L;
+        EntityPlayer localPlayer = Minecraft.getMinecraft().thePlayer;
+        ExtendedModelInfo localSelection = localPlayer == null ? null : ExtendedModelInfo.get(localPlayer);
+        ResourceLocation selectedModelId = localSelection == null ? null : localSelection.getModelId();
+        // ModelRenderTargetLoader.java:435-446 prepares sounds together with the requested render target.
+        // On 1.7 loadRawModelFromCache already has the sounds. Starting another read on selection would
+        // deserialize the whole model twice, even for a target with no sounds.
+        OpenYsmModelSyncClient.updateLocalPlayerSelection(selectedModelId);
+        if (selectionTracing) {
+            long selectionSampleNanos = System.nanoTime() - selectionSampleStart;
+            ClientPerfTimeline.noteSelectionSample(selectionSampleNanos, selectedModelId);
+            // The selection packet's netty receipt was recorded on the network thread; this is the first client
+            // tick that can observe the EEP it wrote. -1 means there is no local player (menu/connection boundary).
+            ClientPerfTimeline.noteSelectionTickBoundary(
+                localPlayer == null ? -1 : localPlayer.getEntityId(),
+                selectedModelId,
+                selectionSampleNanos);
+        }
         // Install at most a few models that finished building on the loader thread. This is the publish half of
         // on-demand model loading: the parse happens off this thread and only the cache write and the texture upload
         // happen here, a few per tick, so a catalog of models fills in without ever blocking a frame.
@@ -195,6 +257,7 @@ public class ClientEventHandler {
         // Report model failures that have been collecting for their window, as one line per batch; upstream drives the
         // same aggregation from a scheduler (ModelFailureNotificationAggregator:16-71) and this port from its tick.
         ModelFailureNotifier.tick();
+        AnimationData.releaseUnloadedOwners(Minecraft.getMinecraft().theWorld);
         // Prune the per-entity applied-model records the same way NPCData's overrides are pruned on the server side:
         // entity ids are never reused, so a record for an entity the client no longer has only wastes memory, and the
         // grace keeps a temporarily unloaded entity from losing the model it is already showing. Every 1200 ticks,
@@ -216,29 +279,27 @@ public class ClientEventHandler {
         // its texture map. Registering model textures there mutates the same
         // map and can make GTNH disable all user resource packs after a CME.
         ClientModelManager.loadDefaultModel();
-        List<String> cachedModels = ClientModelManager.getCachedModelSnapshot();
-        for (String md5 : cachedModels) {
-            RequestLoadModel.loadModel(md5);
-        }
+        if (ServerSwitchState.explicitLocal()) return;
+        ClientModelManager.reloadBoundLegacyModels();
     }
 
     @SubscribeEvent
     public static void onClientPlayerJoinWorld(EntityJoinWorldEvent event) {
-        if (!event.world.isRemote || !(event.entity instanceof EntityClientPlayerMP)) {
+        if (!event.world.isRemote || !(event.entity instanceof EntityClientPlayerMP player)) {
             return;
         }
         RemotePlayerAnimationQueries.clear();
         // CU-10: 加入世界时同时清掉上一个服务器的远端动作状态（挂在客户端的 PlayerLoggedOutEvent
         // 在纯多人客户端不会触发，断开事件落地后这里仍需保留一次，覆盖"直接换服"的路径）。
         RemotePlayerMotionStates.clear();
-        // Tell the server which wire format we speak; a mismatch disconnects instead of mis-decoding packets.
-        NetworkHandler.CHANNEL.sendToServer(new HandshakeMessage(NetworkHandler.NETWORK_PROTOCOL));
-        // 这里原来有一条 `if (!Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) ClientModelManager
-        // .sendSyncModelMessage();`，已删除：服务端在玩家登录时**无条件**发 RequestSyncModel
-        // （model/ServerModelManager.java 的 sendRequestSyncModelMessage），而客户端的 RequestSyncModel.Handler
-        // 调用的正是同一个 ClientModelManager.sendSyncModelMessage()（network/message/RequestSyncModel.java:29-31），
-        // 所以这里再主动触发一次只会让同一批模型在 legacy 通道上被同步/注册两遍。
-        // 客户端仍保留一条兜底入口：PlayerModelScreen.initGui 在模型列表为空时补发一次（见那里的注释）。
+        // ClientModelSession.java:65-105. Without a registered channel the client stays local. The first
+        // accepted handshake starts RequestSyncModel on the server. DECLINE only receives runtime permissions.
+        var connection = player.sendQueue.getNetworkManager();
+        if (ServerSwitchState.isRemoteChannelPresent(connection)) {
+            ServerSwitchState.beginCatalogNegotiation(connection);
+            NetworkHandler.CHANNEL.sendToServer(
+                new HandshakeMessage(NetworkHandler.NETWORK_PROTOCOL, ServerSwitchState.explicitLocal(connection)));
+        }
         // The welcome/info message (reference client/ClientEventHandler.java:192-216), once per session: the guard is
         // shouldShowWelcome() and the flag is consumed before the client is touched, exactly as the reference orders it
         // (:193-195). The reference builds the clickable line from hard-coded Chinese/English chosen by
@@ -250,10 +311,13 @@ public class ClientEventHandler {
             Minecraft mc = Minecraft.getMinecraft();
             if (mc != null && mc.thePlayer != null) {
                 mc.thePlayer.addChatMessage(
-                    new ChatComponentTranslation("commands.yes_steve_model.welcome", Tags.VERSION));
+                    new ChatComponentTranslation(
+                        "commands.yes_steve_model.welcome",
+                        Tags.VERSION,
+                        "Alt+" + GameSettings.getKeyDisplayString(PlayerModelScreenKey.PLAYER_MODEL_KEY.getKeyCode())));
                 if (Config.HIGH_VERSION_GAME_PATH == null || Config.HIGH_VERSION_GAME_PATH.isEmpty()) {
-                    mc.thePlayer.addChatMessage(
-                        new ChatComponentTranslation("commands.yes_steve_model.welcome.sound_hint"));
+                    mc.thePlayer
+                        .addChatMessage(new ChatComponentTranslation("commands.yes_steve_model.welcome.sound_hint"));
                 }
                 ChatComponentTranslation helpHint = new ChatComponentTranslation(
                     "commands.yes_steve_model.welcome.help_hint");
@@ -274,15 +338,13 @@ public class ClientEventHandler {
      * ({@code CustomPlayerRenderer#applyEntityModel}) before it posts the event, and the first-person arm sets its own
      * animatable up the same way, so nothing here has to touch them.
      * <p>
-     * Upstream's second branch - no entry in the skin map, so use that model's own default skin - has no counterpart
-     * here: 1.7.10's {@code AbstractClientPlayer#getLocationSkin} already answers the loaded skin or the vanilla
-     * default ({@code textures/entity/steve.png}, {@code AbstractClientPlayer.java:49-52}), and that default is the
-     * only player default 1.7.10 ships (there is no {@code alex.png} - the slim variant reuses {@code steve.png}).
+     * {@link VanillaPlayerSkin} resolves upstream's per-model default when SimpleSkinBackport supplies it.
      */
     @SubscribeEvent
     public static void onRenderPlayer(SpecialPlayerRenderEvent event) {
-        if (isVanillaPlayer(event.getModelId()) && event.getEntity() instanceof AbstractClientPlayer clientPlayer) {
-            event.setTextureLocationOverride(clientPlayer.getLocationSkin());
+        VanillaPlayerSkin skin = VanillaPlayerSkin.forModel(event.getModelId());
+        if (skin != null && event.getEntity() instanceof AbstractClientPlayer clientPlayer) {
+            event.setTextureLocationOverride(skin.resolve(clientPlayer));
         }
     }
 
@@ -328,6 +390,9 @@ public class ClientEventHandler {
         EntityPlayer player = event.entityPlayer;
         Minecraft mc = Minecraft.getMinecraft();
         EntityClientPlayerMP playerSelf = mc.thePlayer;
+        // CustomHumanoidEntity.java:152-164. The presentation flag does not change the selected model.
+        var presentation = ExtendedModelInfo.get(player);
+        if (presentation != null && presentation.isDisabled()) return;
         if (player.equals(playerSelf) && Config.DISABLE_SELF_MODEL) {
             return;
         }
@@ -341,11 +406,13 @@ public class ClientEventHandler {
         // treats its own default-initialization failure as exceptional (model-fallback.md:49-53); a port that cancels
         // its host's renderer has to answer that exception with the host, not with an empty frame.
         if (renderer == null || !renderer.canDrawFor(player)) {
-            ModelFailureNotifier.reportFallbackUnavailable();
+            if (!ClientModelManager.isFallbackInitializing()) {
+                ModelFailureNotifier.reportFallbackUnavailable();
+            }
             return;
         }
         event.setCanceled(true);
-        if ((mc.currentScreen != null || EXTRA_PLAYER) && player.equals(playerSelf)) {
+        if (isSelfPreview(player)) {
             renderSelfGuiPlayer(renderer, player, event.partialRenderTick);
         } else {
             float partialTicks = event.partialRenderTick;
@@ -362,6 +429,13 @@ public class ClientEventHandler {
         }
     }
 
+    // Forge brackets world entity draws with a render pass. An open screen can still show the world.
+    public static boolean isSelfPreview(Entity entity) {
+        Minecraft client = Minecraft.getMinecraft();
+        return entity == client.thePlayer
+            && (EXTRA_PLAYER || client.currentScreen != null && MinecraftForgeClient.getRenderPass() < 0);
+    }
+
     /**
      * Renders the local player as a preview (the HUD paper doll, or the world render while a screen is open).
      * <p>
@@ -375,16 +449,8 @@ public class ClientEventHandler {
         // draw leaves on the shared GeoModel (previewRenderDepth -> ModelPoseSnapshot) and what marks the frame as a
         // preview for the emission gate.
         //
-        // The pass is the page's own: with a screen open this one entry point is drawing the world-while-a-screen-is-up
-        // pass, and without one it is the HUD paper doll. Upstream splits the two across two setters
-        // (util/RenderUtil.java:445 for the doll, mixin/client/InventoryScreenMixin.java:16 for the inventory doll), and
-        // its world pass sets neither; this port has one entry point for the first two, so the screen decides, which is
-        // the answer FrameRenderQueries inferred before the context existed. The two known residuals of that heuristic
-        // are unchanged by this method and recorded here: the doll behind a non-covering screen still reads as the
-        // inventory pass, and a screen open during the world pass makes that pass the inventory pass.
-        CustomPlayerRenderer.beginPreviewRender(
-            Minecraft.getMinecraft().currentScreen != null ? RenderContext.inventoryPass()
-                : RenderContext.paperDollPass());
+        CustomPlayerRenderer
+            .beginPreviewRender(EXTRA_PLAYER ? RenderContext.paperDollPass() : RenderContext.inventoryPass());
         try {
             syncPreviousRotationsToPreview(player);
             // REVERTED (42c): this used to branch on `RenderUtil.isPlayerPreviewPass()` and draw the HUD doll through
@@ -394,13 +460,8 @@ public class ClientEventHandler {
             // world renderer, exactly as before, so `HUD_FOLLOW_*`, the `0 - player.yOffset` placement and the layer
             // pass (held item, head slot, elytra) are all unchanged. See
             // `.agent/phase42-immutable-render-context.md` for the reverted approach and what remains open.
-            RenderUtil.withGuiEntityLighting(() -> renderer.doRender(
-                player,
-                0,
-                0 - player.yOffset,
-                0,
-                player.rotationYaw,
-                partialTicks));
+            RenderUtil.withGuiEntityLighting(
+                () -> renderer.doRender(player, 0, 0 - player.yOffset, 0, player.rotationYaw, partialTicks));
         } finally {
             CustomPlayerRenderer.endPreviewRender();
             snapshot.restore(player);
@@ -428,14 +489,18 @@ public class ClientEventHandler {
     /**
      * 第一人称手臂<b>唯一</b>的绘制点，光影开或关都走这里。
      *
-     * <p>Forge 的 {@code RenderHandEvent} 由 {@code EntityRenderer.renderWorld} 发出
+     * <p>
+     * Forge 的 {@code RenderHandEvent} 由 {@code EntityRenderer.renderWorld} 发出
      * （{@code build/rfg/minecraft-src/java/net/minecraft/client/renderer/EntityRenderer.java:1434}），
      * 位于 Angelica 合成世界之后（它的 {@code iris$endLevelRender} 注入在 {@code dispatchRenderLast} 之前），
-     * 也就是原版画手部叠加层的位置——所以不管光影是否开启，这里画的手都进主帧缓冲、都能看见。</p>
+     * 也就是原版画手部叠加层的位置——所以不管光影是否开启，这里画的手都进主帧缓冲、都能看见。
+     * </p>
      *
-     * <p>skin pack 启用时，Angelica 会在它自己的 deferred hand pass 里再画一次原版手臂
+     * <p>
+     * skin pack 启用时，Angelica 会在它自己的 deferred hand pass 里再画一次原版手臂
      * （{@code HandRenderer#renderSolid}）。那一笔由 {@code MixinItemRenderer#ysmu$suppressVanillaHandInShaderPass}
-     * 取消——这里不再提前 return，因为 Iris 的 pass 里画不出端口的手臂（详见该 mixin 的 javadoc）。</p>
+     * 取消——这里不再提前 return，因为 Iris 的 pass 里画不出端口的手臂（详见该 mixin 的 javadoc）。
+     * </p>
      */
     @SubscribeEvent
     public static void onRenderHand(RenderHandEvent event) {
@@ -523,12 +588,12 @@ public class ClientEventHandler {
      * (the caller returns above): it is a live preview of this very element.
      */
     private static boolean hudIsCoveredByScreen(GuiScreen screen) {
-        return screen instanceof PlayerModelScreen
-            || screen instanceof PlayerTextureScreen
+        return screen instanceof PlayerModelScreen || screen instanceof PlayerTextureScreen
             || screen instanceof ConfigScreen
             || screen instanceof DisclaimerScreen
             || screen instanceof OpenModelFolderScreen
-            // The settings screen paints a full-screen background too (drawDefaultBackground), so the paperdoll behind it
+            // The settings screen paints a full-screen background too (drawDefaultBackground), so the paperdoll behind
+            // it
             // can never be seen. It is also the one screen whose preview must not become an animatable that consumes
             // queued world-model requests; skipping the HUD pass removes that path entirely (phase78 RC-6/RC-7.4).
             || screen instanceof ModelConfigScreen;
@@ -557,84 +622,9 @@ public class ClientEventHandler {
             com.fox.ysmu.client.gui.debug.DebugOverlay.render(event.resolution);
             return;
         }
-        renderSyncProgress(event);
-    }
-
-    /**
-     * Row 45 {@code Config.SHOW_LOADING_PROGRESS}: the model-sync progress bar, ported from the reference
-     * ({@code client/ClientEventHandler.java:310-354}).
-     * <p>
-     * <b>Where the numbers come from.</b> The reference reads four {@code public static volatile} fields it keeps on
-     * {@code ClientModelManager} ({@code SYNC_IN_PROGRESS} / {@code SYNC_TOTAL} / {@code SYNC_LOADED} /
-     * {@code SYNC_CURRENT_MODEL}, reference {@code client/ClientModelManager.java:85-93}). This port's counters are
-     * already {@code OpenYsmModelSyncClient}'s own ({@code syncStep} / {@code syncTotalModels} /
-     * {@code loadedModelsCount}), so the bar reads those through the read-only outlets added there
-     * ({@code isSyncInProgress} / {@code syncTotal} / {@code syncLoaded}) rather than a second copy of the same state.
-     * <p>
-     * <b>Two recorded divergences, both forced by state this port does not keep:</b>
-     * <ol>
-     *   <li>The reference's first line is its label plus the <i>name</i> of the model being loaded. This port has no
-     *       such field and adding tracking for it was ruled out, so the label is drawn on its own and the name is
-     *       simply missing; the counter line below is the reference's own.</li>
-     *   <li>Only the OpenYSM round is reported. That is where the counters live, and the legacy md5-list channel
-     *       ({@code ClientModelManager.sendSyncModelMessage}) keeps no counters at all, so with
-     *       {@code Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL} off the bar never appears. Deriving progress for the legacy
-     *       channel would mean inventing a second mechanism; the reference's own bar is driven by the one channel it
-     *       has.</li>
-     * </ol>
-     * <p>
-     * The overlay does not throw for a missing client: the reference's own guards ({@code mc.theWorld == null ||
-     * mc.fontRenderer == null}) are kept. It does not add the reference's {@code suppressHandlerError} wrapper,
-     * because this tree has no such helper and its other render subscribers ({@link #onRenderScreen},
-     * {@link #onRenderHand}) are unguarded too - introducing it here alone would be a new cross-cutting mechanism
-     * rather than part of this port.
-     */
-    private static void renderSyncProgress(RenderGameOverlayEvent.Post event) {
-        if (!Config.SHOW_LOADING_PROGRESS) return;
-        if (!OpenYsmModelSyncClient.isSyncInProgress()) return;
-
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc == null || mc.theWorld == null || mc.fontRenderer == null) return;
-
-        int total = OpenYsmModelSyncClient.syncTotal();
-        int loaded = OpenYsmModelSyncClient.syncLoaded();
-
-        int screenWidth = event.resolution.getScaledWidth();
-        int screenHeight = event.resolution.getScaledHeight();
-
-        // Reference :323-330 draws `label + currentModel` here; this port has no current-model state, so the label
-        // stands alone (see the divergence list above).
-        String label = StatCollector.translateToLocal("gui.yes_steve_model.sync_model");
-        int labelX = (screenWidth - mc.fontRenderer.getStringWidth(label)) / 2;
-        mc.fontRenderer.drawStringWithShadow(label, labelX, screenHeight - 60, 0xFFFFFF);
-
-        // Progress bar (determinate when the index has declared a total, indeterminate before that)
-        int barWidth = 150;
-        int barHeight = 8;
-        int barX = (screenWidth - barWidth) / 2;
-        int barY = screenHeight - 40;
-
-        Gui.drawRect(barX, barY, barX + barWidth, barY + barHeight, 0xAA222222);
-        String text;
-        if (total > 0) {
-            int fillWidth = loaded >= total ? barWidth : (int) (barWidth * ((float) loaded / total));
-            Gui.drawRect(barX, barY, barX + fillWidth, barY + barHeight, 0xFF44AA44);
-            text = loaded + " / " + total;
-        } else {
-            // Indeterminate: pulsing highlight (first quarter)
-            int pulse = (int) ((System.currentTimeMillis() % 2000L) / 2000.0f * barWidth);
-            Gui.drawRect(
-                barX + pulse,
-                barY,
-                Math.min(barX + pulse + barWidth / 4, barX + barWidth),
-                barY + barHeight,
-                0xFF44AA44);
-            text = StatCollector.translateToLocal("gui.yes_steve_model.sync_waiting");
-        }
-
-        int textX = (screenWidth - mc.fontRenderer.getStringWidth(text)) / 2;
-        int textY = barY - mc.fontRenderer.FONT_HEIGHT - 2;
-        mc.fontRenderer.drawStringWithShadow(text, textX, textY, 0xFFFFFF);
+        DebugAnimationScreen.render(event.resolution.getScaledWidth());
+        EditableOverlay.renderHud(event.resolution);
+        LoadingStateScreen.render(event.resolution.getScaledWidth(), event.resolution.getScaledHeight());
     }
 
     /**
@@ -646,7 +636,8 @@ public class ClientEventHandler {
      * {@code InputEvent.KeyInputEvent}, which only sees a fresh press, so an animation started while a movement key
      * was already held kept playing until that key was pressed again.
      * <p>
-     * The lock is upstream's: while it is on, movement must not stop the animation ({@code PlayerMoveEvent.java:44-46}),
+     * The lock is upstream's: while it is on, movement must not stop the animation
+     * ({@code PlayerMoveEvent.java:44-46}),
      * and the early return is placed before the movement test exactly as upstream orders it. The local EEP is cleared
      * before the packet goes out, which is also upstream's order ({@code :50-53}: {@code cap.stopExtraAnimation()} and
      * then the report); the server stays authoritative and its {@code SyncModelInfo} echo re-establishes the same
@@ -664,8 +655,7 @@ public class ClientEventHandler {
         }
         ExtendedModelInfo eep = ExtendedModelInfo.get(player);
         if (eep != null && eep.isPlayAnimation()) {
-            eep.stopAnimation();
-            NetworkHandler.CHANNEL.sendToServer(SetPlayAnimation.stop());
+            ClientModelActions.stopSelfAnimation(eep);
         }
     }
 
@@ -680,8 +670,7 @@ public class ClientEventHandler {
             return false;
         }
         MovementInput input = playerSp.movementInput;
-        return Math.abs(input.moveStrafe) > 1.0E-5F
-            || Math.abs(input.moveForward) > 1.0E-5F
+        return Math.abs(input.moveStrafe) > 1.0E-5F || Math.abs(input.moveForward) > 1.0E-5F
             || input.jump
             || input.sneak;
     }
@@ -699,7 +688,7 @@ public class ClientEventHandler {
         //
         // 事件里的 player 是服务端的 EntityPlayerMP，与客户端渲染用的 mc.thePlayer **不是同一个对象**，所以
         // 只能按 UUID 比。SessionScope.isLocalPlayer 只可能在 thePlayer 未知时返回 false —— 也就是只可能
-        // **少清**，而少清的那一侧由 onClientDisconnect 的无条件全量清兜住：本地玩家登出必然伴随连接关闭
+        // **少清**，而少清的那一侧由 onClientDisconnect 的连接级清理兜住：本地玩家登出必然伴随连接关闭
         // （退出集成服世界、专用服断开、被踢都会派发 ClientDisconnectionFromServerEvent）。
         if (event.player != null) {
             clearDepartedPlayerState(event.player);
@@ -759,29 +748,35 @@ public class ClientEventHandler {
      * （由 {@code NetworkDispatcher} 在 FML bus 上 post）。该事件只在连接关闭时触发，
      * 不会在连接建立期间被调用。
      * <p>
-     * <b>这里保持无条件全量清，与 {@link #onPlayerLeave} 的按 UUID 判定不同</b>：连接已经断了，这一整套
-     * 运行期状态（连接密钥、模型表、漫游值、姿态签名……）都属于刚刚消失的那个服务器，没有任何一条需要
-     * 留给下一个连接；而 {@code PlayerLoggedOutEvent} 描述的是"某一名玩家离开"，集成服上客人离开时连接
-     * 仍然有效。两条路径的差别就是 R3 那个缺陷的修复本身，不要为了统一而把它们合并回一个无条件入口。
+     * ClientModelService.java:614-618 只关闭匹配的连接。旧服务器的断线回调可能在新连接建立后才抵达。
+     * 1.7.10 的 NetworkDispatcher.java:386-405 还会分别从 disconnect 和 close 派发这一事件。
+     * 同一连接关闭时仍清理全部运行期状态，集成服客人离开时继续走 {@link #onPlayerLeave} 的 UUID 判定。
      */
     @SubscribeEvent
-    public static void onClientDisconnect(FMLNetworkEvent.ClientDisconnectionFromServerEvent event) {
+    public static synchronized void onClientDisconnect(FMLNetworkEvent.ClientDisconnectionFromServerEvent event) {
+        if (!ServerSwitchState.disconnect(event.manager)) return;
+        clearClosedConnection(event.manager);
+    }
+
+    private static void clearClosedConnection(NetworkManager connection) {
+        Minecraft.getMinecraft()
+            .func_152344_a(() -> PhysicsDebug.disconnected(connection));
+        ClientReloadProgress.reset();
+        KeyInputMatcher.resetModifierState();
         // phase55: a /ysm upload in flight belongs to the connection that just ended; the background task notices
         // the missing net handler on its next chunk, and this clears the "uploading" lock right away (the R-02
         // requirement recorded on client/upload/UploadManager).
-        com.fox.ysmu.client.upload.UploadManager.reset();
+        UploadManager.reset();
         clearClientRuntimeState();
     }
 
     /**
-     * 客户端断开/退出的统一清理入口，由两条路径调用，且**只有第二条是无条件的**：
+     * 客户端断开/退出的统一清理入口，由两条路径调用。
      * <ul>
      * <li>{@link #onPlayerLeave} —— 仅当登出的是**本地玩家**（{@link #isLocalPlayerLogout}）；客人登出走
      * {@link #clearDepartedPlayerState}，不走这里。</li>
-     * <li>{@link #onClientDisconnect}（{@link FMLNetworkEvent.ClientDisconnectionFromServerEvent}）——
-     * <b>无条件全量清</b>：连接已经断了，这一整套运行期状态都属于刚刚消失的那个服务器。</li>
+     * <li>{@link #clearClosedConnection} 在连接关闭或被替换时清理旧连接。</li>
      * </ul>
-     * join 路径不调用。
      * <p>
      * 清 8 项：模型连接态、远端动画查询、远端动作状态、引擎侧远端 MoLang 变量、NPC 覆盖表、
      * 宿主推送的动画剪辑表、服务端下发的授权事实（{@link ClientModelAccess#clear()}），
@@ -797,8 +792,15 @@ public class ClientEventHandler {
      */
     private static void clearClientRuntimeState() {
         ClientModelManager.clearConnectionState();
-        RequestLoadModel.clearPendingLoads();
-        com.fox.ysmu.util.TickScheduler.client().clear();
+        ClientPerfTimeline.resetForConnection();
+        OpenYsmModelSyncClient.resetLocalPlayerSelection();
+        // P3-01: the selection enqueue table is keyed by entity id and ordinary intent ids repeat, so a same-process
+        // integrated server's last send for an entity could otherwise pair with the first receive of the next
+        // connection and be reported as same-jvm. ClientModelManager's clear already reaches the sync client; this is
+        // the disconnect site's direct pairing with the timeline reset, so the two boundaries stay together.
+        SyncModelInfo.resetSendTracesForConnection();
+        com.fox.ysmu.util.TickScheduler.client()
+            .clear();
         RemotePlayerAnimationQueries.clear();
         RemotePlayerMotionStates.clear();
         RemoteAnimationVariables.clear();
@@ -826,16 +828,19 @@ public class ClientEventHandler {
         // 的注释把这条前提写得很清楚，并因此**故意不碰**渲染线程读的普通 HashMap。所以这一项不在本线程直接清，
         // 而是按本仓既有的"要碰渲染线程状态就回客户端线程"约定排队（AGENTS.md 的 Network and Threading
         // Rules）。清的是"换服务器后同一个模型 id 可能指向另一份几何"这类残留，晚一帧无影响。
-        Minecraft.getMinecraft().func_152344_a(() -> {
-            RenderUtil.clearPreviewPoseCache();
-            ModelFormExecution.clear();
-            // The HUD paperdoll's FBO is GL state (a colour texture + a depth renderbuffer + the framebuffer itself),
-            // so it belongs on this queue for the same reason: FboCache#delete issues GL deletes, and this method runs
-            // on the Netty thread or the integrated server's thread. Nothing else frees that cache - it is a
-            // client-wide static - so without this line one full-size framebuffer stayed allocated for the whole
-            // process after leaving a server (~16.6 MB at 1920x1080, ~66 MB at 3840x2160).
-            hudPreviewCache.delete();
-        });
+        Minecraft.getMinecraft()
+            .func_152344_a(() -> {
+                RenderUtil.clearPreviewPoseCache();
+                ModelFormExecution.clear();
+                // The HUD paperdoll's FBO is GL state (a colour texture + a depth renderbuffer + the framebuffer
+                // itself),
+                // so it belongs on this queue for the same reason: FboCache#delete issues GL deletes, and this method
+                // runs
+                // on the Netty thread or the integrated server's thread. Nothing else frees that cache - it is a
+                // client-wide static - so without this line one full-size framebuffer stayed allocated for the whole
+                // process after leaving a server (~16.6 MB at 1920x1080, ~66 MB at 3840x2160).
+                hudPreviewCache.delete();
+            });
         // CU-10 闭环：清掉 AnimationManager 里两个不会自然释放的 per-player 进度表。
         AnimationManager.clearPlayerState();
         // 防滑步的平滑倍速同样按玩家 UUID 保存，是同一类不会自然释放的 per-player 状态：不清的话
@@ -848,17 +853,14 @@ public class ClientEventHandler {
         // stale owner table alive across the next join.
         YSMSoundManager.clear();
         // The once-per-session welcome flag belongs to the session that just ended, so the next join shows the
-        // message again - the state the reference's own field comment ("this session", client/ClientEventHandler.java:53)
+        // message again - the state the reference's own field comment ("this session",
+        // client/ClientEventHandler.java:53)
         // describes but never implements, because it never writes the field false. See the field's javadoc.
         setWelcomeShown(false);
         // D1: the roulette's movement lock is a per-session client preference, so a disconnect/new world drops it
         // instead of leaving the next session locked. Upstream keeps it in a static with no reset at all.
         WheelAnimationLock.reset();
     }
-
-    /** Upstream's two built-in model ids ({@code VanillaPlayerRenderEvent.java:21-22}). */
-    private static final String VANILLA_STEVE = "misc/2_steve";
-    private static final String VANILLA_ALEX = "misc/1_alex";
 
     /**
      * Whether {@code modelId} is one of the built-in models that draw the player's own Minecraft skin.
@@ -875,14 +877,11 @@ public class ClientEventHandler {
      * {@link #shouldShowWelcome()}.
      */
     static boolean isVanillaPlayer(@Nullable ResourceLocation modelId) {
-        if (modelId == null) {
-            return false;
-        }
-        String path = ModelIdUtil.getModelDisplayName(modelId);
-        return VANILLA_STEVE.equals(path) || VANILLA_ALEX.equals(path) || "steve".equals(path) || "alex".equals(path);
+        return VanillaPlayerSkin.forModel(modelId) != null;
     }
 
     private static final class PlayerPreviousRotationSnapshot {
+
         private final float prevRenderYawOffset;
         private final float prevRotationYaw;
         private final float prevRotationPitch;

@@ -3,6 +3,8 @@ package com.eliotlash.mclib.math.functions.utility;
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 
+import software.bernie.geckolib3.core.molang.MolangMath;
+
 public class HermiteBlend extends Function {
 
     public java.util.Random random;
@@ -21,7 +23,6 @@ public class HermiteBlend extends Function {
     @Override
 
     public double get() {
-        double min = Math.ceil(this.getArg(0));
-        return Math.floor(3.0 * Math.pow(min, 2.0) - 2.0 * Math.pow(min, 3.0));
+        return MolangMath.hermiteBlend((float) this.getArg(0));
     }
 }

@@ -7,9 +7,64 @@ import net.minecraft.network.NetHandlerPlayServer;
 import net.minecraft.network.NetworkManager;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.ResourceLocation;
+import net.minecraft.world.WorldServer;
 
 import com.fox.ysmu.Tags;
-import com.fox.ysmu.network.message.*;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
+import com.fox.ysmu.network.message.C2SCompleteFeedback17;
+import com.fox.ysmu.network.message.C2SConfigAction;
+import com.fox.ysmu.network.message.C2SModelSyncPayload17;
+import com.fox.ysmu.network.message.C2SMolangSync;
+import com.fox.ysmu.network.message.C2SOpenYsmCacheRequest;
+import com.fox.ysmu.network.message.C2SRoamingChanges;
+import com.fox.ysmu.network.message.C2SUploadModelFile;
+import com.fox.ysmu.network.message.C2SVersionCheck17;
+import com.fox.ysmu.network.message.CompleteFeedback;
+import com.fox.ysmu.network.message.HandleFile;
+import com.fox.ysmu.network.message.HandshakeMessage;
+import com.fox.ysmu.network.message.MxcAssetPacket;
+import com.fox.ysmu.network.message.OpenModelGuiMessage;
+import com.fox.ysmu.network.message.PacketEvalMolang;
+import com.fox.ysmu.network.message.PacketQueryMolangVar;
+import com.fox.ysmu.network.message.PacketResetMolang;
+import com.fox.ysmu.network.message.PresentationPacket;
+import com.fox.ysmu.network.message.PreviewPacket;
+import com.fox.ysmu.network.message.RefreshModelManage;
+import com.fox.ysmu.network.message.RequestLoadModel;
+import com.fox.ysmu.network.message.RequestServerModelInfo;
+import com.fox.ysmu.network.message.RequestSyncModel;
+import com.fox.ysmu.network.message.RevokeModelGuiGrant;
+import com.fox.ysmu.network.message.S2CConfigAction;
+import com.fox.ysmu.network.message.S2CExecuteMolang;
+import com.fox.ysmu.network.message.S2CModelGrants;
+import com.fox.ysmu.network.message.S2CModelSyncPayload17;
+import com.fox.ysmu.network.message.S2CMolangSync;
+import com.fox.ysmu.network.message.S2COpenYsmCacheFragment;
+import com.fox.ysmu.network.message.S2CPlaySound;
+import com.fox.ysmu.network.message.S2CPreviewCatalog;
+import com.fox.ysmu.network.message.S2CReloadProgress;
+import com.fox.ysmu.network.message.S2CRequestModelUpload;
+import com.fox.ysmu.network.message.S2CRoamingState;
+import com.fox.ysmu.network.message.S2CServerConfig;
+import com.fox.ysmu.network.message.S2CSetDebugOverlay;
+import com.fox.ysmu.network.message.S2CVehicleModelState;
+import com.fox.ysmu.network.message.S2CVersionCheck17;
+import com.fox.ysmu.network.message.SendModelFile;
+import com.fox.ysmu.network.message.SendModelFileChunk;
+import com.fox.ysmu.network.message.SendModelPassword;
+import com.fox.ysmu.network.message.SetModelAndTexture;
+import com.fox.ysmu.network.message.SetNpcModelAndTexture;
+import com.fox.ysmu.network.message.SetPlayAnimation;
+import com.fox.ysmu.network.message.SetStarModel;
+import com.fox.ysmu.network.message.SetWelcomeConfig;
+import com.fox.ysmu.network.message.ShowBufferInfo;
+import com.fox.ysmu.network.message.SyncGamePath;
+import com.fox.ysmu.network.message.SyncModelFiles;
+import com.fox.ysmu.network.message.SyncModelInfo;
+import com.fox.ysmu.network.message.SyncNpcDataMessage;
+import com.fox.ysmu.network.message.SyncPlayerMotionState;
+import com.fox.ysmu.network.message.SyncStarModels;
+import com.fox.ysmu.network.message.UpdateNpcDataMessage;
 
 import cpw.mods.fml.common.network.NetworkRegistry;
 import cpw.mods.fml.common.network.simpleimpl.IMessage;
@@ -108,28 +163,57 @@ public final class NetworkHandler {
      * Nothing existing is renumbered or reused.</li>
      * </ul>
      */
-    public static final int NETWORK_PROTOCOL = 13;
+    // 14 preserves source-origin semantics in baked model info; older peers ignore this compatibility level.
+    // 15 adds clientbound reload progress (42); older clients must fail the handshake before receiving it.
+    // 16 scopes model selection and roaming reports to one producer intent; roaming supports 128 fields.
+    // 17 adds preview query, admission, transfer, results and presentation messages (43/106), the LOCAL
+    // negotiation bit (97), runtime permissions (44) and model-session retirement (45).
+    // 18 adds on-demand OpenYSM cache requests/fragments (107/46). The initial catalog no longer sends every cache.
+    // 19 publishes default animation hashes on the shared AUTO reply (39), before either transfer channel.
+    // 20 publishes cover descriptors instead of embedding images in packet 03. Display requests use pages (108/47).
+    // Each model may advertise a direct MXC identity for metadata and named chunk pages (109/48).
+    // Strictly restricted entries receive only preview keys after their catalog is published (49).
+    // RequestSyncModel (2) advertises permitted legacy cache identities and SyncModelFiles (0)
+    // returns only verified hits. Both encode a count followed by fixed 16-byte digests.
+    // SyncPlayerUpdates carries model audio. SetModelAndTexture carries the roaming dictionary and
+    // initial values, and S2CRoamingState echoes the model-selection intent.
+    // S2CServerConfig carries model path exclusions. S2CModelGrants carries the strict runtime policy.
+    public static final int NETWORK_PROTOCOL = 20;
+    private static final int CLIENTBOUND_PREVIEW = 43;
+    private static final int CLIENTBOUND_RUNTIME_PERMISSION = 44;
+    private static final int CLIENTBOUND_SESSION_CLOSED = 45;
+    private static final int CLIENTBOUND_OPENYSM_CACHE_FRAGMENT = 46;
+    private static final int CLIENTBOUND_PRESENTATION = 47;
+    private static final int CLIENTBOUND_MXC_ASSET = 48;
+    private static final int CLIENTBOUND_PREVIEW_CATALOG = 49;
+    private static final int SERVERBOUND_PREVIEW = 106;
+    private static final int SERVERBOUND_OPENYSM_CACHE_REQUEST = 107;
+    private static final int SERVERBOUND_PRESENTATION = 108;
+    private static final int SERVERBOUND_MXC_ASSET = 109;
 
-    public static final SimpleNetworkWrapper CHANNEL = NetworkRegistry.INSTANCE.newSimpleChannel("ysmu_network");
+    public static final String CHANNEL_NAME = "ysmu_network";
+    private static final NetworkTrace.Channel NETWORK = new NetworkTrace.Channel(CHANNEL_NAME);
+    public static final SimpleNetworkWrapper CHANNEL = NETWORK;
+    private static final int CLIENTBOUND_RELOAD_PROGRESS = 42;
 
     // Packet ids are part of the wire protocol. Add new ids; do not renumber existing ones.
     //
     // N-10 note (read before touching any packet):
-    //  * A packet whose fromBytes()/onMessage() throws is NOT ignored. FMLProxyPacket.processPacket catches
-    //    Throwable and calls NetworkDispatcher.rejectHandshake -> kickWithMessage, so a malformed payload or an
-    //    unknown discriminator disconnects the player. Every decoder therefore validates lengths against
-    //    readableBytes() and soft-fails (drop the packet + warn) instead of throwing, and every handler body is
-    //    wrapped in try/catch. SimpleNetworkWrapper does no version negotiation (see NETWORK_PROTOCOL above).
-    //  * 1.7.10's cpw.mods.fml.common.network.ByteBufUtils#writeUTF8String writes a **VarInt** length
-    //    (build/rfg/minecraft-src/java/.../ByteBufUtils.java:130-136), not the short 1.8+ uses. Hand-written decoders
-    //    must read `readVarInt(..., 2)` (C2SConfigAction#readString); a getUnsignedShort reader silently fails every
-    //    packet on the first string field and the handler then drops it as "undecodable" - that exact mismatch made
-    //    every model-settings click a no-op in the phase78 first build. Pair every writeUTF8String with
-    //    readUTF8String, or with a reader shaped like the same VarInt.
-    //  * DeferredWork only protects the body of a handler that explicitly hops to the game thread
-    //    (HandshakeMessage / OpenModelGuiMessage / SetModelAndTexture / SetNpcModelAndTexture); it does not cover
-    //    fromBytes() and it does not cover handlers that run inline, so it is not a substitute for the soft-fail
-    //    and try/catch rules.
+    // * A packet whose fromBytes()/onMessage() throws is NOT ignored. FMLProxyPacket.processPacket catches
+    // Throwable and calls NetworkDispatcher.rejectHandshake -> kickWithMessage, so a malformed payload or an
+    // unknown discriminator disconnects the player. Every decoder therefore validates lengths against
+    // readableBytes() and soft-fails (drop the packet + warn) instead of throwing, and every handler body is
+    // wrapped in try/catch. SimpleNetworkWrapper does no version negotiation (see NETWORK_PROTOCOL above).
+    // * 1.7.10's cpw.mods.fml.common.network.ByteBufUtils#writeUTF8String writes a **VarInt** length
+    // (build/rfg/minecraft-src/java/.../ByteBufUtils.java:130-136), not the short 1.8+ uses. Hand-written decoders
+    // must read `readVarInt(..., 2)` (C2SConfigAction#readString); a getUnsignedShort reader silently fails every
+    // packet on the first string field and the handler then drops it as "undecodable" - that exact mismatch made
+    // every model-settings click a no-op in the phase78 first build. Pair every writeUTF8String with
+    // readUTF8String, or with a reader shaped like the same VarInt.
+    // * DeferredWork only protects the body of a handler that explicitly hops to the game thread
+    // (HandshakeMessage / OpenModelGuiMessage / SetModelAndTexture / SetNpcModelAndTexture); it does not cover
+    // fromBytes() and it does not cover handlers that run inline, so it is not a substitute for the soft-fail
+    // and try/catch rules.
     private static final int SERVERBOUND_SYNC_MODEL_FILES = 0;
     private static final int SERVERBOUND_SET_MODEL_AND_TEXTURE = 5;
     private static final int SERVERBOUND_SET_PLAY_ANIMATION = 7;
@@ -298,9 +382,10 @@ public final class NetworkHandler {
      */
     private static final int CLIENTBOUND_REQUEST_MODEL_UPLOAD = 38;
     /**
-     * The {@code CanSwitchModel} slice of upstream's server-config sync: the server-side switch the two client key
-     * handlers read, sent in answer to {@link com.fox.ysmu.network.message.HandshakeMessage} because 1.7.10 has no
-     * Forge config file exchange. Appended above the highest clientbound id in use (38); see
+     * The {@code CanSwitchModel} slice of upstream's server-config sync: a server-side switch retained by the client
+     * in {@code ServerSwitchState} for its key handlers and selection owner. Sent in answer to
+     * {@link com.fox.ysmu.network.message.HandshakeMessage} because 1.7.10 has no Forge config file exchange. Appended
+     * above the highest clientbound id in use (38); see
      * {@link #NETWORK_PROTOCOL} version 12. The sender is {@code HandshakeMessage.Handler}, the client half is
      * {@code client/input/ServerSwitchState}.
      */
@@ -315,12 +400,31 @@ public final class NetworkHandler {
     private static final int CLIENTBOUND_EXECUTE_MOLANG = 40;
 
     public static void init() {
+        // ModelSystem.java:65-76 reads the builtin contract at startup. Materialize our packaged 1.7
+        // animation table before registration so the first handshake never parses clips on the Netty thread.
+        DefaultAnimationProfile.currentSummary();
         registerServerboundMessages();
         registerClientboundMessages();
         initBukkit();
+        NETWORK.observe(CHANNEL_NAME);
     }
 
     private static void registerServerboundMessages() {
+        CHANNEL.registerMessage(
+            MxcAssetPacket.Request.Handler.class,
+            MxcAssetPacket.Request.class,
+            SERVERBOUND_MXC_ASSET,
+            Side.SERVER);
+        CHANNEL.registerMessage(
+            PresentationPacket.ServerboundHandler.class,
+            PresentationPacket.Serverbound.class,
+            SERVERBOUND_PRESENTATION,
+            Side.SERVER);
+        CHANNEL.registerMessage(
+            PreviewPacket.ServerboundHandler.class,
+            PreviewPacket.Serverbound.class,
+            SERVERBOUND_PREVIEW,
+            Side.SERVER);
         CHANNEL.registerMessage(
             SyncModelFiles.Handler.class,
             SyncModelFiles.class,
@@ -336,11 +440,8 @@ public final class NetworkHandler {
             SetPlayAnimation.class,
             SERVERBOUND_SET_PLAY_ANIMATION,
             Side.SERVER);
-        CHANNEL.registerMessage(
-            SetStarModel.Handler.class,
-            SetStarModel.class,
-            SERVERBOUND_SET_STAR_MODEL,
-            Side.SERVER);
+        CHANNEL
+            .registerMessage(SetStarModel.Handler.class, SetStarModel.class, SERVERBOUND_SET_STAR_MODEL, Side.SERVER);
         CHANNEL.registerMessage(
             C2SModelSyncPayload17.Handler.class,
             C2SModelSyncPayload17.class,
@@ -392,14 +493,50 @@ public final class NetworkHandler {
             RefreshModelManage.class,
             SERVERBOUND_REFRESH_MODEL_MANAGE,
             Side.SERVER);
+        CHANNEL.registerMessage(HandleFile.Handler.class, HandleFile.class, SERVERBOUND_HANDLE_FILE, Side.SERVER);
         CHANNEL.registerMessage(
-            HandleFile.Handler.class,
-            HandleFile.class,
-            SERVERBOUND_HANDLE_FILE,
+            C2SOpenYsmCacheRequest.Handler.class,
+            C2SOpenYsmCacheRequest.class,
+            SERVERBOUND_OPENYSM_CACHE_REQUEST,
             Side.SERVER);
     }
 
     private static void registerClientboundMessages() {
+        CHANNEL.registerMessage(
+            RuntimePermissionPublication.Handler.class,
+            RuntimePermissionPublication.class,
+            CLIENTBOUND_RUNTIME_PERMISSION,
+            Side.CLIENT);
+        CHANNEL.registerMessage(
+            RuntimePermissionPublication.Closed.Handler.class,
+            RuntimePermissionPublication.Closed.class,
+            CLIENTBOUND_SESSION_CLOSED,
+            Side.CLIENT);
+        CHANNEL.registerMessage(
+            S2COpenYsmCacheFragment.Handler.class,
+            S2COpenYsmCacheFragment.class,
+            CLIENTBOUND_OPENYSM_CACHE_FRAGMENT,
+            Side.CLIENT);
+        CHANNEL.registerMessage(
+            S2CPreviewCatalog.Handler.class,
+            S2CPreviewCatalog.class,
+            CLIENTBOUND_PREVIEW_CATALOG,
+            Side.CLIENT);
+        CHANNEL.registerMessage(
+            MxcAssetPacket.Response.Handler.class,
+            MxcAssetPacket.Response.class,
+            CLIENTBOUND_MXC_ASSET,
+            Side.CLIENT);
+        CHANNEL.registerMessage(
+            PresentationPacket.ClientboundHandler.class,
+            PresentationPacket.Clientbound.class,
+            CLIENTBOUND_PRESENTATION,
+            Side.CLIENT);
+        CHANNEL.registerMessage(
+            PreviewPacket.ClientboundHandler.class,
+            PreviewPacket.Clientbound.class,
+            CLIENTBOUND_PREVIEW,
+            Side.CLIENT);
         // phase78: one authorized typed config action. Replaces the deleted raw-expression id 36 (see
         // CLIENTBOUND_CONFIG_ACTION); its consumer is client/roaming/ConfigActionRuntime.
         CHANNEL.registerMessage(
@@ -477,11 +614,7 @@ public final class NetworkHandler {
             CLIENTBOUND_ROAMING_STATE,
             Side.CLIENT);
         // A-17: the client half of /ysm playsound. See CLIENTBOUND_PLAY_SOUND above for why the server forwards.
-        CHANNEL.registerMessage(
-            S2CPlaySound.Handler.class,
-            S2CPlaySound.class,
-            CLIENTBOUND_PLAY_SOUND,
-            Side.CLIENT);
+        CHANNEL.registerMessage(S2CPlaySound.Handler.class, S2CPlaySound.class, CLIENTBOUND_PLAY_SOUND, Side.CLIENT);
         // The Molang debug-overlay cluster. See the id constants above for the reference branch they come from and
         // why the ids were free; each handler is a no-op while Config.DEBUG_MOLANG_OVERLAY is off.
         CHANNEL.registerMessage(
@@ -505,11 +638,8 @@ public final class NetworkHandler {
             CLIENTBOUND_SET_DEBUG_OVERLAY,
             Side.CLIENT);
         // The /ysm subcommand packets. See CLIENTBOUND_SYNC_GAME_PATH above for the ids and why they are appended.
-        CHANNEL.registerMessage(
-            SyncGamePath.Handler.class,
-            SyncGamePath.class,
-            CLIENTBOUND_SYNC_GAME_PATH,
-            Side.CLIENT);
+        CHANNEL
+            .registerMessage(SyncGamePath.Handler.class, SyncGamePath.class, CLIENTBOUND_SYNC_GAME_PATH, Side.CLIENT);
         CHANNEL.registerMessage(
             SetWelcomeConfig.Handler.class,
             SetWelcomeConfig.class,
@@ -527,11 +657,8 @@ public final class NetworkHandler {
             CLIENTBOUND_VEHICLE_MODEL_STATE,
             Side.CLIENT);
         // The authorization facts. See CLIENTBOUND_MODEL_GRANTS above for the id and the protocol bump.
-        CHANNEL.registerMessage(
-            S2CModelGrants.Handler.class,
-            S2CModelGrants.class,
-            CLIENTBOUND_MODEL_GRANTS,
-            Side.CLIENT);
+        CHANNEL
+            .registerMessage(S2CModelGrants.Handler.class, S2CModelGrants.class, CLIENTBOUND_MODEL_GRANTS, Side.CLIENT);
         // phase55: the /ysm upload request. See CLIENTBOUND_REQUEST_MODEL_UPLOAD above.
         CHANNEL.registerMessage(
             S2CRequestModelUpload.Handler.class,
@@ -568,20 +695,17 @@ public final class NetworkHandler {
             C2SMolangSync.class,
             SERVERBOUND_EMIT_MOLANG_SYNC,
             Side.SERVER);
-        CHANNEL.registerMessage(
-            SyncNpcDataMessage.Handler.class,
-            SyncNpcDataMessage.class,
-            SYNC_NPC_DATA,
-            Side.CLIENT);
+        CHANNEL.registerMessage(SyncNpcDataMessage.Handler.class, SyncNpcDataMessage.class, SYNC_NPC_DATA, Side.CLIENT);
         CHANNEL.registerMessage(
             UpdateNpcDataMessage.Handler.class,
             UpdateNpcDataMessage.class,
             UPDATE_NPC_DATA,
             Side.CLIENT);
+        CHANNEL.registerMessage(S2CMolangSync.Handler.class, S2CMolangSync.class, CLIENTBOUND_MOLANG_SYNC, Side.CLIENT);
         CHANNEL.registerMessage(
-            S2CMolangSync.Handler.class,
-            S2CMolangSync.class,
-            CLIENTBOUND_MOLANG_SYNC,
+            S2CReloadProgress.Handler.class,
+            S2CReloadProgress.class,
+            CLIENTBOUND_RELOAD_PROGRESS,
             Side.CLIENT);
     }
 
@@ -598,37 +722,38 @@ public final class NetworkHandler {
     }
 
     /**
-     * Sends a message to every client that could see {@code entity}, the entity's own client included when it is a
-     * player. Used by the roaming channel so a settings change reaches exactly the clients that render that player.
+     * ServerModelService.java:284-306,342-346. The observer set belongs to the world's tracker.
+     * Forge EntityTracker.java:354-360 returns an empty set before the subject starts being tracked.
+     * An owner directive carries an instance binding and must never be sent to observers.
      */
-    public static void sendToTrackingPlayers(IMessage message, Entity entity, double range) {
-        if (message == null || entity == null || entity.worldObj == null) {
-            return;
+    public static void sendTrackedState(IMessage message, Entity subject, boolean includeOwner) {
+        if (message == null || subject == null || !(subject.worldObj instanceof WorldServer world)) return;
+        for (EntityPlayer viewer : world.getEntityTracker()
+            .getTrackingPlayers(subject)) {
+            if (viewer != subject && viewer instanceof EntityPlayerMP player && ModelSession.active(player))
+                CHANNEL.sendTo(message, player);
         }
-        CHANNEL.sendToAllAround(
-            message,
-            new NetworkRegistry.TargetPoint(entity.dimension, entity.posX, entity.posY, entity.posZ, range));
+        if (includeOwner && subject instanceof EntityPlayerMP owner && ModelSession.active(owner))
+            CHANNEL.sendTo(message, owner);
+    }
+
+    public static void sendToTrackingPlayers(IMessage message, Entity entity, double range) {
+        sendToActivePlayersAround(message, entity, null, range);
     }
 
     /**
      * The same broadcast as {@link #sendToTrackingPlayers}, minus one player - the sender of a request whose own
      * client has already applied the same change locally.
      *
-     * <p><b>Why this cannot be {@code sendToAllAround}.</b> 1.7.10's FML has no exclusion: the target type has five
+     * <p>
+     * <b>Why this cannot be {@code sendToAllAround}.</b> 1.7.10's FML has no exclusion: the target type has five
      * fields and no "except" field ({@code NetworkRegistry.TargetPoint}, {@code NetworkRegistry.java:82-104}), and
      * {@code FMLOutboundHandler.ALLAROUNDPOINT.selectNetworks} walks the whole {@code playerEntityList} with no
      * exclusion branch ({@code FMLOutboundHandler.java:189-209}). The sender's own squared distance to its own
      * position is 0, which passes the range test at {@code :201}, so the sender is always a recipient of
      * {@code sendToAllAround}. The exclusion therefore has to happen here, one {@code CHANNEL.sendTo} per recipient,
-     * with {@link TrackingRecipients} reproducing FML's two selection rules. The shared
-     * {@link #sendToTrackingPlayers} is deliberately left untouched: the roaming, NPC and vehicle broadcasts rely on
-     * including the entity's own player, which is what the reference does.
-     *
-     * <p><b>First use was the roulette-expression echo</b> ({@code C2SSubmitRouletteExpression.Handler}), where the
-     * sender's client must not execute the program twice. phase78 deleted that packet (the wire no longer carries
-     * MoLang source; see {@link #NETWORK_PROTOCOL} version 13), so this helper currently has no production caller. It
-     * is kept with its measured FML behaviour for the next broadcast that genuinely needs an exclusion - a future
-     * sender that already applied the change locally - rather than letting that caller re-derive the platform rules.
+     * with {@link TrackingRecipients} reproducing FML's two selection rules. Both paths apply the same connection
+     * admission check, while {@link #sendToTrackingPlayers} includes the subject.
      *
      * @param excluded the player who must not receive the message; {@code null} means "nobody to exclude", which
      *                 would make this a plain {@code sendToAllAround} and is treated as a programming error by the
@@ -636,16 +761,20 @@ public final class NetworkHandler {
      */
     public static void sendToTrackingPlayersExcept(IMessage message, Entity tracked, EntityPlayerMP excluded,
         double range) {
-        if (message == null || tracked == null || tracked.worldObj == null || excluded == null) {
+        if (excluded != null) sendToActivePlayersAround(message, tracked, excluded, range);
+    }
+
+    private static void sendToActivePlayersAround(IMessage message, Entity tracked, EntityPlayerMP excluded,
+        double range) {
+        if (message == null || tracked == null || tracked.worldObj == null) {
             return;
         }
         MinecraftServer server = MinecraftServer.getServer();
         if (server == null || server.getConfigurationManager() == null) {
             return;
         }
-        // Same point, same rule, same dimension test as sendToTrackingPlayers above and as FML's own selection.
-        for (EntityPlayerMP player : TrackingRecipients
-            .excludingSender(excluded, server.getConfigurationManager().playerEntityList)) {
+        for (EntityPlayerMP player : server.getConfigurationManager().playerEntityList) {
+            if (player == excluded || !ModelSession.active(player)) continue;
             if (TrackingRecipients.withinTargetPoint(
                 tracked.dimension,
                 tracked.posX,
@@ -689,12 +818,7 @@ public final class NetworkHandler {
         if (entity != null && entity.worldObj != null) {
             CHANNEL.sendToAllAround(
                 message,
-                new NetworkRegistry.TargetPoint(
-                    entity.dimension,
-                    entity.posX,
-                    entity.posY,
-                    entity.posZ,
-                    128.0D));
+                new NetworkRegistry.TargetPoint(entity.dimension, entity.posX, entity.posY, entity.posZ, 128.0D));
             return;
         }
         CHANNEL.sendToAll(message);
@@ -717,7 +841,8 @@ public final class NetworkHandler {
         if (manager.isLocalChannel()) {
             return true;
         }
-        return manager.channel() != null && manager.channel().isWritable();
+        return manager.channel() != null && manager.channel()
+            .isWritable();
     }
 
     /** N-08: whether the connection is still open, used to tell "buffer full" from "player gone". */

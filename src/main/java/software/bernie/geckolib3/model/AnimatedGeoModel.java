@@ -45,6 +45,12 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
         }
     }
 
+    protected static double animationTime(AnimationData manager) {
+        Minecraft client = Minecraft.getMinecraft();
+        return !client.isGamePaused() || manager.shouldPlayWhilePaused ? manager.tick + client.timer.renderPartialTicks
+            : manager.tick;
+    }
+
     @Override
     public void setLivingAnimations(T entity, Integer uniqueID, @Nullable AnimationEvent customPredicate) {
         // Each animation has it's own collection of animations (called the
@@ -59,12 +65,7 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
                 .bus()
                 .register(ticker);
         }
-        if (!Minecraft.getMinecraft()
-            .isGamePaused() || manager.shouldPlayWhilePaused) {
-            seekTime = manager.tick + Minecraft.getMinecraft().timer.renderPartialTicks;
-        } else {
-            seekTime = manager.tick;
-        }
+        seekTime = animationTime(manager);
 
         AnimationEvent<T> predicate;
         if (customPredicate == null) {
@@ -80,7 +81,7 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
         }
 
         predicate.animationTick = seekTime;
-        animationProcessor.preAnimationSetup(predicate.getAnimatable(), seekTime);
+        preAnimationSetup(manager, predicate);
         // 上游把"这一帧是不是不可变"解析在 animatable 身上（AnimatableEntity:452-454 的 resolveRenderContext →
         // :456-461 的白名单），但它有两条声明路径，本仓两条都留：animatable 自己声明（本仓的
         // CustomGuiPlayerEntity 按上游 client/gui/CustomGuiPlayerEntity.java:43-46 答 true），或者调用方直接
@@ -88,9 +89,8 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
         // RenderContext.levelImmutable() 直接交给 update(float,RenderContext)，根本不过 resolveRenderContext）。
         // 两条都不声明就是 false，也就是这个类型出现之前的老路径。
         RenderContext renderContext = predicate.getRenderContext();
-        boolean immutable = renderContext.immutable()
-            || predicate.getAnimatable()
-                .determineImmutableContext(renderContext);
+        boolean immutable = renderContext.immutable() || predicate.getAnimatable()
+            .determineImmutableContext(renderContext);
         ImmutableFramePose immutableFrame = manager.immutableFrame;
         if (!this.animationProcessor.getModelRendererList()
             .isEmpty()) {
@@ -125,6 +125,10 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
         }
     }
 
+    protected void preAnimationSetup(AnimationData manager, AnimationEvent<?> event) {
+        animationProcessor.preAnimationSetup(event.getAnimatable(), event.getAnimationTick());
+    }
+
     @Override
     public AnimationProcessor getAnimationProcessor() {
         return this.animationProcessor;
@@ -151,6 +155,11 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
         if (model == null) {
             throw new GeoModelException(location, "Could not find model.");
         }
+        return useModel(model);
+    }
+
+    /** PreviewRenderHost.java:41-66. A borrowed preview must select bones without publishing to the global cache. */
+    protected final GeoModel useModel(GeoModel model) {
         if (model != currentModel) {
             // 命中骨骼登记缓存时只换引用：预览页十几个模型轮流用同一个模型实例，
             // 旧实现每次切换都要清空 + 递归重走整棵骨骼树 + 重存初始快照。
@@ -171,7 +180,8 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
     /**
      * 资源框架释放这份几何（{@code ReleaseMode.DROP_HEAP}，见 {@code GeoModelProvider}）时调用。
      *
-     * <p>两件事：让处理器丢掉骨骼登记；清掉 {@link #currentModel} 对它的强引用 ——
+     * <p>
+     * 两件事：让处理器丢掉骨骼登记；清掉 {@link #currentModel} 对它的强引用 ——
      * 后者只被赋新值、从不置空，于是"最后渲染过的那份几何"即使被淘汰也永远释放不掉
      * （骨骼表引用的 cube 几何跟着一起留）。释放后若再次渲染到该模型，取到的是重新解析出的
      * 新对象，会正常重建。

@@ -2,7 +2,6 @@ package com.fox.ysmu.network.message;
 
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.Map;
 
 import javax.annotation.Nullable;
@@ -15,42 +14,23 @@ import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.eep.ExtendedRoamingVariables;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.roaming.ModelRoamingLimits;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
-import cpw.mods.fml.common.network.ByteBufUtils;
 import cpw.mods.fml.common.network.simpleimpl.IMessage;
 import cpw.mods.fml.common.network.simpleimpl.IMessageHandler;
 import cpw.mods.fml.common.network.simpleimpl.MessageContext;
 import io.netty.buffer.ByteBuf;
 
 /**
- * 客户端 → 服务端：本地玩家某个模型命名空间的 roaming 变量上报，语义是上游 {@code PlayerStateReport.roaming}
- * （{@code tmp/YesSteveModel-dev-1.20} 的 {@code network/protocol/player_state.proto:6-13,45-49}；移植把它的 roaming
- * 段单独装进一个 {@code SimpleNetworkWrapper} 报文，理由见契约 §8 第 1 条）。
- *
- * <p><b>布局（NETWORK_PROTOCOL 13 起）。</b>变量名是<b>后缀</b>（{@code car}，不带 {@code v.roaming.}），与上游
- * wire 一致；值用 float32，与上游 {@code RoamingState.variables[].value} 一致：</p>
- *
- * <pre>
- * int modelKey, byte mode(0=DELTA,1=FULL), unsigned short count, count × [UTF8 suffix, float value]
- * </pre>
- *
- * <p><b>mode。</b>{@link S2CRoamingState#MODE_FULL FULL} = 整命名空间替换（{@code count=0} 表示清空）；
- * {@link S2CRoamingState#MODE_DELTA DELTA} = 合并。首条必须是 FULL，DELTA 只有在本连接该 modelKey 已有被接受的
- * FULL baseline 后才收（上游 {@code ServerModelSession.acceptPlayerStateReport}，{@code
- * model/session/server/ServerModelSession.java:98-119}）。旧布局里"零条 DELTA = 请把权威值发给我"是移植特有语义，
- * phase78 已删除：baseline 改由服务端在登录/换模型/维度克隆时主动推 FULL。</p>
- *
- * <p><b>服务端校验（照上游 {@code PlayerStateHandler.applyReport}，{@code
- * network/forge/PlayerStateHandler.java:150-240,271-286}）。</b>主体必须是发送者自己的当前模型；modelKey 必须等于
- * 该模型内容哈希派生的 roaming key；名字后缀非空、UTF-8 ≤32 字节、无控制字符、不重复；值有限；条数 ≤64；
- * DELTA 需要已接受的 FULL baseline。任何一步失败都静默丢弃（最多 debug 日志），handler 体包在 try/catch 里。</p>
+ * A report for one committed selection. SelectionCodec.java:76-84 permits only fields in its wire dictionary.
+ * The 1.7 channel still uses named pairs and an explicit full mode for resets and server-assigned selections.
  */
 public class C2SRoamingChanges implements IMessage {
 
-    /** 头：int modelKey + byte mode + short count。 */
-    private static final int HEADER_BYTES = 4 + 1 + 2;
+    private static final int HEADER_BYTES = 8 + 4 + 1 + 2;
+    private long intentId;
 
     private int modelKey;
     private byte mode = S2CRoamingState.MODE_DELTA;
@@ -73,8 +53,16 @@ public class C2SRoamingChanges implements IMessage {
 
     /** 客户端 tick 构造：{@code full} 决定 mode；{@code changes} 为空且 {@code full} 时表示清空该命名空间。 */
     public static C2SRoamingChanges of(int modelKey, boolean full, @Nullable Map<String, Double> changes) {
-        return new C2SRoamingChanges(modelKey, full ? S2CRoamingState.MODE_FULL : S2CRoamingState.MODE_DELTA, changes,
+        return new C2SRoamingChanges(
+            modelKey,
+            full ? S2CRoamingState.MODE_FULL : S2CRoamingState.MODE_DELTA,
+            changes,
             true);
+    }
+
+    public C2SRoamingChanges forIntent(long intent) {
+        intentId = intent;
+        return this;
     }
 
     public int getModelKey() {
@@ -97,86 +85,43 @@ public class C2SRoamingChanges implements IMessage {
 
     @Override
     public void fromBytes(ByteBuf buf) {
-        // N-10：解码抛异常会被 FMLProxyPacket.processPacket 变成断线，所以每个长度先与 readableBytes() 比较、
-        // 失败就静默丢弃；字段只在完整解析后赋值，半成品不会流到 handler。
-        boolean parsedHere = false;
-        int parsedKey = 0;
-        byte parsedMode = S2CRoamingState.MODE_DELTA;
-        Map<String, Double> parsedChanges = Collections.emptyMap();
+        parsed = false;
+        changes = Collections.emptyMap();
+        if (buf.readableBytes() < HEADER_BYTES) return;
         try {
-            if (buf.readableBytes() >= HEADER_BYTES) {
-                int key = buf.readInt();
-                byte mode = buf.readByte();
-                int count = buf.readUnsignedShort();
-                if ((mode == S2CRoamingState.MODE_DELTA || mode == S2CRoamingState.MODE_FULL)
-                    && count <= ModelRoamingLimits.MAX_VARIABLES_PER_MODEL) {
-                    Map<String, Double> entries = readEntries(buf, count);
-                    if (entries != null) {
-                        parsedHere = true;
-                        parsedKey = key;
-                        parsedMode = mode;
-                        parsedChanges = entries;
-                    }
-                }
-            }
-        } catch (Exception e) {
-            ysmu.LOG.warn("Ignoring malformed YSM roaming-change packet", e);
+            long intent = buf.readLong();
+            int key = buf.readInt();
+            byte type = buf.readByte();
+            if (intent <= 0 || type != S2CRoamingState.MODE_DELTA && type != S2CRoamingState.MODE_FULL) return;
+            var entries = RoamingPacket.read(buf);
+            if (entries == null || buf.isReadable()) return;
+            intentId = intent;
+            modelKey = key;
+            mode = type;
+            changes = entries;
+            parsed = true;
+        } catch (RuntimeException invalid) {
+            ysmu.LOG.warn("Ignoring malformed YSM roaming-change packet", invalid);
         }
-        this.modelKey = parsedKey;
-        this.mode = parsedMode;
-        this.changes = parsedChanges;
-        this.parsed = parsedHere;
-    }
-
-    /**
-     * 读 {@code count} 个「后缀 + float」对；缓冲不够或任一项不合规（空名、超长、控制字符、重复、值非有限）都返回
-     * {@code null} = 整包作废，而不是跳过某项——跳项会让包头 count 与实际内容语义不一致。
-     */
-    @Nullable
-    private static Map<String, Double> readEntries(ByteBuf buf, int count) {
-        Map<String, Double> parsed = new LinkedHashMap<>();
-        for (int i = 0; i < count; i++) {
-            if (buf.readableBytes() < 2) {
-                return null;
-            }
-            String suffix = ByteBufUtils.readUTF8String(buf);
-            if (buf.readableBytes() < 4) {
-                return null;
-            }
-            float value = buf.readFloat();
-            if (!ModelRoamingLimits.isAcceptableSuffix(suffix) || !ModelRoamingLimits.isAcceptableValue(value)) {
-                return null;
-            }
-            if (parsed.put(suffix, (double) value) != null) {
-                return null;
-            }
-        }
-        return parsed;
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
-        buf.writeInt(this.modelKey);
-        buf.writeByte(this.isFull() ? S2CRoamingState.MODE_FULL : S2CRoamingState.MODE_DELTA);
-        // 先过滤再写 count：count 在条目之前，跳过一项会让解码错位。
-        Map<String, Double> written = new LinkedHashMap<>();
-        if (this.changes != null) {
-            for (Map.Entry<String, Double> entry : this.changes.entrySet()) {
-                if (!ModelRoamingLimits.isAcceptableSuffix(entry.getKey()) || entry.getValue() == null
-                    || !ModelRoamingLimits.isAcceptableValue(entry.getValue())) {
-                    continue;
-                }
-                written.put(entry.getKey(), entry.getValue());
-                if (written.size() >= ModelRoamingLimits.MAX_VARIABLES_PER_MODEL) {
-                    break;
-                }
-            }
-        }
-        buf.writeShort(written.size());
-        for (Map.Entry<String, Double> entry : written.entrySet()) {
-            ByteBufUtils.writeUTF8String(buf, entry.getKey());
-            buf.writeFloat(entry.getValue().floatValue());
-        }
+        buf.writeLong(intentId);
+        buf.writeInt(modelKey);
+        buf.writeByte(mode);
+        RoamingPacket.write(buf, changes);
+    }
+
+    /**
+     * Positive intents own a dense selection dictionary. A zero-token authority assignment has no client dictionary.
+     */
+    static boolean matchesDictionary(long intent, @Nullable Map<String, Float> dictionary, Map<String, Double> changes,
+        boolean full) {
+        if (intent <= 0L) return false;
+        if (dictionary == null) return changes.isEmpty();
+        return (!full || changes.size() == dictionary.size()) && dictionary.keySet()
+            .containsAll(changes.keySet());
     }
 
     public static class Handler implements IMessageHandler<C2SRoamingChanges, IMessage> {
@@ -189,11 +134,20 @@ public class C2SRoamingChanges implements IMessage {
                     return null;
                 }
                 final int modelKey = message.modelKey;
+                final long intent = message.intentId;
                 final boolean full = message.isFull();
                 final Map<String, Double> changes = new HashMap<>(message.changes);
                 // 存档数据是普通 map、handler 跑在 Netty 线程：写操作交给服务端线程，与相邻 EEP 写入口同一约定
                 // （SetModelAndTexture / C2SConfigAction）。
-                DeferredWork.server(() -> apply(sender, modelKey, full, changes));
+                DeferredWork.server(() -> {
+                    if (!ModelSession.syncRoaming(sender) || !ServerModelManager.isCurrentConnection(sender)) return;
+                    ExtendedModelInfo selection = ExtendedModelInfo.get(sender);
+                    // PlayerStateHandler.java:133-156 and CommittedSelection.java:70-71 require a live producer.
+                    if (intent <= 0L || selection == null || selection.getSelectionIntent() != intent) {
+                        return;
+                    }
+                    apply(sender, modelKey, full, changes);
+                });
             } catch (Exception e) {
                 ysmu.LOG.warn("Ignoring malformed YSM roaming-change packet", e);
             }
@@ -219,7 +173,7 @@ public class C2SRoamingChanges implements IMessage {
                     return;
                 }
                 if (modelKey != declarations.roamingKey(modelId.toString())) {
-                    // 上游 PlayerStateHandler.validRoaming（:271-286）：modelKey 必须等于当前模型的 roaming hash。
+                    // The 1.7 channel keys the projection by the selected model content as well as by intent.
                     return;
                 }
                 if (!validChanges(changes)) {
@@ -229,12 +183,14 @@ public class C2SRoamingChanges implements IMessage {
                 if (store == null) {
                     return;
                 }
+                long intent = info.getSelectionIntent();
+                if (!matchesDictionary(intent, store.valuesIfPresent(modelKey), changes, full)) return;
                 if (full) {
                     store.replace(modelKey, changes);
-                    S2CRoamingState.acceptFullBaseline(sender.getUniqueID(), modelKey);
+                    S2CRoamingState.acceptFullBaseline(sender.getUniqueID(), modelKey, intent);
                 } else {
-                    // DELTA 之前必须有一条被完整接受的 FULL 建立 baseline（上游 ServerModelSession:98-119）。
-                    if (!S2CRoamingState.hasFullBaseline(sender.getUniqueID(), modelKey)) {
+                    // The complete selection establishes this intent and its dictionary before any patch.
+                    if (!S2CRoamingState.hasFullBaseline(sender.getUniqueID(), modelKey, intent)) {
                         return;
                     }
                     store.apply(modelKey, changes);
@@ -247,7 +203,7 @@ public class C2SRoamingChanges implements IMessage {
         }
 
         /**
-         * 服务端对消息内容的第二次校验（decoder 已经做过一次，这里按契约 §6.3 明文再确认）：条数 ≤64、后缀合规、
+         * 服务端对消息内容的第二次校验（decoder 已经做过一次，这里按契约 §6.3 明文再确认）：条数 ≤128、后缀合规、
          * 值有限。任何一项失败都整包丢弃，不做部分写入。
          */
         private static boolean validChanges(Map<String, Double> changes) {

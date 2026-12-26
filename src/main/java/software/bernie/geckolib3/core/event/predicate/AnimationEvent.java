@@ -5,6 +5,7 @@ import java.util.stream.Collectors;
 
 import software.bernie.geckolib3.core.IAnimatable;
 import software.bernie.geckolib3.core.controller.AnimationController;
+import software.bernie.geckolib3.core.controller.PlaybackCapture;
 import software.bernie.geckolib3.geo.RenderContext;
 
 public class AnimationEvent<T extends IAnimatable> {
@@ -22,6 +23,16 @@ public class AnimationEvent<T extends IAnimatable> {
      */
     private RenderContext renderContext = RenderContext.NONE;
     protected AnimationController controller;
+    private PlaybackCapture playback;
+
+    /** Borrowed by the controllers for one advance (YSM PlaybackCapture.java:8-23). */
+    public void setPlaybackCapture(PlaybackCapture capture) {
+        playback = capture;
+    }
+
+    public PlaybackCapture playback() {
+        return playback;
+    }
 
     public AnimationEvent(T animatable, float limbSwing, float limbSwingAmount, float partialTick, boolean isMoving,
         List<Object> extraData) {

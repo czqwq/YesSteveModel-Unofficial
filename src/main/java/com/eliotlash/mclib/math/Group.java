@@ -12,8 +12,11 @@ public class Group implements IValue, Serializable {
         this.value = value;
     }
 
-    @Override
+    public IValue expression() {
+        return value;
+    }
 
+    @Override
     public double get() {
         return this.value.get();
     }

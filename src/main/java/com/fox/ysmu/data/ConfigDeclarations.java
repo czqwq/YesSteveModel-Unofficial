@@ -44,6 +44,9 @@ public final class ConfigDeclarations {
      */
     public String sha256 = "";
 
+    /** The identity published in the catalog. May be a versioned author ID rather than a hash. */
+    public String stableModelId = "";
+
     /** 声明顺序的 button 列表，顺序与模型 {@code ysm.json} 的 {@code extra_animation_buttons} 一致。 */
     public List<Button> buttons = new ArrayList<>();
 
@@ -74,6 +77,7 @@ public final class ConfigDeclarations {
             return declarations;
         }
         declarations.sha256 = values.sha256 == null ? "" : values.sha256;
+        declarations.stableModelId = values.stableModelId == null ? "" : values.stableModelId;
         if (values.buttons == null) {
             return declarations;
         }

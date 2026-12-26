@@ -1,40 +1,41 @@
 package com.fox.ysmu.util;
 
 import java.util.Collections;
-import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
-import com.fox.ysmu.Config;
-import com.fox.ysmu.client.audio.YSMSoundManager;
-import com.fox.ysmu.client.gui.ModelPreviewAnimationState;
-import com.fox.ysmu.client.gui.ModelPreviewRegistry;
-import net.geckominecraft.client.renderer.GlStateManager;
+
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.OpenGlHelper;
-import net.minecraft.client.renderer.RenderBlocks;
 import net.minecraft.client.renderer.RenderHelper;
 import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.item.EntityBoat;
+import net.minecraft.entity.passive.EntityHorse;
+import net.minecraft.entity.passive.EntityPig;
 import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.init.Blocks;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.MathHelper;
 import net.minecraft.util.ResourceLocation;
-import org.joml.Quaternionf;
+
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
-import org.lwjgl.util.vector.Quaternion;
+
+import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.animation.AnimationRegister;
+import com.fox.ysmu.client.animation.molang.MolangFrameContext;
+import com.fox.ysmu.client.animation.molang.PackUserFunctions;
+import com.fox.ysmu.client.audio.YSMSoundManager;
 import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
-import com.fox.ysmu.client.model.CustomPlayerModel;
+import com.fox.ysmu.client.gui.ModelPreviewAnimationState;
+import com.fox.ysmu.client.gui.ModelPreviewRegistry;
+import com.fox.ysmu.client.particle.ParticleEffectUtil;
+import com.fox.ysmu.client.preview.DetachedPreviewTarget;
 import com.fox.ysmu.client.render.ModelPoseSnapshot;
 import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
-import com.fox.ysmu.compat.Axis;
 import com.fox.ysmu.compat.BackhandCompat;
-import com.fox.ysmu.compat.Utils;
-import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.ysmu;
-import software.bernie.geckolib3.core.IAnimatable;
+
 import software.bernie.geckolib3.core.IAnimatableModel;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.core.processor.IBone;
@@ -92,10 +93,7 @@ public final class RenderUtil {
                 GUI_LIGHTMAP_BRIGHTNESS);
             renderAction.run();
         } finally {
-            OpenGlHelper.setLightmapTextureCoords(
-                OpenGlHelper.lightmapTexUnit,
-                state.brightnessX,
-                state.brightnessY);
+            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, state.brightnessX, state.brightnessY);
             setLightmapTextureEnabled(state.lightmapTextureEnabled);
             setEnabled(GL12.GL_RESCALE_NORMAL, state.rescaleNormalEnabled);
             setEnabled(GL11.GL_COLOR_MATERIAL, state.colorMaterialEnabled);
@@ -147,220 +145,161 @@ public final class RenderUtil {
         }
     }
 
+    /**
+     * Compatibility entry for earlier callers. The actual texture screen keeps its own preview across frames.
+     * RenderUtil.java:80-181 in upstream 9f11443 uses a detached player for the entire view.
+     */
     public static void renderTextureScreenEntity(float pPosX, float pPosY, float pScale, float pitch, float yaw,
         EntityPlayer player, ResourceLocation modelId, ResourceLocation textureId, boolean showGround,
         Consumer<CustomPlayerEntity> consumer) {
-        if (player == null) {
-            return;
-        }
+        if (player == null || Minecraft.getMinecraft().theWorld == null) return;
+        var preview = new CustomGuiPlayerEntity();
         try {
-            IAnimatable animatable = AnimatableCacheUtil.TEXTURE_GUI_CACHE.get(modelId, CustomPlayerEntity::new);
-            if (animatable instanceof CustomPlayerEntity entity) {
-                consumer.accept(entity);
+            consumer.accept(preview);
+            renderTextureScreenEntity(
+                pPosX,
+                pPosY,
+                pScale,
+                pitch,
+                yaw,
+                player,
+                modelId,
+                textureId,
+                showGround,
+                preview,
+                Minecraft.getMinecraft().timer.renderPartialTicks);
+        } finally {
+            preview.close();
+        }
+    }
 
-                entity.setMainModel(ModelIdUtil.getMainId(modelId));
-                entity.setTexture(textureId);
+    public static void renderTextureScreenEntity(float x, float y, float scale, float pitch, float yaw,
+        EntityPlayer owner, ResourceLocation modelId, ResourceLocation textureId, boolean showGround,
+        CustomGuiPlayerEntity preview, float partialTick) {
+        if (owner == null || Minecraft.getMinecraft().theWorld == null) return;
+        preview.prepare(owner, modelId);
+        preview.setTexture(textureId);
+        EntityPlayer player = preview.getQueryPlayer();
+        // This stand-in belongs only to the texture screen. Never change the live player's pose or inventory.
+        player.prevRenderYawOffset = player.renderYawOffset = -yaw;
+        player.prevRotationYaw = player.rotationYaw = 180;
+        player.prevRotationPitch = player.rotationPitch = 0;
+        player.prevRotationYawHead = player.rotationYawHead = -yaw;
+        player.setSneaking(preview.hasPreviewAnimation("sneak") || preview.hasPreviewAnimation("sneaking"));
 
-                GlStateManager.pushMatrix();
-                GlStateManager.matrixMode(GL11.GL_MODELVIEW);
-                GlStateManager.translate(pPosX, pPosY, 1050.0D);
-                GlStateManager.scale(1.0F, 1.0F, -1.0F);
-
-                GlStateManager.pushMatrix();
-                GlStateManager.translate(0.0D, 0.0D, 1000.0D);
-                GlStateManager.scale(pScale, pScale, pScale);
-                GlStateManager.translate(0, 0.8, 0);
-                Quaternionf zp = Axis.ZP.rotationDegrees(180.0F);
-                Quaternionf xp = Axis.XP.rotationDegrees(-10 + pitch);
-                zp.mul(xp);
-                GlStateManager.rotate(j2l(zp)); // poseStack.mulPose
-
-                // 保存玩家原始状态
-                float yBodyRot = player.renderYawOffset;
-                float yRot = player.rotationYaw;
-                float xRot = player.rotationPitch;
-                float yHeadRotO = player.prevRotationYawHead;
-                float yHeadRot = player.rotationYawHead;
-                //Pose pose = player.getPose();
-
-                // 修改玩家状态用于渲染
-                player.renderYawOffset = -yaw;
-                player.rotationYaw = 180; // setYRot
-                player.rotationPitch = 0; // setXRot
-                player.rotationYawHead = player.rotationYaw;
-                player.prevRotationYawHead = player.rotationYaw;
-
+        GL11.glPushAttrib(
+            GL11.GL_ENABLE_BIT | GL11.GL_CURRENT_BIT
+                | GL11.GL_LIGHTING_BIT
+                | GL11.GL_DEPTH_BUFFER_BIT
+                | GL11.GL_COLOR_BUFFER_BIT
+                | GL11.GL_POLYGON_BIT);
+        GL11.glPushMatrix();
+        CustomPlayerRenderer.beginPreviewRender(RenderContext.inventoryPass());
+        YSMSoundManager.setPreviewRendering(true);
+        try {
+            GL11.glEnable(GL11.GL_DEPTH_TEST);
+            GL11.glDepthMask(true);
+            RenderHelper.enableGUIStandardItemLighting();
+            // The upstream view's Z translation of 1250 and pose's 1000 combine after negating Z.
+            GL11.glTranslatef(x, y, 250);
+            GL11.glScalef(scale, scale, -scale);
+            GL11.glTranslatef(0, 0.8f, 0);
+            GL11.glRotatef(180, 0, 0, 1);
+            GL11.glRotatef(-10 + pitch, 1, 0, 0);
+            withGuiEntityLighting(() -> {
+                if (preview.hasPreviewAnimation("sleep")) TexturePreviewBlocks.renderBed(yaw);
+                if (showGround) TexturePreviewBlocks.renderGround(yaw);
+                GL11.glPushMatrix();
                 try {
-                    RenderHelper.enableGUIStandardItemLighting();
-                    RenderManager dispatcher = RenderManager.instance;
-
-                    xp.conjugate();
-                    //dispatcher.overrideCameraOrientation(xp);
-                    //dispatcher.setRenderShadow(false);
-
-                    withGuiEntityLighting(() -> {
-                        GlStateManager.pushMatrix();
-                        try {
-                            if (entity.hasPreviewAnimation("sleep")) {
-                                GlStateManager.rotate(j2l(Axis.YP.rotationDegrees(yaw - 90)));
-                                GlStateManager.translate(0.5, 0.5625, 0);
-                                // TODO sleep和sneak要处理下
-                                // player.setPose(Pose.SLEEPING);
-                            }
-                            if (entity.hasPreviewAnimation("swim") || entity.hasPreviewAnimation("swim_stand")) {
-                                // player.setPose(Pose.SWIMMING);
-                            }
-                            if (entity.hasPreviewAnimation("sneak") || entity.hasPreviewAnimation("sneaking")) {
-                                // player.setPose(Pose.CROUCHING);
-                            }
-                            if (entity.hasPreviewAnimation("sit")) {
-                                GlStateManager.translate(0, -0.5, 0);
-                            }
-                            if (entity.hasPreviewAnimation("ride")) {
-                                GlStateManager.translate(0, 0.85, 0);
-                            }
-                            if (entity.hasPreviewAnimation("ride_pig")) {
-                                GlStateManager.translate(0, 0.3125, 0);
-                            }
-                            if (entity.hasPreviewAnimation("boat")) {
-                                GlStateManager.translate(0, -0.45, 0);
-                            }
-                            // renderer.doRender();
-                            try {
-                                renderExtraEntity(yaw, player, entity, dispatcher);
-                            } catch (ExecutionException e) {
-                                throw new RuntimeException(e);
-                            }
-                        } finally {
-                            GlStateManager.popMatrix(); // 弹出动画位移矩阵
-                        }
-                        if (showGround) {
-                            if (entity.hasPreviewAnimation("sleep")) {
-                                renderBed(pScale, pitch, yaw);
-                            }
-                            renderGround(pScale, pitch, yaw);
-                        }
-                    });
+                    if (preview.hasPreviewAnimation("sleep")) {
+                        GL11.glRotatef(yaw - 90, 0, 1, 0);
+                        GL11.glTranslatef(0.5f, 0.5625f, 0);
+                    }
+                    if (preview.hasPreviewAnimation("sit")) GL11.glTranslatef(0, -0.5f, 0);
+                    if (preview.hasPreviewAnimation("ride")) GL11.glTranslatef(0, 0.85f, 0);
+                    if (preview.hasPreviewAnimation("ride_pig")) GL11.glTranslatef(0, 0.3125f, 0);
+                    if (preview.hasPreviewAnimation("boat")) GL11.glTranslatef(0, -0.45f, 0);
+                    renderPreviewMount(preview, player, yaw, partialTick);
+                    // The 1.7 direct renderer does not call setupRotations. Apply its body transform as the
+                    // catalog tiles do in renderModel, after the independent ground, bed and mount transforms.
+                    if (player.isPlayerSleeping()) {
+                        // RenderUtil.java:128-131,162 and GeoReplacedEntityRenderer.java:251-259,299-322.
+                        // The preview bed is already yawed above. Apply the vanilla sleeping root
+                        // in its local frame, without rotating the player a second time for standing.
+                        GL11.glRotatef(90, 0, 0, 1);
+                        GL11.glRotatef(270, 0, 1, 0);
+                    } else {
+                        GL11.glRotatef(180 + yaw, 0, 1, 0);
+                    }
+                    drawPreviewModel(
+                        modelId,
+                        textureId,
+                        preview.getPreviewRenderer(),
+                        preview,
+                        null,
+                        false,
+                        partialTick);
                 } finally {
-                    // 恢复玩家状态
-                    player.renderYawOffset = yBodyRot;
-                    player.rotationYaw = yRot;
-                    player.rotationPitch = xRot;
-                    player.prevRotationYawHead = yHeadRotO;
-                    player.rotationYawHead = yHeadRot;
-                    // player.setPose(pose);
-
-                    GlStateManager.popMatrix(); // 弹出模型变换矩阵
-                    GlStateManager.popMatrix(); // 弹出视图变换矩阵
-                    RenderHelper.disableStandardItemLighting();
+                    GL11.glPopMatrix();
                 }
+            });
+        } finally {
+            YSMSoundManager.setPreviewRendering(false);
+            CustomPlayerRenderer.endPreviewRender();
+            RenderHelper.disableStandardItemLighting();
+            GL11.glPopMatrix();
+            GL11.glPopAttrib();
+        }
+    }
+
+    // Upstream RenderUtil.java:228-266 uses the three vanilla mounts without spawning them into the level.
+    private static void renderPreviewMount(CustomGuiPlayerEntity preview, EntityPlayer player, float yaw,
+        float partialTick) {
+        String kind;
+        if (preview.hasPreviewAnimation("ride")) kind = "horse";
+        else if (preview.hasPreviewAnimation("ride_pig")) kind = "pig";
+        else if (preview.hasPreviewAnimation("boat")) kind = "boat";
+        else return;
+        var key = new ResourceLocation(kind);
+        Entity mount = AnimatableCacheUtil.ENTITIES_CACHE.getIfPresent(key);
+        if (mount == null || mount.worldObj != player.worldObj) {
+            mount = switch (kind) {
+                case "horse" -> new EntityHorse(player.worldObj);
+                case "pig" -> new EntityPig(player.worldObj);
+                default -> new EntityBoat(player.worldObj);
+            };
+            AnimatableCacheUtil.ENTITIES_CACHE.put(key, mount);
+        }
+        GL11.glPushMatrix();
+        try {
+            GL11.glRotatef(yaw, 0, 1, 0);
+            // Direct doRender mirrors upstream's dispatcher with shadow rendering off.
+            var renderer = RenderManager.instance.getEntityRenderObject(mount);
+            if (renderer != null) {
+                renderer.doRender(mount, 0, -mount.getMountedYOffset() - player.getYOffset(), 0, 0, partialTick);
             }
-        } catch (ExecutionException e) {
-            ysmu.LOG.warn("Failed to render the YSM player preview entity", e);
+        } finally {
+            GL11.glPopMatrix();
         }
-    }
-
-    // 创建一个全局的RenderBlocks实例以提高效率
-    private static final RenderBlocks renderBlocks = new RenderBlocks();
-
-    private static void renderBed(float scale, float pitch, float yaw) {
-        GlStateManager.pushMatrix();
-        GlStateManager.translate(0.0D, 0.0D, 1000.0D);
-        GlStateManager.scale(scale, scale, scale);
-        GlStateManager.translate(0, 0.8, 0);
-        Quaternionf zp = Axis.ZP.rotationDegrees(180.0F);
-        Quaternionf xp = Axis.XP.rotationDegrees(-10 + pitch);
-        zp.mul(xp);
-        GlStateManager.rotate(j2l(zp));
-
-        GlStateManager.rotate(j2l(Axis.YP.rotationDegrees(yaw + 180)));
-        GlStateManager.translate(-0.5, 0, 0.5);
-        // Minecraft.getInstance().getBlockRenderer().renderSingleBlock(Blocks.RED_BED.defaultBlockState(), poseStack,
-        // bufferSource, 0xf000f0, OverlayTexture.NO_OVERLAY);
-        RenderManager.instance.renderEngine.bindTexture(new ResourceLocation("textures/entity/bed/red.png"));
-        renderBlocks.renderBlockAsItem(Blocks.bed, 0, 1.0F);
-        GlStateManager.popMatrix();
-    }
-
-    private static void renderGround(float scale, float pitch, float yaw) {
-        GlStateManager.pushMatrix();
-        GlStateManager.translate(0.0D, 0.0D, 1000.0D);
-        GlStateManager.scale(scale, scale, scale);
-        GlStateManager.translate(0, 0.8, 0);
-        Quaternionf zp = Axis.ZP.rotationDegrees(180.0F);
-        Quaternionf xp = Axis.XP.rotationDegrees(-10 + pitch);
-        zp.mul(xp);
-        GlStateManager.rotate(j2l(zp));
-
-        GlStateManager.rotate(j2l(Axis.YP.rotationDegrees(yaw)));
-        GlStateManager.translate(-1.5, -1, -2.5);
-        RenderManager.instance.renderEngine.bindTexture(new ResourceLocation("textures/atlas/blocks.png"));
-        for (int i = 0; i < 3; i++) {
-            for (int j = 0; j < 3; j++) {
-                GlStateManager.pushMatrix();
-                GlStateManager.translate(0, 0, 1);
-                renderBlocks.renderBlockAsItem(Blocks.grass, 0, 1.0F);
-                GlStateManager.popMatrix();
-            }
-            GlStateManager.translate(1, 0, -3);
-        }
-        GlStateManager.pushMatrix();
-        GlStateManager.translate(-1, 1, 1);
-        renderBlocks.renderBlockAsItem(Blocks.tallgrass, 1, 1.0F); // metadata 1 for grass
-        GlStateManager.popMatrix();
-
-        GlStateManager.pushMatrix();
-        GlStateManager.translate(0, 0, 1);
-        renderBlocks.renderBlockAsItem(Blocks.red_flower, 0, 1.0F); // metadata 0 for poppy (red tulip)
-        GlStateManager.popMatrix();
-
-        GlStateManager.popMatrix();
-    }
-
-    private static void renderExtraEntity(float yaw, EntityPlayer player, CustomPlayerEntity playerEntity,
-        RenderManager dispatcher) throws ExecutionException {
-        if (playerEntity.hasPreviewAnimation("ride")) {
-            // Entity entity = AnimatableCacheUtil.ENTITIES_CACHE.get(EntityType.getKey(EntityType.HORSE), () ->
-            // EntityType.HORSE.create(player.level()));
-            // renderExtraEntity(yaw, player, dispatcher, entity);
-            return;
-        }
-        if (playerEntity.hasPreviewAnimation("ride_pig")) {
-            // Entity entity = AnimatableCacheUtil.ENTITIES_CACHE.get(EntityType.getKey(EntityType.PIG), () ->
-            // EntityType.PIG.create(player.level()));
-            // renderExtraEntity(yaw, player, dispatcher, entity);
-            return;
-        }
-        if (playerEntity.hasPreviewAnimation("boat")) {
-            // Entity entity = AnimatableCacheUtil.ENTITIES_CACHE.get(EntityType.getKey(EntityType.BOAT), () ->
-            // EntityType.BOAT.create(player.level()));
-            // renderExtraEntity(yaw, player, dispatcher, entity);
-            return;
-        }
-    }
-
-    private static void renderExtraEntity(float yaw, EntityPlayer player, RenderManager dispatcher, Entity entity) {
-        GlStateManager.pushMatrix();
-        GlStateManager.rotate(j2l(Axis.YP.rotationDegrees(yaw)));
-        double yOffset = -entity.getMountedYOffset();
-        dispatcher.renderEntityWithPosYaw(entity, 0, yOffset, 0, 0, 1.0f);
-        GlStateManager.popMatrix();
     }
 
     /**
      * 缩略图烘焙的完整入口：允许"姿态与上次真正画出去的相同就跳过几何提交"，并把离屏 FBO 的清除推迟到
      * 确实要画的那一刻。
      *
-     * <p>参考分支 {@code util/RenderUtil.java:445-514}（{@code clearBeforeDraw} 的 javadoc 在
-     * {@code :529-538}）。两个参数都是必需的，理由与参考相同：</p>
+     * <p>
+     * 参考分支 {@code util/RenderUtil.java:445-514}（{@code clearBeforeDraw} 的 javadoc 在
+     * {@code :529-538}）。两个参数都是必需的，理由与参考相同：
+     * </p>
      * <ul>
-     *   <li>{@code clearBeforeDraw} 只在**确实要画**之前调用一次（见 {@code renderModel}）。先清 FBO 再发现
-     *       姿态没变而跳过，就会留下一张空白缩略图 —— 这是这套缓存最典型的失败模式。</li>
-     *   <li>{@code allowPoseSkip} 只对"一个 tile 一个模型"的缩略图页打开。贴图页同一个主模型有 N 张贴图，
-     *       共用同一个签名 key，打开只会互相顶掉（参考 {@code :532-533} 的同一句说明）。</li>
+     * <li>{@code clearBeforeDraw} 只在**确实要画**之前调用一次（见 {@code renderModel}）。先清 FBO 再发现
+     * 姿态没变而跳过，就会留下一张空白缩略图 —— 这是这套缓存最典型的失败模式。</li>
+     * <li>{@code allowPoseSkip} 只对"一个 tile 一个模型"的缩略图页打开。贴图页同一个主模型有 N 张贴图，
+     * 共用同一个签名 key，打开只会互相顶掉（参考 {@code :532-533} 的同一句说明）。</li>
      * </ul>
      *
-     * <p>{@code preview} 是这一格自己的预览实体，由调用方持有：上游在 {@code PlayerModelScreen.java:56} 就是
+     * <p>
+     * {@code preview} 是这一格自己的预览实体，由调用方持有：上游在 {@code PlayerModelScreen.java:56} 就是
      * 每格一个 {@code CustomGuiPlayerEntity}（{@code CatalogModelButton.java:41} 持有它，{@code :129} 用它驱动
      * preview/hover/focus 通道），所以格子的身份跨帧稳定，而且
      * {@link CustomGuiPlayerEntity#determineImmutableContext} 会在这一格上生效 —— 上游正是靠它让一帧内只算一次
@@ -400,19 +339,85 @@ public final class RenderUtil {
         // controllers and timelines - was the one preview that still did.
         CustomPlayerRenderer.beginPreviewRender(RenderContext.inventoryPass());
         try {
-            return renderModel(pPosX, pPosY, pScale, preview.getQueryPlayer(), modelId, textureId,
-                preview.getPreviewRenderer(), preview, clearBeforeDraw, allowPoseSkip);
+            return renderModel(
+                pPosX,
+                pPosY,
+                pScale,
+                preview.getQueryPlayer(),
+                modelId,
+                textureId,
+                preview.getPreviewRenderer(),
+                preview,
+                clearBeforeDraw,
+                allowPoseSkip);
         } finally {
             CustomPlayerRenderer.endPreviewRender();
         }
     }
 
-    /** {@link #renderEntityInInventory(int, int, int, EntityPlayer, ResourceLocation, ResourceLocation, boolean,
-     * boolean, CustomGuiPlayerEntity, Runnable, boolean)} without the thumbnail-bake pair; see the javadoc there. */
+    /** PreviewRenderHost.java:52-66 captures idle independently of the button's animated hover/focus state. */
+    public static boolean renderThumbnail(EntityPlayer owner, ResourceLocation model, ResourceLocation texture) {
+        var preview = new CustomGuiPlayerEntity();
+        var previousEntity = ParticleEffectUtil.getCurrentEntity();
+        var previousSubject = MolangFrameContext.getFrameEntity();
+        var previousModelId = MolangFrameContext.getMainModelId();
+        var previousContext = MolangFrameContext.getRenderContext();
+        try (var functions = new PackUserFunctions.Scope(ModelIdUtil.getMainId(model))) {
+            preview.prepare(owner, model);
+            preview.getPreviewInfo()
+                .setPreview(AnimationRegister.IDLE);
+            preview.getPreviewInfo()
+                .setHover(AnimationRegister.EMPTY);
+            preview.getPreviewInfo()
+                .setFocus(AnimationRegister.EMPTY);
+            CustomPlayerRenderer.beginPreviewRender(RenderContext.inventoryPass());
+            try {
+                return renderModel(
+                    26,
+                    65,
+                    30,
+                    preview.getQueryPlayer(),
+                    model,
+                    texture,
+                    preview.getPreviewRenderer(),
+                    preview,
+                    null,
+                    false);
+            } finally {
+                CustomPlayerRenderer.endPreviewRender();
+            }
+        } finally {
+            try {
+                preview.close();
+            } finally {
+                // The 1.7 parser shares its entity context across passes. Leave no fake-player owner
+                // behind when the temporary GUI entity is released (PreviewRenderHost.java:225-245).
+                ParticleEffectUtil.setCurrentEntity(previousEntity);
+                if (previousSubject != null)
+                    MolangFrameContext.begin(previousSubject, previousModelId, previousContext);
+                else MolangFrameContext.end();
+            }
+        }
+    }
+
+    /**
+     * {@link #renderEntityInInventory(int, int, int, EntityPlayer, ResourceLocation, ResourceLocation, boolean,
+     * boolean, CustomGuiPlayerEntity, Runnable, boolean)} without the thumbnail-bake pair; see the javadoc there.
+     */
     public static void renderEntityInInventory(int pPosX, int pPosY, int pScale, EntityPlayer owner,
         ResourceLocation modelId, ResourceLocation textureId, boolean hovered, boolean focused,
         CustomGuiPlayerEntity preview) {
-        renderEntityInInventory(pPosX, pPosY, pScale, owner, modelId, textureId, hovered, focused, preview, null,
+        renderEntityInInventory(
+            pPosX,
+            pPosY,
+            pScale,
+            owner,
+            modelId,
+            textureId,
+            hovered,
+            focused,
+            preview,
+            null,
             false);
     }
 
@@ -426,13 +431,15 @@ public final class RenderUtil {
      * phase78 起面板的读写都走 {@code client/roaming/ConfigActionRuntime}（读：本地玩家真实 {@code (entity, model)}
      * 作用域同步求值；写：类型化动作交服务端校验后广播，各端在该玩家真实作用域执行本地程序），本方法只负责把模型画出来。
      */
-    public static boolean renderFormPreview(int x, int y, int scale, EntityPlayer owner,
-        ResourceLocation modelId, ResourceLocation textureId, CustomGuiPlayerEntity preview) {
+    public static boolean renderFormPreview(int x, int y, int scale, EntityPlayer owner, ResourceLocation modelId,
+        ResourceLocation textureId, CustomGuiPlayerEntity preview) {
         return renderEntityInInventory(x, y, scale, owner, modelId, textureId, false, false, preview, null, false);
     }
 
-    /** 作废某模型的姿态签名（见 {@link PreviewPoseCache}）：FBO 被重建、翻页/换模型、悬停或 GUI 动画切换后
-     *  调用，下一次渲染必然执行。参考 {@code util/RenderUtil.java:369-373}。 */
+    /**
+     * 作废某模型的姿态签名（见 {@link PreviewPoseCache}）：FBO 被重建、翻页/换模型、悬停或 GUI 动画切换后
+     * 调用，下一次渲染必然执行。参考 {@code util/RenderUtil.java:369-373}。
+     */
     public static void invalidatePreviewPose(ResourceLocation modelId) {
         PreviewPoseCache.invalidate(modelId);
     }
@@ -462,8 +469,7 @@ public final class RenderUtil {
             // types: Object cannot be converted to IBone"). `AnimationProcessor<?>` keeps the method's own
             // `List<IBone>` signature, which is what it declares (`AnimationProcessor.java:570`, the same list as
             // `getBones()`).
-            software.bernie.geckolib3.core.processor.AnimationProcessor<?> processor = provider
-                .getAnimationProcessor();
+            software.bernie.geckolib3.core.processor.AnimationProcessor<?> processor = provider.getAnimationProcessor();
             for (IBone bone : processor.getModelRendererList()) {
                 h = PreviewPoseCache.appendBone(h, bone);
             }
@@ -481,8 +487,9 @@ public final class RenderUtil {
         GL11.glEnable(GL11.GL_DEPTH_TEST);
         // 与上游 RenderUtil:324-334 逐字对齐：位置/缩放/Z 轴翻转 180°；声明 disable_preview_rotation 的模型
         // 改为不俯仰并上移 5.5，否则俯仰 -10°。本移植原本在这里用的是自加的 -25° 三轴倾斜。
-        boolean disablePreviewRotation = ModelPreviewRegistry
-            .previewRotationDisabled(modelId);
+        var supplied = DetachedPreviewTarget.current(modelId);
+        boolean disablePreviewRotation = supplied == null ? ModelPreviewRegistry.previewRotationDisabled(modelId)
+            : supplied.disableRotation();
         // 上游 RenderUtil:360 的 yRotGui 同时喂给两个地方：身体/头部角度，以及
         // GeoReplacedEntityRenderer:71 的 setupRotations（LivingEntityRenderer 的实体朝向）。
         // 本项目预览走的是 GeckoLib 的 IGeoRenderer.render，它只遍历 topLevelBones、完全不读实体朝向
@@ -522,8 +529,8 @@ public final class RenderUtil {
         //
         // 同时抑制本次 GUI 预览的音效播放：模型只在按钮上被悬停时，关键帧音效不该响起来
         // （SOURCE RenderUtil.java:542/701 用 YSMSoundManager.setPreviewRendering 把整个预览
-        //  方法括起来）。这里括住同一段渲染（模型求值 + 提交），true 紧贴配对的 try，
-        //  所以任何抛出路径都不会把标志留在 true 上。
+        // 方法括起来）。这里括住同一段渲染（模型求值 + 提交），true 紧贴配对的 try，
+        // 所以任何抛出路径都不会把标志留在 true 上。
         //
         // rendered = 这次调用是否真的提交了几何（姿态签名命中时跳过）；由共用的绘制体返回，
         // 见 {@link #drawPreviewModel}。
@@ -605,13 +612,13 @@ public final class RenderUtil {
      * rotated by the live body yaw, and isolates nothing - the entity it poses is the player being previewed, not a
      * stand-in.
      *
-     * @param partialTicks the frame's partial tick. For a catalog tile this is upstream's value, the one
-     *                     {@code CatalogModelButton.java:157-158} passes as {@code Minecraft.getInstance()
+     * @param partialTicks    the frame's partial tick. For a catalog tile this is upstream's value, the one
+     *                        {@code CatalogModelButton.java:157-158} passes as {@code Minecraft.getInstance()
      *                     .getFrameTime()}; the two limb values stay 0 because that is what upstream computes there
-     *                     too - it reads them off the preview entity's own walk animation
-     *                     ({@code AnimatableEntity.java:287-296}), and a preview entity never walks
-     * @param allowPoseSkip whether a catalog tile's pose signature may skip the geometry submission; the HUD doll
-     *                      passes {@code false} - it has no thumbnail to keep and is drawn once per bake
+     *                        too - it reads them off the preview entity's own walk animation
+     *                        ({@code AnimatableEntity.java:287-296}), and a preview entity never walks
+     * @param allowPoseSkip   whether a catalog tile's pose signature may skip the geometry submission; the HUD doll
+     *                        passes {@code false} - it has no thumbnail to keep and is drawn once per bake
      * @param clearBeforeDraw the caller's FBO clear, run only once the draw is really going to happen; may be
      *                        {@code null}
      * @return {@code true} when geometry was submitted
@@ -630,13 +637,15 @@ public final class RenderUtil {
      * panel's form preview, which has no gate of its own.
      */
     private static boolean canDrawPreview(ResourceLocation modelLocation) {
+        var supplied = DetachedPreviewTarget.current(modelLocation);
+        if (supplied != null && supplied.mainId()
+            .equals(modelLocation)) return true;
         if (ClientModelManager.isFallbackAvailable()) {
             return true;
         }
-        return ClientModelManager.isModelPublished(modelLocation)
-            && GeckoLibCache.getInstance()
-                .getGeoModels()
-                .get(modelLocation) != null;
+        return ClientModelManager.isModelPublished(modelLocation) && GeckoLibCache.getInstance()
+            .getGeoModels()
+            .get(modelLocation) != null;
     }
 
     private static boolean drawPreviewModel(ResourceLocation modelId, ResourceLocation textureId,
@@ -675,7 +684,8 @@ public final class RenderUtil {
                 // doll for the HUD.
                 predicate.setRenderContext(CustomPlayerRenderer.currentPreviewContext());
                 if (renderer.getGeoModelProvider() instanceof IAnimatableModel) {
-                    ((IAnimatableModel<CustomPlayerEntity>) renderer.getGeoModelProvider()).setLivingAnimations(entity, entity.hashCode(), predicate);
+                    ((IAnimatableModel<CustomPlayerEntity>) renderer.getGeoModelProvider())
+                        .setLivingAnimations(entity, entity.hashCode(), predicate);
                 }
                 // 姿态签名与上次真正画出去的相同 → 跳过几何提交，FBO 里的画面直接复用
                 // （此时**不能**清 FBO，清除动作在下面才执行）。只跳过几何：上面那句
@@ -683,9 +693,8 @@ public final class RenderUtil {
                 // （参考 util/RenderUtil.java:662-672 的同一条注释与顺序）。
                 if (allowPoseSkip) {
                     GeoStats.notePoseCheck();
-                    if (PreviewPoseCache.shouldSkip(
-                        ModelIdUtil.getMainId(modelId),
-                        previewPoseSignature(provider, model, textureId))) {
+                    if (PreviewPoseCache
+                        .shouldSkip(ModelIdUtil.getMainId(modelId), previewPoseSignature(provider, model, textureId))) {
                         GeoStats.notePoseSkip();
                         return;
                     }
@@ -693,22 +702,27 @@ public final class RenderUtil {
                 if (clearBeforeDraw != null) {
                     clearBeforeDraw.run();
                 }
-                Minecraft.getMinecraft().getTextureManager().bindTexture(provider.getTextureLocation(entity));
+                Minecraft.getMinecraft()
+                    .getTextureManager()
+                    .bindTexture(provider.getTextureLocation(entity));
                 diagnosePreviewPose(modelId, model);
                 // The preview asks for a render type the way every upstream draw does - visible, not glowing, and
                 // translucent when the model's art is - and hands it to the draw
                 // (com/elfmcys/ysm/geckolib3/geo/IGeoRenderer.java:18-39).
-                renderer.render(
+                // RenderUtil.java:268-291 routes actual GUI draws through the replacement hooks.
+                // Keep the fake player as target and leave the world player's animation state alone.
+                rendered[0] = renderer.renderPreparedReplacement(
                     model,
-                    entity,
-                    renderer.getRenderType(provider.getTextureLocation(entity), true, false,
+                    entity.getQueryPlayer(),
+                    renderer.getRenderType(
+                        provider.getTextureLocation(entity),
+                        true,
+                        false,
                         entity.hasTranslucentVertices()),
-                    0,
-                    1.0f,
-                    1.0f,
-                    1.0f,
-                    1.0f);
-                rendered[0] = true;
+                    predicate,
+                    entity.shouldRenderLayersFirst());
+                if (rendered[0] && entity instanceof CustomGuiPlayerEntity preview)
+                    preview.recordDelivery(modelLocation);
             } finally {
                 pose.restore();
             }
@@ -777,13 +791,15 @@ public final class RenderUtil {
                     }
                 }
             }
-            ysmu.LOG.info("preview pose model={} {}", modelId, line.toString()
-                .trim());
+            ysmu.LOG.info(
+                "preview pose model={} {}",
+                modelId,
+                line.toString()
+                    .trim());
         } catch (Throwable ignored) {
             // Diagnostic only.
         }
     }
-
 
     /**
      * Draws the "extra player" overlay - the paper doll the HUD shows.
@@ -824,7 +840,7 @@ public final class RenderUtil {
      */
     public static void renderPlayerEntity(EntityPlayer player, double posX, double posY, float scale, float yawOffset,
         double z, float partialTicks) {
-        if (player != Minecraft.getMinecraft().thePlayer) return;  // 不知道为什么如果不加这句，额外玩家会渲染串了
+        if (player != Minecraft.getMinecraft().thePlayer) return; // 不知道为什么如果不加这句，额外玩家会渲染串了
         GL11.glEnable(GL11.GL_COLOR_MATERIAL);
         GL11.glPushMatrix();
 
@@ -923,47 +939,67 @@ public final class RenderUtil {
 
     // ── HUD paperdoll follow-mode helpers (reference util/RenderUtil.java:820-1000) ──
 
-    /** 原版平滑模式的 offset 最大幅值（°），沿用 vanilla 的 ±75° 阈值
-     *  （renderYawOffset 始终被 vanilla 约束在 rotationYaw±75° 内）。 */
+    /**
+     * 原版平滑模式的 offset 最大幅值（°），沿用 vanilla 的 ±75° 阈值
+     * （renderYawOffset 始终被 vanilla 约束在 rotationYaw±75° 内）。
+     */
     private static final float HUD_SMOOTH_MAX_OFFSET = 75.0F;
-    /** ysm 平滑模式的头部随视角最大幅值（°）。YSM 2.6.5 纸娃娃已从 ±85 改为 ±60
-     *  （±85 在大幅转向时屏幕旋转过大）。 */
+    /**
+     * ysm 平滑模式的头部随视角最大幅值（°）。YSM 2.6.5 纸娃娃已从 ±85 改为 ±60
+     * （±85 在大幅转向时屏幕旋转过大）。
+     */
     private static final float HUD_YSM_HEAD_MAX_OFFSET = 60.0F;
     /** 原版平滑模式对 offset 的基础低通时间常数（s），消除 20Hz 锯齿。 */
     private static final float HUD_SMOOTH_OFFSET_TC = 0.12F;
-    /** 对身体偏航 B 的低通时间常数（s）：B 只在 tick 更新（20Hz 步进），先低通 B 再算
-     *  target = V - Bs，从源头消除 offset 的 20Hz 锯齿；渲染层仍用真实 B 与内层 180-B
-     *  精确抵消（屏幕身体 = offset），因此不会引入「两个独立低通信号相减」导致的振荡。 */
+    /**
+     * 对身体偏航 B 的低通时间常数（s）：B 只在 tick 更新（20Hz 步进），先低通 B 再算
+     * target = V - Bs，从源头消除 offset 的 20Hz 锯齿；渲染层仍用真实 B 与内层 180-B
+     * 精确抵消（屏幕身体 = offset），因此不会引入「两个独立低通信号相减」导致的振荡。
+     */
     private static final float HUD_SMOOTH_BODY_TC = 0.08F;
-    /** B 偏离 bodySmooth 超过该值（°）视为「身体实际在转动」（侧移/转向/走位），此时改用
-     *  HUD_SMOOTH_BODY_FAST_TC 快速跟踪，避免纸娃娃身体转向明显迟滞；仅 tick 步进抖动
-     *  （偏离小）时仍走 HUD_SMOOTH_BODY_TC 强平滑消除 20Hz 锯齿。 */
+    /**
+     * B 偏离 bodySmooth 超过该值（°）视为「身体实际在转动」（侧移/转向/走位），此时改用
+     * HUD_SMOOTH_BODY_FAST_TC 快速跟踪，避免纸娃娃身体转向明显迟滞；仅 tick 步进抖动
+     * （偏离小）时仍走 HUD_SMOOTH_BODY_TC 强平滑消除 20Hz 锯齿。
+     */
     private static final float HUD_SMOOTH_BODY_FAST_DEG = 2.0F;
     /** 身体快速转动时 bodySmooth 的低通时间常数（s）。 */
     private static final float HUD_SMOOTH_BODY_FAST_TC = 0.03F;
-    /** 单帧推进的 dt 上限（s）：超过视为中等帧卡顿，本帧跳过推进（卡顿期间 B 也未推进，
-     *  无需追赶），避免 bodySmooth/offsetSmooth 一帧瞬移造成的 5-9° 跳变。 */
+    /**
+     * 单帧推进的 dt 上限（s）：超过视为中等帧卡顿，本帧跳过推进（卡顿期间 B 也未推进，
+     * 无需追赶），避免 bodySmooth/offsetSmooth 一帧瞬移造成的 5-9° 跳变。
+     */
     private static final float HUD_SMOOTH_MAX_DT = 0.1F;
-    /** dt 超过该值（s）视为长时间暂停（切窗口/菜单/Alt-Tab）：此时重同步到当前值，
-     *  用户不在看，瞬移无感；防止暂停期间服务器 tick 推进 B 后状态永久失配。 */
+    /**
+     * dt 超过该值（s）视为长时间暂停（切窗口/菜单/Alt-Tab）：此时重同步到当前值，
+     * 用户不在看，瞬移无感；防止暂停期间服务器 tick 推进 B 后状态永久失配。
+     */
     private static final float HUD_SMOOTH_RESYNC_DT = 1.0F;
     /** offset 偏差达到该值（°）时低通时间常数减半（高速时接近直通，保持原版手感）。 */
     private static final float HUD_FAST_DEVIATION_DEG = 20.0F;
-    /** target 与 offsetSmooth 偏差超过该值（°）视为「大幅反向跳变」：快速反向甩动使
-     *  target 从一侧限位跳到另一侧限位（如 +60 → -60）。此时改用慢追时间常数，让头部平滑转回，
-     *  避免一帧快追 120°+（屏幕上身体锁死时即头部猛甩的「闪」）。 */
+    /**
+     * target 与 offsetSmooth 偏差超过该值（°）视为「大幅反向跳变」：快速反向甩动使
+     * target 从一侧限位跳到另一侧限位（如 +60 → -60）。此时改用慢追时间常数，让头部平滑转回，
+     * 避免一帧快追 120°+（屏幕上身体锁死时即头部猛甩的「闪」）。
+     */
     private static final float HUD_SMOOTH_SLOW_FLIP_DEG = 90.0F;
-    /** 大幅反向跳变时的慢追时间常数（s）：正常快速转头（偏差 <90°）仍用 HUD_SMOOTH_OFFSET_TC
-     *  快追保持跟手手感；跨侧跳变用此值平滑转回。 */
+    /**
+     * 大幅反向跳变时的慢追时间常数（s）：正常快速转头（偏差 <90°）仍用 HUD_SMOOTH_OFFSET_TC
+     * 快追保持跟手手感；跨侧跳变用此值平滑转回。
+     */
     private static final float HUD_SMOOTH_SLOW_FLIP_TC = 0.4F;
-    /** 同一渲染帧内两次 update() 调用（renderPlayerEntity 与 pollHudDisplayBodyYaw 双路径）
-     *  的 dt 上限（s）。两次调用若跨毫秒，第二次会以相同 V/B 重新推进，状态机（低通与
-     *  时间戳）会被二次推进。dt < 该值视为同帧双路径，跳过。 */
+    /**
+     * 同一渲染帧内两次 update() 调用（renderPlayerEntity 与 pollHudDisplayBodyYaw 双路径）
+     * 的 dt 上限（s）。两次调用若跨毫秒，第二次会以相同 V/B 重新推进，状态机（低通与
+     * 时间戳）会被二次推进。dt < 该值视为同帧双路径，跳过。
+     */
     private static final float HUD_SMOOTH_DUP_DT = 0.003F;
     /** 上次渲染时使用的跟随模式，用于切换模式时重置平滑状态。 */
     private static int lastFollowMode = -1;
-    /** 最近一次 pollHudDisplayBodyYaw 的平滑跟随角（模式 1 为身体 offset、模式 3 为头部偏航；
-     *  非平滑模式为 NaN），供 renderPlayerEntity 消费。 */
+    /**
+     * 最近一次 pollHudDisplayBodyYaw 的平滑跟随角（模式 1 为身体 offset、模式 3 为头部偏航；
+     * 非平滑模式为 NaN），供 renderPlayerEntity 消费。
+     */
     private static float lastPolledFollow = Float.NaN;
     private static long lastPolledFollowTime = 0L;
     /** How long a value polled by {@link #pollHudDisplayBodyYaw} still belongs to the frame being drawn (ms). */
@@ -993,6 +1029,7 @@ public final class RenderUtil {
      * this frame, and the stall branch re-bases the clock while skipping one advance.
      */
     private static final class HudFollowState {
+
         private final float maxOffset;
         /** 低通后的连续身体偏航（去除 20Hz tick 步进，不 wrap180，与 V 同参考系）。 */
         private float bodySmooth;
@@ -1047,8 +1084,7 @@ public final class RenderUtil {
             // 自适应：B 实际转动（侧移/走位，|dB| 大）时用小时间常数快速跟踪，身体转向不迟滞；
             // 仅 tick 步进抖动（|dB| 小）时用大时间常数强平滑，消除 20Hz 锯齿。
             float dB = realBodyYaw - bodySmooth;
-            float bodyTC = Math.abs(dB) > HUD_SMOOTH_BODY_FAST_DEG ? HUD_SMOOTH_BODY_FAST_TC
-                : HUD_SMOOTH_BODY_TC;
+            float bodyTC = Math.abs(dB) > HUD_SMOOTH_BODY_FAST_DEG ? HUD_SMOOTH_BODY_FAST_TC : HUD_SMOOTH_BODY_TC;
             float alphaB = 1.0F - (float) Math.exp(-dt / bodyTC);
             bodySmooth += dB * alphaB;
             // 连续差值 V − Bs 直接 clamp（单调，不 wrap180 → 永不翻转，无需方向锁）
@@ -1127,8 +1163,7 @@ public final class RenderUtil {
      * the two modes cannot drift apart.
      */
     private static float consumePolledFollowOrUpdate(HudFollowState state, float viewYaw, float bodyYaw) {
-        if (!Float.isNaN(lastPolledFollow)
-            && Minecraft.getSystemTime() - lastPolledFollowTime < HUD_POLL_CONSUME_MS) {
+        if (!Float.isNaN(lastPolledFollow) && Minecraft.getSystemTime() - lastPolledFollowTime < HUD_POLL_CONSUME_MS) {
             float polled = lastPolledFollow;
             lastPolledFollow = Float.NaN;
             return polled;
@@ -1136,7 +1171,4 @@ public final class RenderUtil {
         return state.update(viewYaw, bodyYaw);
     }
 
-    private static Quaternion j2l(Quaternionf jomlQuat) {
-        return Utils.j2l(jomlQuat);
-    }
 }

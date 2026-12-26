@@ -3,17 +3,19 @@ package software.bernie.geckolib3.util;
 /**
  * 几何提交与动画 tick 的调用次数诊断（常驻，但默认关闭）。
  *
- * <p>spark 的采样器只记时间、不记次数，"每个模型一次烘焙到底发了多少个立方体/顶点、
+ * <p>
+ * spark 的采样器只记时间、不记次数，"每个模型一次烘焙到底发了多少个立方体/顶点、
  * 刷了几次 Tessellator、tick 了几次动画"从采样里推不出来。排查几何提交要不要走批量写入
  * （省掉每顶点的分支与游标维护）时需要这些数，所以这里自己数：
  * <ul>
- *   <li>{@code cube} / {@code vert} —— 每个 cube 与它发出的顶点数（{@code quads × 4}）；</li>
- *   <li>{@code flush} —— 我们自己调 {@code Tessellator.draw()} 的次数（每次 flush 在
- *       Angelica 下都是一次流式缓冲提交 + VAO 绑定）；</li>
- *   <li>{@code animTick} —— {@code AnimationProcessor.tickAnimation} 次数。</li>
+ * <li>{@code cube} / {@code vert} —— 每个 cube 与它发出的顶点数（{@code quads × 4}）；</li>
+ * <li>{@code flush} —— 我们自己调 {@code Tessellator.draw()} 的次数（每次 flush 在
+ * Angelica 下都是一次流式缓冲提交 + VAO 绑定）；</li>
+ * <li>{@code animTick} —— {@code AnimationProcessor.tickAnimation} 次数。</li>
  * </ul>
  *
- * <p>按 AGENTS.md 的诊断约定保留：**只在宿主打开开关时计数与打点**。这个开关是引擎自己的
+ * <p>
+ * 按 AGENTS.md 的诊断约定保留：**只在宿主打开开关时计数与打点**。这个开关是引擎自己的
  * {@link software.bernie.geckolib3.GeckoLib#geoStatsEnabled}（默认关闭）；宿主 YSMU 在配置加载时把它
  * 设为它自己的 {@code Config.DEBUG_MODEL_LOAD && DEBUG_MODEL_RENDER}。为什么不让引擎直接读宿主的配置：
  * 依赖方向只能是宿主 → 引擎，引擎不能引用 {@code com.fox.ysmu}（见 Geckolib 的 AGENTS.md「Host Contract」）。
@@ -107,8 +109,17 @@ public final class GeoStats {
         software.bernie.geckolib3.GeckoLib.LOG.info(
             "[YSMU-GEO-PROBE] {}s: cube={}/s vert={}/s flush={}/s animTick={}/s poseSkip={}/{} "
                 + "(totals cube={} vert={} flush={} tick={})",
-            String.format(java.util.Locale.ROOT, "%.1f", seconds), cubesPerSec, vertsPerSec, flushesPerSec,
-            animTicksPerSec, poseSkips, poseChecks, cubes, vertices, flushes, animTicks);
+            String.format(java.util.Locale.ROOT, "%.1f", seconds),
+            cubesPerSec,
+            vertsPerSec,
+            flushesPerSec,
+            animTicksPerSec,
+            poseSkips,
+            poseChecks,
+            cubes,
+            vertices,
+            flushes,
+            animTicks);
         windowStart = now;
         cubes = 0L;
         vertices = 0L;

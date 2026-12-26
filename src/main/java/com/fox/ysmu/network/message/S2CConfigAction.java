@@ -2,9 +2,9 @@ package com.fox.ysmu.network.message;
 
 import javax.annotation.Nullable;
 
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.client.roaming.ConfigActionRuntime;
 import com.fox.ysmu.data.ConfigAction;
-import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
@@ -24,16 +24,20 @@ import io.netty.buffer.ByteBuf;
  * {@code (entity, model)} 作用域里执行本地模型载荷里同名 form 的写程序或 label 动作程序（上游
  * {@code ClientControlHandler.handleConfigAction}，{@code :55-69,112-129}）。程序从不进 wire。
  *
- * <p><b>布局（NETWORK_PROTOCOL 13 起）。</b>在 {@link C2SConfigAction} 的 {@code identity + action} 之前多一个
- * {@code int subjectEntityId}（上游 {@code ConfigActionEvent.subject.entityId}）：</p>
+ * <p>
+ * <b>布局（NETWORK_PROTOCOL 13 起）。</b>在 {@link C2SConfigAction} 的 {@code identity + action} 之前多一个
+ * {@code int subjectEntityId}（上游 {@code ConfigActionEvent.subject.entityId}）：
+ * </p>
  *
  * <pre>
  * int subjectEntityId, identity : UTF8 string, buttonId : UTF8 string,
  * formIndex : unsigned short, kind : byte, payload（同 C2SConfigAction）
  * </pre>
  *
- * <p>解码失败（含越界 identity/button/form/kind）静默丢弃整包（N-10）。真正的实体解析、身份复核与执行都在客户端
- * 线程，由 {@link ConfigActionRuntime#receive(int, String, ConfigAction)} 完成；本类只把 payload 交过去。</p>
+ * <p>
+ * 解码失败（含越界 identity/button/form/kind）静默丢弃整包（N-10）。真正的实体解析、身份复核与执行都在客户端
+ * 线程，由 {@link ConfigActionRuntime#receive(int, String, ConfigAction)} 完成；本类只把 payload 交过去。
+ * </p>
  */
 public class S2CConfigAction implements IMessage {
 
@@ -128,7 +132,13 @@ public class S2CConfigAction implements IMessage {
                 final ConfigAction action = message.action;
                 // Entity resolution, the local content-hash check and the Molang scope all belong to the client
                 // thread, so the payload is handed over there (same shape as S2CExecuteMolang).
-                DeferredWork.client(() -> ConfigActionRuntime.receive(subjectEntityId, identity, action));
+                var connection = ctx.getClientHandler()
+                    .getNetworkManager();
+                // ClientControlHandler.java:18-22 and ClientPlayerStateOwner.java:244-260. The installed
+                // expression target must still match the message identity in ConfigActionRuntime.receive.
+                ServerSwitchState.submitPlayerState(
+                    connection,
+                    () -> ConfigActionRuntime.receive(subjectEntityId, identity, action));
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to handle a YSM config-action event", e);
             }

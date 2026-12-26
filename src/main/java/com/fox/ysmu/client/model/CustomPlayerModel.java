@@ -10,23 +10,45 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
-import com.fox.ysmu.client.animation.AnimationRegister;
-import com.fox.ysmu.client.animation.RemotePlayerAnimationQueries;
-import com.fox.ysmu.client.animation.store.AnimationStore;
+import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientProxy;
+import com.fox.ysmu.client.animation.AnimationRegister;
+import com.fox.ysmu.client.animation.EntityQueryBindings;
+import com.fox.ysmu.client.animation.FrameRenderQueries;
+import com.fox.ysmu.client.animation.RemotePlayerAnimationQueries;
+import com.fox.ysmu.client.animation.controller.OpenYsmAnimationControllerRegistry;
+import com.fox.ysmu.client.animation.molang.MolangFrameContext;
+import com.fox.ysmu.client.animation.molang.QueryDebugOutputFunction;
+import com.fox.ysmu.client.animation.molang.YsmRequireResetFunction;
+import com.fox.ysmu.client.animation.molang.YsmSyncFunction;
+import com.fox.ysmu.client.animation.store.AnimationStore;
+import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
+import com.fox.ysmu.client.entity.CustomGuiPlayerEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
+import com.fox.ysmu.client.preview.DetachedPreviewTarget;
+import com.fox.ysmu.client.render.PhysicsBonePose;
+import com.fox.ysmu.client.render.PlayerPhysicsSession;
+import com.fox.ysmu.client.render.PlayerPoses;
 import com.fox.ysmu.client.renderer.CustomPlayerRenderer;
-import com.fox.ysmu.Config;
+import com.fox.ysmu.client.roaming.ModelFormExecution;
+import com.fox.ysmu.expression.host.MolangExtensionLoader;
+import com.fox.ysmu.model.resource.client.ModelRenderTarget;
+import com.fox.ysmu.model.resource.mxc.PhysicsDebug;
+import com.fox.ysmu.nativebridge.NativeGeometry;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.core.IAnimatable;
 import software.bernie.geckolib3.core.builder.Animation;
+import software.bernie.geckolib3.core.controller.PlaybackCapture;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
+import software.bernie.geckolib3.core.manager.AnimationData;
 import software.bernie.geckolib3.core.molang.MolangParser;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.core.processor.IBone;
+import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.model.AnimatedGeoModel;
@@ -179,13 +201,15 @@ public class CustomPlayerModel extends AnimatedGeoModel {
      */
     @Override
     public GeoModel getModel(ResourceLocation location) {
+        var target = DetachedPreviewTarget.current(location);
+        if (target != null && target.mainId()
+            .equals(location)) return useModel(target.model());
         // The cache test is not redundant with ensureGeometry: a model can be "not pending" without being drawable -
         // quarantined after a failed build, or registered through a low-level entry point that does not mark it -
         // and AnimatedGeoModel.getModel throws when the location is absent, on a path the GUI does not guard. The
         // quarantine is tested explicitly because the engine's cache can still hold geometry for such a model from an
         // earlier connection, and that geometry is not what this connection asked for.
-        if (ClientModelManager.isGeometryFailed(location)
-            || !ClientModelManager.ensureGeometry(location)
+        if (ClientModelManager.isGeometryFailed(location) || !ClientModelManager.ensureGeometry(location)
             || !ClientModelManager.isModelReady(location)
             || GeckoLibCache.getInstance()
                 .getGeoModels()
@@ -198,63 +222,147 @@ public class CustomPlayerModel extends AnimatedGeoModel {
     @Override
     public void setLivingAnimations(IAnimatable animatable, Integer instanceId, AnimationEvent animationEvent) {
         clearHeadPoseOffsets();
+        var manager = animatable.getFactory()
+            .getOrCreateAnimationData(instanceId);
+        var local = Minecraft.getMinecraft().thePlayer;
+        var session = local != null && animatable instanceof CustomPlayerEntity owner
+            && !(owner instanceof CustomGuiPlayerEntity)
+            && owner.firesHumanoidHooks()
+            && owner.getPlayer() == local ? manager.bindPlayerSession(owner.getMainModel()) : null;
+        RenderContext previousRenderContext = MolangFrameContext.swapRenderContext(animationEvent.getRenderContext());
+        var previous = YsmRequireResetFunction.bind(session);
+        try (var sync = YsmSyncFunction.begin(local, manager, session)) {
+            evaluateAnimations(animatable, instanceId, animationEvent, manager, sync);
+        } finally {
+            YsmRequireResetFunction.bind(previous);
+            MolangFrameContext.swapRenderContext(previousRenderContext);
+        }
+    }
+
+    private void evaluateAnimations(IAnimatable animatable, Integer instanceId, AnimationEvent animationEvent,
+        AnimationData manager, YsmSyncFunction.Evaluation sync) {
         List extraData = animationEvent.getExtraData();
-        MolangParser parser = GeckoLibCache.getInstance().parser;
-        if (animatable instanceof com.fox.ysmu.client.entity.CustomGuiPlayerEntity preview
-            && preview.getQueryPlayer() != null) {
-            // Upstream CustomGuiPlayerEntity owns its query entity, physics and processor. The approved off-model
-            // forms use the same shape, not the world owner temporarily posed by an inventory renderer.
-            //
-            // The two head angles are stored with the engine's signs: EntityModelData.headPitch is the negated raw
-            // pitch (up-positive) and netHeadYaw is negated too. Upstream builds them that way
-            // (AnimatableEntity.java:324-327) and this port's engine does the same for every event it builds
-            // (GeoReplacedEntityRenderer#buildAnimationEvent:236-260). This branch exists because the preview draw
-            // hands setLivingAnimations an event with no EntityModelData of its own
-            // (RenderUtil#drawPreviewModel), so the convention is rebuilt here from the raw entity fields.
-            //
-            // Inert today: the preview bracket pins the query player's pitch to zero and both yaw fields to the
-            // same value (RenderUtil#renderModel:512-517), exactly as upstream zeroes its preview entity
-            // (util/RenderUtil.java:360-368), and this branch does not run codeAnimation - so only the MoLang names
-            // read these values and both measurements are 0 whichever sign is used. The negation keeps
-            // query.head_y_rotation / ysm.head_pitch (and the yaw twins) pointing the same way as the world pass if
-            // a preview ever draws a subject whose angles are not pinned.
-            EntityModelData previewData = new EntityModelData();
-            previewData.isSitting = preview.getQueryPlayer().isRiding();
-            previewData.isChild = preview.getQueryPlayer().isChild();
-            previewData.netHeadYaw = -(preview.getQueryPlayer().rotationYawHead
-                - preview.getQueryPlayer().renderYawOffset);
-            previewData.headPitch = -preview.getQueryPlayer().rotationPitch;
-            AnimationRegister.setParserValue(animationEvent, parser, previewData, preview.getQueryPlayer(), false);
-            try {
-                super.setLivingAnimations(animatable, instanceId, animationEvent);
-                com.fox.ysmu.client.roaming.ModelFormExecution.drain(preview);
-            } finally {
-                MolangPhysicsRuntime.end();
-            }
-        } else if (!Minecraft.getMinecraft()
-            .isGamePaused() && extraData.size() == 1
+        if (!(animatable instanceof CustomGuiPlayerEntity) && extraData.size() == 1
+            && (!Minecraft.getMinecraft()
+                .isGamePaused() || getCurrentModel() != null && getCurrentModel().playerPhysics != null)
             && extraData.get(0) instanceof EntityModelData data
             && animatable instanceof CustomPlayerEntity customPlayer
             && customPlayer.getPlayer() != null) {
             EntityPlayer player = customPlayer.getPlayer();
-            AnimationRegister.setParserValue(animationEvent, parser, data, player, customPlayer.firesHumanoidHooks());
-            try {
-                super.setLivingAnimations(animatable, instanceId, animationEvent);
-                // Upstream AnimationProcessor.java:259-265 executes form tasks in postProcess, after animation.
-                if (customPlayer.firesHumanoidHooks()) {
-                    com.fox.ysmu.client.roaming.ModelFormExecution.drain(customPlayer);
+            RenderContext pass = animationEvent.getRenderContext();
+            GeoModel model = getCurrentModel();
+            var properties = model == null ? null : model.properties;
+            Minecraft client = Minecraft.getMinecraft();
+            var source = PlayerPoses.select(
+                pass,
+                player == client.thePlayer && client.gameSettings.thirdPersonView == 0,
+                properties != null && properties.individualExtraPlayerUpdate(),
+                properties != null && properties.individualShadowPlayerUpdate());
+            var slots = model != null && source != null && customPlayer.firesHumanoidHooks()
+                ? manager.bindPlayerSession(customPlayer.getMainModel()).poses
+                    .slots(player, model, customPlayer.resolvedTexture())
+                : null;
+            if (slots != null) {
+                var head = slots.begin(
+                    source,
+                    player,
+                    animationEvent.getPartialTick(),
+                    () -> headAngles(animationEvent, player, data));
+                if (head != null) {
+                    codeAnimation(customPlayer, head);
+                    applyPhysics(manager, customPlayer, source, animationEvent, data, false, null);
+                    return;
                 }
-                this.codeAnimation(animationEvent, data, player);
+                animationEvent.setRenderContext(source.context);
+                MolangFrameContext.swapRenderContext(source.context);
+            }
+            try {
+                if (slots != null && source == PlayerPoses.Source.WORLD
+                    && PhysicsDebug.recording(player)
+                    && animationEvent.playback() == null) animationEvent.setPlaybackCapture(new PlaybackCapture());
+                evaluateFresh(animatable, instanceId, animationEvent, manager, sync, data, slots, source);
             } finally {
+                animationEvent.setRenderContext(pass);
+                QueryDebugOutputFunction.clear();
                 MolangPhysicsRuntime.end();
             }
         } else {
             try {
-                super.setLivingAnimations(animatable, instanceId, animationEvent);
+                evaluateFresh(animatable, instanceId, animationEvent, manager, sync, null, null, null);
             } finally {
+                QueryDebugOutputFunction.clear();
                 MolangPhysicsRuntime.end();
             }
         }
+    }
+
+    /**
+     * EntityAnimation.java:184-197,342-381. A reused player pose above needs no fresh component round.
+     * The 1.7 scope includes timeline callbacks and physics parameter evaluation on this same parser.
+     */
+    private void evaluateFresh(IAnimatable animatable, Integer instanceId, AnimationEvent event, AnimationData manager,
+        YsmSyncFunction.Evaluation sync, @Nullable EntityModelData data, @Nullable PlayerPoses.Slots slots,
+        @Nullable PlayerPoses.Source source) {
+        var host = MolangExtensionLoader.host();
+        if (host != null && !host.declarations()
+            .isEmpty()
+            && animatable instanceof CustomPlayerEntity player
+            && player.getMolangEntity() != null
+            && getCurrentModel() != null) {
+            manager.bindPlayerSession(player.getMainModel());
+            boolean preview = player instanceof CustomGuiPlayerEntity;
+            boolean arm = player instanceof CustomFirstPersonArmEntity;
+            var owner = manager.declarationOwner(player.getMolangEntity(), preview, arm);
+            var target = ModelRenderTarget.installed(player, getCurrentModel(), owner.getModelRenderTarget());
+            if (target != null) {
+                // AnimatedGeoModel.java:48-51,68,83-84 initializes this clock immediately before setup. Hooks
+                // borrow the event one step earlier, so use that same clock, including its pause semantics.
+                event.animationTick = animationTime(manager);
+                boolean advance = preview || arm
+                    || source == PlayerPoses.Source.WORLD
+                    || source == null && !event.getRenderContext()
+                        .inventory();
+                owner.evaluate(
+                    host,
+                    target,
+                    event,
+                    advance,
+                    () -> evaluateBody(animatable, instanceId, event, manager, sync, data, slots, source));
+                return;
+            }
+            manager.releaseDeclarationOwner();
+        }
+        evaluateBody(animatable, instanceId, event, manager, sync, data, slots, source);
+    }
+
+    private void evaluateBody(IAnimatable animatable, Integer instanceId, AnimationEvent event, AnimationData manager,
+        YsmSyncFunction.Evaluation sync, @Nullable EntityModelData data, @Nullable PlayerPoses.Slots slots,
+        @Nullable PlayerPoses.Source source) {
+        super.setLivingAnimations(animatable, instanceId, event);
+        sync.finish(true);
+        if (data == null) {
+            if (animatable instanceof CustomGuiPlayerEntity preview && preview.getQueryPlayer() != null)
+                ModelFormExecution.drain(preview);
+            return;
+        }
+        var customPlayer = (CustomPlayerEntity) animatable;
+        var player = customPlayer.getPlayer();
+        if (customPlayer.firesHumanoidHooks()) ModelFormExecution.drain(customPlayer);
+        if (slots != null && source == PlayerPoses.Source.WORLD)
+            DebugAnimationScreen.after(player, GeckoLibCache.getInstance().parser, manager);
+        // Keep the pre-offset bones and the source angles together, even across a temporary GUI rotation.
+        var head = headAngles(event, player, data);
+        if (slots != null) slots.publish(source, head);
+        codeAnimation(customPlayer, head);
+        if (slots != null) applyPhysics(manager, customPlayer, source, event, data, true, event.playback());
+    }
+
+    private static PlayerPoses.Head headAngles(AnimationEvent event, EntityPlayer player, EntityModelData data) {
+        return new PlayerPoses.Head(
+            (float) Math.toRadians(data.headPitch),
+            (float) Math.toRadians(
+                RemotePlayerAnimationQueries.get(event, player, data.netHeadYaw)
+                    .headYaw()));
     }
 
     /**
@@ -262,7 +370,8 @@ public class CustomPlayerModel extends AnimatedGeoModel {
      * extra or transformed head by numbering the bone ({@code Head2}/{@code Head3}/{@code Head5}), the group rule
      * strips the trailing digits ({@code GeoLocatorType#getByBoneName:33-47}), and
      * {@code client/entity/CustomHumanoidEntity.java:68-89} adds {@code headPitch}/{@code netHeadYaw} to each member of
-     * {@code model.locatorGroup(head)}. The port used to take the single exact-named {@code Head}, so an extra head kept
+     * {@code model.locatorGroup(head)}. The port used to take the single exact-named {@code Head}, so an extra head
+     * kept
      * its bind rotation and did not follow the camera.
      * <p>
      * Only the group's <b>top-most</b> members are rotated ({@link GeoModel#locatorGroupRoots}): a member that is a
@@ -275,7 +384,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
     /** The exact-named head, the one whose pivot defines the first-person head position (write-only today, R-10). */
     private static final String HEAD_BONE = "Head";
 
-    private void codeAnimation(AnimationEvent animationEvent, EntityModelData data, EntityPlayer player) {
+    private void codeAnimation(CustomPlayerEntity player, PlayerPoses.Head angles) {
         // FIXME: 2023/6/21 这一块设计应该改成 molang 的，而且这个寻找效率低下
         FIRST_PERSON_HEAD_POS = 24;
         // R-10: getCurrentModel() is a plain field read and can be null when the model was never resolved, so it is
@@ -284,11 +393,9 @@ public class CustomPlayerModel extends AnimatedGeoModel {
         if (currentModel != null) {
             List<GeoBone> heads = currentModel.locatorGroupRoots(HEAD_LOCATOR_GROUP);
             if (!heads.isEmpty()) {
-                float headPitch = (float) Math.toRadians(data.headPitch);
-                float headYaw = (float) Math.toRadians(
-                    RemotePlayerAnimationQueries.get(animationEvent, player, data.netHeadYaw)
-                        .headYaw());
-                float heightScale = ((CustomPlayerEntity) animationEvent.getAnimatable()).getHeightScale();
+                float headPitch = angles.pitch();
+                float headYaw = angles.yaw();
+                float heightScale = player.getHeightScale();
                 for (GeoBone head : heads) {
                     head.setRotationX(head.getRotationX() + headPitch);
                     head.setRotationY(head.getRotationY() + headYaw);
@@ -307,12 +414,33 @@ public class CustomPlayerModel extends AnimatedGeoModel {
         }
         GeoBone locator = currentModel == null ? null : currentModel.firstPersonViewLocator;
         if (locator != null) {
-            float heightScale = ((CustomPlayerEntity) animationEvent.getAnimatable()).getHeightScale();
+            float heightScale = player.getHeightScale();
             FIRST_PERSON_HEAD_POS = locator.getPivotY() * heightScale;
         }
     }
 
-    private void clearHeadPoseOffsets() {
+    private PhysicsBonePose physicsPose;
+
+    private void applyPhysics(AnimationData manager, CustomPlayerEntity owner, PlayerPoses.Source source,
+        AnimationEvent event, EntityModelData data, boolean eligible, PlaybackCapture playback) {
+        GeoModel model = getCurrentModel();
+        physicsPose = PlayerPhysicsSession.draw(
+            manager.playerSession(owner.getMainModel()),
+            owner.getPlayer(),
+            model,
+            source,
+            event.getPartialTick(),
+            data.isSitting,
+            eligible,
+            GeckoLibCache.getInstance().parser,
+            playback);
+    }
+
+    public void clearHeadPoseOffsets() {
+        if (physicsPose != null) {
+            physicsPose.restore();
+            physicsPose = null;
+        }
         if (headPoseOffsets.isEmpty()) {
             return;
         }
@@ -326,6 +454,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
     }
 
     private static final class HeadPoseOffset {
+
         private final float rotationX;
         private final float rotationY;
 
@@ -339,20 +468,29 @@ public class CustomPlayerModel extends AnimatedGeoModel {
      * 资源框架释放一份几何（{@code ReleaseMode.DROP_HEAP}）时调用，把 {@code model}
      * 转达给渲染器持有的那一个模型实例，让它松手（丢骨骼登记 + 清 {@code currentModel}）。
      *
-     * <p>见 {@link AnimatedGeoModel#onModelReleased(GeoModel)}：不这么做的话，"最后渲染过的
+     * <p>
+     * 见 {@link AnimatedGeoModel#onModelReleased(GeoModel)}：不这么做的话，"最后渲染过的
      * 那份几何"会一直被强引用，{@code DROP_HEAP} 只搬走了 GeckoLibCache 里的登记项，
      * 堆内存并没有真的释放。渲染器实例在客户端初始化后才存在，所以这里全程容错：
      * 拿不到实例（关服/早期）就没有东西需要松手。
      *
-     * <p>Reference {@code CustomPlayerModel.java:421-438}。
+     * <p>
+     * Reference {@code CustomPlayerModel.java:421-438}。
      */
     public static void onGeoModelReleased(GeoModel model) {
         if (model == null) {
             return;
         }
+        // The model may own native geometry (ClientModelManager#buildGeoNative). Release it first and clear
+        // the field so a second release (releaseEngineCaches and this hook both run for connection clears)
+        // is a no-op; NativeGeometry.release is idempotent as well.
+        long nativeHandle = model.nativeHandle;
+        if (nativeHandle != 0L) {
+            model.nativeHandle = 0L;
+            NativeGeometry.release(nativeHandle);
+        }
         try {
-            CustomPlayerRenderer renderer =
-                ClientProxy.getInstance();
+            CustomPlayerRenderer renderer = ClientProxy.getInstance();
             if (renderer == null) {
                 return;
             }
@@ -374,6 +512,68 @@ public class CustomPlayerModel extends AnimatedGeoModel {
     @Nullable
     public IBone getBone(String boneName) {
         return getAnimationProcessor().getBone(boneName);
+    }
+
+    private static final RenderContext WORLD_PHYSICS = RenderContext.NONE.withImmutable(true);
+
+    // EntityAnimation.java:362-375. Update physics and install the scope before dispatching player events.
+    @Override
+    protected void preAnimationSetup(AnimationData manager, AnimationEvent event) {
+        if (!(event.getAnimatable() instanceof CustomPlayerEntity owner)) {
+            super.preAnimationSetup(manager, event);
+            return;
+        }
+        ClientModelManager.ensureAnimations(owner.getMainModel());
+        OpenYsmAnimationControllerRegistry.prepareControllerOrder(owner.getAnimation(), manager, owner);
+        var session = manager.bindPlayerSession(owner.getMainModel());
+        var context = event.getRenderContext();
+        // The old renderer has no level flag. Its ordinary world pass corresponds to levelImmutable().
+        if (!context.inventory() && !context.firstPersonMod() && !context.paperDoll() && !context.irisShadow()) {
+            context = WORLD_PHYSICS;
+        }
+        var physics = session.physics(context, owner instanceof CustomGuiPlayerEntity);
+        MolangPhysicsRuntime.begin(owner, event.getAnimationTick(), getAnimationProcessor(), physics);
+        MolangParser parser = GeckoLibCache.getInstance().parser;
+        if (owner instanceof CustomGuiPlayerEntity preview && preview.getQueryPlayer() != null) {
+            // Upstream CustomGuiPlayerEntity owns its query entity, physics and processor. The approved off-model
+            // forms use the same shape, not the world owner temporarily posed by an inventory renderer.
+            //
+            // The two head angles are stored with the engine's signs: EntityModelData.headPitch is the negated raw
+            // pitch (up-positive) and netHeadYaw is negated too. Upstream builds them that way
+            // (AnimatableEntity.java:324-327) and this port's engine does the same for every event it builds
+            // (GeoReplacedEntityRenderer#buildAnimationEvent:236-260). This branch exists because the preview draw
+            // hands setLivingAnimations an event with no EntityModelData of its own
+            // (RenderUtil#drawPreviewModel), so the convention is rebuilt here from the raw entity fields.
+            //
+            // Inert today: the preview bracket pins the query player's pitch to zero and both yaw fields to the
+            // same value (RenderUtil#renderModel:512-517), exactly as upstream zeroes its preview entity
+            // (util/RenderUtil.java:360-368), and this branch does not run codeAnimation - so only the MoLang names
+            // read these values and both measurements are 0 whichever sign is used. The negation keeps
+            // query.head_y_rotation / ysm.head_pitch (and the yaw twins) pointing the same way as the world pass if
+            // a preview ever draws a subject whose angles are not pinned.
+            EntityModelData previewData = new EntityModelData();
+            previewData.isSitting = preview.getQueryPlayer()
+                .isRiding();
+            previewData.isChild = preview.getQueryPlayer()
+                .isChild();
+            previewData.netHeadYaw = -(preview.getQueryPlayer().rotationYawHead
+                - preview.getQueryPlayer().renderYawOffset);
+            previewData.headPitch = -preview.getQueryPlayer().rotationPitch;
+            AnimationRegister.setParserValue(event, parser, previewData, preview.getQueryPlayer(), false);
+        } else if (!Minecraft.getMinecraft()
+            .isGamePaused()
+            && event.getExtraData()
+                .size() == 1
+            && event.getExtraData()
+                .get(0) instanceof EntityModelData data
+            && owner.getPlayer() != null) {
+                AnimationRegister.setParserValue(event, parser, data, owner.getPlayer(), owner.firesHumanoidHooks());
+            } else {
+                if (owner.getPlayer() == null && owner.getEntity() != null) {
+                    EntityQueryBindings.apply(parser, owner.getEntity(), event.getPartialTick());
+                }
+                FrameRenderQueries.bind(parser, owner.getEntity(), event);
+            }
     }
 
     @Override

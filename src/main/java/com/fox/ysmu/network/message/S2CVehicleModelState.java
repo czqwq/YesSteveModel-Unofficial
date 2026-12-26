@@ -1,16 +1,29 @@
 package com.fox.ysmu.network.message;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
+import javax.annotation.Nullable;
+
+import net.minecraft.client.Minecraft;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.util.ResourceLocation;
+import net.minecraft.world.WorldServer;
 
-import org.apache.commons.lang3.StringUtils;
-
+import com.fox.ysmu.client.animation.controller.ProjectileControllerRuntime;
+import com.fox.ysmu.data.EntityModelSnapshot;
 import com.fox.ysmu.data.VehicleModelStates;
-import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.data.VehicleModelStates.State;
+import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.model.catalog.ModelId;
+import com.fox.ysmu.model.catalog.PublishedModelId;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.ysmu;
 
@@ -18,93 +31,132 @@ import cpw.mods.fml.common.network.simpleimpl.IMessage;
 import cpw.mods.fml.common.network.simpleimpl.IMessageHandler;
 import cpw.mods.fml.common.network.simpleimpl.MessageContext;
 import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 import io.netty.buffer.ByteBuf;
 
 /**
- * Server to client: "this vehicle's owner had model X", the port's counterpart of upstream's
- * {@code VehicleModelState} message (id 27, {@code network/protocol/ProtocolMessages.java:71-72,183-186}, built by
- * {@code network/forge/MinecraftStateHandler.java:37-45} and applied by {@code applyVehicle:107-114}).
- *
- * <p>Why a channel of its own instead of the NPC one ({@code UpdateNpcDataMessage}, ids 95/96): {@code NPCData} stores
- * a {@code (modelId, textureId)} pair and rejects a null texture id ({@code data/NPCData.java:70-77}), because "render
- * this entity as an NPC" means the player renderer's model <em>and</em> one of that model's textures. A vehicle has no
- * per-entity texture choice at all - the texture comes from the pack's own {@code files.vehicles} entry, which the
- * client picks by the sub-model id - so reusing it would mean inventing a texture id to satisfy the shape. Upstream
- * keeps the two apart for the same reason: the vehicle state is its own message and its own capability
- * ({@code capability/VehicleModelInfoCapability.java:7-16}), carrying the owner's model hash and the owner's
- * server-bound molang variables.
- *
- * <p>What is deliberately <b>not</b> carried: the owner's molang variables. Upstream puts them in the same capability
- * ({@code VehicleModelInfoCapability:10,12-16}) so a vehicle animation can read the owner's {@code v.roaming.*}. This
- * port's roaming channel is keyed by {@code (playerUUID, modelKey)} and already reaches every tracking client
- * ({@code S2CRoamingState.broadcast}, clientbound id 20), and this phase has no vehicle animation runtime that would
- * read them; copying the same values into a second message would be two payloads for one fact. Recorded as a
- * limitation rather than invented here - see the task report.
+ * MinecraftStateHandler.java:56-78,89-150. Reuse 1.7 clientbound 35 for both non-player forms.
+ * The vehicle prefix is followed by the role, stable identity and complete roaming snapshot.
+ * An absent assignment revokes that role. A present assignment with zero entries is valid.
  */
 public class S2CVehicleModelState implements IMessage {
 
-    /**
-     * The radius the state is broadcast with, matching the one the port's other entity-keyed override uses
-     * ({@code NetworkHandler.broadcastNpcData}, {@code NetworkHandler.java:436-449}). A client that receives a state
-     * for an entity it does not track simply stores it and never reads it.
-     */
-    private static final double TRACKING_RANGE = 128.0D;
+    private static final int VEHICLE = 0;
+    private static final int PROJECTILE = 1;
 
     private int entityId;
-    private String modelId;
-    /** The owner at the moment of mounting, or null when the writer had none. */
+    private boolean projectile;
     private UUID ownerId;
+    private EntityModelSnapshot snapshot;
+    private boolean parsed;
 
     public S2CVehicleModelState() {}
 
-    public S2CVehicleModelState(int entityId, ResourceLocation modelId, UUID ownerId) {
+    public S2CVehicleModelState(int entityId, ResourceLocation modelId, @Nullable UUID ownerId) {
+        this(entityId, false, modelId == null ? null : new EntityModelSnapshot(modelId.toString(), Map.of()), ownerId);
+    }
+
+    private S2CVehicleModelState(int entityId, boolean projectile, @Nullable EntityModelSnapshot snapshot,
+        @Nullable UUID ownerId) {
         this.entityId = entityId;
-        this.modelId = modelId == null ? "" : modelId.toString();
-        this.ownerId = ownerId;
+        this.projectile = projectile;
+        this.snapshot = snapshot;
+        this.ownerId = snapshot == null ? null : ownerId;
+        this.parsed = entityId >= 0;
+    }
+
+    public static S2CVehicleModelState projectile(int id, @Nullable EntityModelSnapshot snapshot) {
+        return new S2CVehicleModelState(id, true, snapshot, null);
+    }
+
+    public static S2CVehicleModelState vehicle(int id, @Nullable EntityModelSnapshot snapshot, @Nullable UUID owner) {
+        return new S2CVehicleModelState(id, false, snapshot, owner);
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
-        // N-10: validate, never throw, and assign only after a complete parse.
+        parsed = false;
+        snapshot = null;
+        ownerId = null;
         try {
-            int parsedEntity = buf.readInt();
-            String parsedModel = buf.readBoolean() ? readUtf8(buf) : "";
-            UUID parsedOwner = buf.readBoolean() ? new UUID(buf.readLong(), buf.readLong()) : null;
-            this.entityId = parsedEntity;
-            this.modelId = parsedModel;
-            this.ownerId = parsedOwner;
-        } catch (Exception e) {
-            ysmu.LOG.warn("Discarding malformed YSM vehicle model state packet", e);
-            this.modelId = "";
-            this.ownerId = null;
+            int id = buf.readInt();
+            if (id < 0) return;
+            String model = readFlag(buf) ? readUtf8(buf, EntityModelSnapshot.MAX_MODEL_BYTES) : null;
+            UUID owner = readFlag(buf) ? new UUID(buf.readLong(), buf.readLong()) : null;
+            int role = buf.readUnsignedByte();
+            if (role != VEHICLE && role != PROJECTILE || owner != null && model == null) return;
+            var identity = readFlag(buf) ? PublishedModelId.parse(readUtf8(buf, ModelId.MAX_LENGTH)) : null;
+            var values = RoamingPacket.read(buf);
+            if (values == null || buf.isReadable() || model == null && (identity != null || !values.isEmpty())) return;
+            var assignment = model == null ? null : new EntityModelSnapshot(model, identity, null, values);
+            entityId = id;
+            projectile = role == PROJECTILE;
+            ownerId = owner;
+            snapshot = assignment;
+            parsed = true;
+        } catch (CharacterCodingException | RuntimeException invalid) {
+            // A malformed or truncated assignment must never be treated as a revocation.
+            ysmu.LOG.debug("Discarding malformed YSM entity model state", invalid);
         }
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
-        buf.writeInt(this.entityId);
-        boolean hasModel = StringUtils.isNotBlank(this.modelId);
-        buf.writeBoolean(hasModel);
-        if (hasModel) {
-            byte[] bytes = this.modelId.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            buf.writeInt(bytes.length);
-            buf.writeBytes(bytes);
+        if (!parsed) throw new IllegalStateException("Invalid entity model message");
+        buf.writeInt(entityId);
+        buf.writeBoolean(snapshot != null);
+        if (snapshot != null) writeUtf8(buf, snapshot.model());
+        buf.writeBoolean(ownerId != null);
+        if (ownerId != null) {
+            buf.writeLong(ownerId.getMostSignificantBits());
+            buf.writeLong(ownerId.getLeastSignificantBits());
         }
-        buf.writeBoolean(this.ownerId != null);
-        if (this.ownerId != null) {
-            buf.writeLong(this.ownerId.getMostSignificantBits());
-            buf.writeLong(this.ownerId.getLeastSignificantBits());
-        }
+        buf.writeByte(projectile ? PROJECTILE : VEHICLE);
+        String identity = snapshot == null ? null : snapshot.stableId();
+        buf.writeBoolean(identity != null);
+        if (identity != null) writeUtf8(buf, identity);
+        RoamingPacket.write(buf, snapshot == null ? Map.of() : snapshot.values());
     }
 
-    private static String readUtf8(ByteBuf buf) {
+    private static boolean readFlag(ByteBuf buf) {
+        int flag = buf.readUnsignedByte();
+        if (flag > 1) throw new IllegalArgumentException("Invalid entity model flag");
+        return flag != 0;
+    }
+
+    private static String readUtf8(ByteBuf buf, int limit) throws CharacterCodingException {
         int length = buf.readInt();
-        if (length <= 0 || length > 512) {
-            return "";
-        }
+        if (length <= 0 || length > limit || length > buf.readableBytes())
+            throw new IllegalArgumentException("Invalid entity model length");
         byte[] bytes = new byte[length];
         buf.readBytes(bytes);
-        return new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+        return StandardCharsets.UTF_8.newDecoder()
+            .decode(ByteBuffer.wrap(bytes))
+            .toString();
+    }
+
+    private static void writeUtf8(ByteBuf buf, String value) {
+        var bytes = value.getBytes(StandardCharsets.UTF_8);
+        buf.writeInt(bytes.length);
+        buf.writeBytes(bytes);
+    }
+
+    public boolean isParsed() {
+        return parsed;
+    }
+
+    public boolean isProjectile() {
+        return projectile;
+    }
+
+    @Nullable
+    public EntityModelSnapshot getProjectile() {
+        return projectile ? snapshot : null;
+    }
+
+    @Nullable
+    public EntityModelSnapshot getAssignment() {
+        return snapshot;
     }
 
     public int getEntityId() {
@@ -112,104 +164,153 @@ public class S2CVehicleModelState implements IMessage {
     }
 
     public String getModelId() {
-        return modelId;
+        return snapshot == null ? "" : snapshot.model();
     }
 
+    @Nullable
     public UUID getOwnerId() {
         return ownerId;
     }
 
-    /**
-     * The owner just mounted {@code vehicle}: record the owner's model <em>at this moment</em> and tell everyone who
-     * can see the vehicle. Server thread only.
-     *
-     * <p>Upstream's shape: {@code mixin/ServerPlayerMixin.java:14-29} fires after {@code startRiding} places the
-     * player, and {@code CapabilityEvent.onVehicleSetModel:244-258} copies the owner's model id into the vehicle's
-     * capability and broadcasts it. A player whose model is not resolvable yet is discarded rather than stored, which
-     * is upstream's "失败就丢弃" at its line 250.
-     */
-    public static void onOwnerMounted(Entity vehicle, EntityPlayerMP owner) {
-        if (vehicle == null || owner == null || vehicle.worldObj == null || vehicle.worldObj.isRemote) {
-            return;
-        }
-        // Upstream attaches the capability to everything that is neither a player nor a projectile
-        // (CapabilityEvent.java:78-81). 1.7.10 has no common projectile base class, so only the player half is
-        // filtered here; a projectile a player is riding keeps its own (datawatcher) channel and no vehicle renderer
-        // reads this state for it.
-        if (vehicle instanceof EntityPlayer) {
-            return;
-        }
-        ExtendedModelInfo info = ExtendedModelInfo.get(owner);
-        ResourceLocation model = info == null ? null : info.getModelId();
-        if (model == null) {
-            return;
-        }
-        VehicleModelStates.put(vehicle, model, owner.getUniqueID());
-        NetworkHandler.sendToTrackingPlayers(
-            new S2CVehicleModelState(vehicle.getEntityId(), model, owner.getUniqueID()),
-            vehicle,
-            TRACKING_RANGE);
+    /** ProjectileEntityMixin.java:15-27. The original owner is known only at launch, or after a deflection. */
+    public static void onProjectileOwner(Entity projectile, Entity owner) {
+        if (owner instanceof EntityPlayerMP player && projectile.worldObj != null && !projectile.worldObj.isRemote)
+            assign(projectile, player);
     }
 
-    /**
-     * One client starts tracking {@code vehicle}: resend the stored state, because the broadcast that created it
-     * happened before that client could see the entity. Upstream's counterpart is its {@code StartTracking} handler
-     * ({@code event/CapabilityEvent.java:152-159}); 1.7.10 posts the same fact as {@code PlayerEvent.StartTracking}
-     * ({@code EntityTrackerEntry.java:456} → {@code ForgeEventFactory.java:209-212}).
-     */
-    public static void resendTo(EntityPlayerMP player, Entity vehicle) {
-        if (player == null || vehicle == null) {
+    /** CapabilityEvent.java:221-240. Only the current first passenger may replace a vehicle assignment. */
+    public static void onOwnerMounted(Entity vehicle, EntityPlayerMP owner) {
+        if (vehicle == null || owner == null
+            || vehicle.worldObj == null
+            || vehicle.worldObj.isRemote
+            || vehicle instanceof EntityPlayer
+            || VehicleModelStates.isProjectile(vehicle)
+            || vehicle.riddenByEntity != owner
+            || owner.ridingEntity != vehicle) return;
+        assign(vehicle, owner);
+    }
+
+    // CapabilityEvent.java:226-240. Both roles take the same immutable assignment. Untracked
+    // constructors have no recipients yet (EntityTracker.java:354-360), so StartTracking sends the first FULL.
+    private static void assign(Entity entity, EntityPlayerMP owner) {
+        EntityModelSnapshot snapshot;
+        try {
+            snapshot = EntityModelSnapshot.capture(owner);
+        } catch (IllegalArgumentException invalid) {
+            ysmu.LOG.warn("Rejected invalid entity model assignment: {}", invalid.getMessage());
             return;
         }
-        VehicleModelStates.State state = VehicleModelStates.get(vehicle);
-        if (state == null) {
+        if (snapshot == null) return;
+        var previous = VehicleModelStates.get(entity);
+        UUID id = owner.getUniqueID();
+        VehicleModelStates.assign(entity, snapshot, id);
+        if (previous == null || !snapshot.samePublication(previous.snapshot())
+            || !snapshot.values()
+                .equals(
+                    previous.snapshot()
+                        .values())
+            || !Objects.equals(id, previous.getOwnerId())) broadcast(entity, snapshot, id);
+    }
+
+    /** PlayerStateHandler.java:54-58. The mount follows its first passenger's committed producer. */
+    public static void onOwnerModelChanged(EntityPlayerMP owner) {
+        if (owner != null) onOwnerMounted(owner.ridingEntity, owner);
+    }
+
+    /** CapabilityEvent.java:164-177. A move keeps the values. A replacement has a new namespace. */
+    public static void recover(Entity entity, State previous) {
+        var snapshot = previous.snapshot()
+            .recover();
+        if (snapshot != previous.snapshot()) {
+            VehicleModelStates.assign(entity, snapshot, previous.getOwnerId());
+            broadcast(entity, snapshot, previous.getOwnerId());
+        }
+    }
+
+    private static void broadcast(Entity entity, @Nullable EntityModelSnapshot assignment, @Nullable UUID owner) {
+        if (!(entity.worldObj instanceof WorldServer world)) return;
+        var message = new S2CVehicleModelState(
+            entity.getEntityId(),
+            VehicleModelStates.isProjectile(entity),
+            assignment,
+            owner);
+        for (EntityPlayer observer : world.getEntityTracker()
+            .getTrackingPlayers(entity)) {
+            if (observer instanceof EntityPlayerMP player && accepts(player))
+                NetworkHandler.sendToClientPlayer(message, player);
+        }
+    }
+
+    private static boolean accepts(EntityPlayerMP player) {
+        return ModelSession.active(player) || ModelSession.declined(player);
+    }
+
+    /** EntityTrackerEntry.java:375-381,456 sends spawn and watcher metadata before StartTracking. */
+    public static void resendTo(EntityPlayerMP player, Entity entity) {
+        if (player == null || entity == null || !accepts(player)) return;
+        State state = VehicleModelStates.get(entity);
+        if (state == null) return;
+        var assignment = state.snapshot()
+            .recover();
+        if (assignment != state.snapshot()) {
+            VehicleModelStates.assign(entity, assignment, state.getOwnerId());
+            broadcast(entity, assignment, state.getOwnerId());
             return;
         }
         NetworkHandler.sendToClientPlayer(
-            new S2CVehicleModelState(vehicle.getEntityId(), state.getModelId(), state.getOwnerId()),
+            new S2CVehicleModelState(
+                entity.getEntityId(),
+                VehicleModelStates.isProjectile(entity),
+                assignment,
+                state.getOwnerId()),
             player);
     }
 
-    /**
-     * The owner changed their model while riding: rewrite the vehicle's state so the vehicle follows the owner, which
-     * is upstream's {@code CapabilityEvent.java:198-211} (it re-runs {@code onVehicleSetModel} for the vehicle the
-     * player is riding whenever the player's model state is rebuilt). Only the owner may rewrite it - upstream checks
-     * that the player is the vehicle's first passenger at that point.
-     */
-    public static void onOwnerModelChanged(EntityPlayerMP owner) {
-        if (owner == null || owner.worldObj == null || owner.worldObj.isRemote) {
-            return;
+    /** An FML handshake can finish after vanilla has sent existing entities to a joining client. */
+    public static void replayTo(EntityPlayerMP player) {
+        if (player == null || !(player.worldObj instanceof WorldServer world)
+            || !accepts(player)
+            || ServerModelManager.isStartupReloading()) return;
+        for (Object value : world.loadedEntityList) {
+            if (!(value instanceof Entity entity) || entity.isDead || VehicleModelStates.get(entity) == null) continue;
+            for (EntityPlayer observer : world.getEntityTracker()
+                .getTrackingPlayers(entity)) {
+                if (observer == player) {
+                    resendTo(player, entity);
+                    break;
+                }
+            }
         }
-        Entity vehicle = owner.ridingEntity;
-        if (vehicle == null || vehicle.riddenByEntity != owner) {
-            return;
-        }
-        VehicleModelStates.State state = VehicleModelStates.get(vehicle);
-        // A vehicle whose owner is someone else is not this player's to rewrite (upstream's first-passenger test).
-        if (state != null && state.getOwnerId() != null && !state.getOwnerId()
-            .equals(owner.getUniqueID())) {
-            return;
-        }
-        onOwnerMounted(vehicle, owner);
     }
 
     public static class Handler implements IMessageHandler<S2CVehicleModelState, IMessage> {
 
         @Override
         public IMessage onMessage(S2CVehicleModelState message, MessageContext ctx) {
-            // N-10: never let a handler body escape into FML's catch(Throwable) -> rejectHandshake. The store is a
-            // concurrent map, so the packet thread may write it while the render thread reads.
-            try {
-                if (ctx.side == Side.CLIENT && StringUtils.isNotBlank(message.modelId)) {
-                    VehicleModelStates.put(
-                        message.entityId,
-                        new ResourceLocation(message.modelId),
-                        message.ownerId);
-                }
-            } catch (Exception e) {
-                ysmu.LOG.warn("Failed to apply synced YSM vehicle model state", e);
-            }
+            if (ctx.side == Side.CLIENT && message.parsed) receive(ctx, message);
             return null;
+        }
+
+        @SideOnly(Side.CLIENT)
+        private static void receive(MessageContext ctx, S2CVehicleModelState message) {
+            var connection = ctx.getClientHandler();
+            var mc = Minecraft.getMinecraft();
+            var world = mc.theWorld;
+            if (world == null) return;
+            mc.func_152344_a(() -> {
+                if (connection != mc.getNetHandler() || world != mc.theWorld) return;
+                Entity subject = world.getEntityByID(message.entityId);
+                if (subject == null || subject.isDead
+                    || subject instanceof EntityPlayer
+                    || message.projectile != VehicleModelStates.isProjectile(subject)) return;
+                State previous = VehicleModelStates.get(subject);
+                if (previous != null
+                    && (message.snapshot == null || !message.snapshot.samePublication(previous.snapshot())))
+                    ProjectileControllerRuntime.cleanupEntity(message.entityId);
+                // Watcher 18 can be delivered later on a catalog change. Store the complete assignment
+                // now and leave vanilla rendering active until the two identities agree.
+                VehicleModelStates.assign(subject, message.snapshot, message.ownerId);
+            });
         }
     }
 }

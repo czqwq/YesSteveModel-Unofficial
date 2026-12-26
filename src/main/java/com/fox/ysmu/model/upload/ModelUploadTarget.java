@@ -8,12 +8,16 @@ import com.fox.ysmu.model.ServerModelManager;
  * 上传目标目录。phase55：{@code /ysm upload <auth|custom> <path>} 的两个目录，命令词、线号与磁盘目录的
  * 唯一映射。
  *
- * <p>目录本身是固定的：网络字节只能从这两个值里选一个，永远不能携带路径。落盘文件名另由
+ * <p>
+ * 目录本身是固定的：网络字节只能从这两个值里选一个，永远不能携带路径。落盘文件名另由
  * {@link ModelUploadInstaller} 清洗，两者合起来保证写入点只能在 {@code config/ysmu/auth} 或
- * {@code config/ysmu/custom} 下。</p>
+ * {@code config/ysmu/custom} 下。
+ * </p>
  *
- * <p>线号是新的数据包 {@code S2CRequestModelUpload} / {@code C2SUploadModelFile} 的字段值，
- * 不沿用任何既有 id；未知线号在解码端被丢弃。</p>
+ * <p>
+ * 线号是新的数据包 {@code S2CRequestModelUpload} / {@code C2SUploadModelFile} 的字段值，
+ * 不沿用任何既有 id；未知线号在解码端被丢弃。
+ * </p>
  */
 public enum ModelUploadTarget {
 

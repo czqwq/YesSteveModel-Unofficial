@@ -1,18 +1,14 @@
 /*
  * This file is part of molang, licensed under the MIT license
- *
  * Copyright (c) 2021-2023 Unnamed Team
- *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
  * furnished to do so, subject to the following conditions:
- *
  * The above copyright notice and this permission notice shall be included in all
  * copies or substantial portions of the Software.
- *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -24,31 +20,36 @@
 
 package software.bernie.geckolib3.molang.runtime;
 
-import software.bernie.geckolib3.molang.context.IContext;
-import software.bernie.geckolib3.molang.parser.ast.StringExpression;
-import net.minecraft.util.ResourceLocation;
-import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
-import software.bernie.geckolib3.molang.parser.ast.Expression;
-import software.bernie.geckolib3.molang.runtime.binding.ValueConversions;
-import software.bernie.geckolib3.molang.util.MolangUtils;
-
 import java.util.ArrayList;
 import java.util.List;
+
+import net.minecraft.util.ResourceLocation;
+
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+
+import software.bernie.geckolib3.molang.context.IContext;
+import software.bernie.geckolib3.molang.parser.ast.Expression;
+import software.bernie.geckolib3.molang.parser.ast.StringExpression;
+import software.bernie.geckolib3.molang.runtime.binding.ValueConversions;
+import software.bernie.geckolib3.molang.util.MolangUtils;
 
 /**
  * Represents a Molang function. Receives a certain amount of
  * parameters and (optionally) returns a value. Can be called
  * from Molang code using call expressions: {@code my_function(1, 2, 3)}
  *
- * <p>This is a very low-level function that is "expression-sensitive",
+ * <p>
+ * This is a very low-level function that is "expression-sensitive",
  * this means, it takes the raw expression arguments instead of the
- * evaluated expression argument values.</p>
+ * evaluated expression argument values.
+ * </p>
  *
  * @since 3.0.0
  */
 @FunctionalInterface
 public interface Function {
+
     /**
      * Executes this function with the given arguments.
      *
@@ -57,7 +58,8 @@ public interface Function {
      * @return The function result
      * @since 3.0.0
      */
-    @Nullable Object evaluate(final @NotNull ExecutionContext<?> context, final @NotNull ArgumentCollection arguments);
+    @Nullable
+    Object evaluate(final @NotNull ExecutionContext<?> context, final @NotNull ArgumentCollection arguments);
 
     default boolean validateArgumentSize(int size) {
         return true;
@@ -68,6 +70,7 @@ public interface Function {
     ArgumentCollection EMPTY_ARGUMENT = new ArgumentCollection(new ArrayList<>());
 
     class ArgumentCollection {
+
         private final List<Expression> arguments;
 
         public ArgumentCollection(List<Expression> arguments) {
@@ -104,7 +107,8 @@ public interface Function {
         }
 
         @Nullable
-        public ResourceLocation getAsResourceLocation(@NotNull ExecutionContext<? extends IContext<?>> ctx, final int index) {
+        public ResourceLocation getAsResourceLocation(@NotNull ExecutionContext<? extends IContext<?>> ctx,
+            final int index) {
             var value = getValue(ctx, index);
             Object res;
             if (value instanceof StringExpression exp) {
@@ -127,7 +131,8 @@ public interface Function {
             } else {
                 res = value;
             }
-            ctx.entity().debugPrint("Illegal resource location: ", res);
+            ctx.entity()
+                .debugPrint("Illegal resource location: ", res);
             return null;
         }
 

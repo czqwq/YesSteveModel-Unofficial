@@ -52,6 +52,16 @@ paths byte-for-byte unchanged:
 The bounded overloads exist for the upload validator only; the ordinary model scan, cache and sync paths still call
 the unbounded methods. Recorded with the feature in `.agent/phase55-model-upload-command.md`.
 
+**OpenYSM allocation changes in phases 94–95.** The server cache writer can compress a readable range
+of a heap buffer. `rip/ysm/algorithms/YsmZstd` and `security/YsmCrypt` retain the array fallback and the
+existing frame format. The upstream references are `buffer/ArrayBuffer.java` lines 61–71 and
+`natives/Zstd.java` lines 18–29. In `algorithms/CityHash` the two working pairs are reused within one
+64-bit computation. See `modified_city_hash.cc` lines 126–141 and 165–225 and
+`legacy_city_hash_test.cc` lines 17–51. The Java zstd decoder reuses a local bit loader per input
+stream in `BitInputStream`, `FiniteStateEntropy`, `Huffman` and `ZstdFrameDecompressor`.
+Each refill resets the cursor, bits, consumption and overflow. No decoder state is shared between calls.
+The CityHash and bit-loader changes are pending compilation and runtime validation.
+
 The `@Mod` annotation and its `preInit` handler were removed from
 `software/bernie/geckolib3/GeckoLib.java`, which stays as a plain class carrying `LOG` and the
 `geoStatsEnabled` switch (17 read sites in 11 engine files, plus `Config.java:294`). That was the only
@@ -164,6 +174,15 @@ the part of it that is written against this snapshot.
   when ending begins. The initial universal-strict-boundary finding was corrected from deeper source review.
   See `.agent/task30-animation-finished-deviation.md` for upstream sources, the port-specific same-tick HUD guard,
   and unverified runtime acceptance. No shortest-path consumer was invented.
+
+- **Active coded versus authored rotation blending (2026-12-06).**
+  `AnimationController.isAdditiveRotation` follows upstream `HybridAnimationController.java:30-36,112-113`,
+  `IAnimationController.java:86-87` and `CodedAnimationController.java:221-223`: the legacy coded parallel
+  path adds rotations only while RUNNING; the active authored Bedrock path replaces them. The port's
+  concurrentMode represents the active Bedrock branch. Previously the slot's additive flag applied to
+  both, doubling main-idle plus full-body sword-pose rotations. Actual-client before/after on the dragon
+  model measured about45 degrees of extra leg rotation before, and zero error over15 components after.
+  See `docs/DRAGON_SWORD_POSE_VALIDATION.md`; this scoped acceptance does not certify all concurrent behavior.
 
 
 - **`software/bernie/geckolib3/geo/raw/pojo/ModelProperties.java` — `forceCulling` documentation corrected.**
@@ -464,6 +483,7 @@ evidence and residual deviations is `.agent/audit-2026-11-03-team-render-memory-
 | `geo/material/MaterialBake.java` | Alpha inspection reads the image's `getAlphaRaster()` band instead of `BufferedImage.getRGB` per texel (no `ColorModel` conversion), short-circuits images without alpha, keeps `getRGB` for palette images. Same classification bits, once-per-texture baked cost removed. |
 | `geo/render/built/GeoCube.java` | Upstream-shape fixes: skip a face whose uv/uv_size data is missing (`GeoBuilder:186-193`) instead of failing the whole model; box-UV layout honours bone-level `mirror`; box-UV non-mirrored down-face winding changed to upstream `{p1,p5,p6,p2}` (the old ring made `windingSign=-1`, so CPU-culled cutout/translucent draws dropped the bottom face); `texture_width/height == 0` treated as undeclared→64 as upstream. |
 | `geo/render/built/GeoModel.java` | Added `locatorGroup(String baseName)` — upstream's digit-stripping locator groups (`GeoLocatorType:33-47`) as a transient, lazily-built index over `topLevelBones`; serialization stream is unchanged (BakedGeometryCache readable in both directions, no BAKE_FORMAT bump). |
+| `geo/RiderPose.java` | Shared model-space locator transforms with `api/rendering/event/GeoRenderData.java`. YSM `9f11443` in `geckolib3/geo/animated/GeoModelState.java:121-205` and native `modules/gfx/src/renderer/model_state_impl.inc:162-167,185-190,203-225` select active locators and apply their pivot. The 1.7.10 event passes a JOML matrix, with rider-specific corrections confined to mounting. See `.agent/phase90-overlay-review.md`. |
 | `geo/raw/pojo/FaceUv.java` | `getRotationEnum()` now always `NONE`: upstream comments `uv_rotation` out as unimplemented (`format/parser/pojo/model/FaceUv.java:10-15`) and native has no such concept, so the engine's legacy/cube path stops diverging from both. Parsing/type/`rotateUvs` kept. |
 | `geo/raw/tree/RawGeometryTree.java` | Restored the geometry-array guard from upstream `GeoBuilder:27-31` (readable `IOException` instead of an NPE when the layout has no `minecraft:geometry`); the former MON-04 guard was lost in a re-vendor. |
 | `util/RenderUtils.java` | Per-bone temporary quaternions replaced by scratch instances (bit-identical results, hot path in held-item/head layers). |
@@ -562,3 +582,230 @@ vendored GeckoLib 3 controller wrote the override onto the `Animation` instead.
 |---|---|
 | `core/controller/AnimationController.java` | Removed the three `animation.loop = ...` writes (`setAnimation`, `setAnimationPreservingTick`, phase75's re-apply in `refreshCurrentAnimation`). The played loop type is now per-controller state (`currentLoopType` + the two identities it is derived from, `currentLoopType()`), re-derived only when the current animation or the play request changes, and read by `processCurrentAnimation`'s PLAY_ONCE/HOLD/repeat decisions; `releaseAnimationResources` drops it with the animation it describes. This makes a shared definition read-only during playback, which is what lets the host share the built-in default model's clips by reference as a store fallback. Phase75's behaviour is strictly stronger, not regressed: nothing is written, and an explicit request still wins over the file's authored loop. Verified with `tmp/_probe/ImmutableLoopProbe.java` (definition keeps its authored loop, controller still plays PLAY_ONCE, Java-serialisation round trip unchanged) and `tmp/_probe/LoopCarryProbe.java` (both scenarios PASS). |
 | `core/builder/Animation.java` | Javadoc on `loop` only: parse-time authored value, never written by playback; records why it cannot be `final` here (the definition is Java-serialised by the host's `BakedAnimationCache`, which restores it without running the constructor) and points at the phase75 incident. No field, type or serialisation-stream change. |
+
+## Rust acceleration layer
+
+`rust/` is project-owned Rust source, not ported or vendored third-party code. `rust/ysmu_native` is written for this
+repository against the same module split as upstream's native layer
+(`tmp/YesSteveModel-Native-dev/modules/**`: geometry bake, per-frame vertex emission, zstd, PNG) and uses upstream's
+Java-side native contracts (`tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/natives/**`) as the shape
+reference. It is not a copy of upstream's C++ code: the behaviour it must reproduce is this port's Java
+implementation, and `rust/parity` asserts equality against it. See `.agent/phase78-rust-native-modules.md` and
+`AGENTS.md` "Rust 原生加速层".
+
+Dependencies (crates.io, statically linked into the shipped cdylib; `rust/Cargo.lock` pins the exact versions):
+
+| crate | licence | used for |
+|---|---|---|
+| `jni` 0.21 | MIT OR Apache-2.0 | JNI bindings |
+| `zstd` 0.13 / `zstd-safe` 7.4 / `zstd-sys` 2.1 (bundled zstd 1.5.7 C source) | Rust wrapper MIT OR BSD-3-Clause; zstd itself BSD-3-Clause OR GPL-2.0 (this project uses the BSD option) | standard zstd frames |
+| `png` 0.17 | MIT OR Apache-2.0 | model texture PNG decode/encode |
+| `image-webp` 0.2.5 | MIT OR Apache-2.0 | lossless (VP8L) WebP decode for texture normalization |
+| `serde` / `serde_json` 1 | MIT OR Apache-2.0 | geometry JSON parsing |
+
+Only the compiled artifact (`native/<platform>/`, packaged as `assets/ysmu/native/<platform>/` inside the jar and
+extracted at runtime) is distributed; no crate source is vendored into `src/`. The Windows DLL links the CRT statically
+(`rust/.cargo/config.toml`), so it depends only on Windows system DLLs.
+
+
+## 2026-12-06 model source compatibility
+
+`com/fox/ysmu/model/resource/LegacyArrow.java` follows upstream
+`tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/format/parser/LegacyManifestBuilder.java:22-76`:
+paired arrow geometry/texture, separate projectile target, optional animation, and no arrow skin in the player list.
+
+`com/fox/ysmu/model/resource/mxc/` is an adapter for the upstream CC0 Mixel protobuf schemas
+(`src/main/proto/{manifest,asset,common}`), the wire container in `format/container/AssetContainerReader.java:43-210`,
+`ChunkDecoding.java:19-65`, and named image metadata in `format/schema/file/ChunkImageSource.java:132-148`.
+The portable-program source reconstruction follows the active `expression/frontend/MolangSourceParser.java:235-356`
+and the portable bytecode wire layout used by the upstream bundled Semaweave engine. The renderer still consumes
+RawYsmModel. The adapter reads the container 0.1.0-unstable and model schemas 0.1.1-unstable and 0.1.2-unstable.
+Unsupported schema versions and unrepresentable config write programs fail with a checked reason. This is not a
+claim of complete upstream media/runtime parity. The former G09 Opus playback gap was subsequently implemented
+with the bundled Java decoder described below; its validation is recorded separately.
+
+Added Maven dependencies (packaged and relocated by the existing shadow convention, not vendored source):
+
+| Dependency | License | Purpose |
+|---|---|---|
+| Apache Commons Compress 1.28.0 | Apache-2.0 | 7z decoding behind the existing bounded archive staging path |
+| XZ for Java 1.9 | Public domain | LZMA/LZMA2 codec used by 7z |
+| Apache Commons Codec 1.19.0 | Apache-2.0 | BLAKE3 preamble and payload verification for MXC |
+
+`tools/port-review/` creates independent schema fixtures from the bundled model assets and checks the production
+parsers and client sync codec through the repository Gradle task `portReviewCheck`. See `docs/PORT_REVIEW_VALIDATION.md`
+for the exact captured coverage and remaining limits.
+
+
+## 2026-12-06 G09 Opus playback
+
+`io.github.jaredmdobson:concentus:1.0.2` (Maven Central) is declared as implementation and shadowImplementation.
+It is a pure Java 8 Opus implementation, packaged and relocated by the existing shadow convention. No new
+platform-native library or external player is required. The exact release's Java source BSD-3-Clause notice is
+included as `META-INF/licenses/concentus.txt`. Sources and release metadata:
+https://central.sonatype.com/artifact/io.github.jaredmdobson/concentus/1.0.2 and
+https://repo.maven.apache.org/maven2/io/github/jaredmdobson/concentus/1.0.2/concentus-1.0.2-sources.jar.
+
+`com/fox/ysmu/model/resource/SupportedAudioProbe.java` is ported from upstream
+`format/media/SupportedAudioProbe.java:10-444` (covered by LICENSE-ORIGINAL.txt), retaining complete Ogg CRC,
+serial/sequence/continuation and codec timeline admission. The decoder contract follows upstream
+`client/sound/stream/OpusAudioStream.java:16-117` and native
+`tmp/YesSteveModel-Native-dev/modules/codec/src/codec/opus.cc:408-557`: mono signed s16le at 48 kHz,
+per-channel header gain, pre-skip, exact end trimming and ties-to-even stereo downmix. `OpusPcmStream` adapts
+Concentus packets to that contract. `CodecOpus` exposes it through the 1.7.10 host's existing ICodec streaming
+lifecycle instead of 1.20's AudioStream interface. `ModelAudio` registers a dedicated ysmuopus extension;
+Minecraft's global ogg codec is preserved. Encoded model audio stays in memory and only packet-sized PCM is held.
+
+The former in-memory and local-file Vorbis-only routes in YSMSoundManager and MolangSoundPlayback now share this
+codec routing, preserving their existing owner/id/stop behavior. MXC Sound descriptors are admitted against actual
+Opus metadata and assembled bytes, following `format/schema/model/views/SoundMedia.java:43-90`.
+Independent FFmpeg/libopus PCM fixtures and the real SoundSystem/OpenAL probe are documented in
+`docs/OPUS_VALIDATION.md`. The test waveform is generated sine audio, with no third-party recording distributed.
+
+### Attack completion parity (2026-12-06)
+
+The vendored GeckoLib `AnimationController` now keeps a completed sequential player stopped when its predicate
+returns CONTINUE without a new request/reload, and marks terminal playback finished. This follows upstream
+`tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/geckolib3/core/controller/AnimationPlayer.java:185-205`.
+The host predicate follows `SwingPredicate.java:50-70`, allowing the authored tail after the vanilla swing flag clears.
+Without the completion guard, the port revived the ended clip and dispatched its drained t=0 timeline repeatedly,
+causing an extra sword-combo trigger from one click. The controller runtime no longer synthesizes attack variables
+owned by model timelines. Evidence and remaining historical loop-version gap: `docs/ATTACK_ANIMATION_VALIDATION.md`.
+
+
+### 2026-12-06: model origin and hand-loop compatibility
+
+Port upstream `format/schema/model/ModelOriginVersion.java:10-57` and `client/animation/predicate/IAnimationPredicate.java:26-33` from `tmp/YesSteveModel-dev-1.20`.
+YSMU uses Forge's existing Maven version comparator and its geometry metadata carrier (including a streaming description read beside native blob v1), replacing upstream render-target info ownership.
+`ModelProperties.ysm_origin_version` is a host metadata addition to the embedded GeckoLib snapshot, not an engine loop change.
+Legacy origin comes from the native legacy decoder's trailing info field (decoder.cc:1205-1207); MXC uses properties.proto field 3.
+See `.agent/hand-loop-origin-execplan.md` for authority, transport and validation.
+
+The same port also removes RawYsmModelAdapter's eager copying of default files: upstream `ModelRenderTargetLoader:375-379` and `AnimationStore:223-228` retain fallback provenance. Embedded AnimationController now preserves a finished unchanged setAnimation request (upstream `AnimationPlayer:139-153`); interrupting active playback through STOP rearms it (`CodedAnimationController:80-85`). Existing explicit reload edges remain in use. These defects were exposed by the separate r1 real-client capture, not accepted from parser-only tests.
+
+
+### 2026-12-12: player rendering state review
+
+The embedded GlStateManager now forwards setters unconditionally because the 1.7.10 host also changes raw GL;
+its private state cannot suppress requests safely. Java and native bone traversals submit pending plain vertices
+on both sides of an emissive lighting change and restore the entry lighting. MaterialDrawSession initializes all
+state on the first face of a partition. GeoReplacedEntityRenderer retains one hurt pass inside its visibility
+gate; RenderHurtColor brackets actual GL attributes, preserving GUI lightmap and active texture state.
+These are fixed-function adaptations of upstream RenderType/packed overlay and native per-bone packed light,
+not changes to material partitioning or animation semantics. Exact authority, scope and regression coverage:
+.agent/render-state-review-fixes.md. The opt-in client RenderStateDebugProbe records real GL state at production
+vertex batch boundaries and tests the visibility, nested hurt and pending applied-arm call paths.
+
+## Expression runtime (9f11443)
+
+The port follows YesSteveModel dev-1.20 build.gradle lines 174–192 and 387–389. The upstream file dependencies and the separate compiler API are vendored in libs for offline builds. Shadow relocates their classes under com.fox.ysmu.shadow. ASM and fastutil remain host dependencies. The original Janino license is supplied separately in META-INF/ysmu-janino-LICENSE.txt to avoid META-INF/LICENSE collisions with other dependencies.
+
+| File | Origin | SHA-256 |
+| --- | --- | --- |
+| semaweave-engine-0.1.0-SNAPSHOT.jar | YesSteveModel 9f11443 libs, build receipt source revision 60f664f6dba08c454cd417d448369c48afc85994, source-dirty=true | b006c1d74e337219b808e360d1186e565ef2aeb769fc5fd9f13300062b8cfb54 |
+| janino-3.1.12-semaweave.jar | YesSteveModel 9f11443 libs, patched Janino fork based on bc44da6fc90340221de28a68d2a71603358e5104 | a04852ca5e13ef29f485f1299d6fe34c323a5c1c6afcd76e23eb1f55f4a5b24d |
+| commons-compiler-3.1.12.jar | Maven Central org.codehaus.janino commons-compiler 3.1.12, checked against published checksum | 17ea25d860225f4b59d0a512b4995f2e4711bdae5e15736cbcd5f6ce4dda8f7c |
+
+The packagedExpressionCheck task adapts src/verification/molang/packagedExpressionSmoke/java/com/elfmcys/ysm/verification/PackagedExpressionRuntimeSmoke.java lines 62–126 and 357–416. The test compiles a Molang expression, verifies the serialized artifact, loads generated code and checks the value and roaming state. The supplied Janino backend targets Java 17 for its generated bytecode. The 1.7.10 runtime retains the existing animation interpreter.
+
+## Roaming installation and non-player scopes
+
+The snapshot's software/bernie/geckolib3/core/molang/MolangPhysicsRuntime now applies model-scoped Roaming updates at installation and on patches. ClientRoamingSession.java lines 90–118 and 336–345 in 9f11443 separate restoration from ordinary frames. Repeated frame seeding previously overwrote timeline writes. Retiring one scope releases the installed model state. Non-player controllers use a scoped store for projectiles and vehicles because the host's living-entity key cannot represent them.
+
+## Model sound playback
+
+The audio API follows 9f11443 api/client/audio/AudioBackend.java and AudioBackends.java. The execution adapter uses ClientAudioRuntime.java lines 63–118, 293–386 and 435–681, SoundInstanceManager.java lines 22–124 and SoundMedia.java lines 43–104 and 234–264. The encoder adapter follows modules/legacy/src/v3/conversion/projector.cc lines 1125–1182 and the native sound normalizer. Existing Java Concentus and the host JOrbis handle the 1.7.10 media transport. Source and validation details are recorded in .agent/phase88-audio-normalization.md.
+
+## Hybrid controller handoff
+
+The vendored AnimationController.process uses the current predicate result again when that same invocation switches from concurrent playback to coded playback. In HybridAnimationController.java lines 86–102 and CodedAnimationController.java lines 68–77 at 9f11443, a controller evaluates one coded hook per update. The 1.7.10 engine carries both modes in a single controller. Re-evaluating the predicate in the second branch advanced states and ran sound or sync actions twice.
+
+## Phase 89 declaration component ownership
+
+The embedded GeckoLib source in software/bernie/geckolib3/core/manager/AnimationData.java now owns a
+com.fox.ysmu.client.entity.AnimatableEntity declaration binding per actual animation instance, independently
+of the shared renderer. Replacing the player session revokes its component scope. Releasing the bound geometry,
+animation file, or owner revokes the associated declarations without closing shared model resources. The existing
+weak live-data registry also handles owners that have left the client world. This is the 1.7.10 adaptation of
+upstream 9f11443 client/entity/AnimationSession.java lines 26–40, 54–119 and 123–153, and
+client/animation/AnimationParallelTicker.java lines 189–212. The generated-provider contracts and subject
+sample are ported from expression/host in that same revision. See .agent/phase89-provider-lifecycle.md.
+
+## Extension compatibility
+
+The optional API and declaration processor sources are ported from YesSteveModel dev-1.20 at 9f11443, src/main/java/com/elfmcys/ysm/api and src/declaration/java. See gradle/declarations.gradle for the private relocation, generated host identity and independent consumer fixture. The checker uses the 1.7.10 FML side, loader and reobfuscation markers. The private ASM build uses 9.9.1 for compatibility with the project's Java 25 compiler. It does not replace Forge's ASM 5.
+
+| Maven Central file | SHA-256 |
+| --- | --- |
+| asm-9.9.1.jar | 6f3828a215c920059a5efa2fb55c233d6c54ec5cadca99ce1b1bdd10077c7ddd |
+| asm-tree-9.9.1.jar | 0f3555096b720b820bbacab0b515589bee0200bee099bda14c561738ae837ba1 |
+
+The original license from ASM 9.9.1 ClassReader.java is in META-INF/licenses/asm.txt. The embedded controller's input targets and MolangParser's typed expression entry follow ControllerExecutionState.java lines 8–17, AnimationExecutionState.java lines 7–15, and InterpretedExpressionPrograms.java lines 65–82 and 216–246. These let a resolved model supply the immutable call inputs and preserve composite values until their scalar result reaches mclib.
+
+### Model animation sample recovery (phase 90)
+
+The vendored engine's core/molang/MolangParser.java adds a sample-only entry point. util/json/JsonKeyFrameUtils.java and the host RawAnimationBuilder use it for individual string components. core/builder/Animation.java uses it for a declared blend weight. core/molang/MolangException.java can carry recovered segment and UTF-16 offsets to the original model and clip trace. Direct parseExpression and parseJson retain their strict behavior.
+
+Upstream 9f11443f format/parser/AnimationBuilder.java:60-67,86-127, natives/legacy/LegacyFormalModelMapper.java:157-186, expression/frontend/MolangFrontend.java:66-69,95-104 and MolangSourceParser.java:393-406 recover each failed statement to Unset. expression/inventory/ProgramRole.java:23,103-106 specifies the numeric fallback. The host's existing portable projection is needed because the embedded 1.7 engine consumes IValue trees. See .agent/phase90-molang-recovery.md and AnimationSampleRecoveryCheck for the unchanged wine_fox/21_saint fixture.
+
+### Animation vectors and simultaneous sounds (phase 90)
+
+The embedded GeckoLib `util/json/JsonAnimationUtils.java` and `JsonKeyFrameUtils.java` share the ordered keyframe decoder across rotation, position and scale. The decoder accepts scalar components, vector/easing and pre/post forms and preserves all sounds at a timestamp. This follows upstream `9f11443f` in `format/parser/pojo/animation/Animation.java:123-178`, `keyframe/BoneKeyFrameList.java:28-94`, `value/Vector3v.java:24-41` and `model/resource/client/render/BakedAnimationMapper.java:49-65,79-115,132-156`. The 1.7 transport requires broadcasting each scalar over three binary components. The MXC exporter retains the original scalar arity. See `.agent/phase90-mxc-program-writer.md` and `MxcProgramExportCheck`.
+
+## Phase 90 native platform and material compatibility
+
+The standalone physics bridge includes device_quality.h, adapted from YesSteveModel-Native-dev 6d67a180 modules/core/src/device_quality.h lines 10–20 and device_quality.cc lines 37–177 and 192–268. Its CPUID checks apply cpu.cc lines 17–34 without a new cpu_features dependency. The optional Java device probe follows dev-1.20.1 9f11443 natives/NativeRuntime.java lines 91–120.
+
+The embedded GeckoLib geo/IGeoRenderer.java, geo/material/MaterialDrawSession.java and geo/material/MaterialPartition.java carry the origin-18 cutout transition and per-partition bone opacity. These follow natives/render/GeometryBakeOptions.java lines 6–18 and native modules/gfx/src/bake/baked_model.cc lines 27 and 612–664, renderer/render_state_impl.inc lines 99–103 and 234–246, and renderer/render_impl.inc lines 50–53. See .agent/phase90-native-audit.md for compatibility and verification details.
+
+### Controller playback reset (phase 90)
+
+The embedded GeckoLib `core/controller/AnimationController.java` distinguishes a coded playback reset from retiring the model. The former discards pending and playing clips and active samples, retaining the bound rig and listeners. This follows YesSteveModel dev-1.20.1 `9f11443f` in `geckolib3/core/controller/AnimationPlayer.java:506-524,597-616`, `CodedAnimationController.java:191-193` and `HybridAnimationController.java:86-102`. See `.agent/phase90-player-controller.md` and `PlayerControllerCheck`.
+
+### Rendering, animation sessions and diagnostics (phases 88–90)
+
+The following changes adapt YesSteveModel dev-1.20.1 revision `9f11443f`. Java references are relative to
+`src/main/java/com/elfmcys/ysm/` in that checkout.
+
+* The embedded `geo/GeoReplacedEntityRenderer` forwards the scaled pose to body and layer listeners for world
+  and preview draws. See `geckolib3/geo/GeoReplacedEntityRenderer.java:77-117,137-173,282-291`,
+  `geckolib3/geo/IGeoRenderer.java:29-33` and `util/RenderUtil.java:268-291`. The extracted
+  `model/AnimatedGeoModel.useModel` lets isolated previews supply their own geometry as in
+  `client/gui/PreviewRenderHost.java:41-66,225-245` and
+  `model/resource/client/ClientModelRenderTargetManager.java:379-396`.
+* The embedded `core/manager/AnimationData.PlayerSession` owns the installed poses and releases them on
+  replacement. The model clock and sampling follow `client/entity/EntityAnimation.java:125-157,318-378`,
+  `client/entity/PlayerPoses.java:82-94,183-234` and `geckolib3/core/util/RateLimiter.java:3-37`.
+  The port still samples the shared player renderer serially. See `.agent/phase90-frame-rate.md`.
+* `core/controller/PlaybackCapture` and transition handling follow
+  `geckolib3/core/controller/AnimationPlayer.java:146-172,193-317,360-365,476-525` and
+  `transition/SegmentedBlendTransition.java:12-42`. The latter expresses the source pose fraction.
+  The local transition expresses the complementary destination fraction. See `.agent/phase88-controller-audio.md`.
+* `core/processor/DebugInfo` follows the watch evaluation and display of
+  `geckolib3/core/processor/DebugInfo.java:19-65` and `client/gui/overlay/DebugAnimationScreen.java:139-145,176-236`.
+  `MolangPhysicsRuntime.SubEntityScope` exposes the current roaming owner to the suggestion provider.
+  The 46 published names in the overlay come from `expression/host/RoamingMember.java:7-19`.
+  The host uses the live controller and function tables as described in `.agent/phase90-authority-export.md`.
+* `core/molang/MolangParser` normalizes roaming assignment aliases per
+  `expression/frontend/MolangSourceParser.java:414-423`. Its extension resolver skips lookup when no declarations
+  were admitted. See `.agent/phase90-host-review.md` for argument evaluation permissions and
+  `.agent/phase89-host-verification.md` for the packaged Java 8 module-export adapter.
+
+### Phase 91 upstream rendering, animation and expression changes
+
+The embedded engine changes below use the Java reference at 9f11443 and the native reference at 6d67a18.
+
+* GeoReplacedEntityRenderer passes the chosen texture, layer order, render context and material information to both rendering events. It restores the body texture after callbacks. Equipment layers share the active locator test. See geckolib3/geo/GeoReplacedEntityRenderer.java lines 139–170 and 282–291, IGeoRenderer.java lines 42–50 and GeoModelState.java lines 77–90 and 164–189. See .agent/phase91-bones.md.
+* GeoBone and IGeoRenderer preserve the ysmGlow default and select the correct lightmap values for each draw. See upstream geckolib3/geo/render/built/GeoBone.java line 26, geckolib3/model/AnimatedGeoBone.java line 47 and modules/gfx/src/renderer/render_state_impl.inc lines 248–253. See .agent/phase91-gfx.md and .agent/phase91-entities.md.
+* The mclib MathBuilder, Group and Ternary and embedded GeckoLib MolangParser and MolangStringPool preserve the difference between numeric and quoted sound identifiers. See expression/host/builtin/EffectBuiltins.java lines 54–87 and ModelSoundId.java lines 20–35. See .agent/phase91-media.md for the cache change and limits of scalar-only inputs. Query changes and dynamic controller registration are recorded in .agent/phase91-molang.md and .agent/phase91-controllers.md.
+
+### Phase 94 camera queries and native geometry ownership
+
+The embedded GeckoLib changes use YesSteveModel dev-1.20.1 `9f11443f`.
+
+* `molang/builtin/QueryBinding.java` and `molang/builtin/query/Rot2Camera.java` share the current main view with the keyframe and controller paths. The upstream calls are in `expression/host/builtin/RenderBuiltins.java` lines 70–84. Forge 1.7.10 supplies the camera through the render view and its model-view matrix.
+* The ownership comment on `geo/render/built/GeoModel.java` now describes the per-candidate lifetime of `nativeHandle`. There is no serialized format change. The port's manager and providers release individual candidates and installed models, following `natives/NativeObject.java` lines 11–18 and 80–88 and `model/resource/client/render/ModelRenderTargetCache.java` lines 296–314 and 504–530. See `.agent/phase94-resource-delivery-and-loading.md`.
+* `geo/YsmRenderType.layeredSkin` carries a fixed-function alpha test alongside blending for the platform skin supplied by SimpleSkinBackport. Upstream `client/event/VanillaPlayerRenderEvent.java` lines 19–24 and 31–53 and `client/renderer/CustomPlayerRenderer.java` lines 81–86 scope a skin override to the selected Steve or Alex draw. With no CPU copy of the external texture or entity shader on 1.7.10, discarding zero-alpha texels prevents the jacket from occluding the body while preserving nonzero overlay opacity. The mod supplies its own skins at runtime. No SimpleSkinBackport code or assets are bundled.
+* `geo/IGeoRenderer.render` restores the host blend, alpha and culling state in a finally block on exceptional exits. Upstream `geckolib3/geo/IGeoRenderer.java` lines 19–27 and 35–50 relies on the host's RenderType and propagates draw failures. Forge 1.7.10 needs an explicit fixed-function reset before equipment and GUI draws.
+* `geo/GeoReplacedEntityRenderer` asks the owner to revalidate prepared geometry after body and layer listeners, texture binding and vertex submission. See upstream `geckolib3/geo/GeoReplacedEntityRenderer.java` lines 144–179 and 282–291, and `IGeoRenderer.java` lines 42–50. The 1.7.10 shared player renderer checks the current entity and the installed geometry by object identity. Standalone renderers retain their own input.
+* `core/processor/AnimationProcessor` uses indexed traversal of the controller's existing active bone queue list. It keeps the order of upstream `geckolib3/core/processor/AnimationProcessor.java` lines 102–120 and `geckolib3/core/controller/CodedAnimationController.java` lines 183–188. The 1.7.10 implementation owns an array-backed list per controller and consumes each active queue without allocating an iterator.

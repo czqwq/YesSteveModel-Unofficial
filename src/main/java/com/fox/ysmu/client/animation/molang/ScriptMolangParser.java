@@ -9,6 +9,7 @@ import java.util.Map;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
+import com.fox.ysmu.expression.host.ExtensionPrograms;
 
 import software.bernie.geckolib3.core.molang.LazyVariable;
 import software.bernie.geckolib3.core.molang.MolangParser;
@@ -21,17 +22,17 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
  * <p>
  * 与全局 {@link MolangParser} 不同的几点：
  * <ul>
- *   <li>变量不落在静态的 {@code MolangParser.VARIABLES}，而是本执行自己的
- *       {@code HashMap<String, LazyVariable>} —— 于是它在测试之间不会互相污染，
- *       而且每个 {@code LazyVariable} 的取值是**动态**的（见 {@link #readVariable}），
- *       同一个名字在不同调用帧里自然读到不同的值；</li>
- *   <li>{@code t.*} 是**按调用帧**隔离的（wiki：临时变量在调用链的每个节点之间互不共享，
- *       只有 {@code v.*} 共享）。栈底是脚本文本自己那一层，每次 {@code fn.*} 调用再压一层；</li>
- *   <li>非 {@code t.*} 的写入额外记一份**本次执行的覆盖层**，于是"先写后读"不依赖宿主是否
- *       立刻在自己的变量表里反映这次写入；同时仍会转发给宿主（{@code setVariableValue}）；</li>
- *   <li>{@code args[]} 先看本次调用的实参帧（{@code fn.x(a, b)} 传进来的），没有才问宿主；</li>
- *   <li>函数表里没有的名字不报错，而是转发给 scope（宿主的函数表）；{@code fn.*} 特殊，
- *       它由 {@link ScriptFunctionCall} 回到解释器执行脚本函数体。</li>
+ * <li>变量不落在静态的 {@code MolangParser.VARIABLES}，而是本执行自己的
+ * {@code HashMap<String, LazyVariable>} —— 于是它在测试之间不会互相污染，
+ * 而且每个 {@code LazyVariable} 的取值是**动态**的（见 {@link #readVariable}），
+ * 同一个名字在不同调用帧里自然读到不同的值；</li>
+ * <li>{@code t.*} 是**按调用帧**隔离的（wiki：临时变量在调用链的每个节点之间互不共享，
+ * 只有 {@code v.*} 共享）。栈底是脚本文本自己那一层，每次 {@code fn.*} 调用再压一层；</li>
+ * <li>非 {@code t.*} 的写入额外记一份**本次执行的覆盖层**，于是"先写后读"不依赖宿主是否
+ * 立刻在自己的变量表里反映这次写入；同时仍会转发给宿主（{@code setVariableValue}）；</li>
+ * <li>{@code args[]} 先看本次调用的实参帧（{@code fn.x(a, b)} 传进来的），没有才问宿主；</li>
+ * <li>函数表里没有的名字不报错，而是转发给 scope（宿主的函数表）；{@code fn.*} 特殊，
+ * 它由 {@link ScriptFunctionCall} 回到解释器执行脚本函数体。</li>
  * </ul>
  */
 final class ScriptMolangParser extends MolangParser {
@@ -39,10 +40,12 @@ final class ScriptMolangParser extends MolangParser {
     /**
      * 当前这次执行的作用域。
      *
-     * <p><b>可变</b>：这个 parser 会被 {@code MolangScriptInterpreter} 跨帧复用（缓存解析好的 AST），
+     * <p>
+     * <b>可变</b>：这个 parser 会被 {@code MolangScriptInterpreter} 跨帧复用（缓存解析好的 AST），
      * 每次执行前用 {@link #resetFor} 换绑到新的 scope。AST 里所有"会随执行变化"的引用都指向
      * **这个 parser**（{@link FrameVariable} / {@link ArgsGetFunction} / {@link ScriptFunctionCall} /
-     * {@link ScopeFunction}），求值时再从这里读当前 scope 与帧栈 —— 所以换绑 scope 就够了。</p>
+     * {@link ScopeFunction}），求值时再从这里读当前 scope 与帧栈 —— 所以换绑 scope 就够了。
+     * </p>
      */
     private MolangScriptInterpreter.MolangScriptScope scope;
     /** 本执行里出现过的变量名 → 动态取值的 LazyVariable（取值时按当前帧解析）。 */
@@ -57,6 +60,7 @@ final class ScriptMolangParser extends MolangParser {
 
     ScriptMolangParser(MolangScriptInterpreter.MolangScriptScope scope) {
         this.scope = scope;
+        setExtensionResolver(ExtensionPrograms.RESOLVER);
         this.localFrames.push(new HashMap<>());
     }
 
@@ -64,15 +68,17 @@ final class ScriptMolangParser extends MolangParser {
      * 把这次执行换绑到 {@code newScope}，并把"本次执行"的状态清干净，让同一个 parser
      * （连同它解析好的 AST）可以跨帧复用。
      *
-     * <p>哪些要清、哪些不能清：</p>
+     * <p>
+     * 哪些要清、哪些不能清：
+     * </p>
      * <ul>
-     *   <li>{@code variables} <b>不能清</b> —— AST 里的 {@link FrameVariable} 就靠这张表持有，
-     *       清掉会让已解析的表达式拿到另一批变量对象；它们的取值本来就是动态的
-     *       （{@code readVariable} 读当前的 scope 与帧栈），换绑后自然读到新值。</li>
-     *   <li>{@code localFrames} / {@code argumentFrames} / {@code writtenVariables} / {@code callDepth}
-     *       是"本次执行"的状态，必须复位，否则上一个 tick 的 {@code t.*} 与写入会漏进来。</li>
-     *   <li>{@code preparedFunctions} 是 {@code fn.*} 函数体的解析缓存，函数体文本不变，
-     *       保留即可（这正是复用 parser 的第二个收益）。</li>
+     * <li>{@code variables} <b>不能清</b> —— AST 里的 {@link FrameVariable} 就靠这张表持有，
+     * 清掉会让已解析的表达式拿到另一批变量对象；它们的取值本来就是动态的
+     * （{@code readVariable} 读当前的 scope 与帧栈），换绑后自然读到新值。</li>
+     * <li>{@code localFrames} / {@code argumentFrames} / {@code writtenVariables} / {@code callDepth}
+     * 是"本次执行"的状态，必须复位，否则上一个 tick 的 {@code t.*} 与写入会漏进来。</li>
+     * <li>{@code preparedFunctions} 是 {@code fn.*} 函数体的解析缓存，函数体文本不变，
+     * 保留即可（这正是复用 parser 的第二个收益）。</li>
      * </ul>
      */
     void resetFor(MolangScriptInterpreter.MolangScriptScope newScope) {
@@ -121,11 +127,13 @@ final class ScriptMolangParser extends MolangParser {
     /**
      * supplier 只读、写入回落到 {@link #writeVariable} 的变量。
      *
-     * <p>直接返回 {@code new LazyVariable(name, () -> readVariable(name))} 会踩 vendored
+     * <p>
+     * 直接返回 {@code new LazyVariable(name, () -> readVariable(name))} 会踩 vendored
      * {@link LazyVariable#set(double)}：它把 supplier **替换成常量**，于是夹在表达式里的赋值
      * （{@code (v.x = 5) + 0}）既不经过 {@code writeVariable}（宿主永远收不到这次写入），
      * 又把这次执行后续的读值冻住。脚本的写回必须和块级赋值走同一条路，
-     * 否则"脚本写了 v.x，骨骼却读不到"。</p>
+     * 否则"脚本写了 v.x，骨骼却读不到"。
+     * </p>
      */
     private final class FrameVariable extends LazyVariable {
 
@@ -171,8 +179,9 @@ final class ScriptMolangParser extends MolangParser {
 
     /** 本次调用的实参个数（{@code for_each} 需要知道边界）。 */
     int argumentCount() {
-        return this.argumentFrames.isEmpty() ? this.scope.argumentCount() : this.argumentFrames.peek()
-            .size();
+        return this.argumentFrames.isEmpty() ? this.scope.argumentCount()
+            : this.argumentFrames.peek()
+                .size();
     }
 
     // ---- fn.* ----
@@ -205,8 +214,7 @@ final class ScriptMolangParser extends MolangParser {
                 root = new MolangScriptInterpreter.ScriptParser(prepared, this).parseScript();
                 this.preparedFunctions.put(prepared, root);
             }
-            MolangScriptInterpreter.ScriptRuntime runtime =
-                new MolangScriptInterpreter.ScriptRuntime(this.scope, this);
+            MolangScriptInterpreter.ScriptRuntime runtime = new MolangScriptInterpreter.ScriptRuntime(this.scope, this);
             double value = root.eval(runtime);
             return runtime.returned ? runtime.returnValue : value;
         } finally {
@@ -229,6 +237,7 @@ final class ScriptMolangParser extends MolangParser {
             // fn.<名字>(...)：回到解释器执行脚本函数体（参数由 mclib 先求值，与普通函数一致）。
             return new ScriptFunctionCall(first, parseArguments(args), this);
         }
+        if (ExtensionPrograms.contains(first)) return ExtensionPrograms.resolve(first, parseArguments(args));
         if (!this.functions.containsKey(first) && !first.startsWith("!") && !first.startsWith("-")) {
             return new ScopeFunction(first, parseArguments(args), this);
         }
@@ -297,8 +306,10 @@ final class ScriptMolangParser extends MolangParser {
     /**
      * 内置函数表里没有的名字：转发给宿主 scope（宿主的函数表）。
      *
-     * <p>注意这里持的是 **parser** 而不是 scope：parser 会被跨帧复用、scope 每帧换绑，
-     * 若在解析期把 scope 存成 final 字段，复用后就会一直问第一帧的那个 scope。</p>
+     * <p>
+     * 注意这里持的是 **parser** 而不是 scope：parser 会被跨帧复用、scope 每帧换绑，
+     * 若在解析期把 scope 存成 final 字段，复用后就会一直问第一帧的那个 scope。
+     * </p>
      */
     private static final class ScopeFunction extends Function {
 
@@ -325,8 +336,10 @@ final class ScriptMolangParser extends MolangParser {
      * 这样的数字。用 {@link MolangStringPool#isStringId(int)} 把池化 id 还原成字符串实参
      * （{@link MolangScriptInterpreter.Argument#string}），其余保持数字。
      *
-     * <p>池 id 从 {@link MolangStringPool#STRING_ID_BASE} 起编号，所以模型里正常的数值实参
-     * 不会落进该区间。</p>
+     * <p>
+     * 池 id 从 {@link MolangStringPool#STRING_ID_BASE} 起编号，所以模型里正常的数值实参
+     * 不会落进该区间。
+     * </p>
      */
     private static MolangScriptInterpreter.Argument toArgument(double value) {
         int asInt = (int) value;

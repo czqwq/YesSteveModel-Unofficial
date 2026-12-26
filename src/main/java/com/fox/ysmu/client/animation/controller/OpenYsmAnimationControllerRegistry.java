@@ -3,10 +3,15 @@ package com.fox.ysmu.client.animation.controller;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import net.minecraft.util.ResourceLocation;
 
@@ -14,14 +19,19 @@ import org.apache.commons.lang3.StringUtils;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.animation.AnimationDomain;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.AnimationEntry;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.Controller;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.ControllerSet;
-import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.NamedParallelSlots;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.State;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.Transition;
+import com.fox.ysmu.client.animation.molang.MolangEventCatalog;
 import com.fox.ysmu.client.animation.molang.MolangScriptRegistry;
+import com.fox.ysmu.client.animation.molang.PackUserFunctions;
 import com.fox.ysmu.client.animation.store.AnimationStore;
+import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.preview.DetachedPreviewTarget;
+import com.fox.ysmu.util.ControllerUtils;
 import com.fox.ysmu.ysmu;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -29,6 +39,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import software.bernie.geckolib3.core.builder.Animation;
+import software.bernie.geckolib3.core.controller.BlendTransition;
+import software.bernie.geckolib3.core.manager.AnimationData;
 
 public final class OpenYsmAnimationControllerRegistry {
 
@@ -42,7 +54,7 @@ public final class OpenYsmAnimationControllerRegistry {
     }
 
     /**
-     * @param animationNames every animation defined by the model (light name scan,
+     * @param animationNames effective main-domain animation names (light name scan,
      *                       available in both eager and lazy animation mode). Used to
      *                       synthesise the implicit parallel controllers that OpenYSM
      *                       builds from the animation list rather than from
@@ -57,6 +69,48 @@ public final class OpenYsmAnimationControllerRegistry {
         if (animationId == null || controllerFiles == null) {
             return;
         }
+        var prepared = prepare(animationId, controllerFiles, animationNames);
+        ControllerSet set = prepared.controllers;
+        if (set.controllers.isEmpty()) {
+            release(animationId);
+            return;
+        }
+        CONTROLLERS.put(animationId, set);
+        SLOT_CACHE.remove(animationId);
+        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
+            ysmu.LOG.info(
+                "YSM client registered OpenYSM controllers for {}: files={}, controllers={}",
+                animationId,
+                prepared.fileCount,
+                set.controllers.size());
+        }
+    }
+
+    /** A detached model owns both its controller table and the derived extra-slot cache. */
+    public static final class Prepared {
+
+        private final ControllerSet controllers;
+        private final int fileCount;
+        private SlotCache slots;
+
+        private Prepared(ControllerSet controllers, int fileCount) {
+            this.controllers = controllers;
+            this.fileCount = fileCount;
+        }
+    }
+
+    public static Prepared prepare(ResourceLocation animationId, Iterable<byte[]> controllerFiles,
+        Iterable<String> animationNames) {
+        return prepare(
+            animationId,
+            controllerFiles,
+            animationNames,
+            animationNames == null ? null : ClientModelManager.animationStoreFor(animationId));
+    }
+
+    /** Detached GUI targets supply their own store. Never install a pending world model by name. */
+    public static Prepared prepare(ResourceLocation animationId, Iterable<byte[]> controllerFiles,
+        Iterable<String> animationNames, AnimationStore store) {
         ControllerSet set = new ControllerSet();
         int fileCount = 0;
         for (byte[] bytes : controllerFiles) {
@@ -78,72 +132,58 @@ public final class OpenYsmAnimationControllerRegistry {
         // pre_parallel1..7 — the animations that scale MHat/MCape/LeftShoes/
         // Left_Sword/face effects from v.roaming.* — so every 轮盘 checkbox and
         // radio silently did nothing and the parts stayed visible.
-        synthesizeImplicitParallelControllers(set, animationId, animationNames);
-        if (set.controllers.isEmpty()) {
-            CONTROLLERS.remove(animationId);
-            return;
-        }
-        CONTROLLERS.put(animationId, set);
-        if (Config.DEBUG_MODEL_LOAD && Config.DEBUG_MODEL_PARSE) {
-            ysmu.LOG.info(
-                "YSM client registered OpenYSM controllers for {}: files={}, controllers={}",
-                animationId,
-                fileCount,
-                set.controllers.size());
-        }
+        synthesizeImplicitParallelControllers(set, animationId, animationNames, store);
+        return new Prepared(set, fileCount);
     }
 
     static ControllerSet get(ResourceLocation animationId) {
-        return CONTROLLERS.get(animationId);
+        var preview = DetachedPreviewTarget.current(animationId);
+        return preview == null ? CONTROLLERS.get(animationId) : preview.controllers().controllers;
     }
 
-    /** {@code pre_parallelN} / {@code parallelN} — OpenYSM's ParallelProcessor
-     *  animation-name matcher ({@code ^(pre_)?parallel[0-7]$}). */
-    private static final java.util.regex.Pattern IMPLICIT_PARALLEL_ANIMATION =
-        java.util.regex.Pattern.compile("^(pre_parallel|parallel)([0-7])$");
+    /**
+     * {@code pre_parallelN} / {@code parallelN} — OpenYSM's ParallelProcessor
+     * animation-name matcher ({@code ^(pre_)?parallel[0-7]$}).
+     */
+    private static final Pattern IMPLICIT_PARALLEL_ANIMATION = Pattern.compile("^(pre_parallel|parallel)([0-7])$");
 
     /**
      * Creates {@code player.pre_parallel_N} / {@code player.parallel_N} controllers
      * for parallel animations that have no declared controller entry, mirroring
      * OpenYSM's {@code ParallelProcessor}. A declared entry always wins
      * ({@code CompositeAnimationController.init} prefers the animation entry), so
-     * an existing controller with the same name is left untouched. An animation
-     * that has no keyframes at all is skipped, the way upstream skips it at
-     * {@code ParallelControllerDiscovery.java:66-67} ({@code !animation.isEmpty()}):
+     * an existing controller with the same name is left untouched. Missing and
+     * empty animations are skipped as in {@code ParallelControllerDiscovery.java:66-74}:
      * a controller built for it would have nothing to play, and the raw slot would
      * keep answering for that name.
      */
     private static void synthesizeImplicitParallelControllers(ControllerSet set, ResourceLocation animationId,
-        Iterable<String> animationNames) {
+        Iterable<String> animationNames, AnimationStore store) {
         if (animationNames == null) {
             return;
         }
-        // Upstream maps the matched name to its Animation through
-        // `resourceAdapter.getAnimations(model, assets)`
-        // (ParallelControllerDiscovery.java:45/66); the store installed for this animation id is the port's
-        // counterpart of that map, so the emptiness question is asked of it. Null means "this id has no store here"
-        // (a caller that passed names without an installed file, e.g. a unit test), which is not the same as
-        // "declared and empty", so it synthesises.
-        AnimationStore store = ClientModelManager.animationStoreFor(animationId);
+        // A caller supplying names alone has no store to query. With a store, an indexed name whose
+        // binder failed and which has no fallback must not create an implicit slot.
         for (String animationName : animationNames) {
             if (animationName == null) {
                 continue;
             }
-            java.util.regex.Matcher matcher = IMPLICIT_PARALLEL_ANIMATION.matcher(animationName);
+            Matcher matcher = IMPLICIT_PARALLEL_ANIMATION.matcher(animationName);
             if (!matcher.matches()) {
                 continue;
-            }
-            if (store != null) {
-                Animation animation = store.get(animationName);
-                if (animation != null && animation.isEmpty()) {
-                    continue;
-                }
             }
             String controllerName = "player." + matcher.group(1) + "_" + matcher.group(2);
             String shortName = matcher.group(1) + "_" + matcher.group(2);
             if (set.controllers.containsKey(controllerName) || set.controllers.containsKey(shortName)
-                || set.declaredNames.contains(controllerName) || set.declaredNames.contains(shortName)) {
+                || set.declaredNames.contains(controllerName)
+                || set.declaredNames.contains(shortName)) {
                 continue;
+            }
+            if (store != null) {
+                Animation animation = store.get(animationName);
+                if (animation == null || animation.isEmpty()) {
+                    continue;
+                }
             }
             State state = new State();
             state.name = "default";
@@ -159,16 +199,15 @@ public final class OpenYsmAnimationControllerRegistry {
             controller.implicitParallel = true;
             controller.states.put(state.name, state);
             set.controllers.put(controllerName, controller);
-            if (com.fox.ysmu.Config.DEBUG_CONTROLLER) {
-                ysmu.LOG.info("[YSMU-CTRL] implicit parallel controller {} -> '{}'",
-                    controllerName, animationName);
+            if (Config.DEBUG_CONTROLLER) {
+                ysmu.LOG.info("[YSMU-CTRL] implicit parallel controller {} -> '{}'", controllerName, animationName);
             }
         }
     }
 
     /** Returns true if the model has an OpenYSM controller with the given name. */
     public static boolean hasController(ResourceLocation animationId, String controllerName) {
-        ControllerSet set = CONTROLLERS.get(animationId);
+        ControllerSet set = get(animationId);
         return set != null && set.controllers.containsKey(controllerName);
     }
 
@@ -183,13 +222,10 @@ public final class OpenYsmAnimationControllerRegistry {
         if (controllerName == null) {
             return null;
         }
-        String name = controllerName.startsWith("player.")
-            ? controllerName.substring("player.".length())
+        String name = controllerName.startsWith("player.") ? controllerName.substring("player.".length())
             : controllerName;
-        for (String slot : com.fox.ysmu.util.ControllerUtils.OPENYSM_SLOTS) {
-            if (name.length() > slot.length() + 1
-                && name.startsWith(slot)
-                && name.charAt(slot.length()) == '_') {
+        for (String slot : ControllerUtils.OPENYSM_SLOTS) {
+            if (name.length() > slot.length() + 1 && name.startsWith(slot) && name.charAt(slot.length()) == '_') {
                 return slot;
             }
         }
@@ -222,61 +258,101 @@ public final class OpenYsmAnimationControllerRegistry {
         }
     }
 
-    /**
-     * 当前模型的槽位后缀控制器路由表：第 i 项由第 i 个池控制器
-     * （{@code openysm_slot_extra_<i>_controller}）承载。
-     * <p>
-     * 顺序按名字**小写形式**排序（{@code TreeMap}），理由与
-     * wiki「动画控制器」2.6.3 的"同一组内的控制器按名称字母序排序后依次加载"一致，
-     * 也让路由表在同一份模型内稳定可复现。只收 {@code set.controllers} 里真实存在的条目
-     * （带 states 的）：只声明空 states 的占位名没有状态机可跑，占了池位就是浪费。
-     * <p>
-     * 列表按模型缓存在 {@link ControllerSet} 上，池控制器的谓词每帧都会问一次。
-     */
+    /** Sorted union of model declarations and script-only slots. Script reload invalidates both. */
     public static List<SlotExtra> slotExtraControllers(ResourceLocation animationId) {
-        ControllerSet set = animationId == null ? null : CONTROLLERS.get(animationId);
-        if (set == null) {
-            return Collections.emptyList();
-        }
-        List<SlotExtra> cached = set.slotExtraCache;
-        if (cached != null) {
-            return cached;
-        }
-        // key 用小写形式去重（同一个槽位可能同时写了 player. 前缀与短名），value 保留首次见到的拼写。
-        java.util.TreeMap<String, SlotExtra> ordered = new java.util.TreeMap<>();
-        for (String name : set.controllers.keySet()) {
-            if (name == null) {
-                continue;
-            }
-            String family = slotFamilyOf(name);
-            if (family == null) {
-                continue;
-            }
-            int suffixStart = (name.startsWith("player.") ? "player.".length() : 0) + family.length() + 1;
-            String suffix = name.substring(suffixStart);
-            String controlSlot = family + "_" + suffix;
-            ordered.putIfAbsent(
-                controlSlot.toLowerCase(java.util.Locale.ROOT),
-                new SlotExtra(family, controlSlot, name));
-        }
-        List<SlotExtra> list = ordered.isEmpty()
-            ? Collections.emptyList()
-            : new ArrayList<>(ordered.values());
-        set.slotExtraCache = list;
-        return list;
+        return animationId == null ? List.of() : discover(animationId).slots;
     }
 
-    /** True when the model declares any parallel controller
-     *  ({@code player.pre_parallel_*} / {@code player.parallel_*}).
-     *  <p>A model that ships parallel controllers owns those animations: it
-     *  commonly merges several raw {@code pre_parallelN} animations into one
-     *  state (one {@code player.pre_parallel_0} plays {@code pre_parallel1..7}),
-     *  so the legacy per-slot controllers must not replay them as well. Every
-     *  {@code pre_parallelN}/{@code parallelN} animation the model actually defines
-     *  gets its own controller from {@link #synthesizeImplicitParallelControllers},
-     *  so nothing is lost by suppressing the raw per-slot fallback. */
+    /** Bind the Gecko controller pool to this model's actual discovery order before evaluation. */
+    public static void prepareControllerOrder(ResourceLocation animationId, AnimationData data,
+        CustomPlayerEntity owner) {
+        if (animationId == null) return;
+        var cache = discover(animationId);
+        cache.order.apply(data, owner, AnimationDomain.isFirstPersonId(animationId));
+    }
+
+    private record SlotCache(ControllerSet set, long generation, Set<String> events, List<SlotExtra> slots,
+        Map<String, List<String>> parallels, PlayerControllerOrder order) {}
+
+    private static final Map<ResourceLocation, SlotCache> SLOT_CACHE = new ConcurrentHashMap<>();
+    private static final List<String> FAMILIES = List.of("pre_parallel", "parallel", "fp.arm.parallel");
+
+    /** MultiControllerDiscovery.java:29-50 and ParallelControllerDiscovery.java:37-79 share one event inventory. */
+    private static SlotCache discover(ResourceLocation animationId) {
+        var mainId = AnimationDomain.controllerSetId(animationId);
+        long generation = MolangScriptRegistry.generation();
+        var events = PackUserFunctions.eventNames(mainId);
+        ControllerSet set = get(mainId);
+        var preview = DetachedPreviewTarget.current(mainId);
+        SlotCache cached = preview == null ? SLOT_CACHE.get(mainId) : preview.controllers().slots;
+        if (cached != null && cached.set == set && cached.generation == generation && cached.events == events) {
+            return cached;
+        }
+
+        TreeMap<String, SlotExtra> ordered = new TreeMap<>();
+        var scriptControllers = new ArrayList<String>();
+        for (String event : events) scriptControllers.add(MolangEventCatalog.controllerName(event));
+        for (String slot : MolangScriptRegistry.controlSlots(mainId)) scriptControllers.add("player." + slot);
+        if (set != null) {
+            // MultiControllerDiscovery.java:29-46 and ParallelControllerDiscovery.java:38-50
+            // sort declared names verbatim. Only the matching event name is case-insensitive.
+            var boundEvents = new HashSet<String>();
+            for (String name : set.controllers.keySet()) {
+                collectSlot(name, ordered);
+                String qualified = name.startsWith("player.") || name.startsWith(ControllerUtils.FP_ARM_CATEGORY + ".")
+                    ? name
+                    : "player." + name;
+                boundEvents.add(MolangEventCatalog.controllerEventName(qualified));
+            }
+            scriptControllers.removeIf(name -> boundEvents.contains(MolangEventCatalog.controllerEventName(name)));
+            // An inserted or removed script-only slot can shift every following pool index.
+            set.routeCache.clear();
+        }
+        for (String name : scriptControllers) collectSlot(name, ordered);
+        List<SlotExtra> slots = List.copyOf(ordered.values());
+        var parallels = new TreeMap<String, List<String>>();
+        for (String family : FAMILIES) {
+            TreeMap<String, String> suffixes = new TreeMap<>();
+            if (set != null) {
+                collectNamedParallelSlots(set.controllers.keySet(), family, suffixes);
+                collectNamedParallelSlots(set.declaredNames, family, suffixes);
+            }
+            collectNamedParallelSlots(scriptControllers, family, suffixes);
+            parallels.put(family, List.copyOf(suffixes.values()));
+        }
+        var result = new SlotCache(
+            set,
+            generation,
+            events,
+            slots,
+            parallels,
+            new PlayerControllerOrder(slots, parallels));
+        if (preview == null) SLOT_CACHE.put(mainId, result);
+        else preview.controllers().slots = result;
+        return result;
+    }
+
+    private static void collectSlot(String name, Map<String, SlotExtra> ordered) {
+        String family = slotFamilyOf(name);
+        if (family == null) return;
+        String controlSlot = name.startsWith("player.") ? name.substring("player.".length()) : name;
+        ordered.putIfAbsent(controlSlot, new SlotExtra(family, controlSlot, name));
+    }
+
+    /**
+     * True when the model declares any parallel controller
+     * ({@code player.pre_parallel_*} / {@code player.parallel_*}).
+     * <p>
+     * A model that ships parallel controllers owns those animations: it
+     * commonly merges several raw {@code pre_parallelN} animations into one
+     * state (one {@code player.pre_parallel_0} plays {@code pre_parallel1..7}),
+     * so the legacy per-slot controllers must not replay them as well. Every
+     * {@code pre_parallelN}/{@code parallelN} animation the model actually defines
+     * gets its own controller from {@link #synthesizeImplicitParallelControllers},
+     * so nothing is lost by suppressing the raw per-slot fallback.
+     */
     public static boolean hasParallelController(ResourceLocation animationId) {
-        ControllerSet set = CONTROLLERS.get(animationId);
+        ControllerSet set = get(animationId);
         if (set == null) {
             return false;
         }
@@ -288,128 +364,41 @@ public final class OpenYsmAnimationControllerRegistry {
         return false;
     }
 
-    /**
-     * 具名（非数字后缀）并行槽位的**有序槽位名**列表，例如 {@code ["表情"]}。
-     * <p>
-     * wiki 只定义数字槽位 {@code pre_parallel0..7} / {@code parallel0..7}，但官方对非数字后缀
-     * 也发控制器，于是模型会把整块状态机挂在一个具名槽位上。YSMU 用固定的备用池
-     * （{@code *_extra_<i>_controller}）承载它们：第 i 个池控制器 = 这份列表的第 i 项。
-     * <p>
-     * 列表取自 {@code controllers ∪ declaredNames ∪ 控制脚本槽位}，按槽位名**小写形式**排序：
-     * <ul>
-     *   <li>用 declaredNames 是为了**索引稳定** —— 只声明了空 states 的占位槽位也必须占一个
-     *       位置，否则它后面的槽位会整体前移、错播别人的动画；</li>
-     *   <li>把 {@code @player_ctrl_<槽位>.molang} 里声明的具名并行槽位也算进来，是为了支持
-     *       **只有脚本、没有 JSON 控制器**的槽位（它同样需要一个池控制器承载）；</li>
-     *   <li>{@code player.} 前缀与短名视为同一个槽位（按槽位名去重），前缀写法优先；</li>
-     *   <li>JSON 声明与控制脚本共用同一次排序，所以一个槽位无论来自哪边都落在同一个下标。</li>
-     * </ul>
-     *
-     * @param animationId 模型的动画 id
-     * @param family      族名，{@code pre_parallel} 或 {@code parallel}
-     */
+    /** Named suffixes in one domain. Numeric 0..7 already have dedicated Gecko controllers. */
     public static List<String> namedParallelSlots(ResourceLocation animationId, String family) {
-        if (animationId == null || family == null) {
-            return Collections.emptyList();
-        }
-        ControllerSet set = CONTROLLERS.get(animationId);
-        long generation = MolangScriptRegistry.generation();
-        if (set == null) {
-            // 模型只有 functions/ 而没有 controller/*.json：没有 ControllerSet 可挂缓存，
-            // 用一张按 (模型, 族) 的静态表兜底；脚本表一变就重算。
-            String cacheKey = animationId + "\u0000" + family;
-            NamedParallelSlots cached = SCRIPT_ONLY_SLOT_CACHE.get(cacheKey);
-            if (cached != null && cached.scriptGeneration == generation) {
-                return cached.slots;
-            }
-            List<String> slots = computeNamedParallelSlots(null, animationId, family);
-            SCRIPT_ONLY_SLOT_CACHE.put(cacheKey, new NamedParallelSlots(generation, slots));
-            return slots;
-        }
-        // 池控制器的谓词每帧都会问一次，所以结果缓存在 ControllerSet 上；
-        // 列表内容依赖控制脚本表，因此缓存项带上算它时的脚本版本。
-        NamedParallelSlots cached = set.namedParallelSlotCache.get(family);
-        if (cached != null && cached.scriptGeneration == generation) {
-            return cached.slots;
-        }
-        List<String> slots = computeNamedParallelSlots(set, animationId, family);
-        set.namedParallelSlotCache.put(family, new NamedParallelSlots(generation, slots));
-        return slots;
+        if (animationId == null || family == null) return List.of();
+        return discover(animationId).parallels.getOrDefault(family, List.of());
     }
 
-    /** 模型完全没有 controller/*.json 时，只有控制脚本的具名并行槽位表的兜底缓存。 */
-    private static final Map<String, NamedParallelSlots> SCRIPT_ONLY_SLOT_CACHE = new ConcurrentHashMap<>();
-
-    private static List<String> computeNamedParallelSlots(ControllerSet set, ResourceLocation animationId,
-        String family) {
-        // 用 TreeMap（key = 槽位名小写、value = 首次见到的拼写）而不是 TreeSet：
-        // JSON 声明优先保留原始大小写，`resolveParallelSlotKey` 要用它去查 ControllerSet；
-        // 排序键统一小写，使同一个槽位无论来自 JSON 还是脚本都排在同一个下标。
-        java.util.TreeMap<String, String> slots = new java.util.TreeMap<>();
-        if (set != null) {
-            collectNamedParallelSlots(set.controllers.keySet(), family, slots);
-            collectNamedParallelSlots(set.declaredNames, family, slots);
-        }
-        collectScriptNamedParallelSlots(animationId, family, slots);
-        return slots.isEmpty() ? Collections.emptyList() : new ArrayList<>(slots.values());
-    }
-
-    /** 收集形如 {@code (player.)?<family>_<非数字开头>} 的槽位名（取 {@code <family>_} 之后的部分）。
-     *  key 用小写形式去重，value 保留首次见到的拼写。 */
-    private static void collectNamedParallelSlots(Iterable<String> controllerNames, String family,
-        java.util.Map<String, String> out) {
-        java.util.regex.Pattern pattern = java.util.regex.Pattern
-            .compile("^(?:player\\.)?" + java.util.regex.Pattern.quote(family) + "_([^0-9].*)$");
-        for (String name : controllerNames) {
-            if (name == null) {
-                continue;
-            }
-            java.util.regex.Matcher matcher = pattern.matcher(name);
-            if (matcher.matches()) {
-                String suffix = matcher.group(1);
-                out.putIfAbsent(suffix.toLowerCase(java.util.Locale.ROOT), suffix);
-            }
+    private static void collectNamedParallelSlots(Iterable<String> names, String family, Map<String, String> out) {
+        boolean arm = family.startsWith(ControllerUtils.FP_ARM_CATEGORY + ".");
+        String prefix = family + "_";
+        for (String name : names) {
+            if (name == null) continue;
+            if (!arm && name.startsWith("player.")) name = name.substring("player.".length());
+            if (!name.startsWith(prefix) || name.length() == prefix.length()) continue;
+            String suffix = name.substring(prefix.length());
+            if (suffix.length() == 1 && suffix.charAt(0) >= '0' && suffix.charAt(0) <= '7') continue;
+            out.putIfAbsent(suffix, suffix);
         }
     }
 
-    /** 控制脚本（{@code @player_ctrl_<槽位>.molang}）里声明的具名并行槽位。
-     *  脚本槽位名在登记时已统一为小写（见 {@link MolangScriptRegistry}），这里只按族筛选。 */
-    private static void collectScriptNamedParallelSlots(ResourceLocation animationId, String family,
-        java.util.Map<String, String> out) {
-        if (animationId == null) {
-            return;
-        }
-        List<String> scriptSlots = MolangScriptRegistry.controlSlots(animationId);
-        if (scriptSlots.isEmpty()) {
-            return;
-        }
-        collectNamedParallelSlots(scriptSlots, family, out);
-    }
-
-    /**
-     * 把 {@link #namedParallelSlots} 给出的槽位名解析成 ControllerSet 里的实际键名；
-     * 该槽位不存在时返回 null（池控制器分到它就只能不出动画）。
-     */
     public static String resolveParallelSlotKey(ResourceLocation animationId, String family, String slot) {
-        ControllerSet set = animationId == null ? null : CONTROLLERS.get(animationId);
-        if (set == null || family == null || slot == null) {
-            return null;
+        if (animationId == null || family == null || slot == null) return null;
+        ControllerSet set = get(AnimationDomain.controllerSetId(animationId));
+        if (set == null) return null;
+        String key = family + "_" + slot;
+        if (!family.startsWith(ControllerUtils.FP_ARM_CATEGORY + ".")) {
+            String prefixed = "player." + key;
+            if (set.controllers.containsKey(prefixed) || set.declaredNames.contains(prefixed)) return prefixed;
         }
-        String prefixed = "player." + family + "_" + slot;
-        if (set.controllers.containsKey(prefixed) || set.declaredNames.contains(prefixed)) {
-            return prefixed;
-        }
-        String shortName = family + "_" + slot;
-        if (set.controllers.containsKey(shortName) || set.declaredNames.contains(shortName)) {
-            return shortName;
-        }
-        return null;
+        return set.controllers.containsKey(key) || set.declaredNames.contains(key) ? key : null;
     }
 
     /**
      * Returns true if any of the given OpenYSM controllers actually handles sneak,
      * i.e. references sneak in its state animations, transition/animation
-     * conditions or entry/exit statements.  Used to decide whether the legacy
+     * conditions or entry/exit statements. Used to decide whether the legacy
      * sneak/sneaking states on the main_controller should be skipped: only models
      * whose own body controller drives sneak (e.g. a player.pre_main with
      * Start_Sneak/Sneak/Sneaking states) should suppress the legacy fallback.
@@ -417,7 +406,7 @@ public final class OpenYsmAnimationControllerRegistry {
      * — in that case legacy sneak must keep playing.
      */
     public static boolean hasControllerSneakHandling(ResourceLocation animationId, String... controllerNames) {
-        ControllerSet set = CONTROLLERS.get(animationId);
+        ControllerSet set = get(animationId);
         if (set == null || controllerNames == null) {
             return false;
         }
@@ -453,49 +442,19 @@ public final class OpenYsmAnimationControllerRegistry {
     }
 
     private static boolean containsSneak(String text) {
-        return text != null && text.toLowerCase(java.util.Locale.ROOT).contains("sneak");
+        return text != null && text.toLowerCase(java.util.Locale.ROOT)
+            .contains("sneak");
     }
 
-    /**
-     * Post-registration scan: marks controllers as dependent on optional mods if
-     * their state animations reference keyframe Molang expressions that contain
-     * mod-specific variables. Catches cases where the controller's own conditions
-     * don't reference the mod, but the animation keyframes it plays do
-     * (e.g. pre_parallel_5 playing parallel7 which has ctrl.tac_hold_gun).
-     *
-     * @param animationId   the model's main animation ID
-     * @param animToModIds  map of animation name → set of matching modIds
-     */
-    public static void scanAnimKeyframesForDeps(ResourceLocation animationId,
-        java.util.Map<String, java.util.Set<String>> animToModIds) {
-        if (animationId == null || animToModIds == null || animToModIds.isEmpty()) {
-            return;
-        }
-        ControllerSet set = CONTROLLERS.get(animationId);
-        if (set == null) {
-            return;
-        }
-        for (Controller ctrl : set.controllers.values()) {
-            for (State s : ctrl.states.values()) {
-                for (AnimationEntry ae : s.animations) {
-                    if (ae.animationName != null) {
-                        java.util.Set<String> mods = animToModIds.get(ae.animationName);
-                        if (mods != null && !mods.isEmpty()) {
-                            ctrl.modDependencies.addAll(mods);
-                            if (com.fox.ysmu.Config.DEBUG_CONTROLLER) {
-                                ysmu.LOG.info("[YSMU-CTRL] Dep scan: {} now depends on {} (via animation '{}')",
-                                    ctrl.name, mods, ae.animationName);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    /** AnimationStore.java:390-401. The 1.7 declaration and derived slot tables live outside the owning store. */
+    public static void release(ResourceLocation animationId) {
+        CONTROLLERS.remove(animationId);
+        SLOT_CACHE.remove(animationId);
     }
 
     public static void clear() {
         CONTROLLERS.clear();
-        SCRIPT_ONLY_SLOT_CACHE.clear();
+        SLOT_CACHE.clear();
         WARNED.clear();
         OpenYsmPlayerControllerRuntime.clear();
         ProjectileControllerRuntime.clear();
@@ -541,19 +500,22 @@ public final class OpenYsmAnimationControllerRegistry {
         }
         JsonObject controllers = root.getAsJsonObject("animation_controllers");
         for (Map.Entry<String, JsonElement> entry : controllers.entrySet()) {
-            if (!entry.getValue().isJsonObject()) {
+            if (!entry.getValue()
+                .isJsonObject()) {
                 continue;
             }
-            Controller controller = parseController(entry.getKey(), entry.getValue().getAsJsonObject());
+            Controller controller = parseController(
+                entry.getKey(),
+                entry.getValue()
+                    .getAsJsonObject());
             // Every declared name is recorded, including entries whose "states" is empty or absent: such an entry
             // still declares the controller, and OpenYSM's CompositeAnimationController prefers a declared animation
             // entry over the implicit named-animation predicate, so it has to shadow
             // synthesizeImplicitParallelControllers (models commonly declare empty player.pre_parallel_1..7
             // placeholders).
             set.declaredNames.add(controller.name);
-            if (controller.states.isEmpty()) {
-                continue;
-            }
+            // AnimationProtoMapper.java:45-58 retains empty declarations. An existing definition selects the
+            // Bedrock branch even if there is no initial state (HybridAnimationController.java:59-69,86-102).
             if (set.controllers.containsKey(controller.name)) {
                 // S-04: the main/arm/extra controller files of one model are merged into a single ControllerSet, and a
                 // repeated controller name used to be overwritten silently (1.20.1 merges by name as well).
@@ -569,29 +531,19 @@ public final class OpenYsmAnimationControllerRegistry {
     private static Controller parseController(String name, JsonObject json) {
         Controller controller = new Controller();
         controller.name = name;
-        controller.initialState = getString(json, "initial_state", "");
+        controller.initialState = getString(json, "initial_state", "default");
         if (hasObject(json, "states")) {
             JsonObject states = json.getAsJsonObject("states");
             for (Map.Entry<String, JsonElement> entry : states.entrySet()) {
-                if (!entry.getValue().isJsonObject()) {
+                if (!entry.getValue()
+                    .isJsonObject()) {
                     continue;
                 }
-                State state = parseState(entry.getKey(), entry.getValue().getAsJsonObject());
+                State state = parseState(
+                    entry.getKey(),
+                    entry.getValue()
+                        .getAsJsonObject());
                 controller.states.put(state.name, state);
-            }
-        }
-        // 扫描所有 condition 中是否引用了可选模组的控制变量（如 ctrl.tac_*）。
-        // 运行时若对应模组未加载，跳过此控制器避免无效动画和音效误触发。
-        for (State s : controller.states.values()) {
-            for (Transition t : s.transitions) {
-                if (t.condition != null) {
-                    controller.modDependencies.addAll(ModDependencyRegistry.detect(t.condition));
-                }
-            }
-            for (AnimationEntry ae : s.animations) {
-                if (ae.condition != null) {
-                    controller.modDependencies.addAll(ModDependencyRegistry.detect(ae.condition));
-                }
             }
         }
         return controller;
@@ -631,7 +583,8 @@ public final class OpenYsmAnimationControllerRegistry {
         if (element.isJsonPrimitive()) {
             state.animations.add(new AnimationEntry(element.getAsString(), ""));
         } else if (element.isJsonObject()) {
-            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject().entrySet()) {
+            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject()
+                .entrySet()) {
                 state.animations.add(new AnimationEntry(entry.getKey(), getElementString(entry.getValue())));
             }
         }
@@ -648,7 +601,8 @@ public final class OpenYsmAnimationControllerRegistry {
             if (!entry.isJsonObject()) {
                 continue;
             }
-            for (Map.Entry<String, JsonElement> transition : entry.getAsJsonObject().entrySet()) {
+            for (Map.Entry<String, JsonElement> transition : entry.getAsJsonObject()
+                .entrySet()) {
                 state.transitions.add(new Transition(transition.getKey(), getElementString(transition.getValue())));
             }
         }
@@ -660,9 +614,7 @@ public final class OpenYsmAnimationControllerRegistry {
         }
         if (element.isJsonArray()) {
             for (JsonElement entry : element.getAsJsonArray()) {
-                if (!entry.isJsonNull()) {
-                    target.add(entry.getAsString());
-                }
+                target.add(entry.isJsonNull() ? "" : entry.getAsString());
             }
         } else {
             target.add(getElementString(element));
@@ -697,42 +649,56 @@ public final class OpenYsmAnimationControllerRegistry {
     }
 
     private static void parseBlendTransition(State state, JsonElement element) {
+        // AnimationProtoMapper.java:97-107. Only coded slots inherit their authored default duration.
+        state.blendTransitionTicks = 0;
         if (element == null || element.isJsonNull()) {
             return;
         }
-        if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber()) {
+        if (element.isJsonPrimitive() && element.getAsJsonPrimitive()
+            .isNumber()) {
             state.blendTransitionTicks = Math.max(0f, element.getAsFloat() * 20f);
         } else if (element.isJsonObject()) {
-            java.util.SortedMap<Double, Double> points = new java.util.TreeMap<>();
-            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject().entrySet()) {
+            SortedMap<Double, Double> points = new TreeMap<>();
+            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject()
+                .entrySet()) {
                 try {
-                    points.put(Double.parseDouble(entry.getKey()) * 20d, entry.getValue().getAsDouble());
+                    points.put(
+                        Double.parseDouble(entry.getKey()) * 20d,
+                        entry.getValue()
+                            .getAsDouble());
                 } catch (NumberFormatException ignored) {}
             }
-            if (!points.isEmpty()) {
+            // AnimationProtoMapper.java:97-117 ignores singletons. SegmentedBlendTransition.java:12-16
+            // converts the authored *outgoing* fraction into progress toward the new pose.
+            if (points.size() >= 2) {
                 double[] ticks = new double[points.size()];
                 double[] values = new double[points.size()];
                 int i = 0;
                 for (Map.Entry<Double, Double> point : points.entrySet()) {
                     ticks[i] = point.getKey();
-                    values[i++] = point.getValue();
+                    values[i++] = 1 - point.getValue();
                 }
-                state.blendTransition = new software.bernie.geckolib3.core.controller.BlendTransition(ticks, values);
+                state.blendTransition = new BlendTransition(ticks, values);
                 state.blendTransitionTicks = (float) ticks[ticks.length - 1];
             }
         }
     }
 
     private static boolean hasObject(JsonObject json, String name) {
-        return json.has(name) && json.get(name).isJsonObject();
+        return json.has(name) && json.get(name)
+            .isJsonObject();
     }
 
     private static String getString(JsonObject json, String name, String defaultValue) {
-        return json.has(name) && !json.get(name).isJsonNull() ? json.get(name).getAsString() : defaultValue;
+        return json.has(name) && !json.get(name)
+            .isJsonNull() ? json.get(name)
+                .getAsString() : defaultValue;
     }
 
     private static boolean getBoolean(JsonObject json, String name, boolean defaultValue) {
-        return json.has(name) && !json.get(name).isJsonNull() ? json.get(name).getAsBoolean() : defaultValue;
+        return json.has(name) && !json.get(name)
+            .isJsonNull() ? json.get(name)
+                .getAsBoolean() : defaultValue;
     }
 
     private static String getElementString(JsonElement element) {

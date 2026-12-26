@@ -5,6 +5,7 @@ import java.util.Deque;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.scoreboard.Score;
@@ -15,26 +16,39 @@ import net.minecraftforge.common.MinecraftForge;
 
 import org.jetbrains.annotations.Nullable;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientPerfTimeline;
+import com.fox.ysmu.client.ClientPerfTimeline.DrawReport;
+import com.fox.ysmu.client.ClientPerfTimeline.DrawnKind;
+import com.fox.ysmu.client.ModelTargetRetention;
+import com.fox.ysmu.client.VanillaPlayerSkin;
+import com.fox.ysmu.client.compat.AngelicaCompat;
+import com.fox.ysmu.client.debug.ModelDebugCapture;
 import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
+import com.fox.ysmu.client.model.CustomPlayerModel;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.client.render.ModelPoseSnapshot;
-import com.fox.ysmu.client.model.CustomPlayerModel;
 import com.fox.ysmu.client.renderer.layer.CustomPlayerHeadLayer;
 import com.fox.ysmu.client.renderer.layer.CustomPlayerItemInHandLayer;
 import com.fox.ysmu.client.renderer.layer.EtFuturumElytraLayer;
+import com.fox.ysmu.compat.AdventureBackpackCompat;
 import com.fox.ysmu.data.EntityModelData;
 import com.fox.ysmu.data.NPCData;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.event.api.SpecialPlayerRenderEvent;
+import com.fox.ysmu.util.AnimatableCacheUtil;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
+import software.bernie.geckolib3.core.controller.PlaybackCapture;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
+import software.bernie.geckolib3.core.manager.AnimationData.PlayerSession;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.geo.GeoReplacedEntityRenderer;
 import software.bernie.geckolib3.geo.RenderContext;
+import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
@@ -42,6 +56,14 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
 
     private GeoModel geoModel;
     private final Set<ResourceLocation> warnedMissingModels = ConcurrentHashMap.newKeySet();
+    /**
+     * Completed body outputs. {@link GeoReplacedEntityRenderer#doRender} can return without drawing
+     * the model at all (an invisible entity has no render type) and catches exceptions thrown by the body render, so
+     * the timeline cannot use that call alone as proof that this frame drew the body. The counter advances only after
+     * the body render returns or a listener claims the output. {@link #doRenderModel} compares it across one super
+     * call.
+     */
+    private int completedBodyDraws;
 
     /**
      * The texture the current render must use instead of the model's own, set from the render event; see
@@ -49,8 +71,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
      * <p>
      * Mirrors upstream's {@code CustomPlayerRenderer#textureOverride}: it is the one place a texture outside the
      * model's own list is allowed to reach the engine, and it exists because the built-in {@code steve}/{@code alex}
-     * models draw the player's actual Minecraft skin. Reset on every render, so a listener that sets it for one frame
-     * cannot leak it into the next.
+     * models draw the player's actual Minecraft skin. Installed only around this draw, including its layers.
      */
     @Nullable
     private ResourceLocation textureOverride;
@@ -89,12 +110,33 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
     }
 
     @Override
+    protected boolean canConsume(GeoModel model, EntityLivingBase target, CustomPlayerEntity owner) {
+        // Detached previews supply a borrowed model directly. Only the shared body is installed
+        // under a connection-owned key (CustomPlayerRenderer.java:61-86).
+        if (owner != animatable) return super.canConsume(model, target, owner);
+        return owner.getEntity() == target && GeckoLibCache.getInstance()
+            .getGeoModels()
+            .get(owner.getMainModel()) == model;
+    }
+
+    @Override
+    protected void onModelOutput() {
+        completedBodyDraws++;
+        // IGeoRenderer.java:45-48. Only an actual output contributes to the animation owner's rate.
+        var player = animatable.getPlayer();
+        if (player != null) {
+            var session = installedSession(player, animatable.getMainModel());
+            if (session != null) session.poses.countRender(player);
+        }
+    }
+
+    @Override
     public void doRender(EntityLivingBase entityObj, double x, double y, double z, float entityYaw,
         float partialTicks) {
         // Replacement-renderer path (players, and the RenderLivingEvent bridge): a selected model this
         // client does not have still falls back to the default, so the entity is never hidden. The verdict
         // is intentionally ignored here.
-        doRenderModel(entityObj, x, y, z, entityYaw, partialTicks, true);
+        doRenderModel(entityObj, x, y, z, entityYaw, partialTicks, DrawSource.REPLACEMENT);
     }
 
     /**
@@ -116,7 +158,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
      */
     public boolean doRenderModel(EntityLivingBase entityObj, double x, double y, double z, float entityYaw,
         float partialTicks) {
-        return doRenderModel(entityObj, x, y, z, entityYaw, partialTicks, false);
+        return doRenderModel(entityObj, x, y, z, entityYaw, partialTicks, DrawSource.HOST);
     }
 
     /**
@@ -169,38 +211,67 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         return fallBackToDefault ? Drawn.FALLBACK : Drawn.NONE;
     }
 
+    /** Maps the render decision onto the diagnostic kind without exposing {@link Drawn} outside this renderer. */
+    private static DrawnKind timelineKind(Drawn kind) {
+        return switch (kind) {
+            case REQUESTED -> DrawnKind.REQUESTED;
+            case APPLIED -> DrawnKind.APPLIED;
+            case FALLBACK -> DrawnKind.FALLBACK;
+            default -> DrawnKind.NONE;
+        };
+    }
+
+    /**
+     * The location a frame draws plus the decision that picked it; diagnostics use {@code kind} and {@code requested}
+     * to tell a target draw from the default/applied substitutes without changing any branch.
+     */
+    private record DrawnModel(ResourceLocation location, Drawn kind, @Nullable ResourceLocation requested) {}
+
+    // ModelRenderTargetCache.java:416-443. The port's external renderer can receive a one-off entity
+    // outside the client world index. Its caller owns the fallback and cannot supply a persistent lease.
+    private enum DrawSource {
+        REPLACEMENT,
+        WORLD_POSE,
+        HOST
+    }
+
     /**
      * Puts the model the frame draws on the shared animatable and answers with its location; see {@link Drawn}.
      *
-     * <p>{@link AppliedModelRegistry} is where "what this entity is already shown with" lives: upstream keeps it in
+     * <p>
+     * {@link AppliedModelRegistry} is where "what this entity is already shown with" lives: upstream keeps it in
      * the entity's own binding, which this port does not have (one shared animatable for every entity). Keeping that
      * model means restoring its texture too, so geometry, texture, animations, scale and layer order all come from one
      * model - upstream never shows an applied target's geometry with another target's resources.
      *
-     * @return the main model id to draw, or {@code null} when this renderer must not draw the entity at all
+     * @return the main model id to draw and the decision behind it, or {@code null} when this renderer must not draw
+     *         the entity at all
      */
     @Nullable
-    private ResourceLocation resolveDrawnModel(EntityLivingBase entityObj, @Nullable ResourceLocation requested,
-        boolean fallBackToDefault) {
+    private DrawnModel resolveDrawnModel(EntityLivingBase entityObj, @Nullable ResourceLocation requested,
+        DrawSource source) {
+        boolean fallBackToDefault = source == DrawSource.REPLACEMENT;
+        ModelTargetRetention.requestMain(entityObj, requested);
         if (requested == null) {
             if (!fallBackToDefault) {
                 // No override at all, so there is no YSM model for an external renderer to claim.
                 return null;
             }
-            return this.modelProvider.getModelLocation(this.animatable);
+            return new DrawnModel(this.modelProvider.getModelLocation(this.animatable), Drawn.FALLBACK, null);
         }
         // Not published yet: keep asking for it, because this is the call that submits the build - the acquire that
         // upstream drives on every checkModelUpdate - and it has to happen while an applied model is being kept, or
         // the switch would never finish.
-        ClientModelManager.ensureGeometry(requested);
+        if (source == DrawSource.HOST) ClientModelManager.ensureGeometry(requested);
+        else ClientModelManager.ensureBoundGeometry(requested);
         AppliedModelRegistry.Applied applied = AppliedModelRegistry.applied(entityObj);
         switch (selectDrawn(requested, applied, fallBackToDefault)) {
             case REQUESTED:
-                return requested;
+                return new DrawnModel(requested, Drawn.REQUESTED, requested);
             case APPLIED:
                 this.animatable.setMainModel(applied.mainModelId());
                 this.animatable.setTexture(applied.textureId());
-                return applied.mainModelId();
+                return new DrawnModel(applied.mainModelId(), Drawn.APPLIED, requested);
             case FALLBACK:
                 // The built-in default's own pair: applyEntityModel left the animatable on the requested model, whose
                 // geometry is not there yet, and leaving it there would draw the default's geometry with that model's
@@ -208,32 +279,112 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
                 // the binding when the requested one is not ready.
                 this.animatable.setMainModel(CustomPlayerModel.DEFAULT_MAIN_MODEL);
                 this.animatable.setTexture(CustomPlayerModel.DEFAULT_TEXTURE);
-                return CustomPlayerModel.DEFAULT_MAIN_MODEL;
+                return new DrawnModel(CustomPlayerModel.DEFAULT_MAIN_MODEL, Drawn.FALLBACK, requested);
             default:
                 warnMissingModel(requested, entityObj);
                 return null;
         }
     }
 
+    /**
+     * WorldEntityUpdates.java:248-278. Keep the existing ready selection while a replacement is pending.
+     * A player outside the frustum may never reach doRender, including the first-person camera owner.
+     */
+    @Nullable
+    public GeoModel worldModel(EntityPlayer player) {
+        var requested = requestedModel(player);
+        ModelTargetRetention.requestMain(player, requested);
+        if (requested == null) return null;
+        if (!ClientModelManager.isModelReady(requested) && ClientModelManager.isModelAvailable(requested)) {
+            if (ClientModelManager.ensureBoundGeometry(requested)) ClientModelManager.ensureAnimations(requested);
+        }
+        var applied = AppliedModelRegistry.applied(player);
+        var location = switch (selectDrawn(requested, applied, false)) {
+            case REQUESTED -> requested;
+            case APPLIED -> applied.mainModelId();
+            default -> null;
+        };
+        if (location == null) return null;
+        return GeckoLibCache.getInstance()
+            .getGeoModels()
+            .get(location);
+    }
+
+    /**
+     * AnimationParallelTicker.java:189-223 and EntityAnimation.java:184-197. Evaluate the world pose through
+     * the same event and model as a draw. PlayerPoses then serves the visible pass, including its original head
+     * angles. No render events, layers, texture binds or draw counters belong to this preparation.
+     */
+    public void sampleWorldPose(EntityPlayer player, float partialTicks) {
+        var previousEntity = animatable.getEntity();
+        var previousModel = animatable.getRequestedMainModel();
+        var previousTexture = animatable.getTexture();
+        float previousHead = CustomPlayerModel.FIRST_PERSON_HEAD_POS;
+        var provider = (CustomPlayerModel) modelProvider;
+        try {
+            var drawn = resolveDrawnModel(player, applyEntityModel(player), DrawSource.WORLD_POSE);
+            if (drawn == null) return;
+            GeoModel model = provider.getModel(drawn.location());
+            if (model == null) return;
+            var texture = animatable.resolvedTexture();
+            AppliedModelRegistry.install(player, drawn.location(), texture);
+            var session = installedSession(player, animatable.getMainModel());
+            if (session != null && !session.poses.needsWorldSample(player, model, texture, partialTicks)) return;
+            VehicleRenderer.worldPassengerPose(player, partialTicks);
+            var original = ModelPoseSnapshot.capture(model);
+            try {
+                MolangPhysicsRuntime.setBoneTracking(
+                    true,
+                    getWidthScale(animatable),
+                    getHeightScale(animatable),
+                    getWidthScale(animatable),
+                    animatable.getMainModel());
+                provider.setLivingAnimations(
+                    animatable,
+                    getUniqueID(player),
+                    buildAnimationEvent(player, partialTicks, animatable));
+            } finally {
+                MolangPhysicsRuntime.setBoneTracking(false, 1.0F, 1.0F, 1.0F, null);
+                provider.clearHeadPoseOffsets();
+                original.restore();
+            }
+        } finally {
+            CustomPlayerModel.FIRST_PERSON_HEAD_POS = previousHead;
+            animatable.setEntity(previousEntity);
+            animatable.setMainModel(previousModel);
+            animatable.setTexture(previousTexture);
+        }
+    }
+
     private boolean doRenderModel(EntityLivingBase entityObj, double x, double y, double z, float entityYaw,
-        float partialTicks, boolean fallBackToDefault) {
+        float partialTicks, DrawSource source) {
         ResourceLocation requested = applyEntityModel(entityObj);
-        ResourceLocation location = resolveDrawnModel(entityObj, requested, fallBackToDefault);
-        if (location == null) {
+        DrawnModel drawn = resolveDrawnModel(entityObj, requested, source);
+        if (drawn == null) {
             return false;
         }
+        ResourceLocation location = drawn.location();
+        // Read the pass once: the preview bracket is opened by the caller and cannot change inside this draw.
+        boolean previewPass = previewRenderDepth > 0;
+        // CustomPlayerRenderer.java:61-86. A synchronous listener can retire the prepared
+        // installation. Check the actual geometry under the key, even for a same-id replacement.
+        GeoModel geoModel = drawableGeometry(location);
         SpecialPlayerRenderEvent renderEvent = new SpecialPlayerRenderEvent(
             entityObj,
             this.animatable,
-            ModelIdUtil.getModelIdFromMainId(this.animatable.getMainModel()));
-        if (MinecraftForge.EVENT_BUS.post(renderEvent)) {
+            ModelIdUtil.getModelIdFromMainId(location));
+        boolean suppressed = MinecraftForge.EVENT_BUS.post(renderEvent);
+        if (this.animatable.getEntity() != entityObj || !location.equals(this.animatable.getMainModel())
+            || GeckoLibCache.getInstance()
+                .getGeoModels()
+                .get(location) != geoModel) {
+            return false;
+        }
+        if (suppressed) {
             // The render event was cancelled, so another listener owns this entity's frame.
             return true;
         }
-        // Read after the event has been posted, so the listeners have had their say: upstream reads it before, which
-        // is why its renderer field never sees what its own vanilla-skin listener sets.
-        this.textureOverride = renderEvent.getTextureLocationOverride();
-        GeoModel geoModel = drawableGeometry(location);
+        ResourceLocation override = renderEvent.getTextureLocationOverride();
         if (geoModel == null) {
             // Nothing is drawable for this model on this connection: report it and leave the frame to whoever called
             // us (a preview tile keeps its last image, an external renderer draws the entity itself). The built-in
@@ -248,6 +399,14 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         // is what the next frame keeps drawing while a newer selection is still Pending or has Failed. Recording here
         // - the geometry resolved and the texture that goes with it known - is the same moment.
         AppliedModelRegistry.install(entityObj, location, this.animatable.resolvedTexture());
+        // The skin the entity asked for only counts as matched when the model resolves that same texture. An
+        // event-supplied override is deliberate (the built-in steve/alex models draw the player's own Minecraft
+        // skin), so it is not a mismatch; a selection the model had to replace with its own default is. Only the
+        // local player is measured, so other visible players do not pay for the extra resolution.
+        Minecraft minecraft = Minecraft.getMinecraft();
+        boolean measureLocalPlayer = minecraft != null && entityObj == minecraft.thePlayer;
+        boolean skinMatched = measureLocalPlayer && (override != null || this.animatable.getTexture()
+            .equals(this.animatable.resolvedTexture()));
         // A preview may pose the model however its own animation wants; the world must not inherit that pose.
         ModelPoseSnapshot pose = previewRenderDepth > 0 ? ModelPoseSnapshot.capture(geoModel) : null;
         // Bone-transform tracking for the draw (reference branch CustomPlayerRenderer.java:170/192):
@@ -255,19 +414,41 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         // frame's pose. The scales are the ones renderEarly applies (width, height, width) and the model id is the
         // main id being drawn, which is what keeps two models' bones apart. The matching disable call sits in the
         // finally below, so a failed render cannot leave tracking switched on.
-        MolangPhysicsRuntime.setBoneTracking(true,
+        MolangPhysicsRuntime.setBoneTracking(
+            true,
             getWidthScale(this.animatable),
             getHeightScale(this.animatable),
             getWidthScale(this.animatable),
             this.animatable.getMainModel());
+        int bodyDrawsBefore = completedBodyDraws;
+        // Upstream CustomPlayerRenderer.java:81-86 scopes the event override to renderPrepared. This port
+        // shares one renderer for world and GUI passes, so a nested draw restores its caller's texture.
+        ResourceLocation previousOverride = this.textureOverride;
+        this.textureOverride = override;
         try {
             super.doRender(entityObj, x, y, z, entityYaw, partialTicks);
+            // The parent returns normally for an invisible entity (it has no render type, so the body is skipped) and
+            // catches a body exception, so its return value alone is not proof of a drawn frame. Compare the body
+            // render counter across this call: a completed body or listener-owned output advances it. The world view
+            // only measures the local player; the HUD paper doll and the GUI previews are inside preview brackets
+            // and are ignored by the timeline. A requested built-in default is reported like any other request and
+            // the timeline treats it as a waiting frame, so it can never start the post-target window.
+            if (measureLocalPlayer) {
+                ClientPerfTimeline.markDrawnModel(
+                    new DrawReport(
+                        drawn.requested(),
+                        location,
+                        timelineKind(drawn.kind()),
+                        previewPass,
+                        skinMatched,
+                        completedBodyDraws > bodyDrawsBefore));
+            }
             // 渲染 AdventureBackpack2 背部可穿戴物品（直升机背包等）
             // (reference branch CustomPlayerRenderer.java:183-188)。YSMU 取消了 RenderPlayerEvent.Pre，
             // AdventureBackpack2 在 RenderPlayerEvent.Specials.Pre 注册的背包渲染随之不会触发，
             // 所以在这里手工补一次；Config.RENDER_WEARABLE 是它的开关。
-            if (entityObj instanceof EntityPlayer player && com.fox.ysmu.Config.RENDER_WEARABLE) {
-                com.fox.ysmu.compat.AdventureBackpackCompat.renderWearable(player, x, y, z, partialTicks);
+            if (entityObj instanceof EntityPlayer player && Config.RENDER_WEARABLE) {
+                AdventureBackpackCompat.renderWearable(player, x, y, z, partialTicks);
             }
             // No second passSpecialRender here. The engine's doRender - reached through the super.doRender above -
             // already calls it once, after its matrix is popped (software/bernie/geckolib3/geo/
@@ -279,12 +460,14 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
             // vanilla's own func_110813_b already refuses the camera's own player (the local player) and passengers,
             // which is every entity this port previews.
         } finally {
+            this.textureOverride = previousOverride;
             MolangPhysicsRuntime.setBoneTracking(false, 1.0F, 1.0F, 1.0F, null);
+            ((CustomPlayerModel) modelProvider).clearHeadPoseOffsets();
             if (pose != null) {
                 pose.restore();
             }
         }
-        return true;
+        return completedBodyDraws != bodyDrawsBefore;
     }
 
     /**
@@ -340,6 +523,11 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         CustomPlayerEntity eventAnimatable) {
         AnimationEvent<CustomPlayerEntity> event = super.buildAnimationEvent(entity, partialTicks, eventAnimatable);
         event.setRenderContext(renderContextFor(eventAnimatable));
+        // PhysicsCapture.java:40-48,61-72. Borrow a new recorder for this local world advance only.
+        if (ModelDebugCapture.capturingPlayback() && entity == Minecraft.getMinecraft().thePlayer
+            && event.getRenderContext() == RenderContext.NONE) {
+            event.setPlaybackCapture(new PlaybackCapture());
+        }
         return event;
     }
 
@@ -356,7 +544,8 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
             return RenderContext.firstPersonPass();
         }
         RenderContext preview = currentPreviewContext();
-        return preview == null ? RenderContext.NONE : preview;
+        if (preview != null) return preview;
+        return AngelicaCompat.isRenderingShadow() ? RenderContext.SHADOW : RenderContext.NONE;
     }
 
     /**
@@ -399,9 +588,18 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
      * ({@code ClientEventHandler#onRenderLiving}).
      */
     public boolean canDrawFor(EntityLivingBase entityObj) {
+        return canDrawFor(entityObj, true);
+    }
+
+    /** Pure counterpart of doRenderModel's external entry: an applied model is allowed, intrinsic fallback is not. */
+    public boolean canDrawModelFor(EntityLivingBase entityObj) {
+        return entityObj != null && canDrawFor(entityObj, false);
+    }
+
+    private boolean canDrawFor(EntityLivingBase entityObj, boolean fallBackToDefault) {
         ResourceLocation requested = requestedModel(entityObj);
         AppliedModelRegistry.Applied applied = AppliedModelRegistry.applied(entityObj);
-        switch (selectDrawn(requested, applied, true)) {
+        switch (selectDrawn(requested, applied, fallBackToDefault)) {
             case REQUESTED:
                 return hasGeometry(requested);
             case APPLIED:
@@ -410,8 +608,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
                 // The built-in default is the substitute this whole renderer is built around, and it is the one model
                 // that outlives a connection's model-list reset (#isFallbackAvailable), so only its own availability
                 // and its geometry being there decide.
-                return ClientModelManager.isFallbackAvailable()
-                    && hasGeometry(CustomPlayerModel.DEFAULT_MAIN_MODEL);
+                return ClientModelManager.isFallbackAvailable() && hasGeometry(CustomPlayerModel.DEFAULT_MAIN_MODEL);
             default:
                 return false;
         }
@@ -537,6 +734,14 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         return override != null ? override : super.getTextureLocation(instance);
     }
 
+    /** Both the body and FirstPersonHandRenderer supply the final texture from their own render event. */
+    @Nullable
+    @Override
+    public YsmRenderType getRenderType(ResourceLocation texture, boolean visible, boolean glowing,
+        boolean translucent) {
+        return VanillaPlayerSkin.renderType(super.getRenderType(texture, visible, glowing, translucent));
+    }
+
     /**
      * Whether an override carries both halves. N-1: the NPC path can only be null-free because
      * {@code NPCData} rejects nulls, and a half-filled EEP can still exist (the client's own selection
@@ -558,6 +763,10 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
     }
 
     private void warnMissingModel(ResourceLocation location, EntityLivingBase entityObj) {
+        if (ClientModelManager.isDefaultModelId(location) && (ClientModelManager.isFallbackInitializing()
+            || ClientModelManager.isFallbackAvailable() && hasGeometry(location))) {
+            return;
+        }
         if (warnedMissingModels.add(location)) {
             ysmu.LOG.warn(
                 "YSM model {} is not loaded on this client; entity {} keeps its own renderer",
@@ -604,8 +813,8 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
     // }
 
     @Override
-    protected void func_96449_a(EntityLivingBase entity, double x, double y, double z, String displayName,
-        float scale, double distanceSq) {
+    protected void func_96449_a(EntityLivingBase entity, double x, double y, double z, String displayName, float scale,
+        double distanceSq) {
         if (entity instanceof EntityPlayer player && distanceSq < 100.0D) {
             Scoreboard scoreboard = player.getWorldScoreboard();
             ScoreObjective objective = scoreboard.func_96539_a(2);
@@ -677,6 +886,21 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         if (this.geoModel == released) {
             this.geoModel = null;
         }
+    }
+
+    @Nullable
+    public PlayerSession installedSession(EntityPlayer player, ResourceLocation mainId) {
+        var data = animatable.getFactory()
+            .existing(getUniqueID(player));
+        return data == null ? null : data.playerSession(mainId);
+    }
+
+    public void retirePlayerAnimation(EntityPlayer player, ResourceLocation model) {
+        animatable.getFactory()
+            .dispose(getUniqueID(player));
+        var arm = AnimatableCacheUtil.ANIMATABLE_CACHE.getIfPresent(ModelIdUtil.getArmId(model));
+        if (arm instanceof CustomFirstPersonArmEntity hand) hand.getFactory()
+            .dispose(hand.hashCode());
     }
 
     /**

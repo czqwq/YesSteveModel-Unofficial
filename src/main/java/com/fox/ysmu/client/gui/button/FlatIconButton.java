@@ -1,11 +1,14 @@
 package com.fox.ysmu.client.gui.button;
 
-import com.fox.ysmu.ysmu;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.ResourceLocation;
+
 import org.lwjgl.opengl.GL11;
 
+import com.fox.ysmu.ysmu;
+
 public class FlatIconButton extends FlatColorButton {
+
     private final static ResourceLocation ICON = new ResourceLocation(ysmu.MODID, "texture/icon.png");
     private final int textureX;
     private final int textureY;
@@ -24,7 +27,8 @@ public class FlatIconButton extends FlatColorButton {
         super.drawButton(mc, mouseX, mouseY);
         int startX = (this.width - 16) / 2;
         int startY = (this.height - 16) / 2;
-        mc.getTextureManager().bindTexture(ICON);
+        mc.getTextureManager()
+            .bindTexture(ICON);
         GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
         this.drawTexturedModalRect(this.xPosition + startX, this.yPosition + startY, textureX, textureY, 16, 16);
     }

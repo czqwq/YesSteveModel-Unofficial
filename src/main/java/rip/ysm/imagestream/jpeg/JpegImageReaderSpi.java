@@ -1,35 +1,41 @@
 package rip.ysm.imagestream.jpeg;
 
-import javax.imageio.spi.ImageReaderSpi;
-import javax.imageio.stream.ImageInputStream;
 import java.io.IOException;
 import java.util.Locale;
+
+import javax.imageio.spi.ImageReaderSpi;
+import javax.imageio.stream.ImageInputStream;
 
 public class JpegImageReaderSpi extends ImageReaderSpi {
 
     private static final String VENDOR_NAME = "OpenYSM";
     private static final String VERSION = "1.0";
-    private static final String[] FORMAT_NAMES = {"jpeg-is", "JPEG-IS"};
-    private static final String[] SUFFIXES = {"jpg", "jpeg"};
-    private static final String[] MIME_TYPES = {"image/jpeg"};
+    private static final String[] FORMAT_NAMES = { "jpeg-is", "JPEG-IS" };
+    private static final String[] SUFFIXES = { "jpg", "jpeg" };
+    private static final String[] MIME_TYPES = { "image/jpeg" };
     private static final String READER_CLASS_NAME = "rip.ysm.imagestream.jpeg.JpegImageReader";
-    private static final String[] WRITER_SPI_NAMES = {"rip.ysm.imagestream.jpeg.JpegImageWriterSpi"};
+    private static final String[] WRITER_SPI_NAMES = { "rip.ysm.imagestream.jpeg.JpegImageWriterSpi" };
 
     public JpegImageReaderSpi() {
         super(
-                VENDOR_NAME,
-                VERSION,
-                FORMAT_NAMES,
-                SUFFIXES,
-                MIME_TYPES,
-                READER_CLASS_NAME,
-                new Class[]{ImageInputStream.class},
-                WRITER_SPI_NAMES,
-                false,
-                null, null, null, null,
-                false,
-                null, null, null, null
-        );
+            VENDOR_NAME,
+            VERSION,
+            FORMAT_NAMES,
+            SUFFIXES,
+            MIME_TYPES,
+            READER_CLASS_NAME,
+            new Class[] { ImageInputStream.class },
+            WRITER_SPI_NAMES,
+            false,
+            null,
+            null,
+            null,
+            null,
+            false,
+            null,
+            null,
+            null,
+            null);
     }
 
     @Override

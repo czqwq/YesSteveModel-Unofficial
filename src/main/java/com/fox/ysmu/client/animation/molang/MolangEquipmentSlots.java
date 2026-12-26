@@ -10,14 +10,18 @@ import com.fox.ysmu.compat.BackhandCompat;
 /**
  * wiki: molang/ref —— 装备槽位名的统一解析。
  *
- * <p>OpenYSM 的 {@code MolangUtils.SLOT_MAP} 只认 {@code chest}/{@code feet}/{@code head}/
+ * <p>
+ * OpenYSM 的 {@code MolangUtils.SLOT_MAP} 只认 {@code chest}/{@code feet}/{@code head}/
  * {@code legs}/{@code mainhand}/{@code offhand} 六个名字（全部小写、无命名空间）。
  * {@code query.is_item_name_any}、{@code query.max_durability}、
  * {@code query.remaining_durability}、{@code ysm.equipped_enchantment_level} 都用同一套，
- * 所以集中在这里，避免每个函数各抄一遍 switch 后出现行为漂移。</p>
+ * 所以集中在这里，避免每个函数各抄一遍 switch 后出现行为漂移。
+ * </p>
  *
- * <p>1.7.10 没有 {@code EquipmentSlot}，映射到原版物品栏：主手 {@link EntityPlayer#getHeldItem()}、
- * 副手走 {@link BackhandCompat}（无 Backhand 时返回 null）、护甲数组下标 3/2/1/0。</p>
+ * <p>
+ * 1.7.10 没有 {@code EquipmentSlot}，映射到原版物品栏：主手 {@link EntityPlayer#getHeldItem()}、
+ * 副手走 {@link BackhandCompat}（无 Backhand 时返回 null）、护甲数组下标 3/2/1/0。
+ * </p>
  */
 public final class MolangEquipmentSlots {
 

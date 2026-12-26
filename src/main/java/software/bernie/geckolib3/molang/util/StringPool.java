@@ -5,6 +5,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class StringPool {
+
     public static final int NONE = Integer.MIN_VALUE;
     public static final String EMPTY_STR = "";
     public static final int EMPTY;

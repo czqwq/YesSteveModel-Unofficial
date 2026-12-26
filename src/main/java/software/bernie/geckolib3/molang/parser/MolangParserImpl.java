@@ -1,18 +1,14 @@
 /*
  * This file is part of molang, licensed under the MIT license
- *
  * Copyright (c) 2021-2023 Unnamed Team
- *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
  * furnished to do so, subject to the following conditions:
- *
  * The above copyright notice and this permission notice shall be included in all
  * copies or substantial portions of the Software.
- *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -24,23 +20,36 @@
 
 package software.bernie.geckolib3.molang.parser;
 
-import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
-import software.bernie.geckolib3.molang.lexer.MolangLexer;
-import software.bernie.geckolib3.molang.lexer.Token;
-import software.bernie.geckolib3.molang.lexer.TokenKind;
-import software.bernie.geckolib3.molang.parser.ast.*;
-import software.bernie.geckolib3.molang.runtime.Function;
-import software.bernie.geckolib3.molang.runtime.binding.ObjectBinding;
+import static java.util.Objects.requireNonNull;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
-import static java.util.Objects.requireNonNull;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+
+import software.bernie.geckolib3.molang.lexer.MolangLexer;
+import software.bernie.geckolib3.molang.lexer.Token;
+import software.bernie.geckolib3.molang.lexer.TokenKind;
+import software.bernie.geckolib3.molang.parser.ast.ArrayAccessExpression;
+import software.bernie.geckolib3.molang.parser.ast.BinaryExpression;
+import software.bernie.geckolib3.molang.parser.ast.CallExpression;
+import software.bernie.geckolib3.molang.parser.ast.ExecutionScopeExpression;
+import software.bernie.geckolib3.molang.parser.ast.Expression;
+import software.bernie.geckolib3.molang.parser.ast.FloatExpression;
+import software.bernie.geckolib3.molang.parser.ast.IdentifierExpression;
+import software.bernie.geckolib3.molang.parser.ast.StatementExpression;
+import software.bernie.geckolib3.molang.parser.ast.StringExpression;
+import software.bernie.geckolib3.molang.parser.ast.StructAccessExpression;
+import software.bernie.geckolib3.molang.parser.ast.TernaryConditionalExpression;
+import software.bernie.geckolib3.molang.parser.ast.UnaryExpression;
+import software.bernie.geckolib3.molang.runtime.Function;
+import software.bernie.geckolib3.molang.runtime.binding.ObjectBinding;
 
 final class MolangParserImpl implements MolangParser {
-    private static final int PRECEDENCE_QUES = 1400;   // 三元条件运算符优先级的值必须与其他运算符不同
+
+    private static final int PRECEDENCE_QUES = 1400; // 三元条件运算符优先级的值必须与其他运算符不同
     private static final Object UNSET_FLAG = new Object();
 
     private final MolangLexer lexer;
@@ -103,9 +112,8 @@ final class MolangParserImpl implements MolangParser {
                     } else if (token.kind() == TokenKind.EOF) {
                         // end reached but not closed yet, huh?
                         throw new ParseException(
-                                "Found the end before the execution scope closing token",
-                                lexer.cursor()
-                        );
+                            "Found the end before the execution scope closing token",
+                            lexer.cursor());
                     } else if (token.kind() == TokenKind.ERROR) {
                         throw new ParseException("Found an invalid token (error): " + token.value(), lexer.cursor());
                     } else {
@@ -155,23 +163,26 @@ final class MolangParserImpl implements MolangParser {
                 return parseCompoundExpression(lexer, UnaryExpression.Op.PLUS.precedence());
             case SUB:
                 lexer.next();
-                return new UnaryExpression(UnaryExpression.Op.ARITHMETICAL_NEGATION, parseCompoundExpression(lexer, UnaryExpression.Op.ARITHMETICAL_NEGATION.precedence()));
+                return new UnaryExpression(
+                    UnaryExpression.Op.ARITHMETICAL_NEGATION,
+                    parseCompoundExpression(lexer, UnaryExpression.Op.ARITHMETICAL_NEGATION.precedence()));
             case BANG:
                 lexer.next();
-                return new UnaryExpression(UnaryExpression.Op.LOGICAL_NEGATION, parseCompoundExpression(lexer, UnaryExpression.Op.LOGICAL_NEGATION.precedence()));
+                return new UnaryExpression(
+                    UnaryExpression.Op.LOGICAL_NEGATION,
+                    parseCompoundExpression(lexer, UnaryExpression.Op.LOGICAL_NEGATION.precedence()));
             case RETURN:
                 lexer.next();
-                return new UnaryExpression(UnaryExpression.Op.RETURN, parseCompoundExpression(lexer, UnaryExpression.Op.RETURN.precedence()));
+                return new UnaryExpression(
+                    UnaryExpression.Op.RETURN,
+                    parseCompoundExpression(lexer, UnaryExpression.Op.RETURN.precedence()));
         }
 
         throw new ParseException("Expected an expression.", lexer.cursor());
     }
 
     @NotNull
-    Expression parseCompoundExpression(
-            final @NotNull MolangLexer lexer,
-            final int lastPrecedence
-    ) throws IOException {
+    Expression parseCompoundExpression(final @NotNull MolangLexer lexer, final int lastPrecedence) throws IOException {
         Expression expr = parseSingle(lexer);
         while (true) {
             final Expression compoundExpr = parseCompound(lexer, expr, lastPrecedence);
@@ -190,11 +201,8 @@ final class MolangParserImpl implements MolangParser {
     }
 
     @NotNull
-    Expression parseCompound(
-            final @NotNull MolangLexer lexer,
-            final @NotNull Expression left,
-            final int lastPrecedence
-    ) throws IOException {
+    Expression parseCompound(final @NotNull MolangLexer lexer, final @NotNull Expression left, final int lastPrecedence)
+        throws IOException {
         Token current = lexer.current();
 
         if (left instanceof CallExpression) {
@@ -207,7 +215,8 @@ final class MolangParserImpl implements MolangParser {
                 lexer.next();
                 final List<Expression> arguments = new ArrayList<>();
 
-                if (lexer.current().kind() != TokenKind.RPAREN) {
+                if (lexer.current()
+                    .kind() != TokenKind.RPAREN) {
                     // start reading the arguments
                     while (true) {
                         arguments.add(parseCompoundExpression(lexer, 0));
@@ -229,14 +238,18 @@ final class MolangParserImpl implements MolangParser {
                     lexer.next();
                 }
 
-                if (!call.function().validateArgumentSize(arguments.size())) {
+                if (!call.function()
+                    .validateArgumentSize(arguments.size())) {
                     throw new ParseException("Illegal function arguments size", lexer.cursor());
                 }
 
                 return new CallExpression(call.function(), new Function.ArgumentCollection(arguments));
             }
 
-            if (!call.function().validateArgumentSize(call.arguments().size())) {
+            if (!call.function()
+                .validateArgumentSize(
+                    call.arguments()
+                        .size())) {
                 throw new ParseException("Illegal function arguments size", lexer.cursor());
             }
         }
@@ -261,10 +274,14 @@ final class MolangParserImpl implements MolangParser {
             lexer.next();
             final Expression trueValue = parseCompoundExpression(lexer, PRECEDENCE_QUES);
 
-            if (lexer.current().kind() == TokenKind.COLON) {
+            if (lexer.current()
+                .kind() == TokenKind.COLON) {
                 // then it's a ternary expression, since there is a ':', indicating the next expression
                 lexer.next();
-                return new TernaryConditionalExpression(left, trueValue, parseCompoundExpression(lexer, PRECEDENCE_QUES));
+                return new TernaryConditionalExpression(
+                    left,
+                    trueValue,
+                    parseCompoundExpression(lexer, PRECEDENCE_QUES));
             } else {
                 return new BinaryExpression(BinaryExpression.Op.CONDITIONAL, left, trueValue);
             }
@@ -283,7 +300,8 @@ final class MolangParserImpl implements MolangParser {
         if (current.kind() == TokenKind.LBRACKET) {
             lexer.next();
             Expression index = parseCompoundExpression(lexer, 0);
-            if (lexer.current().kind() == TokenKind.RBRACKET) {
+            if (lexer.current()
+                .kind() == TokenKind.RBRACKET) {
                 lexer.next();
                 return new ArrayAccessExpression(left, index);
             }

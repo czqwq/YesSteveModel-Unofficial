@@ -32,6 +32,7 @@
     }
   },
   "properties": {
+    "origin_ver": "2.6.5",
     "extra_animation": {
       "extra0": "#hairDerss",
       "extra1": "打招呼",
@@ -49,7 +50,7 @@
     "render_layers_first": false,
     "gui_no_lighting": true,
     "disable_preview_rotation": false,
-    "all_cutout": false,
+    "force_culling": false,
     "extra_animation_buttons": [
       {
         "id": "hairDerss",

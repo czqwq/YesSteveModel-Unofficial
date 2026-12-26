@@ -1,6 +1,5 @@
 package com.fox.ysmu.client.asset;
 
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -19,38 +18,40 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
 /**
  * 模型资源生命周期门面：统一管理「加载 → 释放 → 重加载」。
  *
- * <p>业务代码只通过 {@link #geo}/{@link #anim} 拿到 {@link AssetHandle} 访问资源，不感知内部状态机与线程调度。
+ * <p>
+ * 业务代码只通过 {@link #geo}/{@link #anim} 拿到 {@link AssetHandle} 访问资源，不感知内部状态机与线程调度。
  * 生命周期编排：
  * <ul>
- *   <li>首次同步注册：几何/动画安装到 GeckoLibCache 时调 {@link #registerGeo}/{@link #registerAnim}
- *       登记为 READY（跳过加载阶段）；</li>
- *   <li>闲置回收：主线程 {@link #tick}（空闲超时）释放 READY 资源回 ABSENT；</li>
- *   <li>重加载：之后任何 {@link AssetHandle#get()} 命中 ABSENT 时，自动在后台
- *       重新解密+解析（{@code ThreadTools.THREAD_POOL}），主线程写回 GeckoLibCache。</li>
+ * <li>首次同步注册：几何/动画安装到 GeckoLibCache 时调 {@link #registerGeo}/{@link #registerAnim}
+ * 登记为 READY（跳过加载阶段）；</li>
+ * <li>闲置回收：主线程 {@link #tick}（空闲超时）释放 READY 资源回 ABSENT；</li>
+ * <li>重加载：之后任何 {@link AssetHandle#get()} 命中 ABSENT 时，自动在后台
+ * 重新解密+解析（{@code ThreadTools.THREAD_POOL}），主线程写回 GeckoLibCache。</li>
  * </ul>
  *
- * <p><b>与参考分支的差异（逐条见 {@code .agent/phase40-eviction-members.md}）</b>：
+ * <p>
+ * <b>与参考分支的差异（逐条见 {@code .agent/phase40-eviction-members.md}）</b>：
  * <ol>
- *   <li><b>总开关默认关闭</b>。参考分支没有开关，{@code tick()} 无条件回收
- *       （参考 {@code AssetManager.java:73-94}）。本仓默认 {@code false}：这条路径从未运行过，
- *       且一次错误的空闲判定会把正在显示的几何/动画移出 GeckoLibCache。关闭时本类的每个入口
- *       都直接返回 —— 不登记、不回收、不清空，引擎释放钩子也不会被调用。</li>
- *   <li><b>ANIM 缓存的 key 相同、value 不同</b>。参考分支的 {@code ANIM} 是
- *       {@code AssetCache<ResourceLocation, AnimationFile>}，key 为 mainId，value 是「把该模型所有
- *       非弹射物动画 JSON 合成的那一个 {@code AnimationFile}」（参考 {@code AssetManager.java:43-44}
- *       + {@code provider/AnimationProvider.java:22-23}）。本仓的动画安装是**按 domain 一个文件**
- *       （{@code AnimationDomain.animationFileId}）+ 控制器注册 + 模组依赖扫描 + 逐 domain 的内置默认兜底
- *       （{@code ClientModelManager.registerAnimations}），一个合并文件无法表达它（会静默丢掉
- *       {@code fp_arm} domain）。所以这里缓存的是**该安装规则的输入**（动画文件字节），
- *       {@link AnimationProvider#apply} 调 {@code ClientModelManager.reinstallAnimations} 重跑同一条
- *       安装规则 —— 不复制第二份（参考分支自己在 {@code ClientModelManager.java:154} 警告两条路径的
- *       过滤规则会漂移）。value 为什么不是整份 {@code ModelData}，见 {@link #ANIM} 的说明。</li>
- *   <li><b>纹理空闲卸载没有移植</b>。参考分支 {@code tick()} 末尾还调
- *       {@code ClientModelManager.unloadIdleTextures(now)}（参考 {@code AssetManager.java:93}）；
- *       本仓缺它所需的全部结构（见 phase32 表格第 3 行），且纹理那半边已按**上游**的机制实现
- *       （{@code client/texture/CustomTextureManager} + {@code ModelTextureRegistry}，见
- *       {@code .agent/phase34-texture-release.md}），再加一套空闲时间戳就是同一件事的第二套实现。
- *       理由与取舍写在 phase40 报告里，这一行因此没有对应调用。</li>
+ * <li><b>总开关默认关闭</b>。参考分支没有开关，{@code tick()} 无条件回收
+ * （参考 {@code AssetManager.java:73-94}）。本仓默认 {@code false}：这条路径从未运行过，
+ * 且一次错误的空闲判定会把正在显示的几何/动画移出 GeckoLibCache。关闭时本类的每个入口
+ * 都直接返回 —— 不登记、不回收、不清空，引擎释放钩子也不会被调用。</li>
+ * <li><b>ANIM 缓存的 key 相同、value 不同</b>。参考分支的 {@code ANIM} 是
+ * {@code AssetCache<ResourceLocation, AnimationFile>}，key 为 mainId，value 是「把该模型所有
+ * 非弹射物动画 JSON 合成的那一个 {@code AnimationFile}」（参考 {@code AssetManager.java:43-44}
+ * + {@code provider/AnimationProvider.java:22-23}）。本仓的动画安装是**按 domain 一个文件**
+ * （{@code AnimationDomain.animationFileId}）+ 控制器注册 + 模组依赖扫描 + 逐 domain 的内置默认兜底
+ * （{@code ClientModelManager.registerAnimations}），一个合并文件无法表达它（会静默丢掉
+ * {@code fp_arm} domain）。所以这里缓存的是**该安装规则的输入**（动画文件字节），
+ * {@link AnimationProvider#apply} 调 {@code ClientModelManager.reinstallAnimations} 重跑同一条
+ * 安装规则 —— 不复制第二份（参考分支自己在 {@code ClientModelManager.java:154} 警告两条路径的
+ * 过滤规则会漂移）。value 为什么不是整份 {@code ModelData}，见 {@link #ANIM} 的说明。</li>
+ * <li><b>纹理空闲卸载没有移植</b>。参考分支 {@code tick()} 末尾还调
+ * {@code ClientModelManager.unloadIdleTextures(now)}（参考 {@code AssetManager.java:93}）；
+ * 本仓缺它所需的全部结构（见 phase32 表格第 3 行），且纹理那半边已按**上游**的机制实现
+ * （{@code client/texture/CustomTextureManager} + {@code ModelTextureRegistry}，见
+ * {@code .agent/phase34-texture-release.md}），再加一套空闲时间戳就是同一件事的第二套实现。
+ * 理由与取舍写在 phase40 报告里，这一行因此没有对应调用。</li>
  * </ol>
  */
 public final class AssetManager {
@@ -198,9 +199,9 @@ public final class AssetManager {
         // 动画侧的 key 是该模型的 mainId，同一个判定同样成立（顺便：它一个模型一个条目，
         // 不存在几何那种「只 touch main 会漏掉 arm」的问题）。
         // （参考 AssetManager.java:81-82；本仓用 ModelIdUtil.getParentModelId 表达同一个
-        //   「去掉最后一个路径段」的判定，见 ClientModelManager#isDefaultModelId。）
-        GEO.touchIf(ClientModelManager::isDefaultModelId, now);
-        ANIM.touchIf(ClientModelManager::isDefaultModelId, now);
+        // 「去掉最后一个路径段」的判定，见 ClientModelManager#isDefaultModelId。）
+        GEO.touchIf(ClientModelManager::keepAssetResident, now);
+        ANIM.touchIf(ClientModelManager::keepAssetResident, now);
 
         // Suppress all resource eviction while the preview GUI is open or within
         // the post-close grace period.
@@ -259,6 +260,16 @@ public final class AssetManager {
         }
         GEO.release(key);
         ANIM.release(key);
+    }
+
+    /** Count-based target retirement also drops entries adopted before a legacy cache setting change. */
+    public static void releaseCatalogGeometry(ResourceLocation id) {
+        GEO.release(id);
+    }
+
+    public static void releaseCatalogAnimations(ResourceLocation mainId) {
+        ANIM.release(mainId);
+        ADOPTED_ANIMATIONS.remove(mainId);
     }
 
     /** 当前登记的几何条目数（诊断用 / 测试用）。 */

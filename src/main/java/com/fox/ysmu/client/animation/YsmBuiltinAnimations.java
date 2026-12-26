@@ -6,7 +6,6 @@ import java.util.Collections;
 import java.util.List;
 
 import com.eliotlash.mclib.math.IValue;
-
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.core.ConstantValue;
@@ -20,28 +19,33 @@ import software.bernie.geckolib3.file.AnimationFile;
 /**
  * YSMU 内置硬编码动画。
  *
- * <p>本文件逐行移植自参考分支
+ * <p>
+ * 本文件逐行移植自参考分支
  * {@code tmp/YesSteveModel-Unofficial-perf-previewUI/src/main/java/com/fox/ysmu/client/animation/YsmBuiltinAnimations.java:38-130}
  * （SOURCE），SOURCE 侧注册点为 {@code ClientProxy.java:34-35}；本树此前整体缺失，
  * 于是 vendored {@link AnimationFile} 的两个钩子字段只被读、无人写入（见类的调用点
  * {@code ClientProxy.init}）。
  *
- * <p>「empty」是 mod 提供的一个默认空操作动画（不改变任何骨骼），供模型控制器引用
+ * <p>
+ * 「empty」是 mod 提供的一个默认空操作动画（不改变任何骨骼），供模型控制器引用
  * 但模型文件未定义该动画时兜底使用（例如某个模型的 空闲 状态引用 "empty"
  * 但动画文件缺失，导致 setAnimation 加载失败、currentAnimation 为 null，进而触发
  * all_animations_finished 误判为 true 的落地翻滚 bug）。
  *
- * <p>按 YSM wiki，「empty」是例外的调试动画，模型不得自行定义：加载期会把所有
+ * <p>
+ * 按 YSM wiki，「empty」是例外的调试动画，模型不得自行定义：加载期会把所有
  * 名字完全匹配 "empty" 的模型动画丢弃（{@link #isForbiddenModelAnimation}），
  * 统一使用本内置版本，避免模型自定义 empty 污染其他模型的 empty 播放（也免去每次
  * getAnimation 返回防御性副本的开销）。
  *
- * <p>通过 {@link #registerHooks()} 把兜底/过滤逻辑注入 vendored {@link AnimationFile}：
+ * <p>
+ * 通过 {@link #registerHooks()} 把兜底/过滤逻辑注入 vendored {@link AnimationFile}：
  * AnimationFile 侧只依赖 JDK 函数式接口（BiFunction/Predicate），无编译期反向依赖。
  * 调试开关 {@link #DEBUG_EMPTY_VISIBLE} 打开后所有 "empty" 播放使用可见标记，
  * 便于肉眼识别模型正在播放空动画。
  *
- * <p>上游差异（AGENTS.md「Do not invent where upstream has nothing」要求的记录）：
+ * <p>
+ * 上游差异（AGENTS.md「Do not invent where upstream has nothing」要求的记录）：
  * 上游 {@code YesSteveModel-dev-1.20} <b>没有</b>这套兜底/过滤机制 —— 它的
  * {@code com/elfmcys/ysm/geckolib3/file/AnimationFile.java:9-19} 是一张不可变 map，
  * {@code client/entity/CustomHumanoidEntity.java:249-253} 的 {@code getAnimation} 是纯查表
@@ -90,9 +94,9 @@ public final class YsmBuiltinAnimations {
     /**
      * 调试开关（硬编码，改代码后重新构建即可）：
      * <ul>
-     *   <li>false（默认）：empty 是纯空动画，不产生任何变换；模型自带的 "empty" 优先。</li>
-     *   <li>true：所有 "empty" 播放都强制使用内置版本，并给 Root 骨骼加上持续旋转，
-     *       哪个模型/控制器在播 empty 会一眼看出（模型持续晃动）。</li>
+     * <li>false（默认）：empty 是纯空动画，不产生任何变换；模型自带的 "empty" 优先。</li>
+     * <li>true：所有 "empty" 播放都强制使用内置版本，并给 Root 骨骼加上持续旋转，
+     * 哪个模型/控制器在播 empty 会一眼看出（模型持续晃动）。</li>
      * </ul>
      */
     public static final boolean DEBUG_EMPTY_VISIBLE = false;
@@ -126,7 +130,8 @@ public final class YsmBuiltinAnimations {
             // 呈现该变换。YSM 通用骨骼名为 "Root"；若目标模型无此骨，该变换
             // 静默失效（不影响播放）。
             anim.boneAnimations = buildDebugRootWobble();
-            ysmu.LOG.warn("[YSMU] DEBUG_EMPTY_VISIBLE=true: built-in '{}' renders a visible Root wobble",
+            ysmu.LOG.warn(
+                "[YSMU] DEBUG_EMPTY_VISIBLE=true: built-in '{}' renders a visible Root wobble",
                 EMPTY_ANIMATION_NAME);
         } else {
             // 默认：纯空动画（不改变任何骨骼）。
