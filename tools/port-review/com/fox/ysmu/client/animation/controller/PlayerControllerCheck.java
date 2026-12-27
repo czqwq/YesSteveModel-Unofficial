@@ -49,6 +49,8 @@ import software.bernie.geckolib3.core.controller.AnimationController;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.core.keyframe.BoneAnimationQueue;
 import software.bernie.geckolib3.core.manager.AnimationData;
+import software.bernie.geckolib3.core.molang.MolangParser;
+import software.bernie.geckolib3.core.molang.MolangStringPool;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
@@ -65,6 +67,7 @@ public final class PlayerControllerCheck {
     public static void main(String[] args) throws Exception {
         try {
             AnimationRegister.registerMolangHooks();
+            controllerBindings();
             hands();
             completion();
             reset();
@@ -80,6 +83,25 @@ public final class PlayerControllerCheck {
             OpenYsmAnimationControllerRegistry.clear();
         }
         System.out.println("PLAYER_CONTROLLER_RESULT pass=" + checks + " fail=0");
+    }
+
+    private static void controllerBindings() {
+        var context = new OpenYsmControllerExpressionEvaluator.Context(null, null, null);
+        var parser = new MolangParser();
+        parser.setValue("ctrl.tac_hold_gun", 1);
+        parser.setValue("ctrl.tac_gun_type", MolangStringPool.intern("rifle"));
+        try {
+            check(OpenYsmControllerExpressionEvaluator.evaluateCondition(
+                "ctrl.tac_hold_gun&&ctrl.tac_gun_type=='rifle'&&ctrl.tac_gun_type!='pistol'", context),
+                "TACZ controller reads the keyframe binding and string pool");
+            check(OpenYsmControllerExpressionEvaluator.evaluateNumber("ysm.perlin_noise(1,0.32)", context)
+                == -0.2590316f, "one-dimensional STB controller noise");
+            check(OpenYsmControllerExpressionEvaluator.evaluateNumber("ysm.perlin_noise(1,0.32,-0.75)", context)
+                == -0.43509963f, "two-dimensional STB controller noise");
+        } finally {
+            parser.setValue("ctrl.tac_hold_gun", 0);
+            parser.setValue("ctrl.tac_gun_type", MolangStringPool.EMPTY_ID);
+        }
     }
 
     private static void hands() {

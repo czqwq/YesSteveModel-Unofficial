@@ -1018,6 +1018,7 @@ public class AnimationController<T extends IAnimatable> {
         if (animation != null) {
             // The resolved object is used as the file authored it: the loop type the controller plays is its own
             // state (currentLoopType()), so a re-resolve cannot write anything onto a definition shared between models.
+            if (current != animation) boneSnapshots.clear();
             this.currentAnimation = animation;
         }
         // Remember the resolution even when the name is currently unknown: a missing name only becomes known once the
@@ -1309,7 +1310,7 @@ public class AnimationController<T extends IAnimatable> {
                 this.currentAnimation = animationQueue.poll();
                 tracePlayback(Event.PLAY, animationState.name());
                 resetEventKeyFrames();
-                saveSnapshotsForAnimation(currentAnimation, boneSnapshotCollection);
+                boneSnapshots.clear();
             }
             if (currentAnimation != null) {
                 setAnimTime(parser, 0);
@@ -1331,9 +1332,16 @@ public class AnimationController<T extends IAnimatable> {
                             continue;
                         }
                     }
-                    markActiveBoneAnimationQueue(boneAnimationQueue);
                     BoneSnapshot initialSnapshot = first.getInitialSnapshot();
-                    assert boneSnapshot != null : "Bone snapshot was null";
+                    // AnimationPlayer.java:487-495 captures each bound queue's top-level pose on entry.
+                    // 1.7 can rebind geometry mid-transition without restarting the playback clock.
+                    if (boneSnapshot == null) {
+                        var pose = boneSnapshotCollection.get(boneAnimation.boneName);
+                        if (pose == null) continue;
+                        boneSnapshot = new BoneSnapshot(pose.getRight());
+                        boneSnapshots.put(boneAnimation.boneName, boneSnapshot);
+                    }
+                    markActiveBoneAnimationQueue(boneAnimationQueue);
 
                     VectorKeyFrameList<KeyFrame<IValue>> rotationKeyFrames = boneAnimation.rotationKeyFrames;
                     VectorKeyFrameList<KeyFrame<IValue>> positionKeyFrames = boneAnimation.positionKeyFrames;
@@ -1766,30 +1774,6 @@ public class AnimationController<T extends IAnimatable> {
         return this.animationPredicate.test(event);
     }
 
-    // At the beginning of a new transition, save a snapshot of the model's
-    // rotation, position, and scale values as the initial value to lerp from
-    private void saveSnapshotsForAnimation(Animation animation,
-        HashMap<String, Pair<IBone, BoneSnapshot>> boneSnapshotCollection) {
-        // Pre-build a set of bone animation names to avoid stream().anyMatch() per snapshot
-        java.util.Set<String> animBoneNames = java.util.Collections.emptySet();
-        if (animation != null && animation.boneAnimations != null) {
-            animBoneNames = new java.util.HashSet<>();
-            for (software.bernie.geckolib3.core.keyframe.BoneAnimation ba : animation.boneAnimations) {
-                animBoneNames.add(ba.boneName);
-            }
-        }
-        for (Pair<IBone, BoneSnapshot> snapshot : boneSnapshotCollection.values()) {
-            if (!animBoneNames.isEmpty() && animBoneNames.contains(
-                snapshot.getLeft()
-                    .getName())) {
-                this.boneSnapshots.put(
-                    snapshot.getLeft()
-                        .getName(),
-                    new BoneSnapshot(snapshot.getRight()));
-            }
-        }
-    }
-
     private void processCurrentAnimation(double tick, double actualTick, MolangParser parser,
         boolean crashWhenCantFindBone) {
         assert currentAnimation != null;
@@ -1890,6 +1874,7 @@ public class AnimationController<T extends IAnimatable> {
                     // animation next frame
                     this.animationState = AnimationState.Transitioning;
                     shouldResetTick = true;
+                    boneSnapshots.clear();
                     currentAnimation = this.animationQueue.peek();
                 }
             } else {
@@ -2060,6 +2045,7 @@ public class AnimationController<T extends IAnimatable> {
             // BoneAnimationQueue 仍然是懒创建：只有真的被动画引用到的骨骼才会有队列。
             discardPendingPoints();
             boneAnimationQueues.clear();
+            boneSnapshots.clear();
             boneNameToBone = boneByName;
             return;
         }

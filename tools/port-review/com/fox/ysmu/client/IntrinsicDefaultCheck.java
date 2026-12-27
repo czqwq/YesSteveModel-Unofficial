@@ -17,6 +17,7 @@ import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.animation.condition.ConditionManager;
 import com.fox.ysmu.client.animation.store.AnimationStore;
+import com.fox.ysmu.client.render.ModelFailureNotifier;
 import com.fox.ysmu.client.model.AnimationPayload;
 import com.fox.ysmu.client.model.locator.FirstPersonLocator;
 import com.fox.ysmu.client.model.locator.PlayerLocator;
@@ -236,10 +237,12 @@ public final class IntrinsicDefaultCheck {
             DefaultAnimationProfile.replacementDomain("projectile", List.of("arrow")));
         var flatData = new ModelData(flat.getResourcePath(), Type.FOLDER, Map.of(LegacyArrow.TARGET, new byte[] { 1 }),
             Map.of(), Map.of(LegacyArrow.TARGET, local), Map.of(), WheelDeclarations.snapshot(declaration));
+        ModelFailureNotifier.clear();
         ClientModelManager.registerAll(flatData, "o:flat_arrow", false, false);
         park(flat, flatData);
         check(ClientModelManager.animationStoreFor(ModelIdUtil.getSubModelId(flat, LegacyArrow.TARGET)) == null
-            && !ClientModelManager.PROJECTILE_MODEL_IDS.getOrDefault(flat, List.of()).contains("arrow")
+            && ClientModelManager.PROJECTILE_MODEL_IDS.getOrDefault(flat, List.of()).contains("arrow")
+            && ModelFailureNotifier.pendingCount() == 0
             && store(flat, "main").get("parallel0") == body.get("parallel0"),
             "an unmatched flat arrow is isolated from the player");
 
@@ -251,7 +254,8 @@ public final class IntrinsicDefaultCheck {
         ClientModelManager.registerAll(mixed, "o:mixed", false, false);
         park(other, mixed);
         check(ClientModelManager.animationStoreFor(ModelIdUtil.getSubModelId(other, ARROW)) == null
-            && !ClientModelManager.PROJECTILE_MODEL_IDS.get(other).contains("minecraft:arrow")
+            && ClientModelManager.PROJECTILE_MODEL_IDS.get(other).contains("minecraft:arrow")
+            && ModelFailureNotifier.pendingCount() == 0
             && ClientModelManager.VEHICLE_MODEL_IDS.get(other).contains("minecraft:boat")
             && store(other, BOAT).get("water") == boat.get("water")
             && store(other, "main").get("parallel0") == body.get("parallel0"),

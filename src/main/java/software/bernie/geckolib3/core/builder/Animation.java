@@ -285,7 +285,7 @@ public class Animation implements Serializable {
             // Upstream recognizes section openers/closers as no-op statements (MolangSourceSegments.java:85-104;
             // MolangSourceParser.java:370-391). Avoid parsing the combined source first when it contains one, since the
             // legacy parser reports a false expression error for these structural markers.
-            MolangExpression program = hasSectionMarker ? null : parseQuietly(parser, sourceText);
+            MolangExpression program = hasSectionMarker ? null : parseInstruction(parser, sourceText);
             if (program != null) {
                 parsed.add(new EventKeyFrame<>(startTick, program));
                 continue;
@@ -304,7 +304,7 @@ public class Animation implements Serializable {
                 if (trimmed.isEmpty() || isInstructionSectionMarker(trimmed)) {
                     continue;
                 }
-                MolangExpression statementProgram = parseQuietly(parser, trimmed);
+                MolangExpression statementProgram = parseInstruction(parser, trimmed);
                 if (statementProgram == null) {
                     continue;
                 }
@@ -319,6 +319,14 @@ public class Animation implements Serializable {
         this.parsedInstructionKeyframes = parsed;
         this.parsedInstructionKeyframesSource = source;
         return parsed;
+    }
+
+    private static MolangExpression parseInstruction(MolangParser parser, String source) {
+        try {
+            return parser.parseInstruction(source);
+        } catch (RuntimeException | MolangException failure) {
+            return null;
+        }
     }
 
     private static boolean isInstructionSectionMarker(String statement) {

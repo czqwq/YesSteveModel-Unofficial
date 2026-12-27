@@ -78,6 +78,20 @@ public final class MolangPortCheck {
         }
         check(RenderControllerCheck.evaluate("math.hermite(0.25)") == 0.15625, "player Hermite");
         check((double) eval.invoke(null, "math.hermite(0.25)") == 0.15625, "projectile Hermite");
+        check(parser.parseExpression("ysm.perlin_noise(1,0.32)").get() == -0.2590316f, "STB seed/x");
+        check(parser.parseExpression("ysm.perlin_noise(1,0.32,-0.75)").get() == -0.43509963f, "STB seed/x/y");
+        check(parser.parseExpression("ysm.perlin_noise(1,2.3,3.7,4.1)").get() == -0.24161951f, "STB seed/x/y/z");
+        var rejected = new ArrayList<Exception>();
+        var sink = parser.swapParseDiagnostics((text, error) -> rejected.add(error));
+        try {
+            parser.parseInstruction("v.probe=1;'comment';'注释：ysm.bone_rot('m1').x';v.probe=v.probe+2;").get();
+            check(parser.parseExpression("v.probe").get() == 3, "resume after malformed quoted instruction");
+            check(rejected.size() == 1 && rejected.get(0) instanceof MolangException.RecoveredStatement,
+                "only the malformed quote is diagnosed");
+            check(parser.parseInstruction("'rifle'=='rifle'").get() == 1, "quoted comparison is executable");
+        } finally {
+            parser.swapParseDiagnostics(sink);
+        }
         diagnostics(parser);
         PlayerEventBufferCheck.run();
         RelativeBlockCheck.run(parser);

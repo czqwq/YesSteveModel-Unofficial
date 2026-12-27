@@ -30,7 +30,10 @@ import com.fox.ysmu.client.model.locator.PlayerLocator;
 import com.fox.ysmu.client.model.locator.ProjectileLocator;
 import com.fox.ysmu.client.model.locator.VehicleLocator;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
+import com.fox.ysmu.client.render.ModelFailureNotifier;
 import com.fox.ysmu.data.ModelData;
+import com.fox.ysmu.data.WheelDeclarations;
+import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.format.Type;
 import com.fox.ysmu.model.storage.RemoteUsageCheck;
 import com.fox.ysmu.nativebridge.NativeCacheIndex;
@@ -228,7 +231,13 @@ public final class ModelRetentionCheck {
     /** Real model construction, publication and removal. Only GL texture uploads are replaced by a probe. */
     private static void catalogRoundTrip() throws Exception {
         var id = new ResourceLocation("ysmu", "retention_check");
-        ModelData source = model(id.getResourcePath(), png());
+        var base = model(id.getResourcePath(), png());
+        var declarations = new WheelDeclarations.Values();
+        declarations.replacementDomains = Map.of("projectile_arrow",
+            DefaultAnimationProfile.replacementDomain("projectile", List.of("arrow")));
+        var source = new ModelData(id.getResourcePath(), Type.FOLDER, base.getModel(), base.getTexture(),
+            Map.of(), Map.of(), WheelDeclarations.snapshot(declarations));
+        ModelFailureNotifier.clear();
         var main = ModelIdUtil.getMainId(id);
         var arm = ModelIdUtil.getArmId(id);
         var vehicle = ModelIdUtil.getSubModelId(id, "vehicle_cart");
@@ -251,8 +260,14 @@ public final class ModelRetentionCheck {
                 check(!ClientModelManager.ensureGeometry(id), "demand must submit a fresh build");
                 worker.submit(() -> {}).get(30, TimeUnit.SECONDS);
                 ClientModelManager.tick();
+                ClientModelManager.ensureAnimationsImmediately(main);
                 check(ClientModelManager.isModelReady(main), "the active target must be drawable");
                 if (attempt == 1) pendingAliases(id, main, arm);
+                var projectiles = ClientModelManager.PROJECTILE_MODEL_IDS.get(id);
+                check(ModelFailureNotifier.pendingCount() == 0, "preview never reports an unused projectile");
+                check(!ClientModelManager.prepareReplacement(id, projectile, projectiles, "arrow")
+                    && ModelFailureNotifier.pendingCount() == 1, "active missing projectile yields to vanilla");
+                ModelFailureNotifier.clear();
                 check(uploads.get() == attempt, "one upload per publication");
                 for (var part : List.of(main, arm, vehicle, projectile)) {
                     check(models.containsKey(part), "the whole target must be installed: " + part);
@@ -315,7 +330,7 @@ public final class ModelRetentionCheck {
                 "the reload worker must leave the published texture index alone");
             check(!ClientModelManager.ensureGeometry(id), "build the reopened target");
             worker.submit(() -> {}).get(30, TimeUnit.SECONDS);
-            // installSubModelAnimationStores removes a match when its default domain is unavailable.
+            // Simulate a withdrawn declaration while the catalog member is still pending.
             check(ClientModelManager.PROJECTILE_MODEL_IDS.get(id).remove("withdrawn"), "withdraw a pending match");
             ClientModelManager.tick();
             var arrowId = ModelIdUtil.getSubModelId(id, arrow);

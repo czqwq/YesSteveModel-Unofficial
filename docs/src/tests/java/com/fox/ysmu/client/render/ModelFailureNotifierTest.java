@@ -43,6 +43,14 @@ class ModelFailureNotifierTest {
     }
 
     @Test
+    void repeatedRequestsDoNotPostponeTheFirstDeadline() {
+        ModelFailureNotifier.report(MODEL, Outcome.STOPPED, START);
+        ModelFailureNotifier.report(MODEL, Outcome.STOPPED, START + 1499L);
+        flush();
+        assertEquals(0, ModelFailureNotifier.pendingCount());
+    }
+
+    @Test
     void reportsAreBatchPerModelAndNotDuplicated() {
         ModelFailureNotifier.report(MODEL, Outcome.FALLBACK, START);
         ModelFailureNotifier.report(MODEL, Outcome.FALLBACK, START);

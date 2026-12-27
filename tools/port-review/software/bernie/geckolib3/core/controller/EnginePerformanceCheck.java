@@ -374,7 +374,18 @@ public final class EnginePerformanceCheck {
                 f.event.animationTick = tick;
                 PlaybackCapture capture = new PlaybackCapture();
                 f.event.setPlaybackCapture(capture);
+                if (tick == 1) {
+                    // Detach while the two-tick transition is live, as on a fast catalog reload.
+                    coded.releaseBoneReferences(f.bones);
+                    f.snapshots.values().forEach(pair -> pair.getRight().rotationValueX = .375f);
+                }
                 coded.process(tick, f.event, f.bones, f.snapshots, f.parser, true);
+                if (tick == 1) {
+                    var queues = coded.getActiveBoneAnimationQueues();
+                    check(queues.size() == f.bones.size()
+                        && queues.get(0).rotationXQueue.getFirst().animationStartValue == .375f,
+                        "rebind transition from the current pose after geometry release");
+                }
                 var sample = capture.samples().get(0);
                 if (tick == 0 || tick == 6) check(sample.phase() == PlaybackCapture.Phase.BEGINNING_TRANSITION,
                     "entry and same-clip restart");

@@ -4,18 +4,9 @@ import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
 
 /**
- * {@code ysm.perlin_noise(seed, x, y, z)}：返回 0-1 之间的 3D 柏林噪声浮点数。
- *
- * <p>
- * OpenYSM 用 LWJGL3 的 {@code STBPerlin.stb_perlin_noise3_seed} 实现；
- * 1.7.10 是 LWJGL2 没有 STB，这里自实现 Ken Perlin improved noise（返回
- * {@code [-1,1]}）并映射到 {@code [0,1]}（与 YSM wiki 文档一致）。
- * </p>
- *
- * <p>
- * {@code seed} 决定噪声场：同一 seed 下相同坐标返回相同值，不同 seed
- * 产生不同场。内部按 seed 洗牌置换表并缓存（客户端渲染单线程，一个缓存即可）。
- * </p>
+ * AdditionalMathBuiltins.java:66-71 uses STB's signed, seeded noise. 1.7.10 runs LWJGL 2, so
+ * evaluate the same float operations here. Permutation and gradient mapping from Sean Barrett's
+ * public domain stb_perlin.h (also in JoltPhysics/TestFramework/External/Perlin.cpp:8-144).
  */
 public class PerlinNoiseFunction extends Function {
 
@@ -25,126 +16,72 @@ public class PerlinNoiseFunction extends Function {
 
     @Override
     public int getRequiredArguments() {
-        return 4;
+        return 2;
     }
 
     @Override
     public double get() {
         int seed = (int) getArg(0);
         double x = getArg(1);
+        // Function.getArg supplies zero for absent trailing coordinates.
         double y = getArg(2);
         double z = getArg(3);
         return noise(seed, x, y, z);
     }
 
-    /** 供控制器表达式路径复用（OpenYsmControllerExpressionEvaluator）。 */
+    private static final int[] PERM = { 23, 125, 161, 52, 103, 117, 70, 37, 247, 101, 203, 169, 124, 126, 44, 123, 152,
+        238, 145, 45, 171, 114, 253, 10, 192, 136, 4, 157, 249, 30, 35, 72, 175, 63, 77, 90, 181, 16, 96, 111, 133, 104,
+        75, 162, 93, 56, 66, 240, 8, 50, 84, 229, 49, 210, 173, 239, 141, 1, 87, 18, 2, 198, 143, 57, 225, 160, 58, 217,
+        168, 206, 245, 204, 199, 6, 73, 60, 20, 230, 211, 233, 94, 200, 88, 9, 74, 155, 33, 15, 219, 130, 226, 202, 83,
+        236, 42, 172, 165, 218, 55, 222, 46, 107, 98, 154, 109, 67, 196, 178, 127, 158, 13, 243, 65, 79, 166, 248, 25,
+        224, 115, 80, 68, 51, 184, 128, 232, 208, 151, 122, 26, 212, 105, 43, 179, 213, 235, 148, 146, 89, 14, 195, 28,
+        78, 112, 76, 250, 47, 24, 251, 140, 108, 186, 190, 228, 170, 183, 139, 39, 188, 244, 246, 132, 48, 119, 144,
+        180, 138, 134, 193, 82, 182, 120, 121, 86, 220, 209, 3, 91, 241, 149, 85, 205, 150, 113, 216, 31, 100, 41, 164,
+        177, 214, 153, 231, 38, 71, 185, 174, 97, 201, 29, 95, 7, 92, 54, 254, 191, 118, 34, 221, 131, 11, 163, 99, 234,
+        81, 227, 147, 156, 176, 17, 142, 69, 12, 110, 62, 27, 255, 0, 194, 59, 116, 242, 252, 19, 21, 187, 53, 207, 129,
+        64, 135, 61, 40, 167, 237, 102, 223, 106, 159, 197, 189, 215, 137, 36, 32, 22, 5, };
+
+    private static final int[] GRADIENTS = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 9, 1, 11, 0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6,
+        7, 8, 9, 10, 11 };
+
     public static double noise(int seed, double x, double y, double z) {
-        return PerlinNoise3D.noise(x, y, z, seed);
+        return sample(seed, (float) x, (float) y, (float) z);
     }
 
-    private static final class PerlinNoise3D {
+    private static float sample(int seed, float x, float y, float z) {
+        int ix = (int) Math.floor(x);
+        int iy = (int) Math.floor(y);
+        int iz = (int) Math.floor(z);
+        x -= ix;
+        y -= iy;
+        z -= iz;
+        int a = PERM[(ix + seed) & 255] + iy;
+        int b = PERM[(ix + seed + 1) & 255] + iy;
+        float v = fade(y);
+        float w = fade(z);
+        float left = lerp(column(a, iz, x, y, z, w), column(a + 1, iz, x, y - 1, z, w), v);
+        float right = lerp(column(b, iz, x - 1, y, z, w), column(b + 1, iz, x - 1, y - 1, z, w), v);
+        return lerp(left, right, fade(x));
+    }
 
-        private static final int[] PERM = new int[512];
-        private static int cachedSeed = Integer.MIN_VALUE;
+    private static float column(int row, int iz, float x, float y, float z, float w) {
+        int base = PERM[row & 255] + iz;
+        return lerp(gradient(base, x, y, z), gradient(base + 1, x, y, z - 1), w);
+    }
 
-        private static int[] permutation(int seed) {
-            if (seed == cachedSeed) {
-                return PERM;
-            }
-            int[] p = new int[256];
-            for (int i = 0; i < 256; i++) {
-                p[i] = i;
-            }
-            java.util.Random rnd = new java.util.Random(seed);
-            for (int i = 255; i > 0; i--) {
-                int j = rnd.nextInt(i + 1);
-                int t = p[i];
-                p[i] = p[j];
-                p[j] = t;
-            }
-            for (int i = 0; i < 512; i++) {
-                PERM[i] = p[i & 255];
-            }
-            cachedSeed = seed;
-            return PERM;
-        }
+    private static float gradient(int index, float x, float y, float z) {
+        int g = GRADIENTS[PERM[index & 255] & 63];
+        float a = g < 8 ? x : y;
+        float b = g < 4 ? y : z;
+        return ((g & 1) == 0 ? a : -a) + ((g & 2) == 0 ? b : -b);
+    }
 
-        private static double noise(double x, double y, double z, int seed) {
-            int[] perm = permutation(seed);
-            int xi = (int) Math.floor(x) & 255;
-            int yi = (int) Math.floor(y) & 255;
-            int zi = (int) Math.floor(z) & 255;
-            double xf = x - Math.floor(x);
-            double yf = y - Math.floor(y);
-            double zf = z - Math.floor(z);
-            double u = fade(xf);
-            double v = fade(yf);
-            double w = fade(zf);
+    private static float fade(float t) {
+        return ((t * 6 - 15) * t + 10) * t * t * t;
+    }
 
-            int a = perm[xi] + yi;
-            int aa = perm[a] + zi;
-            int ab = perm[a + 1] + zi;
-            int b = perm[xi + 1] + yi;
-            int ba = perm[b] + zi;
-            int bb = perm[b + 1] + zi;
-
-            double n = lerp(
-                w,
-                lerp(
-                    v,
-                    lerp(u, grad(perm[aa], xf, yf, zf), grad(perm[ba], xf - 1, yf, zf)),
-                    lerp(u, grad(perm[ab], xf, yf - 1, zf), grad(perm[bb], xf - 1, yf - 1, zf))),
-                lerp(
-                    v,
-                    lerp(u, grad(perm[aa + 1], xf, yf, zf - 1), grad(perm[ba + 1], xf - 1, yf, zf - 1)),
-                    lerp(u, grad(perm[ab + 1], xf, yf - 1, zf - 1), grad(perm[bb + 1], xf - 1, yf - 1, zf - 1))));
-            // [-1,1] → [0,1]
-            return 0.5d + 0.5d * n;
-        }
-
-        private static double fade(double t) {
-            return t * t * t * (t * (t * 6.0d - 15.0d) + 10.0d);
-        }
-
-        private static double lerp(double t, double a, double b) {
-            return a + t * (b - a);
-        }
-
-        private static double grad(int hash, double x, double y, double z) {
-            switch (hash & 15) {
-                case 0:
-                    return x + y;
-                case 1:
-                    return -x + y;
-                case 2:
-                    return x - y;
-                case 3:
-                    return -x - y;
-                case 4:
-                    return x + z;
-                case 5:
-                    return -x + z;
-                case 6:
-                    return x - z;
-                case 7:
-                    return -x - z;
-                case 8:
-                    return y + z;
-                case 9:
-                    return -y + z;
-                case 10:
-                    return y - z;
-                case 11:
-                    return -y - z;
-                case 12:
-                    return x + y;
-                case 13:
-                    return -x + y;
-                case 14:
-                    return -y + z;
-                default:
-                    return -y - z;
-            }
-        }
+    private static float lerp(float a, float b, float t) {
+        return a + (b - a) * t;
     }
 }

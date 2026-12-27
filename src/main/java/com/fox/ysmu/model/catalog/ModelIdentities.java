@@ -43,7 +43,7 @@ public final class ModelIdentities {
     // RemoteCatalogActivation.java:246-255 binds the address from the publication to the content,
     // even on hits in the metadata store. A payload hash or a decoded 1.7 name is not that address.
     private record Member(String identity, @Nullable CatalogLocation location, Set<String> fields,
-        List<String> borrowedMain) {}
+        List<String> borrowedMain, Map<String, String> replacementDomains) {}
 
     private static final ResourceLocation INTRINSIC_DEFAULT = new ResourceLocation(
         ysmu.MODID,
@@ -74,7 +74,8 @@ public final class ModelIdentities {
             identity,
             location,
             Collections.unmodifiableSet(resolveFields(declarations, data)),
-            data.getBorrowedMainRoamingFields());
+            data.getBorrowedMainRoamingFields(),
+            data.getReplacementDomains());
         var previous = BY_MODEL.put(model, member);
         if (previous != null && !previous.identity()
             .equals(identity)) {
@@ -98,7 +99,21 @@ public final class ModelIdentities {
     public static void relocate(ResourceLocation model, @Nullable CatalogLocation location) {
         BY_MODEL.computeIfPresent(
             model,
-            (id, member) -> new Member(member.identity(), location, member.fields(), member.borrowedMain()));
+            (id, member) -> new Member(
+                member.identity(),
+                location,
+                member.fields(),
+                member.borrowedMain(),
+                member.replacementDomains()));
+    }
+
+    /** DefaultAnimationKey.java:31-39 needs the full match group even after the raw payload was evicted. */
+    @Nullable
+    public static String replacementDomain(ResourceLocation model, String part) {
+        var member = BY_MODEL.get(model);
+        return member == null ? null
+            : member.replacementDomains()
+                .get(part);
     }
 
     @Nullable

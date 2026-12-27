@@ -2012,10 +2012,18 @@ public class ClientModelManager {
         ensureBoundGeometry(modelId);
         ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
         ensureAnimations(mainId);
-        // ModelRenderTargetLoader.java:500-502. Installing the animation domain can withdraw this match.
         if (animationsPending(mainId) || !declared.contains(match)) return false;
         if (!isModelPublished(mainId)) {
             if (isGeometryFailed(mainId)) ModelFailureNotifier.report(modelId, ModelFailureNotifier.Outcome.STOPPED);
+            return false;
+        }
+        // EntityModelBinding.java:434,462-465 reports a failure only for the requested entity target.
+        // A player preview also installs the 1.7 shared payload, but has not requested an arrow or vehicle.
+        String domain = ModelIdentities.replacementDomain(modelId, ModelIdUtil.getSubNameFromId(geoId));
+        if (domain != null && !isDefaultModelId(modelId)
+            && DefaultAnimationStores.instance()
+                .replacementSource(domain) == null) {
+            ModelFailureNotifier.report(modelId, ModelFailureNotifier.Outcome.STOPPED);
             return false;
         }
         if (!AssetManager.isEnabled()) return true;
@@ -3607,15 +3615,10 @@ public class ClientModelManager {
             if (!projectile && !key.startsWith(VEHICLE_KEY_PREFIX)) return;
             var target = ModelIdUtil.getSubModelId(baseId, key);
             if (!intrinsic && defaults.replacementSource(domain) == null) {
-                // ModelRenderTargetLoader.java:500-502 rejects this target alone. 1.7 indexes several
-                // replacements on one player model, so withdraw just the unavailable match from that index.
+                // ModelRenderTargetLoader.java:498-503 rejects this target alone. Keep the declaration
+                // so prepareReplacement can resolve a real request, including after a cache eviction.
                 subModelBinders.remove(target);
-                var ids = projectile ? PROJECTILE_MODEL_IDS.get(baseId) : VEHICLE_MODEL_IDS.get(baseId);
-                String prefix = projectile ? PROJECTILE_KEY_PREFIX : VEHICLE_KEY_PREFIX;
-                if (ids != null && ids.remove(key.substring(prefix.length()))) {
-                    ysmu.LOG.warn("Default animation source is unavailable for {}: {}", target, domain);
-                    ModelFailureNotifier.report(baseId, ModelFailureNotifier.Outcome.STOPPED);
-                }
+                ANIMATION_STORES.remove(target);
                 return;
             }
             targets.put(target, domain);

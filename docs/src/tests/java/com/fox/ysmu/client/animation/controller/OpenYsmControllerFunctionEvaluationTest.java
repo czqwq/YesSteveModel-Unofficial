@@ -166,13 +166,12 @@ class OpenYsmControllerFunctionEvaluationTest {
     }
 
     @Test
-    void perlinNoiseIsSeededBoundedAndDeterministic() {
-        // 坐标必须**非整数**。整数格点上每个轴的三线性权重都是 fade(0)=0，插值只剩下 (0,0,0) 那个角，
-        // 而 grad 的 16 个分支在 (0,0,0) 上全得 0 —— 于是任何 seed 都恰好返回 0.5。上游的 STB 同理
-        // （stb_perlin_noise3_seed 在整数格点也是 0），所以"用整数坐标证明 seed 选出不同噪声场"
-        // 对任何正确实现都不可能成立，与这一版实现无关。
+    void perlinNoiseMatchesSeededStbSamples() {
+        // AdditionalMathBuiltins.java:66-71 uses signed STB noise with absent y and z set to zero.
+        assertEquals(-0.2590316f, call("ysm.perlin_noise", 1, .32), 0);
+        assertEquals(-0.43509963f, call("ysm.perlin_noise", 1, .32, -.75), 0);
         double noise = call("ysm.perlin_noise", 1.0d, 2.3d, 3.7d, 4.1d);
-        assertTrue(noise >= 0.0d && noise <= 1.0d, "ysm.perlin_noise must stay in [0,1], was " + noise);
+        assertEquals(-0.24161951f, noise, 0);
         assertEquals(noise, call("ysm.perlin_noise", 1.0d, 2.3d, 3.7d, 4.1d), 0.0d,
             "the same seed and coordinates must answer the same value");
         // seed 选的是噪声场：五个种子里至少有一个给出不同值（单看一对可能巧合相等）
@@ -181,7 +180,7 @@ class OpenYsmControllerFunctionEvaluationTest {
             differs |= call("ysm.perlin_noise", (double) seed, 2.3d, 3.7d, 4.1d) != noise;
         }
         assertTrue(differs, "the seed must select a different noise field");
-        assertTrue(condition("ysm.perlin_noise(7,2.3,3.7,4.1)>=0&&ysm.perlin_noise(7,2.3,3.7,4.1)<=1"));
+        assertTrue(condition("ysm.perlin_noise(7,2.3,3.7,4.1)<0"));
     }
 
     @Test
@@ -230,7 +229,7 @@ class OpenYsmControllerFunctionEvaluationTest {
     void theHostStateFunctionsAreRoutedToRealBranches() {
         // 提示日志是整个 JVM 一份的去重集合，而它把"这个名字答不了"与"名字认识、只是实参个数不对"
         // 记在同一个 func:<name> 键上：本类的 wrongArityAndUnknownFunctionsAnswerZeroInsteadOfThrowing
-        // 会为 math.floor（零参）与 ysm.perlin_noise（两参）各记一次，而这两个名字正在下面这张反证表里。
+        // 会为 math.floor（零参）与 ysm.perlin_noise（一参）各记一次，而这两个名字正在下面这张反证表里。
         // 先复位，字段断言的才是**本次**这些调用有没有落到不支持分支，而不是两个用例谁先跑。
         OpenYsmAnimationControllerRegistry.clearWarnings();
         call("math.floor", 1.0d);
@@ -274,7 +273,7 @@ class OpenYsmControllerFunctionEvaluationTest {
         assertEquals(0.0d, call("math.pow", 2.0d), 0.0d);
         assertEquals(0.0d, call("math.clamp", 1.0d, 2.0d), 0.0d);
         assertEquals(0.0d, call("math.this_name_does_not_exist", 1.0d), 0.0d);
-        assertEquals(0.0d, call("ysm.perlin_noise", 1.0d, 2.0d), 0.0d);
+        assertEquals(0.0d, call("ysm.perlin_noise", 1.0d), 0.0d);
         assertFalse(condition("math.this_name_does_not_exist(1)==1"));
     }
 

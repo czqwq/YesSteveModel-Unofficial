@@ -504,7 +504,7 @@ public class AnimationRegister {
         // SOURCE(上游 1.20): YSMBinding.java:67-71 `function("dump_equipped_item"/"dump_relative_block", …)`.
         functions.put("ysm.dump_equipped_item", YsmDebugDumpFunction.class);
         functions.put("ysm.dump_relative_block", YsmDebugDumpFunction.class);
-        // ysm.perlin_noise：3D 柏林噪声（返回 [0,1]），自实现。
+        // AdditionalMathBuiltins.java:66-71: seeded STB noise with optional y/z.
         functions.put("ysm.perlin_noise", PerlinNoiseFunction.class);
         // ysm.keyboard(键码...)：关键帧/时间轴 Molang 里的按键查询。
         // 以前和 ctrl.* 共用恒返回 0 的 CtrlHoldFunction，导致按键驱动的模型收不到输入。

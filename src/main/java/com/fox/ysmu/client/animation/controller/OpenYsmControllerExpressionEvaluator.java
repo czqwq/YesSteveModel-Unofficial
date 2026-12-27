@@ -18,6 +18,7 @@ import com.fox.ysmu.client.animation.FrameRenderQueries;
 import com.fox.ysmu.client.animation.RemotePlayerMotionStates;
 import com.fox.ysmu.client.animation.condition.InnerClassify;
 import com.fox.ysmu.client.animation.molang.MolangFrameContext;
+import com.fox.ysmu.client.animation.molang.PerlinNoiseFunction;
 import com.fox.ysmu.client.animation.molang.QueryBlockTagFunction;
 import com.fox.ysmu.client.animation.molang.Rot2CameraFunction;
 import com.fox.ysmu.client.animation.molang.YsmRelativeBlockNameFunction;
@@ -454,14 +455,9 @@ public final class OpenYsmControllerExpressionEvaluator {
             return inner;
         }
         if (c == '\'' || c == '"') {
-            String s = readQuotedString(expr, idx);
-            // 空字符串返回 FALSE (0.0)，使 ctrl.x=='' 能正确表示"变量为空"。
-            // 非空字符串返回 NaN，防止 ctrl.tac_gun_type=='rifle' 在无 TacZ 时
-            // 误判为 0.0==0.0（所有 TacZ 条件动画同时播放）。
-            if (s.isEmpty()) {
-                return ctx -> FALSE;
-            }
-            return ctx -> Double.NaN;
+            // TaczBuiltinComponent.java:22-34 returns strings. Compare using the same pool as TacCtrlBinding.
+            int literal = MolangStringPool.intern(readQuotedString(expr, idx));
+            return ctx -> literal;
         }
         if (Character.isDigit(c)
             || (c == '.' && idx[0] + 1 < expr.length() && Character.isDigit(expr.charAt(idx[0] + 1)))) {
@@ -816,8 +812,7 @@ public final class OpenYsmControllerExpressionEvaluator {
             return value;
         }
         if (c == '\'' || c == '"') {
-            readQuotedString();
-            return FALSE;
+            return MolangStringPool.intern(readQuotedString());
         }
         if (Character.isDigit(c)
             || (c == '.' && index + 1 < expression.length() && Character.isDigit(expression.charAt(index + 1)))) {
@@ -1382,18 +1377,17 @@ public final class OpenYsmControllerExpressionEvaluator {
                 }
                 return YsmSyncFunction.request(player, values);
             }
-            // ysm.perlin_noise(seed, x, y, z)：0-1 的 3D 柏林噪声，复用关键帧路径的实现。
-            // (SOURCE:922-929)
-            if ("ysm.perlin_noise".equals(name) && arguments.size() >= 4) {
-                return com.fox.ysmu.client.animation.molang.PerlinNoiseFunction.noise(
+            // AdditionalMathBuiltins.java:66-71 accepts seed, x and optional y and z.
+            if ("ysm.perlin_noise".equals(name) && arguments.size() >= 2) {
+                return PerlinNoiseFunction.noise(
                     (int) arguments.get(0)
                         .asNumber(),
                     arguments.get(1)
                         .asNumber(),
-                    arguments.get(2)
-                        .asNumber(),
-                    arguments.get(3)
-                        .asNumber());
+                    arguments.size() > 2 ? arguments.get(2)
+                        .asNumber() : 0,
+                    arguments.size() > 3 ? arguments.get(3)
+                        .asNumber() : 0);
             }
             // ysm.mod_version(modid)：**与关键帧路径同一个池化机制**，不是第二份惰性实现。
             // 关键帧/时间轴路径把名字注册到 AnimationRegister.java:277，函数体是 YsmModVersionFunction；
@@ -1823,6 +1817,11 @@ public final class OpenYsmControllerExpressionEvaluator {
             // (`:851-861`), so there is no second list to drift.
             if (CONTROLLER_STATE_NAMES.contains(name)) {
                 return isControllerState(name) ? TRUE : FALSE;
+            }
+            // TaczBuiltinComponent.java:13-62. The frame binding also owns the no-mod defaults.
+            if (name.startsWith("tac_")) {
+                LazyVariable binding = MolangParser.VARIABLES.get("ctrl." + name);
+                if (binding != null) return binding.get();
             }
             OpenYsmAnimationControllerRegistry
                 .warnOnce("var:ctrl." + name, "Unsupported OpenYSM controller variable: ctrl." + name);

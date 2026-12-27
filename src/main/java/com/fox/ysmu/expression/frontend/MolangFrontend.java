@@ -110,6 +110,20 @@ public final class MolangFrontend {
             .references();
     }
 
+    /** MolangSourceParser.java:379-406. Reuse instruction recovery for the legacy timeline interpreter. */
+    public static boolean isEmptyInstruction(String source, Consumer<SourceFailure> diagnostics)
+        throws MolangFrontendException {
+        var segments = new MolangSourceSegments(List.of(source), true, TaskContext.NONE);
+        var parsed = new MolangSourceParser(segments, new SourceLocation("timeline"), TaskContext.NONE, true)
+            .parse(SourceMode.INSTRUCTION);
+        parsed.failures()
+            .forEach(diagnostics);
+        return parsed.roots()
+            .size() == 1
+            && parsed.roots()
+                .get(0) instanceof ProgramNode.Unset;
+    }
+
     private Result compileModelSources(List<String> sources, SourceMode mode, SourceLocation location,
         Consumer<SourceFailure> diagnostics) throws MolangFrontendException {
         var segments = new MolangSourceSegments(sources, true, TaskContext.NONE);

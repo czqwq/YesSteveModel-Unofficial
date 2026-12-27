@@ -341,7 +341,7 @@ public class MolangParser extends MathBuilder {
             // String-valued numbers retain the same representation as parseJson.
         }
         try {
-            return parseStatements(source);
+            return parseStatements(source, false);
         } catch (MolangException failure) {
             var diagnostics = new ArrayList<MolangFrontend.SourceFailure>();
             final String projected;
@@ -366,7 +366,7 @@ public class MolangParser extends MathBuilder {
             }
             if ("null".equals(projected) || source.equals(projected)) return ZERO;
             try {
-                return parseStatements(projected);
+                return parseStatements(projected, false);
             } catch (MolangException unavailable) {
                 return ZERO;
             }
@@ -399,11 +399,35 @@ public class MolangParser extends MathBuilder {
      * 解析一个 MoLang 表达式
      */
     public MolangExpression parseExpression(String expression) throws MolangException {
+        return parseProgram(expression, false);
+    }
+
+    public MolangExpression parseInstruction(String source) throws MolangException {
+        return parseProgram(source, true);
+    }
+
+    private MolangExpression parseProgram(String expression, boolean instruction) throws MolangException {
         try {
-            return parseStatements(expression);
+            return parseStatements(expression, instruction);
         } catch (MolangException | RuntimeException failure) {
             if (parseDiagnostics != null) parseDiagnostics.accept(expression, failure);
             throw failure;
+        }
+    }
+
+    /** MolangSourceParser.java:379-406. Preserve comparisons and diagnose a rejected quoted statement once. */
+    private boolean emptyInstruction(String statement) throws MolangException {
+        try {
+            return MolangFrontend.isEmptyInstruction(statement, diagnostic -> {
+                if (parseDiagnostics != null) parseDiagnostics.accept(
+                    statement,
+                    new MolangException.RecoveredStatement(
+                        diagnostic.detail(),
+                        diagnostic.segmentIndex(),
+                        diagnostic.sourceOffset()));
+            });
+        } catch (MolangFrontendException failure) {
+            throw new MolangException(failure.getMessage(), failure);
         }
     }
 
@@ -434,11 +458,12 @@ public class MolangParser extends MathBuilder {
         return previous;
     }
 
-    private MolangExpression parseStatements(String expression) throws MolangException {
+    private MolangExpression parseStatements(String expression, boolean instruction) throws MolangException {
         MolangMultiStatement result = null;
         for (String split : splitStatements(lowerCaseOutsideStrings(expression).trim())) {
             String trimmed = split.trim();
             if (!trimmed.isEmpty()) {
+                if (instruction && trimmed.startsWith("'") && emptyInstruction(trimmed)) continue;
                 // Remembered for reportParseFailure: the warning used to name only the reason, so a log could say
                 // "There is no such operator ':'" without ever telling anyone which expression caused it.
                 this.parsingExpression = trimmed;
@@ -449,6 +474,7 @@ public class MolangParser extends MathBuilder {
             }
         }
         if (result == null) {
+            if (instruction) return ZERO;
             throw new MolangException("Molang expression cannot be blank!");
         }
         return result;
