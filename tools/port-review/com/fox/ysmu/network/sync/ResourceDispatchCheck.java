@@ -3,6 +3,7 @@ package com.fox.ysmu.network.sync;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -20,6 +21,7 @@ import com.fox.ysmu.network.message.MxcAssetPacket.Page;
 import com.fox.ysmu.network.message.MxcAssetPacket.Part;
 import com.fox.ysmu.network.message.MxcAssetPacket.Response;
 import com.fox.ysmu.network.message.S2COpenYsmCacheFragment;
+import com.fox.ysmu.network.sync.OpenYsmModelSyncServer.DemandAdmission;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Fragment;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.Settings;
 import com.fox.ysmu.network.sync.ServerModelTransferExecutor.TransferJob;
@@ -38,6 +40,7 @@ public final class ResourceDispatchCheck {
     public static void main(String[] args) throws Exception {
         settings();
         resync();
+        demandBurst();
         atomicAndFair();
         queuedBytes();
         mxcEstimates();
@@ -89,6 +92,33 @@ public final class ResourceDispatchCheck {
             OpenYsmModelSyncServer.clearResyncCooldown(player);
             Config.RESYNC_COOLDOWN_SECONDS = previous;
         }
+    }
+
+    private static void demandBurst() {
+        var active = new HashMap<Long, Job>();
+        var test = new Fixture();
+        var peer = new Port();
+        test.settings.set(new Settings(2, 4, 0));
+        try (var worker = test.worker()) {
+            for (long id = 1; id <= 4; id++) {
+                var job = test.job("model" + id, 1);
+                check(OpenYsmModelSyncServer.beginOnDemand(active, id, job) == DemandAdmission.ACCEPTED,
+                    "Client download slot " + id + " must reach the dispatcher");
+                check(worker.enqueue(peer, List.of(job)), "Accept an available queue slot");
+            }
+            var original = active.get(2L);
+            check(OpenYsmModelSyncServer.beginOnDemand(active, 2, test.job("other", 1)) == DemandAdmission.DUPLICATE
+                && active.size() == 4 && active.get(2L) == original, "Duplicate ids cannot replace the active job");
+            check(!worker.enqueue(peer, List.of(test.job("extra", 1))), "Configured hard limit still applies");
+            for (int i = 0; i < 4 && worker.queued(peer) > 0; i++)
+                check(worker.dispatchOnce(), "Demand queue drains");
+            check(test.sent.equals(List.of("model1", "model2", "model3", "model4")), "One frame per request in order");
+        }
+        for (long id = 5; id <= 255; id++) active.put(id, test.job("queued", 1));
+        check(OpenYsmModelSyncServer.beginOnDemand(active, 256, test.job("last", 1)) == DemandAdmission.ACCEPTED,
+            "Last active id slot");
+        check(OpenYsmModelSyncServer.beginOnDemand(active, 257, test.job("extra", 1)) == DemandAdmission.BUSY
+            && active.size() == 256, "Upstream active transfer ceiling remains bounded");
     }
 
     private static void atomicAndFair() {

@@ -15,14 +15,27 @@ import io.netty.buffer.ByteBuf;
 public final class C2SOpenYsmCacheRequest implements IMessage {
 
     private static final int MAX_MODEL_ID_LENGTH = 256;
+    // ClientAssetTransfer.java:587-598. Whole-cache transfers use their own 1.7 id space,
+    // independent of MXC pages. A short cancel frame leaves the original request layout intact.
+    private static final int CANCEL = 2;
 
     private long transferId;
     private long hash1;
     private long hash2;
     private String modelId;
     private boolean valid;
+    private boolean cancel;
 
     public C2SOpenYsmCacheRequest() {}
+
+    public static C2SOpenYsmCacheRequest cancel(long transferId) {
+        if (transferId == 0L) throw new IllegalArgumentException("Invalid cache transfer id");
+        var request = new C2SOpenYsmCacheRequest();
+        request.transferId = transferId;
+        request.cancel = true;
+        request.valid = true;
+        return request;
+    }
 
     public C2SOpenYsmCacheRequest(long transferId, String modelId, long hash1, long hash2) {
         this.transferId = transferId;
@@ -36,8 +49,17 @@ public final class C2SOpenYsmCacheRequest implements IMessage {
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        valid = false;
+        cancel = false;
         try {
-            if (buf.readableBytes() < 21) return;
+            if (buf.readableBytes() == 1 + Long.BYTES) {
+                if (buf.readUnsignedByte() != CANCEL) return;
+                transferId = buf.readLong();
+                cancel = true;
+                valid = transferId != 0L;
+                return;
+            }
+            if (buf.readableBytes() < 3 * Long.BYTES + 2) return;
             transferId = buf.readLong();
             hash1 = buf.readLong();
             hash2 = buf.readLong();
@@ -54,6 +76,11 @@ public final class C2SOpenYsmCacheRequest implements IMessage {
 
     @Override
     public void toBytes(ByteBuf buf) {
+        if (valid && cancel) {
+            buf.writeByte(CANCEL)
+                .writeLong(transferId);
+            return;
+        }
         if (transferId == 0L || modelId == null || modelId.isEmpty() || modelId.length() > MAX_MODEL_ID_LENGTH) {
             throw new IllegalArgumentException("Invalid on-demand OpenYSM cache request");
         }
@@ -69,6 +96,10 @@ public final class C2SOpenYsmCacheRequest implements IMessage {
         public IMessage onMessage(C2SOpenYsmCacheRequest message, MessageContext ctx) {
             if (!message.valid || ctx.getServerHandler() == null) return null;
             try {
+                if (message.cancel) {
+                    OpenYsmModelSyncServer.cancelOnDemand(ctx.getServerHandler(), message.transferId);
+                    return null;
+                }
                 EntityPlayerMP player = ctx.getServerHandler().playerEntity;
                 OpenYsmModelSyncServer.requestOnDemand(
                     ctx.getServerHandler(),

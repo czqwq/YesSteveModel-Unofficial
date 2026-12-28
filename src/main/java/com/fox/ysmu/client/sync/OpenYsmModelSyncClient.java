@@ -527,7 +527,7 @@ public final class OpenYsmModelSyncClient {
     public static boolean isRemoteModel(ResourceLocation modelId) {
         if (modelId == null) return false;
         RemoteModelDescriptor descriptor = remoteDescriptor(modelId);
-        return descriptor != null && (descriptor.images == null || descriptor.context.activation != Activation.FAILED)
+        return descriptor != null && descriptor.context.activation != Activation.FAILED
             && descriptor.generation == ClientModelManager.currentGeneration()
             && descriptor.connection == currentConnection
             && acceptsDemand(descriptor.connection);
@@ -558,10 +558,10 @@ public final class OpenYsmModelSyncClient {
             if (!isCurrentRemoteDescriptor(descriptor)) return false;
             ResourceLocation mainId = descriptor.modelId;
             if (!ClientModelAccess.permitsRuntimeContent(mainId)) return false;
-            // ActivationSnapshot.java:56-68. A selected model may be requested while packet 03 is
-            // activating its manifest. Wait without occupying a runtime slot or requesting it twice.
+            // ActivationSnapshot.java:56-68. Packet 03 also probes whole-cache entries. Wait for
+            // their local file association before allowing a selected model to request a download.
             Activation activation = descriptor.context.activation;
-            if (descriptor.images != null && activation != Activation.READY) return activation == Activation.PENDING;
+            if (activation != Activation.READY) return activation == Activation.PENDING;
 
             long now = System.currentTimeMillis();
             Long currentId = ON_DEMAND_BY_MODEL.get(mainId);
@@ -601,9 +601,7 @@ public final class OpenYsmModelSyncClient {
                         descriptor.context.modelId,
                         descriptor.context.hash1,
                         descriptor.context.hash2);
-                    var sink = demandSink;
-                    if (descriptor.connection == null && sink != null) sink.accept(request);
-                    else NetworkHandler.CHANNEL.sendToServer(request);
+                    sendDemand(descriptor, request);
                     return true;
                 }
             } catch (RuntimeException sendFailure) {
@@ -616,6 +614,12 @@ public final class OpenYsmModelSyncClient {
         // including if cancellation wins between admission and start.
         startMxcDownload(pending);
         return true;
+    }
+
+    private static void sendDemand(RemoteModelDescriptor descriptor, C2SOpenYsmCacheRequest request) {
+        var sink = demandSink;
+        if (descriptor.connection == null && sink != null) sink.accept(request);
+        else NetworkHandler.CHANNEL.sendToServer(request);
     }
 
     public static void handleOnDemandFragment(NetworkManager connection, S2COpenYsmCacheFragment message) {
@@ -662,14 +666,23 @@ public final class OpenYsmModelSyncClient {
             if (permitted && !pending.boundOnly) return ON_DEMAND_DOWNLOADS.get(pending.transferId) == pending;
             if (!removeOnDemand(pending)) return false;
         }
-        // Whole-cache fragments carry no wire cancellation on 1.7. Unlink their id before releasing
-        // the permit. A running parser or MXC worker returns its own permit when it exits.
+        // ClientAssetTransfer.java:587-598,714-736. Unlink before notifying the server. A running
+        // parser or MXC worker returns its own permit when it exits.
         ClientMxcTransfers.Fetch transfer;
+        boolean cancelCache;
         synchronized (pending) {
             transfer = pending.mxc;
+            cancelCache = !pending.processing && pending.descriptor.context.mxc == null;
             if (!pending.processing) pending.releaseSlot();
         }
         if (transfer != null) transfer.cancel();
+        if (cancelCache && isCurrentRemoteDescriptor(pending.descriptor)) {
+            try {
+                sendDemand(pending.descriptor, C2SOpenYsmCacheRequest.cancel(pending.transferId));
+            } catch (RuntimeException unavailable) {
+                ysmu.LOG.debug("Could not cancel OpenYSM cache request {}", pending.transferId, unavailable);
+            }
+        }
         return false;
     }
 

@@ -114,14 +114,15 @@ public final class PlayerPoses {
          * EntityAnimation.java:184-197,345-356 and PlayerPoses.java:82-94. An observation may
          * evaluate a separate source without consuming a pending world tick.
          */
-        public Head begin(Source source, EntityPlayer player, float partialTick, Supplier<Head> angles) {
+        public Head begin(Source source, RenderContext pass, EntityPlayer player, float partialTick,
+            Supplier<Head> angles) {
             boolean pending = rate.request(player, partialTick);
             boolean main = source == Source.WORLD;
             boolean landing = main && PlayerPhysicsSession.landed(player, partialTick);
             if (!landing && (!main || !pending)) {
+                if (main) return restoreWorld(pass, angles, PlayerPhysicsSession.frameId());
                 Head sameFrame = reuse(source);
                 if (sameFrame != null) return sameFrame;
-                if (main) return recoverWorld(angles);
             }
             // EntityAnimation.java:352. A fresh evaluation also starts with its own uncoded bones.
             // Other owners may have overwritten channels this animation leaves untouched.
@@ -137,13 +138,20 @@ public final class PlayerPoses {
             return output.head;
         }
 
-        /** CustomHumanoidEntity.java:56-105. Re-apply current head angles to the unmodified base. */
-        Head recoverWorld(Supplier<Head> angles) {
+        /**
+         * Upstream client/entity/PlayerPoseSource.java:23-34 shares the world pose by default.
+         * CustomHumanoidEntity.java:56-105 adds the draw event's angles to the uncoded bones.
+         * The 1.7 HUD mirrors yaw in RenderUtil.renderPlayerEntity, so its angles are draw-local
+         * even when the world pose was sampled this frame.
+         */
+        Head restoreWorld(RenderContext pass, Supplier<Head> angles, long frame) {
             Output previous = outputs.get(Source.WORLD);
             if (previous == null) return null;
             previous.pose.apply();
+            if (pass.paperDoll()) return angles.get();
+            if (previous.frame == frame) return previous.head;
             Head head = angles.get();
-            outputs.put(Source.WORLD, new Output(previous.pose, head, PlayerPhysicsSession.frameId()));
+            outputs.put(Source.WORLD, new Output(previous.pose, head, frame));
             return head;
         }
 

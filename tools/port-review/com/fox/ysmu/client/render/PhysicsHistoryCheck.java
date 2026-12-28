@@ -21,6 +21,7 @@ import com.fox.ysmu.nativebridge.NativePhysics.Action;
 import com.fox.ysmu.nativebridge.NativePhysics.Root;
 
 import software.bernie.geckolib3.core.manager.AnimationData;
+import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 
@@ -170,15 +171,32 @@ public final class PhysicsHistoryCheck {
         var poses = manager.bindPlayerSession(id).poses;
         var slots = poses.slots(null, model, texture);
         var world = PlayerPoses.Source.WORLD;
-        var head = new PlayerPoses.Head(1, 2);
+        long frame = PlayerPhysicsSession.frameId();
+        float yaw = (float) Math.toRadians(43.422);
+        var head = new PlayerPoses.Head(1, -yaw);
+        var hud = new PlayerPoses.Head(0, yaw);
+        var pass = RenderContext.paperDollPass();
+        check(PlayerPoses.select(pass, true, false, false) == world, "default HUD borrows the world pose");
+        check(PlayerPoses.select(pass, true, true, false) == PlayerPoses.Source.PAPER_DOLL,
+            "independently animated HUD keeps its own source");
         bone.setRotationY(0.75F);
         slots.publish(world, head);
+        for (long drawFrame : new long[] { frame, frame + 1 }) {
+            bone.setRotationY(0.75F + head.yaw());
+            check(slots.restoreWorld(pass, () -> hud, drawFrame) == hud && bone.getRotationY() == 0.75F,
+                "HUD uses its own angles on both sampled and skipped frames");
+            check(slots.reuse(world) == head, "HUD does not replace the world head or advance its frame");
+        }
         bone.setRotationY(3);
         var changed = new PlayerPoses.Head(3, 4);
-        check(slots.recoverWorld(() -> changed) == changed && bone.getRotationY() == 0.75F,
+        check(slots.restoreWorld(RenderContext.NONE, () -> changed, frame) == head,
+            "same-frame world draw keeps its own angles");
+        check(slots.restoreWorld(RenderContext.NONE, () -> changed, frame + 1) == changed && bone.getRotationY() == 0.75F,
             "skipped world tick restores uncoded pose with new head");
         bone.setRotationY(-1);
-        check(slots.reuse(world) == changed && bone.getRotationY() == 0.75F, "same frame keeps recoded angles");
+        check(slots.restoreWorld(RenderContext.NONE, () -> head, frame + 1) == changed && bone.getRotationY() == 0.75F,
+            "same frame keeps recoded angles");
+        slots.publish(world, changed);
         poses.releaseGeometry(Set.of(new GeoBone()));
         check(slots.reuse(world) == changed, "unrelated geometry is independent");
         poses.releaseGeometry(Set.of(bone));

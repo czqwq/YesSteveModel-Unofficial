@@ -137,6 +137,7 @@ public final class SameHashHotReconnectCheck {
         intrinsicDefaultRound();
         coldRegistrationWindow();
         mainColdThenHotRound();
+        withdrawnCardRound();
         demandSoundRound();
         staleDemandRound();
         grantSubsetRound();
@@ -193,6 +194,49 @@ public final class SameHashHotReconnectCheck {
         check(lastCompletion().loaded == group.declaredIds.length && lastCompletion().cacheHits == 0,
             "every cold alias settles after registration capacity returns");
         assertCatalogOnly(group, "cold window");
+    }
+
+    private static void withdrawnCardRound() throws Exception {
+        var group = new Group(hash(182), hash(183), "withdrawn_card");
+        int before = ClientPerfTimeline.syncCompletionCount();
+        receiveIndex(group);
+        drainOneRound(before);
+        String name = group.canonical();
+        var id = new ResourceLocation(ysmu.MODID, name);
+        long transfer;
+        var bytes = new byte[32];
+        try (var binding = new ModelTargetRetention.Binding()) {
+            binding.bind(id);
+            check(OpenYsmModelSyncClient.requestModelCache(id, true), "visible card requests its cache");
+            var request = DEMANDS.remove();
+            ByteBuf wire = Unpooled.buffer();
+            try {
+                request.toBytes(wire);
+                transfer = wire.readLong();
+            } finally {
+                wire.release();
+            }
+            deliver(group, name, transfer, bytes, 0, 16);
+            check(DEMANDS.isEmpty(), "a partial cache with a visible card remains active");
+        }
+        OpenYsmModelSyncClient.tickOnDemandDownloads();
+        OpenYsmModelSyncClient.tickOnDemandDownloads();
+        var cancel = DEMANDS.remove();
+        ByteBuf wire = Unpooled.buffer();
+        try {
+            cancel.toBytes(wire);
+            var decoded = new C2SOpenYsmCacheRequest();
+            decoded.fromBytes(wire);
+            check(!wire.isReadable() && field(decoded.getClass(), "valid").getBoolean(decoded)
+                && field(decoded.getClass(), "cancel").getBoolean(decoded)
+                && field(decoded.getClass(), "transferId").getLong(decoded) == transfer,
+                "withdrawal sends one cancellation for the original whole-cache transfer");
+        } finally {
+            wire.release();
+        }
+        deliver(group, name, transfer, bytes, 16, 32);
+        check(DEMANDS.isEmpty() && CLIENT_TASKS.isEmpty(), "late fragment after a page change cannot publish");
+        fetchOnDemand(group, name);
     }
 
     private static void staleDemandRound() throws Exception {
@@ -310,6 +354,8 @@ public final class SameHashHotReconnectCheck {
         OpenYsmModelSyncClient.beginConnection(null);
         moved = true;
         receiveIndex(group);
+        check(OpenYsmModelSyncClient.requestModelCache(alias, true) && DEMANDS.isEmpty(),
+            "a visible model waits for the pending local cache probe without downloading again");
         drainOneRound(hotCompletionsBefore);
         OpenYsmModelSyncClient.CompletionFeedback hot = lastCompletion();
         check(hot.status == C2SCompleteFeedback17.STATUS_SUCCESS,
@@ -362,10 +408,14 @@ public final class SameHashHotReconnectCheck {
             "a fresh sidecar installs the declared replacement names");
         var uploads = SidecarReplacementFixture.reopen(target);
         var published = List.copyOf(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(target));
+        // ModelRenderTargetLoader.java:498-503. The missing domain rejects the requested target
+        // when it is used. The catalog still declares the vehicle across a sidecar replay.
+        var boat = ModelIdUtil.getSubModelId(target, "vehicle_boat");
         check(published.size() == 1 && !published.equals(named) && uploads.containsAll(published)
             && List.of("arrow").equals(ClientModelManager.PROJECTILE_MODEL_IDS.get(target))
-            && ClientModelManager.VEHICLE_MODEL_IDS.get(target).isEmpty(),
-            "v32 publication installs its uploaded texture and withdraws the missing default domain");
+            && List.of("boat").equals(ClientModelManager.VEHICLE_MODEL_IDS.get(target))
+            && !ClientModelManager.prepareReplacement(target, boat, ClientModelManager.VEHICLE_MODEL_IDS.get(target), "boat"),
+            "v32 publication installs the arrow texture and rejects a boat missing its default domain on use");
         try {
             moved = true;
             completions = ClientPerfTimeline.syncCompletionCount();
@@ -374,7 +424,8 @@ public final class SameHashHotReconnectCheck {
             assertIdsRegistered(group, "same identity replacement replay");
             check(OpenYsmModelSyncClient.sidecarHitsForTest() == 1 && ClientModelManager.isModelReady(target)
                 && published.equals(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(target))
-                && ClientModelManager.VEHICLE_MODEL_IDS.get(target).isEmpty(),
+                && List.of("boat").equals(ClientModelManager.VEHICLE_MODEL_IDS.get(target))
+                && !ClientModelManager.prepareReplacement(target, boat, ClientModelManager.VEHICLE_MODEL_IDS.get(target), "boat"),
                 "replaying a moved sidecar leaves the installed texture and rejected target untouched");
             check(aliasNames.equals(ClientModelManager.PROJECTILE_TEXTURE_IDS.get(alias))
                 && List.of("boat").equals(ClientModelManager.VEHICLE_MODEL_IDS.get(alias)),

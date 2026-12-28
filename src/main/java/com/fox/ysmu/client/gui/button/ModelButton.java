@@ -313,19 +313,19 @@ public class ModelButton extends GuiButton {
         // CatalogModelButton.java:124-144 renders a static preview separately from a live model's decorations.
         boolean showImage = this.image.usePreview(modelId(), this.field_146123_n);
         boolean published = !showImage && ClientModelManager.isModelPublished(modelId());
+        boolean preparing = false;
         ResourceLocation texture = published ? this.defaultTexture() : null;
         if (showImage) {
             releasePreview();
             this.modelCacheDirty = true;
             this.image.draw(mc, this.xPosition, this.yPosition, this.width, this.height);
         } else {
-            ClientModelManager.ensureBoundGeometry(modelId());
+            preparing = !ClientModelManager.ensureBoundGeometry(modelId());
         }
         // The pack's own GUI background goes between that solid fill and the model preview, and its foreground over the
         // preview - upstream's order in CatalogModelButton.renderWidget (:124-133): fillGradient -> background ->
         // entity -> foreground, all three inside its MODEL branch. Both images cover
-        // the whole tile, as upstream's renderImage blits them (:195-203). Gating on `published` is the port's form of
-        // that branch: this tile has no loading placeholder, so an unpublished model keeps the bare fill it had before.
+        // the whole tile, as upstream's renderImage blits them (:195-203). Decorations belong to a published model.
         // Config.GUI_ENHANCEMENTS gates both as well, which is the reference's own choice: upstream has no switch for
         // these two images (its hover/focus animation is a separate channel, driven at CatalogModelButton:99), and the
         // port keeps the gate because the switch's own description is "foreground/background textures and GUI
@@ -346,7 +346,19 @@ public class ModelButton extends GuiButton {
             this.modelCacheDirty = true;
             // 但缓存**里已有的**那张画面继续 blit:重建期间显示上一次烘焙的结果,而不是突然空一块(参考的 blit
             // 就在"要不要重烘焙"的判断之外)。没有 FBO 时 draw() 自己 no-op。
-            this.fboCache.draw(this.xPosition, this.yPosition, this.width, this.height - 20);
+            // CatalogModelCardState.java:79-98 and CatalogModelButton.java:124-139,205-210.
+            // Keep the previous 1.7 preview while a replacement loads. A fresh eager card has no FBO yet.
+            boolean failed = ClientModelManager.isGeometryFailed(modelId());
+            if (failed || (preparing && !locked && this.fboCache.getTextureId() == 0)) {
+                this.drawCenteredString(
+                    font,
+                    failed ? "!" : ".".repeat((int) (Minecraft.getSystemTime() / 250L % 4)),
+                    this.xPosition + this.width / 2,
+                    this.yPosition + (this.height - 20) / 2,
+                    failed ? 0xFFFF5555 : 0xFFF3EFE0);
+            } else {
+                this.fboCache.draw(this.xPosition, this.yPosition, this.width, this.height - 20);
+            }
         }
         // The pack's GUI foreground goes over the model preview and under the tile's own text, border and star - the
         // same slot upstream gives it (CatalogModelButton:131 draws it before renderName/renderState).

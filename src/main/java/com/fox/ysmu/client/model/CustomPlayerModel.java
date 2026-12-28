@@ -265,6 +265,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
             if (slots != null) {
                 var head = slots.begin(
                     source,
+                    pass,
                     player,
                     animationEvent.getPartialTick(),
                     () -> headAngles(animationEvent, player, data));

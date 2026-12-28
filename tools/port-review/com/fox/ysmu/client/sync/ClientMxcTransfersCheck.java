@@ -317,12 +317,14 @@ public final class ClientMxcTransfersCheck {
                 && slots.availablePermits() == permits - 1, "a whole cache also owns a parse permit");
         }
         OpenYsmModelSyncClient.tickOnDemandDownloads(0L);
-        check(slots.availablePermits() == permits && CANCELLED.isEmpty()
-            && !ClientModelManager.ensureGeometry(row.id()) && LEGACY.get() == 2,
-            "release withdraws a 1.7 whole-cache id locally and allows immediate direct retry");
+        check(slots.availablePermits() == permits && CANCELLED.isEmpty() && LEGACY.get() == 2,
+            "release sends the cancellation on the whole-cache channel and returns its permit");
+        check(!ClientModelManager.ensureGeometry(row.id()) && LEGACY.get() == 3,
+            "a withdrawn whole-cache id permits an immediate direct retry");
         ClientModelAccess.update(List.of(row.name()), List.of(), true);
         OpenYsmModelSyncClient.tickOnDemandDownloads(0L);
-        check(slots.availablePermits() == permits && REQUESTS.isEmpty() && CANCELLED.isEmpty() && CLIENT.isEmpty(),
+        check(slots.availablePermits() == permits && LEGACY.get() == 4 && REQUESTS.isEmpty()
+            && CANCELLED.isEmpty() && CLIENT.isEmpty(),
             "strict runtime revocation also retires a direct whole-cache wait");
         ClientModelAccess.clear();
     }
