@@ -1,40 +1,66 @@
 # YesSteveModel-Unofficial
 
-> [!NOTE]
-> 注意：[legacy分支](https://github.com/Huli-fox/YesSteveModel-Unofficial/tree/legacy)（基于[LeagcyYSM](https://github.com/YesSteveModel/LgeacyYSM)的移植）将不再维护，工作重心转移到[新版YSM](https://github.com/YesSteveModel/YesSteveModel)移植回1.7.10
+**English** · [简体中文](README.zh-CN.md)
 
-## 如何配置高版本资产来源
+[![Latest release](https://img.shields.io/github/v/release/czqwq/YesSteveModel-Unofficial?label=release&color=blue)](https://github.com/czqwq/YesSteveModel-Unofficial/releases/latest)
 
-部分模型包会直接播放**原版**音效、使用原版粒子（例如挥剑时响起的原版三叉戟声音）。1.7.10 里没有这些资源，所以 YSMU 支持从你本机安装的**高版本 Minecraft** 里读取它们。
+YSMU is an unofficial backport of [Yes Steve Model](https://github.com/YesSteveModel/YesSteveModel) for **Minecraft Forge 1.7.10**. It lets you replace your player model with a custom animated model.
 
-不配置也能正常游玩，只是这类音效和粒子不会出现。配置一次即可，建议用 1.20.1 或更新的版本。
+## Choose a model
 
-### 填这三项
+Press **Alt + Y** in a world to open the model picker. If the server has disabled model switching, this shortcut opens settings instead.
 
-打开 `config/ysmu.cfg`，在 `local_assets` 一节里填：
+To add your own models, put them in `config/ysmu/custom/` in your single-player instance or on the server. If the world is already running, run `/ysm reload` with the required permissions.
 
-| 配置项 | 填什么 |
+## Optional sounds and particles
+
+Some models use vanilla effects added after 1.7.10, such as the sound of a thrown trident. YSMU can read these assets from a newer Minecraft installation on your computer. You can skip this setup and still use the models.
+
+### Find your assets
+
+Start with a local installation of Minecraft 1.20.1 or later. Find the folder that contains `assets/`.
+
+| Launcher | Folder to use |
 | --- | --- |
-| `HighVersionGamePath` | 含 `assets` 文件夹的那个目录。**Prism / MultiMC 填启动器根目录**（例如 `E:\modpack\gtnh\prismlauncher`），官方启动器填 `.minecraft` 目录。 |
-| `HighVersionAssetVersion` | **资产索引名，不是游戏版本号**，见下表。 |
-| `HighVersionJarVersion` | 可选，只有想用高版本粒子时才需要；留空则粒子沿用 1.7.10 自带的。 |
+| Minecraft Launcher | Your `.minecraft` folder |
+| Prism Launcher or MultiMC | The launcher root, for example `E:/modpack/gtnh/prismlauncher` |
 
-> [!IMPORTANT]
-> `HighVersionAssetVersion` 最容易填错：它要的是该版本 `assets/indexes` 目录里那个 json 的**文件名**（去掉 `.json`）。例如 1.20.1 要填 `5`，填 `1.20.1` 会提示找不到。
+Open `assets/indexes/` and find the JSON file for your version. **Use the filename without `.json` as the asset index.** For Minecraft 1.20.1, the file is `5.json`, so enter `5`.
 
-| 游戏版本 | `HighVersionAssetVersion` |
+| Minecraft version | Asset index (`HighVersionAssetVersion`) |
 | --- | --- |
 | 1.12.2 | `1.12.2` |
 | 1.20.1 | `5` |
 | 1.21.1 | `17` |
 | 1.21.11 | `29` |
 
-表里没有的版本：打开该版本 `assets/indexes` 目录，看里面 json 的文件名，把它填进去即可。
+### Enable sounds in game
 
-### 生效与确认
+Run `/ysm setgamepath <path> <index>` in chat. This example uses the Prism Launcher folder above and the Minecraft 1.20.1 index.
 
-- 改完 `ysmu.cfg` 后**重启游戏**；也可以在游戏里用 `/ysm setgamepath <路径> <索引名>` 下发（例如 `/ysm setgamepath E:/modpack/gtnh/prismlauncher 5`），客户端立刻生效。第一次进世界还没配置时，聊天栏会提示这条命令。
-- 确认成功：启动日志里出现 `LocalAssetProvider initialized`（以及 `Loaded ... sound events from sounds.json`）。填错不会崩游戏，日志和聊天栏会说明原因，并列出可用的索引名。
-- Prism / MultiMC 用户注意：高版本**粒子**目前还读不到（音效不受影响），留空 `HighVersionJarVersion` 即可。
+```text
+/ysm setgamepath E:/modpack/gtnh/prismlauncher 5
+```
 
-### 当前最新版本 [![Latest Release](https://img.shields.io/github/v/release/czqwq/YesSteveModel-Unofficial?label=release&color=blue)](https://github.com/czqwq/YesSteveModel-Unofficial/releases/latest)
+The command saves the path and index on your client and applies them immediately. If you haven’t configured a path yet, you’ll see a reminder in chat when you first join a world.
+
+### Configure sounds and particles manually
+
+Open `config/ysmu.cfg` on your client and edit the `local_assets` section. **Restart Minecraft** after saving the file.
+
+| Setting | What to enter |
+| --- | --- |
+| `HighVersionGamePath` | The folder containing `assets/` |
+| `HighVersionAssetVersion` | The asset index from the table above |
+| `HighVersionJarVersion` | Optional. Enter the version folder name under `versions/`, such as `1.20.1`, to load particle textures from the client JAR. Leave blank to use 1.7.10 particles. |
+
+> [!NOTE]
+> **Prism Launcher and MultiMC** users can leave `HighVersionJarVersion` blank. YSMU looks for `versions/<version>/<version>.jar` under the configured folder. With the standard layout of these launchers, sounds work but YSMU can’t find that JAR for particle textures.
+
+### Check the setup
+
+Look for `LocalAssetProvider initialized` and `Loaded ... sound events from sounds.json` in the client log. If the index is missing or incorrect, check the log or chat for the available index names. You can keep playing while you fix the setting.
+
+## Project history
+
+The [legacy branch](https://github.com/Huli-fox/YesSteveModel-Unofficial/tree/legacy), based on [LgeacyYSM](https://github.com/YesSteveModel/LgeacyYSM), is no longer maintained. Development now focuses on bringing the current Yes Steve Model codebase to 1.7.10.
