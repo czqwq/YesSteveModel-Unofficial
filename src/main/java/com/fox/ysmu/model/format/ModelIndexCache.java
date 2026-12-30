@@ -265,7 +265,10 @@ public final class ModelIndexCache {
         if (cache == null || roots.length == 0) return new Finalization(false, false, null);
         ysmu.LOG.info(
             "[YSMU-RELOAD] index state={} restore={} localEntries={} sharedEntries={} missReasons={}",
-            cache.indexState, cache.allowRestore, cache.entries.size(), cache.globalCandidates.size(),
+            cache.indexState,
+            cache.allowRestore,
+            cache.entries.size(),
+            cache.globalCandidates.size(),
             new TreeMap<>(cache.missReasons));
         boolean localObserved = true;
         boolean globalExpected = ServerModelManager.isGlobalRoot(ServerModelManager.defaultModelsRoot());
@@ -770,7 +773,7 @@ public final class ModelIndexCache {
                 // 不是损坏，只是这一代（版本/密钥）的索引不适用：保留文件，全部按未命中处理。
                 indexState = stored.version != INDEX_VERSION ? "index-version"
                     : !modVersion.equals(stored.modVersion) ? "mod-version"
-                    : !serverKeyFingerprint.equals(stored.serverKeyFp) ? "server-key" : "password";
+                        : !serverKeyFingerprint.equals(stored.serverKeyFp) ? "server-key" : "password";
                 retiredCacheFiles.addAll(ownedFiles(parsed));
                 retiredManaged.addAll(managed.keySet());
                 return;
@@ -810,7 +813,8 @@ public final class ModelIndexCache {
     private record Hit(Entry entry, @Nullable MxcCatalogSource mxc) {}
 
     private Optional<Hit> miss(String reason) {
-        missReasons.computeIfAbsent(reason, ignored -> new LongAdder()).increment();
+        missReasons.computeIfAbsent(reason, ignored -> new LongAdder())
+            .increment();
         return Optional.empty();
     }
 
@@ -1289,7 +1293,12 @@ public final class ModelIndexCache {
     // Recreate the direct descriptor on explicit replay too, never from persisted path/range data.
     private static SourceFingerprint fingerprintSingleFile(MessageDigest digest, Source candidate,
         @Nullable BasicFileAttributes before) throws IOException {
-        var mxc = fingerprintFile(digest, candidate.getAbsolute(), ByteBuffer.wrap(ModelScanWork.readBuffer()), before, null);
+        var mxc = fingerprintFile(
+            digest,
+            candidate.getAbsolute(),
+            ByteBuffer.wrap(ModelScanWork.readBuffer()),
+            before,
+            null);
         return new SourceFingerprint(
             Md5Utils.toHexString(digest.digest()),
             mxc == null ? null : new MxcCatalogSource(candidate, mxc));

@@ -21,7 +21,12 @@ final class ReloadDiagnostics {
         before = Sample.capture();
         ysmu.LOG.info(
             "[YSMU-RELOAD] start id={} mode={} restore={} source={} heapUsedBytes={} committedBytes={}",
-            id, mode, restore, source, before.used, before.committed);
+            id,
+            mode,
+            restore,
+            source,
+            before.used,
+            before.committed);
     }
 
     void finish(String result, long callbackStarted) {
@@ -30,10 +35,15 @@ final class ReloadDiagnostics {
         ysmu.LOG.info(
             "[YSMU-RELOAD] end id={} result={} elapsedMs={} callbackMs={} heapUsedBytes={} committedBytes={}"
                 + " jvmAllocatedBytes={} gcCount={} gcMs={}",
-            id, result, (now - started) / 1_000_000L,
+            id,
+            result,
+            (now - started) / 1_000_000L,
             callbackStarted == 0 ? 0 : (now - callbackStarted) / 1_000_000L,
-            after.used, after.committed, delta(before.allocated, after.allocated),
-            delta(before.collections, after.collections), delta(before.gcMillis, after.gcMillis));
+            after.used,
+            after.committed,
+            delta(before.allocated, after.allocated),
+            delta(before.collections, after.collections),
+            delta(before.gcMillis, after.gcMillis));
     }
 
     private static long delta(long start, long end) {

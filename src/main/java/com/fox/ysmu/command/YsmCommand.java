@@ -1770,9 +1770,14 @@ public class YsmCommand extends CommandBase {
         // Disk validation collects messages; only the server-thread completion may touch a sender/world.
         List<IChatComponent> warnings = new ArrayList<>();
         String origin = sender instanceof EntityPlayerMP ? "player"
-            : sender instanceof MinecraftServer ? "console" : sender.getClass().getSimpleName();
-        String source = route + "/" + origin + "/" + String.valueOf(sender.getCommandSenderName())
-            .replaceAll("[\\p{Cntrl}\\s]", "_");
+            : sender instanceof MinecraftServer ? "console"
+                : sender.getClass()
+                    .getSimpleName();
+        String source = route + "/"
+            + origin
+            + "/"
+            + String.valueOf(sender.getCommandSenderName())
+                .replaceAll("[\\p{Cntrl}\\s]", "_");
         boolean started = ServerModelManager.reloadCommandAsync(mode, source, () -> {
             checkModelFiles(warnings, CUSTOM);
             checkModelFiles(warnings, AUTH);

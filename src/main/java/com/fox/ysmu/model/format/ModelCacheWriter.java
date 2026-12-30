@@ -263,7 +263,9 @@ public final class ModelCacheWriter {
             return false;
         }
         try {
-            return StorageFile.verify(target.toPath(), StorageFile.Target.CACHE,
+            return StorageFile.verify(
+                target.toPath(),
+                StorageFile.Target.CACHE,
                 input -> YsmCrypt.verifyServerCache(input, hash1, hash2, ModelScanWork.readBuffer()));
         } catch (IOException e) {
             ysmu.LOG.warn("Failed to verify existing OpenYSM cache {}", target, e);

@@ -154,7 +154,8 @@ public class YsmCrypt {
         int payloadEnd = (int) size - Long.BYTES;
         long calculated = new CityHash().hash64WithSeed(file, payloadEnd, SEED_CACHE_VERIFICATION, scratch);
         file.position(payloadEnd);
-        ByteBuffer trailer = ByteBuffer.wrap(scratch, 0, Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer trailer = ByteBuffer.wrap(scratch, 0, Long.BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN);
         while (trailer.hasRemaining()) {
             if (file.read(trailer) <= 0) return false;
         }
