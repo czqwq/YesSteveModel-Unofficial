@@ -226,9 +226,7 @@ public final class ServerModelManager {
         final boolean allowIndexRestore;
         volatile ReloadProgress progress;
 
-        ReloadSession(Mode mode) {
-            this(mode, mode == Mode.FAST);
-        }
+        ReloadDiagnostics diagnostics;
 
         ReloadSession(Mode mode, boolean allowIndexRestore) {
             this.allowIndexRestore = allowIndexRestore;
@@ -1026,6 +1024,8 @@ public final class ServerModelManager {
 
     public static void reloadPacks() {
         // Startup has no connected consumers. Session keys stay stable during later background reloads.
+        var diagnostics = new ReloadDiagnostics(Mode.FULL, true, "startup-sync");
+        boolean published = false;
         beginScanPhases();
         try (var binding = StorageTrace.batch(ResourceTrace.server())) {
             long start = phaseStart();
@@ -1039,8 +1039,10 @@ public final class ServerModelManager {
             phaseEnd("openYsmIndex", start);
             Catalog candidate = prepareCatalog(ServerModelManager::scanPacks);
             publishCatalog(candidate);
+            published = true;
         } finally {
             finishScanPhases();
+            diagnostics.finish(published ? "complete" : "failed", 0);
         }
     }
 
@@ -1128,7 +1130,7 @@ public final class ServerModelManager {
             } else {
                 abandonStartupReload();
             }
-        }, true);
+        }, true, "startup-dedicated");
         if (!started) {
             STARTUP_RELOADING.set(false);
             if (fallbackSynchronousReload()) {
@@ -1904,17 +1906,23 @@ public final class ServerModelManager {
 
     public static boolean reloadPacksAsync(Mode mode, Runnable validate, Consumer<Long> completed,
         Consumer<Throwable> failed) {
-        return reloadPacksAsync(mode, validate, completed, failed, mode == Mode.FAST);
+        return reloadPacksAsync(mode, validate, completed, failed, mode == Mode.FAST, "api");
+    }
+
+    public static boolean reloadCommandAsync(Mode mode, String source, Runnable validate, Consumer<Long> completed,
+        Consumer<Throwable> failed) {
+        return reloadPacksAsync(mode, validate, completed, failed, mode == Mode.FAST, source);
     }
 
     private static boolean reloadPacksAsync(Mode mode, Runnable validate, Consumer<Long> completed,
-        Consumer<Throwable> failed, boolean allowIndexRestore) {
+        Consumer<Throwable> failed, boolean allowIndexRestore, String source) {
         return reloadPacksAsync(
             mode,
             validate,
             completed,
             failed,
             allowIndexRestore,
+            source,
             DeferredWork::server,
             ResourceTrace.server());
     }
@@ -1927,14 +1935,19 @@ public final class ServerModelManager {
             completed,
             failed,
             false,
+            "client-local",
             DeferredWork::client,
             ResourceTrace.client());
     }
 
     private static boolean reloadPacksAsync(Mode mode, Runnable validate, Consumer<Long> completed,
-        Consumer<Throwable> failed, boolean allowIndexRestore, Consumer<Runnable> owner, TraceContext trace) {
+        Consumer<Throwable> failed, boolean allowIndexRestore, String source, Consumer<Runnable> owner,
+        TraceContext trace) {
         ReloadSession session = new ReloadSession(mode, allowIndexRestore);
-        return RELOAD.start(() -> reloadSession = session, () -> {
+        boolean started = RELOAD.start(() -> {
+            session.diagnostics = new ReloadDiagnostics(mode, allowIndexRestore, source);
+            reloadSession = session;
+        }, () -> {
             beginScanPhases();
             try (var binding = StorageTrace.batch(trace)) {
                 return prepareCatalog(() -> {
@@ -1945,23 +1958,30 @@ public final class ServerModelManager {
                 }, session);
             }
         }, candidate -> {
-            try (var binding = StorageTrace.batch(trace)) {
-                publishCatalog(candidate);
-                // Async reloads can overlap in-flight transfers; stale cache files are kept until the next idle
-                // startup.
-                session.finish(Phase.COMPLETE, candidate.models.size());
-            } finally {
-                finishScanPhases();
-            }
-            completed.accept(candidate.loadTimeMillis);
-        }, failure -> {
+            long callbackStarted = 0;
+            boolean complete = false;
             try {
-                session.finish(Phase.FAILED, session.progress.loaded());
+                try (var binding = StorageTrace.batch(trace)) {
+                    publishCatalog(candidate);
+                    // In-flight transfers may still need old files until the next idle startup.
+                    session.finish(Phase.COMPLETE, candidate.models.size());
+                } finally {
+                    finishScanPhases();
+                }
+                callbackStarted = System.nanoTime();
+                completed.accept(candidate.loadTimeMillis);
+                complete = true;
             } finally {
-                finishScanPhases();
+                session.diagnostics.finish(complete ? "complete" : "publication-or-callback-failed", callbackStarted);
             }
+        }, failure -> {
+            session.finish(Phase.FAILED, session.progress.loaded());
+            finishScanPhases();
+            session.diagnostics.finish("failed", 0);
             failed.accept(failure);
         }, owner);
+        if (!started) ysmu.LOG.info("[YSMU-RELOAD] busy mode={} source={}", mode, source);
+        return started;
     }
 
     public static ReloadProgress reloadProgress() {
@@ -1995,7 +2015,10 @@ public final class ServerModelManager {
         STARTUP_PENDING_TASKS.clear();
         STARTUP_PENDING.clear();
         ReloadSession session = reloadSession;
-        if (session != null) session.finish(Phase.CANCELLED, publishedCatalog.models.size());
+        if (session != null && session.progress.active()) {
+            session.finish(Phase.CANCELLED, publishedCatalog.models.size());
+            session.diagnostics.finish("cancelled", 0);
+        }
         reloadSession = null;
         sentProgress = null;
     }

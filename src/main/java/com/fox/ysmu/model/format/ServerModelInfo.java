@@ -81,10 +81,12 @@ public class ServerModelInfo {
      * @param content  缓存文件的完整字节
      */
     public static boolean matchesCacheContent(String fileName, byte[] content) {
-        if (!hasWellFormedCacheFileName(fileName) || content == null) {
-            return false;
-        }
-        return fileName.equalsIgnoreCase(Md5Utils.md5Hex(content));
+        return content != null && hasWellFormedCacheFileName(fileName)
+            && matchesCacheDigest(fileName, Md5Utils.md5(content));
+    }
+
+    static boolean matchesCacheDigest(String fileName, byte[] digest) {
+        return fileName.equalsIgnoreCase(Md5Utils.toHexString(digest));
     }
 
     public Type getType() {

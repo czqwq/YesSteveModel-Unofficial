@@ -422,7 +422,7 @@ public class YsmCommand extends CommandBase {
         if ("trace".equalsIgnoreCase(args[0])) {
             TraceCommand.run(sender, args, RuntimeTrace.server(), null);
         } else if ("reload".equalsIgnoreCase(args[0])) {
-            processReload(sender, reloadMode(args));
+            processReload(sender, reloadMode(args), args.length == 1 ? "reload-default" : "reload");
         } else if ("reload_status".equalsIgnoreCase(args[0])) {
             if (args.length != 1) throw new WrongUsageException("commands.yes_steve_model.reload_status.usage");
             processReloadStatus(sender);
@@ -1395,7 +1395,7 @@ public class YsmCommand extends CommandBase {
             } else if ("errors".equalsIgnoreCase(args[1])) {
                 ModelScanFeedback.errors(false, ServerModelManager.lastReport(), sender::addChatMessage);
             } else {
-                processReload(sender, ReloadProgress.Mode.FULL);
+                processReload(sender, ReloadProgress.Mode.FULL, "model-reload");
             }
             return;
         }
@@ -1765,11 +1765,15 @@ public class YsmCommand extends CommandBase {
                 Long.toString(progress.elapsedMillis())));
     }
 
-    private void processReload(ICommandSender sender, ReloadProgress.Mode mode) {
+    private void processReload(ICommandSender sender, ReloadProgress.Mode mode, String route) {
         // Upstream ModelCommand.java:105-129 starts reload and reports completion asynchronously.
         // Disk validation collects messages; only the server-thread completion may touch a sender/world.
         List<IChatComponent> warnings = new ArrayList<>();
-        boolean started = ServerModelManager.reloadPacksAsync(mode, () -> {
+        String origin = sender instanceof EntityPlayerMP ? "player"
+            : sender instanceof MinecraftServer ? "console" : sender.getClass().getSimpleName();
+        String source = route + "/" + origin + "/" + String.valueOf(sender.getCommandSenderName())
+            .replaceAll("[\\p{Cntrl}\\s]", "_");
+        boolean started = ServerModelManager.reloadCommandAsync(mode, source, () -> {
             checkModelFiles(warnings, CUSTOM);
             checkModelFiles(warnings, AUTH);
         }, elapsedMillis -> {
@@ -1801,7 +1805,9 @@ public class YsmCommand extends CommandBase {
         // 且受限集合本身变了。上游在提交目录时做同一件事（ServerModelSession.commitCatalog -> buildAuthority
         // :286-315 重置不合格的选择，SessionProtocolHandler.publishCatalog :443-469 逐个玩家应用并发新权威），
         // 本仓的"提交"就是上面的 reloadPacks()。
+        long started = System.nanoTime();
         republishAuthorizationAfterReload();
+        long syncStarted = System.nanoTime();
 
         // CUI-02: 广播给全服所有玩家，而不是只广播命令执行者所在维度的玩家。
         // N-02（取舍：保留）：这是 /ysm reload 之后唯一的服务端权威重同步入口 —— 每个玩家恰好调用一次，
@@ -1816,6 +1822,11 @@ public class YsmCommand extends CommandBase {
         } else {
             ServerModelManager.sendRequestSyncModelMessage(sender.getEntityWorld().playerEntities);
         }
+
+        ysmu.LOG.info(
+            "[YSMU-RELOAD] authorizationMs={} syncEnqueueMs={}",
+            (syncStarted - started) / 1_000_000L,
+            (System.nanoTime() - syncStarted) / 1_000_000L);
 
         // CU-02: 语言串只能是 %s（%.2f 会被 ChatComponentTranslation 当作非法格式串并抛异常），
         // 且 %.2f 必须接收 double —— 传 long 会抛 IllegalFormatConversionException。

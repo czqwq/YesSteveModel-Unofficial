@@ -35,6 +35,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.regex.Pattern;
 
 import javax.annotation.Nullable;
@@ -169,6 +170,8 @@ public final class ModelIndexCache {
 
     private int restored;
     private boolean allowRestore = true;
+    private String indexState = "missing";
+    private final Map<String, LongAdder> missReasons = new ConcurrentHashMap<>();
     /** 本实例 load() 读到的原始索引文本；save() 用它判断内容/作用域未变时跳过重写。 */
     private String loadedText;
 
@@ -204,6 +207,7 @@ public final class ModelIndexCache {
         String serverKey = sha256OfBytes(OPEN_YSM_SERVER_KEY);
         String password = sha256OfFile(PASSWORD_FILE);
         if (serverKey == null || password == null) {
+            ysmu.LOG.warn("[YSMU-RELOAD] index unavailable reason=missing-key-or-password");
             uninstall();
             return;
         }
@@ -259,6 +263,10 @@ public final class ModelIndexCache {
         ModelIndexCache cache = active;
         uninstall();
         if (cache == null || roots.length == 0) return new Finalization(false, false, null);
+        ysmu.LOG.info(
+            "[YSMU-RELOAD] index state={} restore={} localEntries={} sharedEntries={} missReasons={}",
+            cache.indexState, cache.allowRestore, cache.entries.size(), cache.globalCandidates.size(),
+            new TreeMap<>(cache.missReasons));
         boolean localObserved = true;
         boolean globalExpected = ServerModelManager.isGlobalRoot(ServerModelManager.defaultModelsRoot());
         boolean globalIncluded = false;
@@ -712,6 +720,8 @@ public final class ModelIndexCache {
 
     /** 读侧车。文件缺失/不可读/损坏/版本不符都只是"没有可用条目"，不抛异常。 */
     public void load() {
+        indexState = "missing";
+        missReasons.clear();
         entries.clear();
         globalCandidates = Map.of();
         recorded.clear();
@@ -733,6 +743,7 @@ public final class ModelIndexCache {
         try {
             text = new String(StorageFile.readAllBytes(indexFile, StorageFile.Target.INDEX), StandardCharsets.UTF_8);
         } catch (Exception | LinkageError unreadable) {
+            indexState = "unreadable";
             ysmu.LOG
                 .warn("Model index cache {} is unreadable; rebuilding every model this reload", indexFile, unreadable);
             return;
@@ -744,7 +755,10 @@ public final class ModelIndexCache {
             // scan, but never replay a legacy container that may have copied default clips into local slots.
             if (stored == null || stored.scope != null
                 || !SCHEMA.equals(stored.schema)
-                || (stored.version != 4 && stored.version != INDEX_VERSION)) return;
+                || (stored.version != 4 && stored.version != INDEX_VERSION)) {
+                indexState = "incompatible-schema";
+                return;
+            }
             var parsed = parse(stored);
             // Validate every named version before accepting retirement authority from the sidecar.
             var managed = managedFiles(parsed);
@@ -754,12 +768,17 @@ public final class ModelIndexCache {
                 || !serverKeyFingerprint.equals(stored.serverKeyFp)
                 || !passwordFingerprint.equals(stored.passwordFp)) {
                 // 不是损坏，只是这一代（版本/密钥）的索引不适用：保留文件，全部按未命中处理。
+                indexState = stored.version != INDEX_VERSION ? "index-version"
+                    : !modVersion.equals(stored.modVersion) ? "mod-version"
+                    : !serverKeyFingerprint.equals(stored.serverKeyFp) ? "server-key" : "password";
                 retiredCacheFiles.addAll(ownedFiles(parsed));
                 retiredManaged.addAll(managed.keySet());
                 return;
             }
             entries.putAll(parsed);
+            indexState = "loaded";
         } catch (Exception | LinkageError malformed) {
+            indexState = "malformed";
             entries.clear();
             retiredCacheFiles.clear();
             retiredManaged.clear();
@@ -790,6 +809,11 @@ public final class ModelIndexCache {
     // comes from the same observation that accepted this hit, without a second prefix read.
     private record Hit(Entry entry, @Nullable MxcCatalogSource mxc) {}
 
+    private Optional<Hit> miss(String reason) {
+        missReasons.computeIfAbsent(reason, ignored -> new LongAdder()).increment();
+        return Optional.empty();
+    }
+
     private Optional<Hit> findHit(Source source, String modelId) {
         if (source == null || modelId == null) {
             return Optional.empty();
@@ -797,13 +821,9 @@ public final class ModelIndexCache {
         try {
             // 评审 05：源指纹要整读文件，缓存校验要整读缓存文件，两者都不能放在索引的对象锁里。
             // 先冻结本轮策略与条目身份，再做 I/O，最后回到锁内只合并命中计数和复用表。
-            if (!allowRestore) {
-                return Optional.empty();
-            }
+            if (!allowRestore) return miss("bypassed");
             var observed = observeSource(source, modelId);
-            if (observed == null) {
-                return Optional.empty();
-            }
+            if (observed == null) return miss("source-unavailable");
             Entry entry;
             Entry shared;
             synchronized (this) {
@@ -812,14 +832,19 @@ public final class ModelIndexCache {
             }
             Hit hit = reusable(entry, source, modelId, observed, false);
             if (hit == null) {
-                if (shared == null || !ServerModelManager.isGlobalRoot(source.root)) return Optional.empty();
-                hit = reusable(shared, source, modelId, observed, true);
-                if (hit == null) return Optional.empty();
+                if (shared != null && ServerModelManager.isGlobalRoot(source.root)) {
+                    hit = reusable(shared, source, modelId, observed, true);
+                    if (hit == null) return miss("shared-rejected");
+                } else if (entry == null) {
+                    return miss("no-entry");
+                } else if (!entry.modelId.equals(modelId)) {
+                    return miss("model-id");
+                } else {
+                    return miss(entry.fingerprint.equals(observed.digest()) ? "cache-or-policy" : "source-changed");
+                }
             }
             synchronized (this) {
-                if (!allowRestore) {
-                    return Optional.empty();
-                }
+                if (!allowRestore) return miss("bypassed");
                 restored++;
                 // A hit must survive scope replacement too, otherwise every second fast reload misses it.
                 recorded.put(source.key(), hit.entry());
@@ -828,7 +853,7 @@ public final class ModelIndexCache {
             return Optional.of(hit);
         } catch (Exception | LinkageError failure) {
             ysmu.LOG.warn("Model index lookup failed for {}; rebuilding it", source.getAbsolute(), failure);
-            return Optional.empty();
+            return miss("lookup-error");
         }
     }
 
@@ -1083,6 +1108,7 @@ public final class ModelIndexCache {
         ModelIndexCache cache = active;
         if (cache == null || source == null || modelId == null) return false;
         if (!cache.hasCandidate(source, modelId)) {
+            cache.miss(cache.allowRestore ? "no-candidate" : "bypassed");
             LoadingPerf.indexMiss();
             return false;
         }
@@ -1210,7 +1236,7 @@ public final class ModelIndexCache {
 
     private static boolean fingerprintDirectory(Path source, MessageDigest digest, @Nullable MessageDigest builtin)
         throws IOException {
-        ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
+        ByteBuffer buffer = ByteBuffer.wrap(ModelScanWork.readBuffer());
         // SourceStamp.java:28-74. Collect the relative name once and use the walk's attributes.
         // The 1.7 scanners follow file links and v5 still requires every byte, including same-stat edits.
         // Re-enumerate on the worker: ScanTree skips unreadable entries, and files can be added
@@ -1263,7 +1289,7 @@ public final class ModelIndexCache {
     // Recreate the direct descriptor on explicit replay too, never from persisted path/range data.
     private static SourceFingerprint fingerprintSingleFile(MessageDigest digest, Source candidate,
         @Nullable BasicFileAttributes before) throws IOException {
-        var mxc = fingerprintFile(digest, candidate.getAbsolute(), ByteBuffer.allocate(64 * 1024), before, null);
+        var mxc = fingerprintFile(digest, candidate.getAbsolute(), ByteBuffer.wrap(ModelScanWork.readBuffer()), before, null);
         return new SourceFingerprint(
             Md5Utils.toHexString(digest.digest()),
             mxc == null ? null : new MxcCatalogSource(candidate, mxc));

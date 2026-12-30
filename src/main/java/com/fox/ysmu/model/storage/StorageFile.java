@@ -2,6 +2,7 @@ package com.fox.ysmu.model.storage;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -53,6 +54,26 @@ public final class StorageFile<T extends Closeable> implements Closeable {
         }
         StorageTrace.report(trace, Event.FILE_READ, "file", target);
         return bytes;
+    }
+
+    @FunctionalInterface
+    public interface Verifier {
+
+        boolean verify(SeekableByteChannel input) throws IOException;
+    }
+
+    /** Preserve one FILE_READ event per cache verification even when it takes many block reads. */
+    public static boolean verify(Path file, Target target, Verifier verifier) throws IOException {
+        var trace = StorageTrace.capture();
+        boolean valid;
+        try (var input = Files.newByteChannel(file)) {
+            valid = verifier.verify(input);
+        } catch (IOException | RuntimeException failure) {
+            StorageTrace.report(trace, Event.FILE_READ_FAILED, "file", target);
+            throw failure;
+        }
+        StorageTrace.report(trace, Event.FILE_READ, "file", target);
+        return valid;
     }
 
     /** One whole-file read for tracing, including close. The caller owns the digest and scratch buffer. */

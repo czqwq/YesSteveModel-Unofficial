@@ -43,6 +43,16 @@ public final class ModelScanWork {
     private record Task(Path source, Runnable action) {}
 
     private static final ThreadLocal<ModelScanWork> CURRENT = new ThreadLocal<>();
+    // ReloadableModelCatalog.java:437-452. Workers belong to one scan. Reuse scratch only for
+    // synchronous fingerprint / cache reads, never publish its contents with a model.
+    private static final int BUFFER_SIZE = 64 * 1024;
+    private static final ThreadLocal<byte[]> READ_BUFFER = new ThreadLocal<>();
+
+    static byte[] readBuffer() {
+        byte[] buffer = READ_BUFFER.get();
+        return buffer != null ? buffer : new byte[BUFFER_SIZE];
+    }
+
     private static final LongAdder TREE_CAPTURES = new LongAdder();
     private static final LongAdder FALLBACK_WALKS = new LongAdder();
     /** 快照回答了多少次"是不是普通文件"（零系统调用）；见 {@link #isRegularFile(Path)}。 */
@@ -235,7 +245,14 @@ public final class ModelScanWork {
                     .maxMemory() / (512L * 1024 * 1024));
             int workerCount = Math.min(Config.MODEL_SCAN_WORKERS, Math.min(cpuWorkers, memoryWorkers));
             ExecutorService executor = Executors.newFixedThreadPool(workerCount, action -> {
-                Thread thread = new Thread(action, "YSMU catalog scan");
+                Thread thread = new Thread(() -> {
+                    READ_BUFFER.set(new byte[BUFFER_SIZE]);
+                    try {
+                        action.run();
+                    } finally {
+                        READ_BUFFER.remove();
+                    }
+                }, "YSMU catalog scan");
                 thread.setDaemon(true);
                 thread.setPriority(Thread.NORM_PRIORITY - 1);
                 return thread;

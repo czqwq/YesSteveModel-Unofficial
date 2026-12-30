@@ -248,9 +248,9 @@ public final class ModelCacheWriter {
             return false;
         }
         try {
-            return ServerModelInfo.matchesCacheContent(
-                target.getName(),
-                StorageFile.readAllBytes(target.toPath(), StorageFile.Target.CACHE));
+            var digest = Md5Utils.newDigest();
+            StorageFile.updateDigest(target.toPath(), StorageFile.Target.CACHE, digest, ModelScanWork.readBuffer());
+            return ServerModelInfo.matchesCacheDigest(target.getName(), digest.digest());
         } catch (IOException e) {
             ysmu.LOG.warn("Failed to verify existing model cache {}", target, e);
             return false;
@@ -263,8 +263,8 @@ public final class ModelCacheWriter {
             return false;
         }
         try {
-            return YsmCrypt
-                .verifyServerCache(StorageFile.readAllBytes(target.toPath(), StorageFile.Target.CACHE), hash1, hash2);
+            return StorageFile.verify(target.toPath(), StorageFile.Target.CACHE,
+                input -> YsmCrypt.verifyServerCache(input, hash1, hash2, ModelScanWork.readBuffer()));
         } catch (IOException e) {
             ysmu.LOG.warn("Failed to verify existing OpenYSM cache {}", target, e);
             return false;

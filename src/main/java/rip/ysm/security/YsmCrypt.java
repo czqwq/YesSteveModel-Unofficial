@@ -3,6 +3,7 @@ package rip.ysm.security;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
@@ -143,6 +144,21 @@ public class YsmCrypt {
         long calculatedHash = ch.hash64WithSeed(cacheData, 0, payloadEnd, SEED_CACHE_VERIFICATION);
         long expectedSignature = calculatedHash ^ hash1 ^ hash2;
         return fileSignature == expectedSignature;
+    }
+
+    /** Verify an on-disk cache using one handle and the same trailer and seed as the array path. */
+    public static boolean verifyServerCache(SeekableByteChannel file, long hash1, long hash2, byte[] scratch)
+        throws IOException {
+        long size = file.size();
+        if (size < Long.BYTES || size > Integer.MAX_VALUE) return false;
+        int payloadEnd = (int) size - Long.BYTES;
+        long calculated = new CityHash().hash64WithSeed(file, payloadEnd, SEED_CACHE_VERIFICATION, scratch);
+        file.position(payloadEnd);
+        ByteBuffer trailer = ByteBuffer.wrap(scratch, 0, Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        while (trailer.hasRemaining()) {
+            if (file.read(trailer) <= 0) return false;
+        }
+        return file.size() == size && trailer.getLong(0) == (calculated ^ hash1 ^ hash2);
     }
 
     public static byte[] encryptYsmFile(byte[] rawClearText) throws Exception {

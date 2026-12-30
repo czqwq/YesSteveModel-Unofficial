@@ -18,6 +18,7 @@
   "client": [
     "MixinItemRenderer",
     "MixinEffectRenderer",
+    "client.MixinRenderGlobal",
     "client.MixinRenderManager",
     "client.MixinSoundManager",
     "client.MixinRemotePlayerPhysics",

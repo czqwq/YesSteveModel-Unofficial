@@ -1,5 +1,9 @@
 package rip.ysm.algorithms;
 
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
@@ -109,38 +113,75 @@ public class CityHash {
             return hashLen33to64(byteArray, start, len);
         }
 
-        // For strings over 64 bytes we hash the end first, and then as we
-        // loop we keep 56 bytes of state: v, w, x, y, and z.
-        long x = fetch64(byteArray, start + len - 40);
-        long y = fetch64(byteArray, start + len - 16) + fetch64(byteArray, start + len - 56);
-        long z = hashLen16(fetch64(byteArray, start + len - 48) + len, fetch64(byteArray, start + len - 24));
-        // Native modules/legacy/src/v3/codec/modified_city_hash.cc:165-199,220-225 keeps v and w
-        // in one LongHashState. Reuse those two local pairs instead of allocating two per Java block.
-        final Number128 v = weakHashLen32WithSeeds(byteArray, start + len - 64, len, z);
-        final Number128 w = weakHashLen32WithSeeds(byteArray, start + len - 32, y + k1, x);
-        x = x * k1 + fetch64(byteArray, start);
+        LongHashState state = new LongHashState(byteArray, start + len - 64, len);
+        state.update(byteArray, start, (len - 1) & ~63, true);
+        return state.finish();
+    }
 
-        // Decrease len to the nearest multiple of 64, and operate on 64-byte chunks.
-        len = (len - 1) & ~63;
-        int pos = start;
-        do {
-            x = rotate(x + y + v.getLowValue() + fetch64(byteArray, pos + 8), 37) * k1;
-            y = rotate(y + v.getHiValue() + fetch64(byteArray, pos + 48), 42) * k1;
-            x ^= w.getHiValue();
-            y += v.getLowValue() + fetch64(byteArray, pos + 40);
-            z = rotate(z + w.getLowValue(), 33) * k1;
-            weakHashLen32WithSeeds(byteArray, pos, v.getHiValue() * k1, x + w.getLowValue(), v);
-            weakHashLen32WithSeeds(byteArray, pos + 32, z + w.getHiValue(), y + fetch64(byteArray, pos + 16), w);
-            // swap z,x value
-            long swapValue = x;
-            x = z;
-            z = swapValue;
-            pos += 64;
-            len -= 64;
-        } while (len != 0);
-        return hashLen16(
-            hashLen16(v.getLowValue(), w.getLowValue()) + shiftMix(y) * k1 + z,
-            hashLen16(v.getHiValue(), w.getHiValue()) + x);
+    // Same tail-first layout as modules/legacy/src/v3/codec/modified_city_hash.cc:165-231.
+    // The port's signed server cache is a separate file. Read only the payload, excluding its trailer.
+    public long hash64WithSeed(SeekableByteChannel file, int length, long seed, byte[] scratch) throws IOException {
+        if (length < 0 || scratch.length < 64) throw new IllegalArgumentException("Invalid hash input");
+        ByteBuffer buffer = ByteBuffer.wrap(scratch);
+        if (length <= scratch.length) {
+            readFully(file.position(0), buffer, length);
+            return hash64WithSeed(scratch, 0, length, seed);
+        }
+        readFully(file.position(length - 64), buffer, 64);
+        LongHashState state = new LongHashState(scratch, 0, length);
+        file.position(0);
+        int blocks = (length - 1) & ~63;
+        for (int offset = 0; offset < blocks;) {
+            int count = Math.min(blocks - offset, scratch.length & ~63);
+            readFully(file, buffer, count);
+            state.update(scratch, 0, count, offset == 0);
+            offset += count;
+        }
+        return hashLen16(state.finish() - k2, seed);
+    }
+
+    private static void readFully(SeekableByteChannel file, ByteBuffer buffer, int count) throws IOException {
+        buffer.clear();
+        buffer.limit(count);
+        while (buffer.hasRemaining()) {
+            if (file.read(buffer) <= 0) throw new EOFException("Incomplete cache payload");
+        }
+    }
+
+    private final class LongHashState {
+
+        private long x, y, z;
+        private final Number128 v, w;
+
+        LongHashState(byte[] tail, int pos, int length) {
+            x = fetch64(tail, pos + 24);
+            y = fetch64(tail, pos + 48) + fetch64(tail, pos + 8);
+            z = hashLen16(fetch64(tail, pos + 16) + length, fetch64(tail, pos + 40));
+            v = weakHashLen32WithSeeds(tail, pos, length, z);
+            w = weakHashLen32WithSeeds(tail, pos + 32, y + k1, x);
+        }
+
+        void update(byte[] byteArray, int start, int count, boolean first) {
+            if (first) x = x * k1 + fetch64(byteArray, start);
+            for (int pos = start; pos < start + count; pos += 64) {
+                x = rotate(x + y + v.getLowValue() + fetch64(byteArray, pos + 8), 37) * k1;
+                y = rotate(y + v.getHiValue() + fetch64(byteArray, pos + 48), 42) * k1;
+                x ^= w.getHiValue();
+                y += v.getLowValue() + fetch64(byteArray, pos + 40);
+                z = rotate(z + w.getLowValue(), 33) * k1;
+                weakHashLen32WithSeeds(byteArray, pos, v.getHiValue() * k1, x + w.getLowValue(), v);
+                weakHashLen32WithSeeds(byteArray, pos + 32, z + w.getHiValue(), y + fetch64(byteArray, pos + 16), w);
+                long swapValue = x;
+                x = z;
+                z = swapValue;
+            }
+        }
+
+        long finish() {
+            return hashLen16(
+                hashLen16(v.getLowValue(), w.getLowValue()) + shiftMix(y) * k1 + z,
+                hashLen16(v.getHiValue(), w.getHiValue()) + x);
+        }
     }
 
     public long hash64WithSeeds(byte[] raw, long seed0, long seed1) {

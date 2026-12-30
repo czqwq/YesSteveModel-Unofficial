@@ -1,6 +1,8 @@
 package com.fox.ysmu.model.format;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -14,6 +16,7 @@ import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Random;
 
 import net.minecraft.util.ResourceLocation;
 
@@ -29,6 +32,8 @@ import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
+
+import com.fox.ysmu.util.Md5Utils;
 
 import rip.ysm.algorithms.YsmZstd;
 import rip.ysm.security.YSMClientCache;
@@ -51,6 +56,7 @@ public final class LoadingPerfCheck {
         try {
             Path root = Files.createDirectories(temp.resolve("custom"));
             checkSoundPolicyChangesCacheIdentity();
+            checkStreamingCacheVerification(temp);
             checkModernHotReloadReadsSourceOnce(root, temp);
             checkIndexSaveSkipsUnchanged(temp);
             checkWhitespaceProbe(temp);
@@ -68,6 +74,40 @@ public final class LoadingPerfCheck {
         } finally {
             deleteTree(temp);
         }
+    }
+
+    /** Fixed values from the pre-streaming implementation (466c509), including overlapping tail blocks. */
+    private static void checkStreamingCacheVerification(Path temp) throws Exception {
+        int[] lengths = { 0, 1, 16, 17, 32, 33, 63, 64, 65, 127, 128, 129, 65535, 65536, 65537, 131072, 131073, 1048583 };
+        long[] expected = {
+            0x04cdab54cef05fc2L, 0x41bf6a131b6097ceL, 0xe24a3fa23bb1785cL, 0xd2da32fb845e17b2L,
+            0xb51de8e35a6324bfL, 0x1221aeaa2f258ce4L, 0x2b48556154a0973dL, 0x1a8aebdebc2db259L,
+            0x302a72abc1925e87L, 0xe972bb86d3f271fbL, 0x641006c3a84ab6e4L, 0xfc3c399313660705L,
+            0x486531582ba460abL, 0xb7ae685cd6e180d9L, 0x3bc284c5e3d13d80L, 0x96ac0541de1ace23L,
+            0xf6e1b8c188b0696cL, 0xe8ce53f2c373547dL };
+        Path file = temp.resolve("signed-cache");
+        for (int i = 0; i < lengths.length; i++) {
+            int length = lengths[i];
+            byte[] data = new byte[length + 8];
+            new Random(726L).nextBytes(data);
+            ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).putLong(length, expected[i] ^ 11L ^ 22L);
+            Files.write(file, data);
+            check(YsmCrypt.verifyServerCache(data, 11, 22), "old array vector " + length);
+            check(ModelCacheWriter.isStoredOpenYsmCacheValid(file.toFile(), 11, 22), "file vector " + length);
+            data[length / 2] ^= 1;
+            Files.write(file, data);
+            check(!ModelCacheWriter.isStoredOpenYsmCacheValid(file.toFile(), 11, 22), "reject mutation " + length);
+        }
+        Files.write(file, new byte[7]);
+        check(!ModelCacheWriter.isStoredOpenYsmCacheValid(file.toFile(), 11, 22), "truncated trailer");
+        byte[] legacy = new byte[131073];
+        new Random(42L).nextBytes(legacy);
+        String name = Md5Utils.md5Hex(legacy);
+        Path cache = Files.write(temp.resolve(name), legacy);
+        check(ModelCacheWriter.isStoredLegacyCacheValid(cache.toFile(), name), "stream legacy cache");
+        legacy[65536] ^= 1;
+        Files.write(cache, legacy);
+        check(!ModelCacheWriter.isStoredLegacyCacheValid(cache.toFile(), name), "reject corrupt legacy block");
     }
 
     /** 03：声音策略是载荷的一部分，必须进入传输缓存身份。 */
