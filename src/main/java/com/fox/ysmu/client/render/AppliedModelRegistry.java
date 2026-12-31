@@ -1,5 +1,6 @@
 package com.fox.ysmu.client.render;
 
+import java.lang.ref.WeakReference;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntPredicate;
@@ -10,6 +11,8 @@ import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.client.ModelTargetRetention;
+
+import software.bernie.geckolib3.geo.render.built.GeoModel;
 
 /**
  * The model each rendered entity is currently <b>shown with</b>: the one whose geometry and texture are on screen
@@ -56,7 +59,8 @@ public final class AppliedModelRegistry {
     public record Applied(ResourceLocation mainModelId, ResourceLocation textureId) {}
 
     /** Applied records by tracked entity id, plus the timestamp of the last write (see {@link #retainAll}). */
-    private record Installed(Applied applied, ModelTargetRetention.Binding binding) {}
+    private record Installed(Applied applied, ModelTargetRetention.Binding binding,
+        WeakReference<EntityLivingBase> owner, WeakReference<GeoModel> geometry) {}
 
     private static final Map<Integer, Installed> APPLIED = new ConcurrentHashMap<>();
     private static final Map<Integer, Long> TOUCHED = new ConcurrentHashMap<>();
@@ -102,6 +106,16 @@ public final class AppliedModelRegistry {
      */
     public static void install(int entityId, @Nullable ResourceLocation mainModelId,
         @Nullable ResourceLocation textureId) {
+        install(entityId, mainModelId, textureId, null, null);
+    }
+
+    public static void install(EntityLivingBase entity, ResourceLocation mainModelId, ResourceLocation textureId,
+        GeoModel model) {
+        install(entity.getEntityId(), mainModelId, textureId, entity, model);
+    }
+
+    private static void install(int entityId, ResourceLocation mainModelId, ResourceLocation textureId,
+        EntityLivingBase owner, GeoModel model) {
         if (mainModelId == null || textureId == null) {
             return;
         }
@@ -115,8 +129,9 @@ public final class AppliedModelRegistry {
         if (previous == null || !previous.mainModelId()
             .equals(mainModelId)
             || !previous.textureId()
-                .equals(textureId)) {
-            APPLIED.put(entityId, new Installed(new Applied(mainModelId, textureId), binding));
+                .equals(textureId) || installed.owner().get() != owner || installed.geometry().get() != model) {
+            APPLIED.put(entityId, new Installed(new Applied(mainModelId, textureId), binding,
+                new WeakReference<>(owner), new WeakReference<>(model)));
         }
         long now = System.currentTimeMillis();
         Long lastTouched = TOUCHED.get(entityId);
@@ -145,7 +160,19 @@ public final class AppliedModelRegistry {
 
     @Nullable
     public static Applied applied(@Nullable EntityLivingBase entity) {
-        return entity == null ? null : applied(entity.getEntityId());
+        if (entity == null) return null;
+        var current = APPLIED.get(entity.getEntityId());
+        if (current == null) return null;
+        var owner = current.owner().get();
+        return owner == null || owner == entity ? current.applied() : null;
+    }
+
+    /** A cached id may now refer to a different entity or a different generation of the same geometry. */
+    @Nullable
+    public static Applied installed(EntityLivingBase entity, GeoModel model) {
+        var current = APPLIED.get(entity.getEntityId());
+        return current != null && current.owner().get() == entity && model != null && current.geometry().get() == model
+            ? current.applied() : null;
     }
 
     /** Forget every record, because the model list they describe is being dropped. */

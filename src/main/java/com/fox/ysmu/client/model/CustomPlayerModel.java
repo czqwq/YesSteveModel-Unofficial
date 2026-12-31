@@ -528,7 +528,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
         return getAnimationProcessor().getBone(boneName);
     }
 
-    private static final RenderContext WORLD_PHYSICS = RenderContext.NONE.withImmutable(true);
+    private static final RenderContext WORLD_PHYSICS = RenderContext.levelImmutable();
 
     // EntityAnimation.java:362-375. Update physics and install the scope before dispatching player events.
     @Override
@@ -542,7 +542,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
         var session = manager.bindPlayerSession(owner.getMainModel());
         var context = event.getRenderContext();
         // The old renderer has no level flag. Its ordinary world pass corresponds to levelImmutable().
-        if (!context.inventory() && !context.firstPersonMod() && !context.paperDoll() && !context.irisShadow()) {
+        if (context.isWorldBody()) {
             context = WORLD_PHYSICS;
         }
         var physics = session.physics(context, owner instanceof CustomGuiPlayerEntity);

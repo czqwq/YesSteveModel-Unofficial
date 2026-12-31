@@ -41,11 +41,11 @@ public final class PlayerPoses {
     }
 
     public static Source select(RenderContext pass, boolean localFirstPerson, boolean extra, boolean shadow) {
-        if (pass.firstPersonMod()) return null;
+        if (pass.offScreen() || pass.firstPersonMod()) return null;
         if (pass.inventory()) return Source.INVENTORY;
         if (pass.paperDoll()) return extra ? Source.PAPER_DOLL : Source.WORLD;
-        if (pass.irisShadow() && localFirstPerson && shadow) return Source.SHADOW;
-        return Source.WORLD;
+        if (pass.irisShadow()) return localFirstPerson && shadow ? Source.SHADOW : Source.WORLD;
+        return pass.level() ? Source.WORLD : null;
     }
 
     public Slots slots(EntityPlayer player, GeoModel model, ResourceLocation texture) {

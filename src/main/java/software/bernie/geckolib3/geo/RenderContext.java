@@ -1,8 +1,14 @@
 package software.bernie.geckolib3.geo;
 
-/** Pass flags from upstream RenderContext.java:9-21. A regular world pass has no special flags. */
-public record RenderContext(boolean firstPersonMod, boolean inventory, boolean paperDoll, boolean immutable,
-    boolean irisShadow) {
+/** YSM 9f11443f geckolib3/geo/RenderContext.java:9-43. The legacy default is a mutable level pass. */
+public record RenderContext(boolean level, boolean irisShadow, boolean firstPersonMod, boolean inventory,
+    boolean paperDoll, boolean offScreen, boolean immutable) {
+
+    public RenderContext(boolean firstPersonMod, boolean inventory, boolean paperDoll, boolean immutable,
+        boolean irisShadow) {
+        this(!firstPersonMod && !inventory && !paperDoll && !irisShadow, irisShadow, firstPersonMod,
+            inventory, paperDoll, false, immutable);
+    }
 
     public RenderContext(boolean firstPersonMod, boolean inventory, boolean paperDoll, boolean immutable) {
         this(firstPersonMod, inventory, paperDoll, immutable, false);
@@ -43,14 +49,36 @@ public record RenderContext(boolean firstPersonMod, boolean inventory, boolean p
         return new RenderContext(true, false, false, false);
     }
 
-    /**
-     * The same pass with a different {@code immutable} bit, or {@code this} when nothing changes - upstream's method
-     * of the same name ({@code RenderContext.java:16-21}).
-     */
+    public static RenderContext levelImmutable() {
+        return new RenderContext(true, false, false, false, false, false, true);
+    }
+
     public RenderContext withImmutable(boolean value) {
         if (immutable == value) {
             return this;
         }
-        return new RenderContext(firstPersonMod, inventory, paperDoll, value, irisShadow);
+        return new RenderContext(level, irisShadow, firstPersonMod, inventory, paperDoll, offScreen, value);
+    }
+
+    public boolean isWorldBody() {
+        return level && !irisShadow && !firstPersonMod && !inventory && !paperDoll && !offScreen;
+    }
+
+    public boolean observesWorldPhysics() {
+        return (level || irisShadow || offScreen) && !firstPersonMod && !inventory && !paperDoll;
+    }
+
+    public RenderContextType nativeType() {
+        if (irisShadow) {
+            return RenderContextType.IRIS_SHADOW;
+        }
+        if (inventory || paperDoll) {
+            return RenderContextType.GUI;
+        }
+        return level || firstPersonMod || offScreen ? RenderContextType.LEVEL : RenderContextType.GUI;
+    }
+
+    public boolean guiEvaluation() {
+        return inventory || paperDoll || nativeType() == RenderContextType.GUI;
     }
 }

@@ -7,12 +7,18 @@ import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.api.rendering.BonePoseView;
 import com.fox.ysmu.api.rendering.event.RenderModelEvent;
+import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientProxy;
+import com.fox.ysmu.client.model.CustomPlayerModel;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.data.NPCData;
+import com.fox.ysmu.eep.ExtendedModelInfo;
+import com.fox.ysmu.util.ModelIdUtil;
 
+import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
 /**
@@ -58,6 +64,123 @@ public final class EntityModelRenderApi {
             .getGeoModels()
             .get(applied.mainModelId());
         return session.poses.previousModelState(player, model, applied.textureId());
+    }
+
+    public enum InstallationRelation {
+        UNBOUND, MATCHING, RETAINED, DEFAULT_SUBSTITUTE
+    }
+
+    public enum BlockReason {
+        NONE, UNASSIGNED, RESTRICTED, WAITING, FAILED, MISSING_PART, STALE_RESULT
+    }
+
+    /** YSM EntityModelBinding.java:713-733. Compare actual installed geometry and resolved texture. */
+    public static InstallationRelation getInstallationRelation(EntityLivingBase entity) {
+        var applied = installed(entity);
+        if (applied == null) return InstallationRelation.UNBOUND;
+        var requested = CustomPlayerRenderer.requestedModel(entity);
+        if (requested == null) return InstallationRelation.UNBOUND;
+        var model = ModelIdUtil.getModelIdFromMainId(requested);
+        var texture = CustomPlayerModel.resolveTexture(model, ClientModelManager.MODELS.get(model),
+            CustomPlayerRenderer.requestedTexture(entity), ClientModelManager.DECLARED_DEFAULT_TEXTURES.get(model));
+        return relation(applied, requested, texture, CustomPlayerModel.DEFAULT_MAIN_MODEL);
+    }
+
+    static InstallationRelation relation(AppliedModelRegistry.Applied applied, ResourceLocation requested,
+        ResourceLocation texture, ResourceLocation intrinsic) {
+        if (applied == null) return InstallationRelation.UNBOUND;
+        if (applied.mainModelId().equals(requested) && applied.textureId().equals(texture))
+            return InstallationRelation.MATCHING;
+        return applied.mainModelId().equals(intrinsic) ? InstallationRelation.DEFAULT_SUBSTITUTE
+            : InstallationRelation.RETAINED;
+    }
+
+    public static boolean hasMatchingInstallation(EntityLivingBase entity) {
+        return getInstallationRelation(entity) == InstallationRelation.MATCHING;
+    }
+
+    @Nullable
+    public static ResourceLocation getInstalledModelId(EntityLivingBase entity) {
+        var current = installed(entity);
+        return current == null ? null : ModelIdUtil.getModelIdFromMainId(current.mainModelId());
+    }
+
+    @Nullable
+    public static ResourceLocation getRequestedTextureName(EntityLivingBase entity) {
+        return active(entity) ? CustomPlayerRenderer.requestedTexture(entity) : null;
+    }
+
+    @Nullable
+    private static AppliedModelRegistry.Applied installed(EntityLivingBase entity) {
+        if (!active(entity)) return null;
+        var current = AppliedModelRegistry.applied(entity);
+        if (current == null) return null;
+        var main = current.mainModelId();
+        if (!ClientModelManager.isModelReady(main)
+            && !(main.equals(CustomPlayerModel.DEFAULT_MAIN_MODEL) && ClientModelManager.isFallbackAvailable())) return null;
+        return AppliedModelRegistry.installed(entity, GeckoLibCache.getInstance().getGeoModels().get(main));
+    }
+
+    private static boolean active(EntityLivingBase entity) {
+        var mc = Minecraft.getMinecraft();
+        if (mc == null) return false;
+        if (!mc.func_152345_ab()) throw new IllegalStateException("Model queries require the client thread");
+        return entity != null && !entity.isDead && mc.theWorld != null && entity.worldObj == mc.theWorld
+            && (entity == mc.thePlayer || mc.theWorld.getEntityByID(entity.getEntityId()) == entity);
+    }
+
+    /** AnimatableEntity.java:632-693. Local producers continue to evaluate while hidden. */
+    public static boolean isAssigned(EntityLivingBase entity) {
+        return active(entity) && CustomPlayerRenderer.requestedModel(entity) != null;
+    }
+
+    public static boolean isPresentationAllowed(EntityLivingBase entity) {
+        if (!isAssigned(entity)) return false;
+        if (!(entity instanceof EntityPlayer player)) return true;
+        var info = ExtendedModelInfo.get(player);
+        return (info == null || !info.isDisabled())
+            && !(player == Minecraft.getMinecraft().thePlayer ? Config.DISABLE_SELF_MODEL : Config.DISABLE_OTHER_MODEL);
+    }
+
+    public static boolean isRunRequired(EntityLivingBase entity) {
+        return isAssigned(entity) && (entity == Minecraft.getMinecraft().thePlayer || isPresentationAllowed(entity));
+    }
+
+    @Nullable
+    public static Throwable modelLoadFailure(EntityLivingBase entity) {
+        if (!isAssigned(entity)) return null;
+        return ClientModelManager.modelLoadFailure(
+            ModelIdUtil.getModelIdFromMainId(CustomPlayerRenderer.requestedModel(entity)));
+    }
+
+    public static BlockReason getSelectionBlockReason(EntityLivingBase entity) {
+        if (!isAssigned(entity)) return BlockReason.UNASSIGNED;
+        if (!isRunRequired(entity)) return BlockReason.RESTRICTED;
+        if (hasMatchingInstallation(entity)) return BlockReason.NONE;
+        return modelLoadFailure(entity) == null ? BlockReason.WAITING : BlockReason.FAILED;
+    }
+
+    public static boolean canEvaluate(EntityLivingBase entity) {
+        return isRunRequired(entity) && installed(entity) != null;
+    }
+
+    public static boolean canAcceptPlayback(EntityLivingBase entity) {
+        return canEvaluate(entity);
+    }
+
+    /** AnimatableEntity.java:1075-1086. GUI preview owners are separate from tracked world entities on 1.7. */
+    public static boolean canPrepare(EntityLivingBase entity, RenderContext context) {
+        return isPresentationAllowed(entity) && canEvaluate(entity);
+    }
+
+    public static BlockReason getPreparationBlockReason(EntityLivingBase entity) {
+        return getPreparationBlockReason(entity, RenderContext.NONE);
+    }
+
+    public static BlockReason getPreparationBlockReason(EntityLivingBase entity, RenderContext context) {
+        if (!isAssigned(entity)) return BlockReason.UNASSIGNED;
+        if (!isPresentationAllowed(entity)) return BlockReason.RESTRICTED;
+        return canPrepare(entity, context) ? BlockReason.NONE : getSelectionBlockReason(entity);
     }
 
     /** Whether the entity currently has a model override registered on this client. */

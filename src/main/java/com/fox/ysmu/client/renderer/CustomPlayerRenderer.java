@@ -327,7 +327,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
             GeoModel model = provider.getModel(drawn.location());
             if (model == null) return;
             var texture = animatable.resolvedTexture();
-            AppliedModelRegistry.install(player, drawn.location(), texture);
+            AppliedModelRegistry.install(player, drawn.location(), texture, model);
             var session = installedSession(player, animatable.getMainModel());
             if (session != null && !session.poses.needsWorldSample(player, model, texture, partialTicks)) return;
             VehicleRenderer.worldPassengerPose(player, partialTicks);
@@ -398,7 +398,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
         // Upstream records the target when it is installed ({@code EntityModelBinding#installReady}), and that record
         // is what the next frame keeps drawing while a newer selection is still Pending or has Failed. Recording here
         // - the geometry resolved and the texture that goes with it known - is the same moment.
-        AppliedModelRegistry.install(entityObj, location, this.animatable.resolvedTexture());
+        AppliedModelRegistry.install(entityObj, location, this.animatable.resolvedTexture(), geoModel);
         // The skin the entity asked for only counts as matched when the model resolves that same texture. An
         // event-supplied override is deliberate (the built-in steve/alex models draw the player's own Minecraft
         // skin), so it is not a mismatch; a selection the model had to replace with its own default is. Only the
@@ -649,7 +649,7 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
      * @return the requested main model id, or {@code null} when the entity has no usable override.
      */
     @Nullable
-    private static ResourceLocation requestedModel(EntityLivingBase entityObj) {
+    static ResourceLocation requestedModel(EntityLivingBase entityObj) {
         EntityModelData npcOverride = NPCData.getData(entityObj);
         if (isComplete(npcOverride)) {
             return ModelIdUtil.getMainId(npcOverride.getModelId());
@@ -659,6 +659,14 @@ public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayer
             return ModelIdUtil.getMainId(eep.getModelId());
         }
         return null;
+    }
+
+    @Nullable
+    static ResourceLocation requestedTexture(EntityLivingBase entity) {
+        var override = NPCData.getData(entity);
+        if (isComplete(override)) return override.getTextureId();
+        var info = playerModelInfo(entity);
+        return isComplete(info) ? info.getSelectTexture() : null;
     }
 
     /**

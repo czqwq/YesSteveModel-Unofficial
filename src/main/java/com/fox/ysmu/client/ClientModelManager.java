@@ -663,7 +663,7 @@ public class ClientModelManager {
             return true;
         }
         ResourceLocation id = new ResourceLocation(ysmu.MODID, BUILT_IN_DEFAULT_MODEL);
-        return GEOMETRY_REQUESTED.containsKey(id) && PENDING_GEOMETRY.containsKey(id) && !GEOMETRY_FAILED.contains(id);
+        return GEOMETRY_REQUESTED.containsKey(id) && PENDING_GEOMETRY.containsKey(id) && !GEOMETRY_FAILED.containsKey(id);
     }
 
     /**
@@ -865,7 +865,7 @@ public class ClientModelManager {
      * is still the one the manager has now. A generation alone cannot see an in-round replacement.
      */
     private static final Map<ResourceLocation, Long> REGISTRATION_EPOCH = Maps.newConcurrentMap();
-    private static final Set<ResourceLocation> CATALOG_RELOAD_FAILED = ConcurrentHashMap.newKeySet();
+    private static final Map<ResourceLocation, Throwable> CATALOG_RELOAD_FAILED = new ConcurrentHashMap<>();
 
     /**
      * Per-cache-path lock shared with {@code OpenYsmModelSyncClient.writeCacheAtomically}. It makes the version
@@ -1082,7 +1082,7 @@ public class ClientModelManager {
     }
 
     static boolean catalogReloadFailedForTest(ResourceLocation modelId) {
-        return modelId != null && CATALOG_RELOAD_FAILED.contains(modelId);
+        return modelId != null && CATALOG_RELOAD_FAILED.containsKey(modelId);
     }
 
     static int catalogReloadCompletedForTest() {
@@ -1344,7 +1344,7 @@ public class ClientModelManager {
      * deterministic and a transient failure and quarantines the first. A failed model behaves from then on exactly
      * like one this client never received: it is drawn as the built-in default, with the default's texture.
      */
-    private static final Set<ResourceLocation> GEOMETRY_FAILED = ConcurrentHashMap.newKeySet();
+    private static final Map<ResourceLocation, Throwable> GEOMETRY_FAILED = new ConcurrentHashMap<>();
 
     /**
      * Whether the built-in fallback's resources are usable on this client: its geometry was installed and its own
@@ -1679,7 +1679,7 @@ public class ClientModelManager {
             ysmu.LOG.warn("Failed to install model {} eagerly; it is quarantined", modelId, failure);
             rollbackPublishedGeometry(built);
             discardBuiltGeometry(built);
-            refuseGeometry(modelId);
+            refuseGeometry(modelId, failure);
         }
     }
 
@@ -1694,7 +1694,7 @@ public class ClientModelManager {
         if (findMainGeometry(built, modelId) == null) {
             ysmu.LOG.warn("YSM client cannot draw the built-in default model: its main geometry could not be built");
             discardBuiltGeometry(built);
-            refuseGeometry(modelId);
+            refuseGeometry(modelId, new IllegalStateException("Missing main geometry for " + modelId));
             return;
         }
         for (BuiltGeo geo : built) {
@@ -1712,7 +1712,7 @@ public class ClientModelManager {
             ysmu.LOG
                 .warn("YSM client cannot draw the built-in default model: one of its textures could not be uploaded");
             rollbackPublishedGeometry(built);
-            refuseGeometry(modelId);
+            refuseGeometry(modelId, new IllegalStateException("Texture upload failed for " + modelId));
             return;
         }
         // The eager path is only used for a model that must be drawable immediately, so it is ready as soon as the
@@ -1743,7 +1743,7 @@ public class ClientModelManager {
             return true;
         }
         ResourceLocation baseId = MODELS.containsKey(id) ? id : ModelIdUtil.getParentModelId(id);
-        if (GEOMETRY_FAILED.contains(baseId)) {
+        if (GEOMETRY_FAILED.containsKey(baseId)) {
             return false;
         }
         if (isConnectionDeliveredModel(baseId)) {
@@ -1758,7 +1758,7 @@ public class ClientModelManager {
         if (CATALOG_CONTENT.containsKey(baseId) || GEOMETRY_READY.contains(baseId)) {
             return true;
         }
-        return CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.contains(baseId)
+        return CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.containsKey(baseId)
             && hasReloadableClientCache(baseId);
     }
 
@@ -1869,12 +1869,20 @@ public class ClientModelManager {
     }
 
     public static boolean previewFailed(ResourceLocation model) {
-        return GEOMETRY_FAILED.contains(model) || CATALOG_RELOAD_FAILED.contains(model);
+        return GEOMETRY_FAILED.containsKey(model) || CATALOG_RELOAD_FAILED.containsKey(model);
     }
 
     /** Whether this model's build failed, so it is treated as one this client never received. */
     public static boolean isGeometryFailed(@Nullable ResourceLocation id) {
-        return id != null && GEOMETRY_FAILED.contains(id);
+        return id != null && GEOMETRY_FAILED.containsKey(id);
+    }
+
+    /** EntityModelBinding.java:741-742. The refusal itself owns the cause until recovery or retirement. */
+    @Nullable
+    public static Throwable modelLoadFailure(@Nullable ResourceLocation id) {
+        if (id == null) return null;
+        Throwable failure = GEOMETRY_FAILED.get(id);
+        return failure != null ? failure : CATALOG_RELOAD_FAILED.get(id);
     }
 
     /**
@@ -1946,7 +1954,7 @@ public class ClientModelManager {
             }
             return true;
         }
-        if (GEOMETRY_FAILED.contains(id)) {
+        if (GEOMETRY_FAILED.containsKey(id)) {
             // Quarantined: answer "nothing to wait for" so the caller stops asking, and let its own cache lookup
             // decide what to draw. Answering false would make every frame request this model again, forever.
             return true;
@@ -1958,7 +1966,7 @@ public class ClientModelManager {
             if (data == null) {
                 if (OpenYsmModelSyncClient.isRemoteModel(baseId)) {
                     boolean hasCache = hasReloadableClientCache(baseId);
-                    if (CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.contains(baseId) && hasCache) {
+                    if (CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.containsKey(baseId) && hasCache) {
                         scheduleCatalogReload(baseId);
                         return false;
                     }
@@ -1969,7 +1977,7 @@ public class ClientModelManager {
                 // The reload marker alone is not enough: a disconnect can drop the file association that made the
                 // model reloadable (a remote payload had replaced the local one). Scheduling a task that cannot read
                 // its file would quarantine the id for the rest of the connection.
-                if (CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.contains(baseId)
+                if (CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.containsKey(baseId)
                     && hasReloadableClientCache(baseId)) {
                     scheduleCatalogReload(baseId);
                     return false;
@@ -1981,7 +1989,7 @@ public class ClientModelManager {
                 // Nothing to build for this payload; drop the catalog entry so the render path stops asking.
                 CATALOG_CONTENT.remove(baseId);
                 if (OpenYsmModelSyncClient.isRemoteModel(baseId)) {
-                    if (CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.contains(baseId)
+                    if (CATALOG_RELOADABLE.contains(baseId) && !CATALOG_RELOAD_FAILED.containsKey(baseId)
                         && hasReloadableClientCache(baseId)) {
                         scheduleCatalogReload(baseId);
                         return false;
@@ -2430,7 +2438,7 @@ public class ClientModelManager {
             // quarantined rather than retried. Upstream makes the same distinction and quarantines deterministic
             // failures; retrying here would re-parse the same input on every frame that draws the model. The payload
             // is passed along because this task may already have been superseded.
-            markGeometryFailed(modelId, data, generation);
+            markGeometryFailed(modelId, data, generation, failure);
         } finally {
             // ModelRenderTargetLoader.java:559-584. Until handoff, the worker owns every successful
             // sub-model, including one baked before a later part failed or the payload was replaced.
@@ -2626,7 +2634,7 @@ public class ClientModelManager {
                         // what it already installed rather than refusing a model whose geometry and tables are still
                         // there for the readers that do not ask the markers.
                         ysmu.LOG.warn("Failed to publish model {}; it is quarantined", built.modelId, failure);
-                        refuseGeometry(built.modelId);
+                        refuseGeometry(built.modelId, failure);
                     }
                 }
             } finally {
@@ -2705,7 +2713,8 @@ public class ClientModelManager {
                 "YSM client cannot draw model {}: its main geometry could not be built; it is quarantined",
                 built.modelId);
             discardBuiltGeometry(built.geometry);
-            markGeometryFailed(built.modelId, built.data, built.generation);
+            markGeometryFailed(built.modelId, built.data, built.generation,
+                new IllegalStateException("Missing main geometry for " + built.modelId));
             built.close();
             return;
         }
@@ -2834,7 +2843,7 @@ public class ClientModelManager {
                     ysmu.LOG.warn(
                         "YSM client cannot draw model {}: one of its textures could not be uploaded; it is quarantined",
                         built.modelId);
-                    refuseGeometry(built.modelId);
+                    refuseGeometry(built.modelId, new IllegalStateException("Texture upload failed for " + built.modelId));
                 } else {
                     // A replacement payload or a disconnect owns the id now. Its geometry and parked
                     // payload are independent of the retired candidate.
@@ -3126,21 +3135,22 @@ public class ClientModelManager {
      * holds, so the render path substitutes the built-in default instead of drawing geometry left over from an
      * earlier connection.
      */
-    private static void markGeometryFailed(ResourceLocation modelId, ModelData data, long generation) {
+    private static void markGeometryFailed(ResourceLocation modelId, ModelData data, long generation,
+        Throwable failure) {
         synchronized (GEOMETRY_STATE_LOCK) {
             // Only the payload currently parked for this id may be refused, and the test and the removal have to be
             // one step: a loader task outlives the registration that queued it, so if a newer payload replaced these
             // bytes in between, the check would pass and the removal would evict the newer payload and mark a live
             // model dead - for the rest of the connection, since a refused id is never requested again.
             if (!isBuildCurrent(modelId, data, generation)) return;
-            refuseGeometryLocked(modelId);
+            refuseGeometryLocked(modelId, failure);
         }
     }
 
     /** Refuses a model unconditionally; for the eager path, which has no loader task that could have gone stale. */
-    private static void refuseGeometry(ResourceLocation modelId) {
+    private static void refuseGeometry(ResourceLocation modelId, Throwable failure) {
         synchronized (GEOMETRY_STATE_LOCK) {
-            refuseGeometryLocked(modelId);
+            refuseGeometryLocked(modelId, failure);
         }
     }
 
@@ -3153,6 +3163,12 @@ public class ClientModelManager {
     /** Rejects the currently installed identity after its Molang execution failed, if it is still the same content. */
     public static RuntimeModelFailureResult failRuntimeModel(ResourceLocation modelId, String expectedIdentity,
         long expectedRegistrationEpoch) {
+        return failRuntimeModel(modelId, expectedIdentity, expectedRegistrationEpoch,
+            new IllegalStateException("Runtime failure for " + modelId));
+    }
+
+    public static RuntimeModelFailureResult failRuntimeModel(ResourceLocation modelId, String expectedIdentity,
+        long expectedRegistrationEpoch, Throwable failure) {
         if (modelId == null || expectedIdentity == null || expectedRegistrationEpoch < 0L)
             return RuntimeModelFailureResult.STALE;
         // Runtime targets carry the model id itself, while geometry callers may carry main/arm sub-model ids. Do not
@@ -3166,16 +3182,16 @@ public class ClientModelManager {
                 // Upstream's EntityModelBinding keeps the intrinsic default fatal in failExpression:426-434. The
                 // 1.7 host can return control to vanilla when its required fallback becomes unavailable, so retire
                 // that fallback through the same refusal path used for a malformed default model.
-                refuseGeometryLocked(modelId);
+                refuseGeometryLocked(modelId, failure);
                 return RuntimeModelFailureResult.FALLBACK_UNAVAILABLE;
             }
-            refuseGeometryLocked(modelId);
+            refuseGeometryLocked(modelId, failure);
             return RuntimeModelFailureResult.REJECTED;
         }
     }
 
     /** Body of the refusal paths; callers hold {@link #GEOMETRY_STATE_LOCK}. */
-    private static void refuseGeometryLocked(ResourceLocation modelId) {
+    private static void refuseGeometryLocked(ResourceLocation modelId, Throwable failure) {
         if (isDefaultModelId(modelId)) {
             // The fallback itself failed: whatever was installed is rolled back with the same refusal, so no render
             // path may keep assuming it can fall back on it. See #isFallbackAvailable.
@@ -3189,7 +3205,7 @@ public class ClientModelManager {
         com.fox.ysmu.client.render.ModelFailureNotifier
             .report(modelId, com.fox.ysmu.client.render.ModelFailureNotifier.Outcome.FALLBACK);
         for (ResourceLocation id : allIdsOf(modelId)) {
-            GEOMETRY_FAILED.add(id);
+            GEOMETRY_FAILED.put(id, failure);
             // A refusal supersedes a publish: leaving the ready marker set would make the id report itself published
             // while it also reports itself refused, which is the one combination no reader expects.
             GEOMETRY_READY.remove(id);
@@ -3938,7 +3954,7 @@ public class ClientModelManager {
             }
             if (findMainGeometry(built, id) == null) {
                 discardBuiltGeometry(built);
-                refuseGeometry(id);
+                refuseGeometry(id, new IllegalStateException("Missing main geometry for " + id));
                 return;
             }
             for (BuiltGeo geo : built) {
@@ -5466,7 +5482,7 @@ public class ClientModelManager {
         synchronized (GEOMETRY_STATE_LOCK) {
             if (generation != SYNC_GENERATION || registrationEpoch(cacheKey) != epoch
                 || !CATALOG_RELOADABLE.contains(modelId)
-                || CATALOG_RELOAD_FAILED.contains(modelId)
+                || CATALOG_RELOAD_FAILED.containsKey(modelId)
                 || !cachePath.equals(CACHED_MODEL_MD5.get(cacheKey))) {
                 return;
             }
@@ -5485,7 +5501,7 @@ public class ClientModelManager {
                 if (current) {
                     // Submission rejection is terminal for this connection: leaving the id retryable would make the
                     // render path resubmit every frame. A new payload or a reconnect clears the failure set.
-                    CATALOG_RELOAD_FAILED.add(modelId);
+                    CATALOG_RELOAD_FAILED.put(modelId, rejected);
                 }
                 CATALOG_RELOADING.remove(modelId, task);
             }
@@ -5552,7 +5568,8 @@ public class ClientModelManager {
                         CATALOG_RELOAD_FAILED.remove(modelId);
                         published = true;
                     } else {
-                        CATALOG_RELOAD_FAILED.add(modelId);
+                        CATALOG_RELOAD_FAILED.put(modelId, failure != null ? failure
+                            : new IllegalStateException("Cannot reload catalog content for " + modelId));
                     }
                 }
                 // remove(key, value) keeps a newer round's marker for the same id intact.
@@ -5575,7 +5592,7 @@ public class ClientModelManager {
             // Drop the unreadable cache entry instead: that is the durable signal the next round reads as a cache miss.
             // An Error (OOM, linkage) says nothing about the file's content, so a transient environment failure keeps
             // it for the next round's normal sidecar path instead of forcing a re-download.
-            if (task.generation == SYNC_GENERATION && CATALOG_RELOAD_FAILED.contains(modelId)
+            if (task.generation == SYNC_GENERATION && CATALOG_RELOAD_FAILED.containsKey(modelId)
                 && (failure == null || !(failure instanceof Error))) {
                 invalidateClientCacheFile(modelId, task);
             }

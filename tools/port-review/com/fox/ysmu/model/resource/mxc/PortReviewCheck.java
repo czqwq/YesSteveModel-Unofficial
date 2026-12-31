@@ -28,6 +28,7 @@ import com.fox.ysmu.model.format.YsmFormat;
 import com.fox.ysmu.model.format.ZipModelFormat;
 import com.fox.ysmu.model.resource.GeometryParseCheck;
 import com.fox.ysmu.client.render.PhysicsHistoryCheck;
+import com.fox.ysmu.client.renderer.ModelQueryCheck;
 import com.fox.ysmu.model.resource.LegacyArrow;
 import com.fox.ysmu.model.resource.RawYsmModelAdapter;
 import com.fox.ysmu.model.resource.YSMFolderDeserializer;
@@ -168,6 +169,7 @@ public final class PortReviewCheck {
         expectFailure(() -> MixelMessage.utf8(new byte[]{(byte) 0xc0}), "invalid protobuf UTF-8 rejected");
         GeometryParseCheck.run();
         PhysicsHistoryCheck.run();
+        ModelQueryCheck.run();
         var argsWithSpaces = PhysicsDebug.arguments(new String[] {"physics", "select", "pair", "\"one", "two\"", "'0'"});
         check(argsWithSpaces.length == 5 && argsWithSpaces[3].equals("\"one two\"") && argsWithSpaces[4].equals("'0'"),
             "quoted physics names");

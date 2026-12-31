@@ -198,7 +198,7 @@ public final class AnimatableEntity<E extends Entity> {
                     failure.modelId(),
                     failure.modelHash()
                         .toString(),
-                    failure.registrationEpoch());
+                    failure.registrationEpoch(), failure);
             if (result == ClientModelManager.RuntimeModelFailureResult.STALE) return;
             ysmu.LOG.error(
                 "Molang extension {} failed for model {} ({}){}",
