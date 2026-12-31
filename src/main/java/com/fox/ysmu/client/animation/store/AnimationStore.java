@@ -82,6 +82,47 @@ import software.bernie.geckolib3.file.AnimationFile;
  */
 public final class AnimationStore implements AutoCloseable {
 
+    /** YSM AnimationStore.java:724-801. Stable lookup handle without the owner's close operation. */
+    public final class View {
+
+        private View() {}
+
+        public Animation get(String name) {
+            return AnimationStore.this.get(name);
+        }
+
+        public Animation getOrDefault(String name, Animation fallback) {
+            var value = get(name);
+            return value == null ? fallback : value;
+        }
+
+        public AnimationResolution resolve(String name) {
+            return AnimationStore.this.resolve(name);
+        }
+
+        public boolean containsKey(String name) {
+            return contains(name);
+        }
+
+        public Set<String> keySet() {
+            return names();
+        }
+
+        public int size() {
+            return keySet().size();
+        }
+
+        public boolean isEmpty() {
+            return keySet().isEmpty();
+        }
+    }
+
+    private final View view = new View();
+
+    public View view() {
+        return view;
+    }
+
     /** RenderTargetExpressionModule.java:84-86,215-216. The 1.7 binder learns warnings lazily, one clip at a time. */
     public record ExpressionWarning(String modelPath, String sourceLocation, String detail) {}
 

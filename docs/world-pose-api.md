@@ -37,3 +37,31 @@ public final class HeadPosition {
 上游 dev/1.20 的 `9f11443f` 中，`client/entity/EntityRenderOutputs.java:50-62` 读取当前安装最后完成的主输出，`client/entity/PlayerPoses.java:204-221` 在提取时合并物理增量，`natives/render/BonePoseView.java:12-25,54-94` 规定借用和矩阵复制方式，`expression/host/builtin/ModelBuiltins.java:77-108` 使用该输出计算 MoLang 绝对枢轴。
 
 1.7.10 的世界、HUD 与 GUI 共享活动骨架。会话分别保留应用代码偏移前的恢复快照和完成取样后的骨骼值。查询时按需计算所需父链。独立展示和带有 HUD 专用头部角度的共享纸娃娃绘制均不覆盖最终 WORLD 输出。
+
+## 载具与弹射物
+
+持有普通 `Entity` 时调用 `EntityModelRenderApi.previousModelState(entity)`。玩家走原有重载，载具与弹射物从当前替换会话读取。首次完整采样之前、实体退场后、几何已被替换或动画库已关闭时返回 `null`。阴影绘制不会覆盖 WORLD 姿态。它与玩家视图遵循同一借用规则。
+
+## 区分请求、安装和绘制
+
+在客户端主线程查询已跟踪的玩家或 NPC。下面的方法位于 `EntityModelRenderApi`。查询不会发起绘制或加载。
+
+| 要判断的问题 | 方法 |
+| --- | --- |
+| 目前装的是哪个模型 | `getInstalledModelId(entity)`，没有安装时返回 `null` |
+| 当前安装是否符合请求 | `getInstallationRelation(entity)` 返回 `MATCHING`、保留旧模型的 `RETAINED`、内置替代的 `DEFAULT_SUBSTITUTE` 或未安装的 `UNBOUND` |
+| 为什么没切到新模型 | `getSelectionBlockReason(entity)`，若为 `FAILED` 可查 `modelLoadFailure(entity)` |
+| 能否用当前安装做准备 | `getPreparationBlockReason(entity, ctx)`，旧模型可继续绘制时可以为 `NONE` |
+| 当前事件数据是否仍属于该实体 | `canConsume(entity, data, ctx)`，需要原因时用 `getConsumptionBlockReason(entity, data, ctx)` |
+
+`RenderModelEvent` 和 `RenderLayerEvent` 的 `renderData()` 在回调中提供宿主 `owner`、安装标识 `installation`、动画输入 `animationData`、物理样本标识 `physicsSample` 和物理根 `physicsRoot`。两个标识只比较对象身份。外部自行构造的事件可能没有这些数据。退出事件后不要保留活动模型或动画输入。
+
+`ctx.isWorldBody()` 判断世界身体通道。`ctx.observesWorldPhysics()` 允许世界、阴影及符合条件的离屏绘制读取物理根。只有实际应用了物理增量且本帧有对应变换时才提供根。沿用上次样本的帧可能只有样本标识。根的 `x/y/z` 是解算器的世界坐标，`offsetX/Y/Z` 为应用座位前的局部偏移。1.7.10 用独立的座位矩阵副本表示 `riderPose()`。
+
+## 组件回调
+
+在组件评估期间用 `AnimatableEntity.getBone(pooledName)` 借用当前工作骨骼。回调结束后查询返回 `null`。跨帧读取仍使用上面的 WORLD 接口。`getLoadedGeoModel()` 返回本移植的共享几何，扩展应将它视为只读资源。`animationResolutionSource()` 根据身体或第一人称手臂选择动画库。`resolveAnimation(name)` 返回片段及 `fallback`、`cacheable` 标志。`getAnimationControllerData(name)` 使用完整控制器名，初始状态和状态表使用字符串池编号，条件保留解释器所用的表达式文本。
+
+`AnimationEvent` 的 `getEntityTickCount()` 和 `getRequestedPartialTick()` 描述输入，`getPartialTick()` 返回实际插值，`getRenderTicks()` 在评估时跟随动画时钟。旧构造器仍可调用，未提供实体时钟时计数从零开始。
+
+上述接口依据同一上游的 `AnimatableEntity.java:237-275,301-303,632-693,1075-1086`、`EntityModelBinding.java:712-733`、`EntityRenderOutputs.java:116-129`、`EntityAnimation.java:201-248,341`、`PlayerPhysicsSession.java:228-237` 及 `geckolib3/geo/GeoRenderData.java:14-41`。

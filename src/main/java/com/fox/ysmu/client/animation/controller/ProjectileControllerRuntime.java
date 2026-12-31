@@ -16,6 +16,8 @@ import net.minecraft.util.ResourceLocation;
 
 import org.apache.commons.lang3.StringUtils;
 
+import com.fox.ysmu.api.rendering.BonePoseView;
+import com.fox.ysmu.client.render.WorldPose;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.AnimationEntry;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.Controller;
@@ -45,9 +47,6 @@ import software.bernie.geckolib3.core.molang.MolangActionPermission;
 import software.bernie.geckolib3.core.molang.MolangParser;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.core.molang.expressions.MolangExpression;
-import com.fox.ysmu.api.rendering.BonePoseView;
-import com.fox.ysmu.client.render.WorldPose;
-
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 

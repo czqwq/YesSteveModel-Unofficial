@@ -5,16 +5,18 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.TreeMap;
 
+import net.minecraft.entity.EntityLivingBase;
+
 import org.joml.Matrix4f;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.api.rendering.Bone;
 
-import software.bernie.geckolib3.geo.IGeoRenderer;
-import net.minecraft.entity.EntityLivingBase;
+import com.fox.ysmu.client.render.AppliedModelRegistry;
 
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
+import software.bernie.geckolib3.geo.IGeoRenderer;
 import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
@@ -33,6 +35,7 @@ final class DrawBones implements AutoCloseable {
     private final boolean renderLayersFirst;
     private final RenderContext ctx;
     private final EntityLivingBase target;
+    private final Object installation;
     private final AnimationEvent<?> predicate;
     private GeoRenderData renderData;
     private Map<String, Bone> bones;
@@ -46,6 +49,8 @@ final class DrawBones implements AutoCloseable {
     DrawBones(GeoModel model, float width, float height, YsmRenderType type, boolean renderLayersFirst,
         RenderContext ctx, EntityLivingBase target, AnimationEvent<?> predicate) {
         this.target = target;
+        // Capture before the first listener. A nested draw can replace the binding before renderData() is read.
+        this.installation = target == null || predicate == null ? null : AppliedModelRegistry.installed(target, model);
         this.predicate = predicate;
         this.model = model;
         this.type = type;
@@ -100,7 +105,7 @@ final class DrawBones implements AutoCloseable {
     GeoRenderData renderData(float partialTicks) {
         checkOpen();
         if (renderData == null) {
-            renderData = new GeoRenderData(this, width, height, partialTicks, type, renderLayersFirst, ctx, target, model, predicate);
+            renderData = new GeoRenderData(this, width, height, partialTicks, type, renderLayersFirst, ctx, target, installation, predicate);
         }
         return renderData;
     }

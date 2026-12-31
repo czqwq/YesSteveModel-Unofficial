@@ -16,6 +16,7 @@ import com.fox.ysmu.api.molang.DeclarationSchema.Member;
 import com.fox.ysmu.api.molang.DeclarationSchema.Value;
 import com.fox.ysmu.client.animation.store.AnimationStore;
 import com.fox.ysmu.client.entity.AnimatableEntity;
+import com.fox.ysmu.client.renderer.ModelQueryCheck;
 import com.fox.ysmu.expression.host.ComponentLifecycleException.Phase;
 import com.fox.ysmu.expression.host.SubjectSample.Control;
 import com.fox.ysmu.expression.host.builtin.ControllerPredicateBuiltins;
@@ -24,7 +25,10 @@ import com.fox.ysmu.model.resource.client.ModelRenderTarget;
 
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.core.manager.AnimationData;
+import software.bernie.geckolib3.core.molang.MolangStringPool;
+import software.bernie.geckolib3.core.processor.AnimationProcessor;
 import software.bernie.geckolib3.geo.RenderContext;
+import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.model.provider.data.EntityModelData;
 
 /** Detached hooks exercise owner lifetime and cleanup. The extension review tests the actual generated adapters. */
@@ -133,7 +137,15 @@ public final class ProviderLifecycleCheck {
         var store = AnimationStore.eager(Map.of());
         var first = target(store, "one");
         check(DeclarationComponentScope.current() == null, "outside owner window");
-        owner.evaluate(host, first, event, true, () -> {
+        var processor = new AnimationProcessor<>(null);
+        var bone = new GeoBone();
+        bone.name = "probe";
+        processor.registerModelRenderer(bone);
+        int pooled = MolangStringPool.intern("probe");
+        check(owner.getBone(pooled) == null && !owner.resolveAnimation("missing").cacheable(), "before installation");
+        owner.evaluate(host, first, event, true, processor, () -> {
+            check(owner.getBone(pooled) == bone && owner.animationResolutionSource() == store.view(), "bound queries");
+            check(owner.resolveAnimation("missing").cacheable(), "stable absence on bound store");
             var scope = DeclarationComponentScope.current();
             check(scope.owner() == owner && scope.subject() == subject && scope.event() == event, "borrowed inputs");
             check(owner.exactComponent(First.class).isPresent()
@@ -151,6 +163,8 @@ public final class ProviderLifecycleCheck {
         check(calls.equals(List.of("a.target", "b.target", "a.begin", "b.begin",
             "a.tick:10/10", "b.tick:10/10", "a.update:10.375/10.375", "b.update:10.375/10.375",
             "b.end", "a.end")), "first round lifecycle " + calls);
+        check(owner.getBone(pooled) == null, "released processor");
+        ModelQueryCheck.eventAndReplacement();
         var provider = owner.exactComponent(First.class).orElseThrow();
         check(DeclarationComponentScope.current() == null, "successful cleanup");
         var published = publication.ysm$subjectSample();

@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,6 +40,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import software.bernie.geckolib3.core.builder.Animation;
+import software.bernie.geckolib3.core.builder.controller.AnimationControllerData;
+import software.bernie.geckolib3.core.molang.MolangStringPool;
 import software.bernie.geckolib3.core.controller.BlendTransition;
 import software.bernie.geckolib3.core.manager.AnimationData;
 
@@ -134,6 +137,28 @@ public final class OpenYsmAnimationControllerRegistry {
         // radio silently did nothing and the parts stayed visible.
         synthesizeImplicitParallelControllers(set, animationId, animationNames, store);
         return new Prepared(set, fileCount);
+    }
+
+    /** CustomHumanoidEntity.java:230-232, CustomFirstPersonArmEntity.java:164-166. */
+    public static AnimationControllerData controllerData(ResourceLocation animationId, String name) {
+        if (animationId == null || name == null) return null;
+        var set = get(AnimationDomain.controllerSetId(animationId));
+        var controller = set == null ? null : set.controllers.get(name);
+        if (controller == null || controller.implicitParallel) return null;
+        var states = new LinkedHashMap<Integer, AnimationControllerData.State>();
+        for (var state : controller.states.values()) {
+            int id = MolangStringPool.intern(state.name);
+            var animations = new ArrayList<AnimationControllerData.Entry>();
+            for (var entry : state.animations)
+                animations.add(new AnimationControllerData.Entry(entry.animationName, entry.condition));
+            var transitions = new ArrayList<AnimationControllerData.Transition>();
+            for (var step : state.transitions)
+                transitions.add(new AnimationControllerData.Transition(
+                    MolangStringPool.intern(step.targetState), step.condition));
+            states.put(id, new AnimationControllerData.State(state.name, id, animations, transitions,
+                state.soundEffects, state.onEntry, state.onExit, state.blendTransition, state.blendViaShortestPath));
+        }
+        return new AnimationControllerData(MolangStringPool.intern(controller.initialState), states);
     }
 
     static ControllerSet get(ResourceLocation animationId) {

@@ -105,6 +105,10 @@ public final class EntityModelRenderApi {
             : InstallationRelation.RETAINED;
     }
 
+    public static boolean hasInstalledModel(EntityLivingBase entity) {
+        return installed(entity) != null;
+    }
+
     public static boolean hasMatchingInstallation(EntityLivingBase entity) {
         return getInstallationRelation(entity) == InstallationRelation.MATCHING;
     }

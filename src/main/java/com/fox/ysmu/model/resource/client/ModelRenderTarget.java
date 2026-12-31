@@ -112,6 +112,11 @@ public final class ModelRenderTarget {
         return "player";
     }
 
+    @Nullable
+    public GeoModel geometry() {
+        return geometry;
+    }
+
     public AnimationStore animationStore() {
         return main;
     }

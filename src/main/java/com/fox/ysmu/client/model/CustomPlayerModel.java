@@ -339,6 +339,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
                     target,
                     event,
                     advance,
+                    getAnimationProcessor(),
                     () -> evaluateBody(animatable, instanceId, event, manager, sync, data, slots, source, pass));
                 return;
             }

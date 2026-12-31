@@ -675,9 +675,11 @@ public final class RenderUtil {
                     entity,
                     0,
                     0,
-                    partialTicks,
+                    partialTicks == 1F ? Minecraft.getMinecraft().timer.renderPartialTicks : partialTicks,
                     false,
-                    Collections.emptyList());
+                    Collections.emptyList(),
+                    (int) entity.getFactory().getOrCreateAnimationData(entity.hashCode()).tick,
+                    partialTicks);
                 // The pass this frame belongs to, attached to the event the way the engine's own renderer attaches
                 // it to the events it builds (CustomPlayerRenderer#buildAnimationEvent). The bracket the caller
                 // opened is what says which pass this is - the inventory pass for the two GUI callers, the paper

@@ -60,7 +60,12 @@ public final class AppliedModelRegistry {
 
     /** Applied records by tracked entity id, plus the timestamp of the last write (see {@link #retainAll}). */
     private record Installed(Applied applied, ModelTargetRetention.Binding binding,
-        WeakReference<EntityLivingBase> owner, WeakReference<GeoModel> geometry) {}
+        WeakReference<EntityLivingBase> owner, WeakReference<GeoModel> geometry) {
+
+        boolean owns(EntityLivingBase entity) {
+            return owner == null ? entity == null : entity != null && owner.get() == entity;
+        }
+    }
 
     private static final Map<Integer, Installed> APPLIED = new ConcurrentHashMap<>();
     private static final Map<Integer, Long> TOUCHED = new ConcurrentHashMap<>();
@@ -129,9 +134,9 @@ public final class AppliedModelRegistry {
         if (previous == null || !previous.mainModelId()
             .equals(mainModelId)
             || !previous.textureId()
-                .equals(textureId) || installed.owner().get() != owner || installed.geometry().get() != model) {
+                .equals(textureId) || !installed.owns(owner) || installed.geometry().get() != model) {
             APPLIED.put(entityId, new Installed(new Applied(mainModelId, textureId), binding,
-                new WeakReference<>(owner), new WeakReference<>(model)));
+                owner == null ? null : new WeakReference<>(owner), new WeakReference<>(model)));
         }
         long now = System.currentTimeMillis();
         Long lastTouched = TOUCHED.get(entityId);
@@ -163,15 +168,15 @@ public final class AppliedModelRegistry {
         if (entity == null) return null;
         var current = APPLIED.get(entity.getEntityId());
         if (current == null) return null;
-        var owner = current.owner().get();
-        return owner == null || owner == entity ? current.applied() : null;
+        return current.owner() == null || current.owner().get() == entity ? current.applied() : null;
     }
 
     /** A cached id may now refer to a different entity or a different generation of the same geometry. */
     @Nullable
     public static Applied installed(EntityLivingBase entity, GeoModel model) {
         var current = APPLIED.get(entity.getEntityId());
-        return current != null && current.owner().get() == entity && model != null && current.geometry().get() == model
+        return current != null && current.owns(entity)
+            && model != null && current.geometry().get() == model
             ? current.applied() : null;
     }
 

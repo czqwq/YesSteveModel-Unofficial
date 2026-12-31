@@ -10,6 +10,10 @@ import net.minecraft.util.ResourceLocation;
 import org.jetbrains.annotations.Nullable;
 
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.animation.controller.OpenYsmAnimationControllerRegistry;
+import com.fox.ysmu.client.animation.store.AnimationResolution;
+import com.fox.ysmu.client.animation.store.AnimationStore;
+import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.expression.host.ComponentLifecycleException;
 import com.fox.ysmu.expression.host.DeclarationComponentScope;
 import com.fox.ysmu.expression.host.ExpressionHost;
@@ -22,7 +26,11 @@ import com.fox.ysmu.model.resource.client.ModelRenderTarget;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.core.builder.Animation;
+import software.bernie.geckolib3.core.builder.controller.AnimationControllerData;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
+import software.bernie.geckolib3.core.processor.AnimationProcessor;
+import software.bernie.geckolib3.core.processor.BoneView;
+import software.bernie.geckolib3.geo.render.built.GeoModel;
 
 /**
  * Persistent declaration owner. The 1.7 renderer itself is shared across players, so AnimationData owns this
@@ -36,6 +44,7 @@ public final class AnimatableEntity<E extends Entity> {
     private final SubjectSample.Draft draft = new SubjectSample.Draft();
     private final PositionComponent position;
     private ModelRenderTarget target;
+    private AnimationProcessor<?> processor;
     private ExpressionHost host;
     private DeclarationComponentScope components;
     private boolean sampled;
@@ -104,9 +113,39 @@ public final class AnimatableEntity<E extends Entity> {
 
     @Nullable
     public Animation getAnimation(String name) {
-        if (target == null) return null;
+        var source = animationResolutionSource();
+        return source == null ? null : source.get(name);
+    }
+
+    /** YSM AnimatableEntity.java:247-255,301-303,571-575. */
+    @Nullable
+    public AnimationStore.View animationResolutionSource() {
+        if (!hasInstalledModel()) return null;
         var store = firstPerson ? target.armAnimationStoreOrNull() : target.animationStore();
-        return store == null || store.isClosed() ? null : store.get(name);
+        return store == null || store.isClosed() ? null : store.view();
+    }
+
+    public AnimationResolution resolveAnimation(String name) {
+        var source = animationResolutionSource();
+        return source == null ? new AnimationResolution(getAnimation(name), false, false) : source.resolve(name);
+    }
+
+    @Nullable
+    public AnimationControllerData getAnimationControllerData(String name) {
+        if (!hasInstalledModel() || target.modelId() == null) return null;
+        var id = firstPerson ? ModelIdUtil.getArmId(target.modelId()) : ModelIdUtil.getMainId(target.modelId());
+        return OpenYsmAnimationControllerRegistry.controllerData(id, name);
+    }
+
+    @Nullable
+    public GeoModel getLoadedGeoModel() {
+        return hasInstalledModel() ? target.geometry() : null;
+    }
+
+    /** The shared 1.7 processor may represent a different entity immediately after evaluation. */
+    @Nullable
+    public BoneView getBone(int pooledName) {
+        return processor == null || !hasInstalledModel() ? null : processor.getBone(pooledName);
     }
 
     public <T> Optional<T> exactComponent(Class<T> type) {
@@ -115,11 +154,7 @@ public final class AnimatableEntity<E extends Entity> {
 
     public boolean publishes(AnimationEvent<?> event) {
         var pass = event.getRenderContext();
-        return !preview && !firstPerson
-            && !pass.firstPersonMod()
-            && !pass.paperDoll()
-            && !pass.inventory()
-            && !pass.irisShadow();
+        return !preview && !firstPerson && pass.isWorldBody();
     }
 
     public void retire() {
@@ -137,6 +172,22 @@ public final class AnimatableEntity<E extends Entity> {
 
     /** AnimationSession.java:54-119. A compatible change rebinds resources on the existing component set. */
     public void evaluate(ExpressionHost host, ModelRenderTarget next, AnimationEvent<?> event, boolean advance,
+        Runnable body) {
+        evaluate(host, next, event, advance, null, body);
+    }
+
+    public void evaluate(ExpressionHost host, ModelRenderTarget next, AnimationEvent<?> event, boolean advance,
+        AnimationProcessor<?> active, Runnable body) {
+        var outer = processor;
+        processor = active;
+        try {
+            evaluateBound(host, next, event, advance, body);
+        } finally {
+            processor = outer;
+        }
+    }
+
+    private void evaluateBound(ExpressionHost host, ModelRenderTarget next, AnimationEvent<?> event, boolean advance,
         Runnable body) {
         try {
             if (this.host != host || target == null || !target.isStateCompatible(next)) {

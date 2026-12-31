@@ -14,6 +14,11 @@ public final class RenderControllerCheck {
         OpenYsmAnimationControllerRegistry.register(id, List.of(json));
         var controllers = OpenYsmAnimationControllerRegistry.get(id).controllers;
         var state = controllers.get("test").getInitialState();
+        var data = OpenYsmAnimationControllerRegistry.controllerData(id, "test");
+        var initial = data.states().get(data.initialState());
+        if (!"default".equals(initial.name()) || initial.animations().size() != 2
+            || !"r.before".equals(initial.transitions().get(0).condition()) || !entry.equals(initial.onEntry()))
+            throw new AssertionError("component controller view");
         if (state == null || !"default".equals(state.name) || !entry.equals(state.onEntry) || !exit.equals(state.onExit)
             || state.animations.size() != 2 || state.transitions.size() != 2
             || !"r.first".equals(state.animations.get(0).condition)
