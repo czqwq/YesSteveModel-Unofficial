@@ -45,14 +45,18 @@ public final class EntityModelRenderApi {
         Minecraft client = Minecraft.getMinecraft();
         if (client == null) return null;
         if (!client.func_152345_ab()) throw new IllegalStateException("WORLD pose requires the client thread");
-        if (player == null || player.isDead || client.theWorld == null || player.worldObj != client.theWorld
+        if (player == null || player.isDead
+            || client.theWorld == null
+            || player.worldObj != client.theWorld
             || player != client.thePlayer && client.theWorld.getEntityByID(player.getEntityId()) != player) return null;
         var renderer = ClientProxy.getInstance();
         var applied = AppliedModelRegistry.applied(player);
         if (renderer == null || applied == null) return null;
         var session = renderer.installedSession(player, applied.mainModelId());
         if (session == null) return null;
-        var model = GeckoLibCache.getInstance().getGeoModels().get(applied.mainModelId());
+        var model = GeckoLibCache.getInstance()
+            .getGeoModels()
+            .get(applied.mainModelId());
         return session.poses.previousModelState(player, model, applied.textureId());
     }
 

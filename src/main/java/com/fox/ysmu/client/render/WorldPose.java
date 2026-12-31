@@ -41,7 +41,8 @@ final class WorldPose {
 
     void extract() {
         invalidate();
-        for (int i = 0; i < bones.size(); i++) bones.get(i).capture();
+        for (int i = 0; i < bones.size(); i++) bones.get(i)
+            .capture();
         view = new View(this);
     }
 
@@ -60,7 +61,8 @@ final class WorldPose {
         if (current == null) return 0;
         int index = current.getBoneIndex(name);
         if (index < 0 || !current.hasPose(index)) return 0;
-        current.getPivot(index, pivot).mul(1f / 16);
+        current.getPivot(index, pivot)
+            .mul(1f / 16);
         bones.get(index).pose.transformPosition(pivot);
         if (!pivot.isFinite()) return 0;
         return (axis == 'x' ? -pivot.x : axis == 'y' ? pivot.y : pivot.z) * 16;

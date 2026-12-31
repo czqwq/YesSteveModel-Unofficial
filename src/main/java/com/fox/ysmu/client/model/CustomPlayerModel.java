@@ -290,7 +290,15 @@ public class CustomPlayerModel extends AnimatedGeoModel {
             }
         } else {
             try {
-                evaluateFresh(animatable, instanceId, animationEvent, manager, sync, null, null, null,
+                evaluateFresh(
+                    animatable,
+                    instanceId,
+                    animationEvent,
+                    manager,
+                    sync,
+                    null,
+                    null,
+                    null,
                     animationEvent.getRenderContext());
             } finally {
                 QueryDebugOutputFunction.clear();

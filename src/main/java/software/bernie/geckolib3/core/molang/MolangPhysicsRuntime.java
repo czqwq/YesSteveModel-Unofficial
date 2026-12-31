@@ -211,7 +211,14 @@ public final class MolangPhysicsRuntime {
         FrameContext previous = CURRENT.get();
         boolean previousDivZeroFallback = Operation.usesDivZeroFallback();
         setDivisionPolicy(modelId);
-        FrameContext context = new FrameContext(modelId, state, state.physics, null, null, previous, previousDivZeroFallback);
+        FrameContext context = new FrameContext(
+            modelId,
+            state,
+            state.physics,
+            null,
+            null,
+            previous,
+            previousDivZeroFallback);
         Scope scope = new PushedScope(context, CURRENT.get());
         CURRENT.set(context);
         return scope;
