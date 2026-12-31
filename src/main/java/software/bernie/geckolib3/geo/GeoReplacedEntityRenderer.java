@@ -268,13 +268,24 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
         // >85° 的值（远程玩家查询层自己另有一次 ±85 夹取，只盖住了查询名字，盖不住帧数据本身）。
         entityModelData.netHeadYaw = -MathHelper.clamp_float(netHeadYaw, -85.0F, 85.0F);
 
+        // EntityAnimation.java:201-248. Movement uses the requested tick, the event exposes both clocks.
+        entityModelData.rawHeadPitch = headPitch;
+        entityModelData.rawNetHeadYaw = netHeadYaw;
+        entityModelData.lerpBodyRot = f;
+        entityModelData.lerpedAge = entity.ticksExisted + partialTicks;
+        entityModelData.limbSwing = limbSwing;
+        entityModelData.limbSwingAmount = limbSwingAmount;
+        entityModelData.isMoving = !(limbSwingAmount > -0.15F && limbSwingAmount < 0.15F);
+        float actual = partialTicks == 1F ? Minecraft.getMinecraft().timer.renderPartialTicks : partialTicks;
         return new AnimationEvent<>(
             eventAnimatable,
             limbSwing,
             limbSwingAmount,
-            partialTicks,
-            !(limbSwingAmount > -0.15F && limbSwingAmount < 0.15F),
-            Collections.singletonList(entityModelData));
+            actual,
+            entityModelData.isMoving,
+            Collections.singletonList(entityModelData),
+            entity.ticksExisted,
+            partialTicks);
     }
 
     /**
@@ -331,7 +342,8 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             height,
             color.getColor(),
             layersFirst,
-            predicate.getRenderContext())) {
+            predicate.getRenderContext(),
+            predicate)) {
             boolean replaced = MinecraftForge.EVENT_BUS.post(event);
             if (!replaced) {
                 if (!canConsume(model, target, predicate.getAnimatable())) return false;
@@ -419,7 +431,8 @@ public abstract class GeoReplacedEntityRenderer<T extends IAnimatable> extends R
             height,
             type,
             layersFirst,
-            predicate.getRenderContext())) {
+            predicate.getRenderContext(),
+            predicate)) {
             if (MinecraftForge.EVENT_BUS.post(event)) return;
             for (GeoLayerRenderer layerRenderer : this.layerRenderers) {
                 if (!canConsume(model, entity, predicate.getAnimatable())) break;

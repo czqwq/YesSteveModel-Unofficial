@@ -19,7 +19,9 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
  * The 1.7 renderer restores its shared bones immediately after sampling. Copy their final local
  * values now and compose only requested paths, without replaying the animation or touching GL.
  */
-final class WorldPose {
+public final class WorldPose {
+
+    private final GeoModel model;
 
     private final Thread owner = Thread.currentThread();
     private final Map<String, Integer> indices = new HashMap<>();
@@ -27,7 +29,8 @@ final class WorldPose {
     private final Vector3f pivot = new Vector3f();
     private View view;
 
-    WorldPose(GeoModel model) {
+    public WorldPose(GeoModel model) {
+        this.model = model;
         for (GeoBone root : model.topLevelBones) add(root, -1);
     }
 
@@ -39,19 +42,23 @@ final class WorldPose {
         for (GeoBone child : bone.childBones) add(child, index);
     }
 
-    void extract() {
+    public boolean matches(GeoModel current) {
+        return model == current;
+    }
+
+    public void extract() {
         invalidate();
         for (int i = 0; i < bones.size(); i++) bones.get(i)
             .capture();
         view = new View(this);
     }
 
-    void invalidate() {
+    public void invalidate() {
         if (view != null) view.state = null;
         view = null;
     }
 
-    BonePoseView borrow() {
+    public BonePoseView borrow() {
         if (Thread.currentThread() != owner) throw new IllegalStateException("WORLD pose requires the client thread");
         return view;
     }

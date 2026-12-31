@@ -81,6 +81,7 @@ public abstract class AnimatedGeoModel<T extends IAnimatable> extends GeoModelPr
         }
 
         predicate.animationTick = seekTime;
+        predicate.renderTicks = (float) seekTime;
         preAnimationSetup(manager, predicate);
         // 上游把"这一帧是不是不可变"解析在 animatable 身上（AnimatableEntity:452-454 的 resolveRenderContext →
         // :456-461 的白名单），但它有两条声明路径，本仓两条都留：animatable 自己声明（本仓的

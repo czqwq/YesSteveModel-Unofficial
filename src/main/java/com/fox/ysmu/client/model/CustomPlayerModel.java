@@ -329,6 +329,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
                 // AnimatedGeoModel.java:48-51,68,83-84 initializes this clock immediately before setup. Hooks
                 // borrow the event one step earlier, so use that same clock, including its pause semantics.
                 event.animationTick = animationTime(manager);
+                event.renderTicks = (float) event.animationTick;
                 boolean advance = preview || arm
                     || source == PlayerPoses.Source.WORLD
                     || source == null && !event.getRenderContext()
@@ -448,6 +449,8 @@ public class CustomPlayerModel extends AnimatedGeoModel {
             eligible,
             GeckoLibCache.getInstance().parser,
             playback);
+        if (physicsPose == null) event.setPhysicsSample(null, null);
+        else event.setPhysicsSample(physicsPose.sampleIdentity(), physicsPose.renderRoot());
     }
 
     public void clearHeadPoseOffsets() {

@@ -3,15 +3,18 @@ package com.fox.ysmu.client.renderer;
 import javax.annotation.Nullable;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.api.rendering.BonePoseView;
+import com.fox.ysmu.api.rendering.event.GeoRenderData;
 import com.fox.ysmu.api.rendering.event.RenderModelEvent;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.ClientProxy;
+import com.fox.ysmu.client.animation.controller.ProjectileControllerRuntime;
 import com.fox.ysmu.client.model.CustomPlayerModel;
 import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.data.NPCData;
@@ -64,6 +67,13 @@ public final class EntityModelRenderApi {
             .getGeoModels()
             .get(applied.mainModelId());
         return session.poses.previousModelState(player, model, applied.textureId());
+    }
+
+    /** Same borrow contract for player bodies, replaced vehicles and projectiles. */
+    @Nullable
+    public static BonePoseView previousModelState(Entity entity) {
+        if (entity instanceof EntityPlayer player) return previousModelState(player);
+        return active(entity) ? ProjectileControllerRuntime.previousModelState(entity) : null;
     }
 
     public enum InstallationRelation {
@@ -121,7 +131,7 @@ public final class EntityModelRenderApi {
         return AppliedModelRegistry.installed(entity, GeckoLibCache.getInstance().getGeoModels().get(main));
     }
 
-    private static boolean active(EntityLivingBase entity) {
+    private static boolean active(Entity entity) {
         var mc = Minecraft.getMinecraft();
         if (mc == null) return false;
         if (!mc.func_152345_ab()) throw new IllegalStateException("Model queries require the client thread");
@@ -181,6 +191,19 @@ public final class EntityModelRenderApi {
         if (!isAssigned(entity)) return BlockReason.UNASSIGNED;
         if (!isPresentationAllowed(entity)) return BlockReason.RESTRICTED;
         return canPrepare(entity, context) ? BlockReason.NONE : getSelectionBlockReason(entity);
+    }
+
+    /** EntityRenderOutputs.java:116-129. This port lends the result only during the event. */
+    public static boolean canConsume(EntityLivingBase entity, GeoRenderData data, RenderContext context) {
+        return data != null && data.owner == entity && data.installation != null && data.ctx.equals(context)
+            && data.modelState.isValid() && canPrepare(entity, context) && data.installation == installed(entity);
+    }
+
+    public static BlockReason getConsumptionBlockReason(EntityLivingBase entity, GeoRenderData data,
+        RenderContext context) {
+        var reason = getPreparationBlockReason(entity, context);
+        if (reason != BlockReason.NONE) return reason;
+        return canConsume(entity, data, context) ? BlockReason.NONE : BlockReason.STALE_RESULT;
     }
 
     /** Whether the entity currently has a model override registered on this client. */

@@ -13,6 +13,7 @@ import com.fox.ysmu.api.rendering.YsmAnimationClip;
 import cpw.mods.fml.common.eventhandler.Cancelable;
 import cpw.mods.fml.common.eventhandler.Event;
 import software.bernie.geckolib3.core.util.Color;
+import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
@@ -47,10 +48,15 @@ public final class RenderModelEvent extends Event implements AutoCloseable {
 
     public RenderModelEvent(EntityLivingBase target, GeoModel model, YsmRenderType renderType, float partialTicks,
         float width, float height, int color, boolean renderLayersFirst, RenderContext ctx) {
+        this(target, model, renderType, partialTicks, width, height, color, renderLayersFirst, ctx, null);
+    }
+
+    public RenderModelEvent(EntityLivingBase target, GeoModel model, YsmRenderType renderType, float partialTicks,
+        float width, float height, int color, boolean renderLayersFirst, RenderContext ctx, AnimationEvent<?> predicate) {
         this.target = target;
         this.color = color;
         this.model = model;
-        this.draw = new DrawBones(model, width, height, renderType, renderLayersFirst, ctx);
+        this.draw = new DrawBones(model, width, height, renderType, renderLayersFirst, ctx, target, predicate);
         this.renderType = renderType;
         this.partialTicks = partialTicks;
     }

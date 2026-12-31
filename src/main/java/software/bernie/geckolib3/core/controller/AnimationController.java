@@ -1538,7 +1538,7 @@ public class AnimationController<T extends IAnimatable> {
                     event.getExtraData());
                 concurrentChildEvent = childEvent;
             }
-            childEvent.animationTick = event.animationTick;
+            childEvent.copyClock(event);
             // Each child used to get a fresh event, i.e. RenderContext.NONE; keep that (the children are engine
             // players, not a pass of their own).
             childEvent.setRenderContext(null);

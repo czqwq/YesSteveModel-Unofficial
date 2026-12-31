@@ -10,6 +10,7 @@ import com.fox.ysmu.api.rendering.Bone;
 
 import cpw.mods.fml.common.eventhandler.Cancelable;
 import cpw.mods.fml.common.eventhandler.Event;
+import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
@@ -64,9 +65,16 @@ public final class RenderLayerEvent extends Event implements AutoCloseable {
     public RenderLayerEvent(EntityLivingBase target, GeoModel model, float limbSwing, float limbSwingAmount,
         float partialTicks, float ageInTicks, float netHeadYaw, float headPitch, float width, float height,
         YsmRenderType type, boolean renderLayersFirst, RenderContext ctx) {
+        this(target, model, limbSwing, limbSwingAmount, partialTicks, ageInTicks, netHeadYaw, headPitch,
+            width, height, type, renderLayersFirst, ctx, null);
+    }
+
+    public RenderLayerEvent(EntityLivingBase target, GeoModel model, float limbSwing, float limbSwingAmount,
+        float partialTicks, float ageInTicks, float netHeadYaw, float headPitch, float width, float height,
+        YsmRenderType type, boolean renderLayersFirst, RenderContext ctx, AnimationEvent<?> predicate) {
         this.target = target;
         this.model = model;
-        this.draw = new DrawBones(model, width, height, type, renderLayersFirst, ctx);
+        this.draw = new DrawBones(model, width, height, type, renderLayersFirst, ctx, target, predicate);
         this.limbSwing = limbSwing;
         this.limbSwingAmount = limbSwingAmount;
         this.partialTicks = partialTicks;

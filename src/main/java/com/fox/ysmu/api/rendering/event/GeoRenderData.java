@@ -6,11 +6,18 @@ import java.util.function.Consumer;
 
 import javax.annotation.Nullable;
 
+import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.ResourceLocation;
 
 import org.joml.Matrix4f;
 
+import com.fox.ysmu.client.render.AppliedModelRegistry;
+
+import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
+import software.bernie.geckolib3.geo.PhysicsRenderRoot;
 import software.bernie.geckolib3.geo.RenderContext;
+import software.bernie.geckolib3.geo.render.built.GeoModel;
+import software.bernie.geckolib3.model.provider.data.EntityModelData;
 import software.bernie.geckolib3.geo.RiderPose;
 import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoLocator;
@@ -21,6 +28,12 @@ import software.bernie.geckolib3.geo.render.built.GeoLocator;
  */
 public final class GeoRenderData {
 
+    /** GeoRenderData.java:14-41. Identity tokens are compared by reference. */
+    public final Object owner;
+    public final Object installation;
+    public final Object physicsSample;
+    public final PhysicsRenderRoot physicsRoot;
+    public final EntityModelData animationData;
     public final GeoModelState modelState;
     /** Texture chosen for this body draw, including any renderer override. */
     @Nullable
@@ -32,7 +45,15 @@ public final class GeoRenderData {
     public final float partialTicks;
 
     GeoRenderData(DrawBones draw, float width, float height, float partialTicks, @Nullable YsmRenderType type,
-        boolean renderLayersFirst, RenderContext ctx) {
+        boolean renderLayersFirst, RenderContext ctx, EntityLivingBase target, GeoModel model,
+        AnimationEvent<?> predicate) {
+        this.owner = target;
+        this.installation = target == null || predicate == null ? null : AppliedModelRegistry.installed(target, model);
+        this.physicsSample = predicate == null ? null : predicate.physicsSample();
+        this.physicsRoot = predicate != null && ctx.observesWorldPhysics() ? predicate.physicsRoot() : null;
+        var extra = predicate == null ? null : predicate.getExtraData();
+        this.animationData = extra != null && !extra.isEmpty() && extra.get(0) instanceof EntityModelData data
+            ? data : null;
         this.modelState = new GeoModelState(draw, type != null && type.isBlend());
         this.texture = type == null ? null : type.getTexture();
         this.renderLayersFirst = renderLayersFirst;

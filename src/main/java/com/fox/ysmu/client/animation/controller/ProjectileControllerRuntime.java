@@ -45,6 +45,9 @@ import software.bernie.geckolib3.core.molang.MolangActionPermission;
 import software.bernie.geckolib3.core.molang.MolangParser;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.core.molang.expressions.MolangExpression;
+import com.fox.ysmu.api.rendering.BonePoseView;
+import com.fox.ysmu.client.render.WorldPose;
+
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
@@ -134,6 +137,7 @@ public final class ProjectileControllerRuntime {
         final AnimationStore store;
         final MolangPhysicsRuntime.SubEntityScope scope = new MolangPhysicsRuntime.SubEntityScope();
         final ReplacementPose history = new ReplacementPose();
+        WorldPose worldPose;
         final Map<String, RuntimeState> controllers = new HashMap<>();
         final Map<String, MolangExpression> programs = new HashMap<>();
         final List<Player> flatPlayers = new ArrayList<>();
@@ -150,8 +154,14 @@ public final class ProjectileControllerRuntime {
         void retire() {
             // Server disconnect may clear the model catalog off the client thread.
             var mc = Minecraft.getMinecraft();
-            if (mc != null && !mc.func_152345_ab()) mc.func_152344_a(() -> MolangSoundPlayback.releaseOwner(this));
-            else MolangSoundPlayback.releaseOwner(this);
+            if (mc != null && !mc.func_152345_ab()) mc.func_152344_a(this::release);
+            else release();
+        }
+
+        void release() {
+            if (worldPose != null) worldPose.invalidate();
+            worldPose = null;
+            MolangSoundPlayback.releaseOwner(this);
         }
     }
 
@@ -204,6 +214,15 @@ public final class ProjectileControllerRuntime {
         return new Frame(session, ageInTicks);
     }
 
+    /** EntityRenderOutputs.java:50-62. Both replacement renderers use the submodel id as their store key. */
+    public static BonePoseView previousModelState(Entity entity) {
+        var session = SESSIONS.get(entity.getEntityId());
+        if (session == null || session.entity != entity || session.worldPose == null || entity.isDead
+            || session.store == null || session.store.isClosed()) return null;
+        var current = GeckoLibCache.getInstance().getGeoModels().get(session.animId);
+        return session.worldPose.matches(current) ? session.worldPose.borrow() : null;
+    }
+
     /** ClientRootCommand.java:70-126. Ignore retired installations and recycled entity ids. */
     public record WatchTarget(ResourceLocation model, Set<String> controllers, boolean roaming) {}
 
@@ -252,6 +271,12 @@ public final class ProjectileControllerRuntime {
 
         public void applyPose(GeoModel model) {
             session.history.apply(model, session.store, poses, age);
+            if (session.entity == null || !MolangFrameContext.getRenderContext().isWorldBody()) return;
+            if (session.worldPose == null || !session.worldPose.matches(model)) {
+                if (session.worldPose != null) session.worldPose.invalidate();
+                session.worldPose = new WorldPose(model);
+            }
+            session.worldPose.extract();
         }
 
         ReplacementPose history() {

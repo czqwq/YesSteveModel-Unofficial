@@ -11,6 +11,7 @@ import com.fox.ysmu.nativebridge.NativePhysics;
 
 import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
+import software.bernie.geckolib3.geo.PhysicsRenderRoot;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 
 /**
@@ -18,6 +19,17 @@ import software.bernie.geckolib3.geo.render.built.GeoModel;
  * AnimatedGeoBone.java:9-17, world.cc:176-191,435-498 and model_state_impl.inc:170-180.
  */
 public final class PhysicsBonePose {
+
+    Object sample;
+    PhysicsRenderRoot root;
+
+    public Object sampleIdentity() {
+        return sample;
+    }
+
+    public PhysicsRenderRoot renderRoot() {
+        return root;
+    }
 
     private final GeoBone[] bones;
     private final float[] attributes;

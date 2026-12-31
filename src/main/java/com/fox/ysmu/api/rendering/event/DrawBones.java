@@ -12,6 +12,9 @@ import org.lwjgl.opengl.GL11;
 import com.fox.ysmu.api.rendering.Bone;
 
 import software.bernie.geckolib3.geo.IGeoRenderer;
+import net.minecraft.entity.EntityLivingBase;
+
+import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
@@ -29,12 +32,21 @@ final class DrawBones implements AutoCloseable {
     private final YsmRenderType type;
     private final boolean renderLayersFirst;
     private final RenderContext ctx;
+    private final EntityLivingBase target;
+    private final AnimationEvent<?> predicate;
     private GeoRenderData renderData;
     private Map<String, Bone> bones;
     private boolean closed;
 
     DrawBones(GeoModel model, float width, float height, YsmRenderType type, boolean renderLayersFirst,
         RenderContext ctx) {
+        this(model, width, height, type, renderLayersFirst, ctx, null, null);
+    }
+
+    DrawBones(GeoModel model, float width, float height, YsmRenderType type, boolean renderLayersFirst,
+        RenderContext ctx, EntityLivingBase target, AnimationEvent<?> predicate) {
+        this.target = target;
+        this.predicate = predicate;
         this.model = model;
         this.type = type;
         this.renderLayersFirst = renderLayersFirst;
@@ -88,7 +100,7 @@ final class DrawBones implements AutoCloseable {
     GeoRenderData renderData(float partialTicks) {
         checkOpen();
         if (renderData == null) {
-            renderData = new GeoRenderData(this, width, height, partialTicks, type, renderLayersFirst, ctx);
+            renderData = new GeoRenderData(this, width, height, partialTicks, type, renderLayersFirst, ctx, target, model, predicate);
         }
         return renderData;
     }

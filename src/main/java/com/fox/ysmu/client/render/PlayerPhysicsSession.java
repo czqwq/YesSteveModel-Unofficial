@@ -46,6 +46,7 @@ import software.bernie.geckolib3.core.molang.MolangException;
 import software.bernie.geckolib3.core.molang.MolangParser;
 import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.geo.GeoReplacedEntityRenderer;
+import software.bernie.geckolib3.geo.PhysicsRenderRoot;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 
 /**
@@ -491,12 +492,15 @@ public final class PlayerPhysicsSession {
         float[] attributes = pose.capture();
         boolean interpolating = target != null && target.pending(player, partial);
         if (eligible && (history.processed != frame || history.held && !interpolating)) {
-            Root root = root(player, source, partial, seated);
+            var captured = root(player, source, partial, seated);
+            Root root = new Root(captured.x(), captured.y(), captured.z(), captured.qx(), captured.qy(), captured.qz(),
+                captured.qw());
             double ticks = player.worldObj.getTotalWorldTime() + (double) partial;
             boolean skip = source == Source.WORLD && mode == Mode.REUSE_ONLY;
             var action = history.decide(frame, ticks, player.dimension, root, skip, interpolating);
             history.held = false;
             history.processed = frame;
+            history.renderRoot = captured;
             if (action != null) {
                 boolean evaluate = action == Action.RESET || action == Action.ADVANCE;
                 if (evaluate && initial != null && !plan.initialize(programs, initial)) {
@@ -537,6 +541,7 @@ public final class PlayerPhysicsSession {
                         history.dimension = player.dimension;
                         history.published = frame;
                         history.hasDelta = result == NativePhysics.Result.OK;
+                        history.sample = history.hasDelta ? new Object() : null;
                         if (source == Source.WORLD) {
                             diagnostic = null;
                             if (PhysicsDebug.selected(this)) {
@@ -584,6 +589,9 @@ public final class PlayerPhysicsSession {
         }
         if (!history.hasDelta) return null;
         pose.apply(binding, history.delta);
+        // PlayerPhysicsSession.java:228-237. A held sample can outlive its frame transform.
+        pose.sample = history.sample;
+        pose.root = history.processed == frame ? history.renderRoot : null;
         return pose;
     }
 
@@ -601,11 +609,15 @@ public final class PlayerPhysicsSession {
         long processed = Long.MIN_VALUE, published;
         double ticks;
         Root root;
+        Object sample;
+        PhysicsRenderRoot renderRoot;
         int dimension;
         boolean hasDelta, reported, failed, held;
 
         void suspend() {
             root = null;
+            sample = null;
+            renderRoot = null;
             hasDelta = false;
         }
 
@@ -632,6 +644,8 @@ public final class PlayerPhysicsSession {
 
         void invalid(EntityPlayer player, String diagnostic) {
             root = null;
+            sample = null;
+            renderRoot = null;
             hasDelta = false;
             if (!reported) ysmu.LOG.warn("Invalid physics input for entity {}: {}", player.getEntityId(), diagnostic);
             reported = true;
@@ -643,12 +657,12 @@ public final class PlayerPhysicsSession {
     }
 
     // WorldEntityUpdates.java:488-543 and PhysicsRenderRoot.java:19-29,55-77.
-    private static Root root(EntityPlayer player, Source source, float partial, boolean seated) {
+    private static PhysicsRenderRoot root(EntityPlayer player, Source source, float partial, boolean seated) {
         boolean inventory = source == Source.INVENTORY;
         float yaw = GeoReplacedEntityRenderer.bodyYaw(player, partial, seated && !inventory);
+        if (inventory) return PhysicsRenderRoot.inventory(yaw);
         float angle = (float) Math.toRadians(180 - yaw);
         var q = new Quaternionf().rotationY(angle);
-        if (inventory) return new Root(0, 0, 0, q.x, q.y, q.z, q.w);
         var local = new Matrix4f();
         if (!player.isPlayerSleeping()) local.rotate(q);
         if (player.deathTime > 0) {
@@ -662,7 +676,9 @@ public final class PlayerPhysicsSession {
         local.translate(0, 0.01f, 0)
             .getNormalizedRotation(q)
             .normalize();
+        float dx = local.m30(), dy = local.m31(), dz = local.m32();
         Matrix4f seat = VehicleRenderer.currentSeat(player, partial);
+        var draw = seat == null ? null : new Quaternionf(q);
         if (seat != null) {
             local.mulLocal(seat);
             var forward = local.getColumn(2, new Vector3f())
@@ -674,13 +690,10 @@ public final class PlayerPhysicsSession {
             new Matrix3f(right, up, forward).getNormalizedRotation(q)
                 .normalize();
         }
-        return new Root(
+        return new PhysicsRenderRoot(
             lerp(player.lastTickPosX, player.posX, partial) + local.m30(),
             lerp(player.lastTickPosY, player.posY, partial) + local.m31(),
             lerp(player.lastTickPosZ, player.posZ, partial) + local.m32(),
-            q.x,
-            q.y,
-            q.z,
-            q.w);
+            dx, dy, dz, q.x, q.y, q.z, q.w, seat, draw);
     }
 }
