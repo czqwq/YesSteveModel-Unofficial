@@ -5,6 +5,10 @@ import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.resource.mxc.DefaultAnimationProfile;
 import com.fox.ysmu.model.resource.mxc.RecordingCheck;
 import com.fox.ysmu.client.render.PhysicsBonePose;
+import com.fox.ysmu.client.render.PlayerPoses;
+import net.minecraft.util.ResourceLocation;
+import org.joml.Matrix4f;
+import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import com.fox.ysmu.nativebridge.NativePhysics.Root;
@@ -457,7 +461,14 @@ public final class GeometryParseCheck {
             draw.apply(binding, new float[] {1, 2, 3, half, 0, 0, half});
             check(Math.abs(child.getRotationX() - Math.PI / 2 - 0.125) < 1e-5 && child.getPositionX() == -13
                 && child.getPositionY() == 32 && child.getPositionZ() == 48, "compose rotation and translation");
+            var poses = new PlayerPoses();
+            var slots = poses.slots(null, model, new ResourceLocation("ysmu", "physics"));
+            slots.complete(PlayerPoses.Source.WORLD, RenderContext.NONE);
             draw.restore();
+            var completed = slots.previousModelState().getPose(1, new Matrix4f());
+            check(completed.equals(new Matrix4f().translate(13f / 16, 2, 3).rotateX((float) Math.PI / 2 + 0.125f),
+                1e-5f), "completed WORLD retains Jolt delta after shared skeleton restoration");
+            poses.clear();
             check(Arrays.equals(before, draw.capture()), "no cross-draw contamination");
             pose[6] = -1;
             check(binding.process(0, Action.ADVANCE, 0.05, root, pose, sample, delta) == Result.INVALID_INPUT

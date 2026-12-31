@@ -6,9 +6,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.ResourceLocation;
 
+import org.joml.Matrix3f;
 import org.joml.Matrix4f;
+import org.joml.Vector3f;
 
 import com.fox.ysmu.client.animation.molang.CameraDistanceQuery;
 import com.fox.ysmu.client.animation.molang.Rot2CameraFunction;
@@ -21,7 +24,12 @@ import com.fox.ysmu.nativebridge.NativePhysics.Action;
 import com.fox.ysmu.nativebridge.NativePhysics.Root;
 
 import software.bernie.geckolib3.core.manager.AnimationData;
+import software.bernie.geckolib3.core.molang.IMolangPhysicsScope;
+import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
+import software.bernie.geckolib3.core.molang.MolangStringPool;
+import software.bernie.geckolib3.core.processor.AnimationProcessor;
 import software.bernie.geckolib3.geo.RenderContext;
+import software.bernie.geckolib3.geo.RiderPose;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 
@@ -124,6 +132,7 @@ public final class PhysicsHistoryCheck {
         check(PlayerPhysicsSession.runRequired(false, false, false), "ordinary consumer");
         animationFrameRate();
         retainedPoses();
+        completedWorldPose();
         System.out.println("PHYSICS_LOD_RESULT pass=" + passed + " fail=0");
     }
 
@@ -209,6 +218,118 @@ public final class PhysicsHistoryCheck {
         last.publish(world, head);
         manager.dispose();
         check(last.reuse(world) == null, "disposal clears snapshot");
+    }
+
+    private static void completedWorldPose() {
+        var model = new GeoModel();
+        var head = new GeoBone();
+        head.name = "Head";
+        var child = new GeoBone();
+        child.name = "Child";
+        child.parent = head;
+        head.childBones.add(child);
+        model.topLevelBones.add(head);
+        var texture = new ResourceLocation("ysmu", "texture");
+        var other = new ResourceLocation("ysmu", "other");
+        var manager = new AnimationData();
+        var poses = manager.bindPlayerSession(texture).poses;
+        var slots = poses.slots(null, model, texture);
+        var world = PlayerPoses.Source.WORLD;
+        var angles = new PlayerPoses.Head(0, (float) Math.PI / 2);
+        slots.publish(world, angles);
+        check(slots.previousModelState() == null && pivot(slots) == 0, "pre-offset pose is not a completed output");
+        head.setRotationY(angles.yaw());
+        head.setCubesHidden(true);
+        child.setPivotX(4);
+        child.setPositionX(-12);
+        child.setRenderColor(1, 2, 3);
+        child.setRenderTransparency(4);
+        child.setRenderGlow(7);
+        var expected = RiderPose.locatorPose(child);
+        slots.complete(world, RenderContext.NONE);
+        var view = poses.previousModelState(null, model, texture);
+        check(view != null && view.getBoneCount() == 2 && view.getBoneIndex("Child") == 1
+            && view.getBoneIndex("missing") == -1 && view.getParentIndex(1) == 0
+            && view.getParentIndex(0) == -1 && view.getBoneName(0).equals("Head"), "WORLD bone lookup");
+        check(poses.previousModelState(null, new GeoModel(), texture) == null
+            && poses.previousModelState(null, model, other) == null && view.isValid(), "read never rebinds slots");
+        var second = new PlayerPoses().slots(null, model, texture);
+        head.setRotationY(0);
+        child.setPositionX(20);
+        child.setPivotX(0);
+        second.complete(world, RenderContext.NONE);
+        slots.complete(world, RenderContext.paperDollPass());
+        slots.complete(PlayerPoses.Source.PAPER_DOLL, RenderContext.paperDollPass());
+        slots.complete(PlayerPoses.Source.SHADOW, RenderContext.SHADOW);
+        slots.complete(PlayerPoses.Source.INVENTORY, RenderContext.inventoryPass());
+        check(!view.isVisible(0) && view.hasPose(0) && view.isVisible(1), "hidden cubes retain child transform");
+        var matrix = view.getPose(1, new Matrix4f());
+        var pivot = view.getPivot(1, new Vector3f()).mul(1f / 16);
+        check(new Matrix4f(matrix).translate(pivot).equals(expected, 1E-5F), "detached WORLD agrees with locator");
+        check(view.getColor(1) == 0x04030201 && view.getLightLevel(1) == 7 && view.getLightmapUv(1) == 0x700070
+            && view.getLightmapUv(0) == -1, "captured packed attributes");
+        check(close(pivot(slots), -16) && close(pivot(second), 0) && close(second.bonePivot("Child", 'x'), 20),
+            "same-model Molang pivots stay with the owner");
+        check(head.getRotationY() == 0 && child.getPositionX() == 20 && child.getPivotX() == 0,
+            "query never writes shared geometry");
+        slots.restoreWorld(RenderContext.NONE, () -> angles, PlayerPhysicsSession.frameId() + 1);
+        check(view == slots.previousModelState() && child.getPositionX() == 0 && head.getRotationY() == 0,
+            "next frame can borrow last complete output while restoring uncoded bones");
+        head.setScaleX(-2);
+        head.setScaleY(2);
+        head.setScaleZ(2);
+        child.setScaleY(4);
+        slots.complete(world, RenderContext.NONE);
+        check(!view.isValid() && close(matrix.m32(), -0.75), "next extraction expires view but keeps copied matrix");
+        try {
+            view.getPose(1, new Matrix4f());
+            throw new AssertionError("expired pose returned live values");
+        } catch (IllegalStateException expectedFailure) {
+            check(true, "expired view rejected");
+        }
+        var scaled = slots.previousModelState();
+        var normal = scaled.getNormal(1, new Matrix3f());
+        check(scaled.isUniformScale(0) && !scaled.isUniformScale(1) && scaled.getTangentOrientation(1) == -1
+            && scaled.getNormalScale(1) == 2 && close(normal.m00(), -1) && close(normal.m11(), 0.25),
+            "native mirror and normal scale rules");
+        head.setHidden(false, true);
+        slots.complete(world, RenderContext.NONE);
+        check(!slots.previousModelState().hasPose(1), "hidden descendants cannot expose old matrices");
+        head.setHidden(false, false);
+        head.setScaleX(0);
+        slots.complete(world, RenderContext.NONE);
+        check(!slots.previousModelState().hasPose(0) && pivot(slots) == 0, "collapsed parent skips subtree");
+        head.setScaleX(1);
+        child.setPositionX(Float.NaN);
+        slots.complete(world, RenderContext.NONE);
+        check(!slots.previousModelState().hasPose(1), "non-finite subtree");
+        var old = slots.previousModelState();
+        var replaced = poses.slots(null, model, other);
+        check(!old.isValid() && replaced.previousModelState() == null, "texture replacement retires output");
+        replaced.complete(world, RenderContext.NONE);
+        old = replaced.previousModelState();
+        poses.releaseGeometry(Set.of(head));
+        check(!old.isValid() && poses.previousModelState(null, model, other) == null, "geometry release retires output");
+        replaced = poses.slots(null, model, other);
+        replaced.complete(world, RenderContext.NONE);
+        old = replaced.previousModelState();
+        manager.bindPlayerSession(other);
+        check(!old.isValid(), "model replacement retires output");
+        manager.dispose();
+    }
+
+    private static double pivot(PlayerPoses.Slots slots) {
+        var owner = new IMolangPhysicsScope() {
+            public EntityLivingBase getMolangEntity() { return null; }
+            public ResourceLocation getMolangModelId() { return null; }
+            public ResourceLocation getMolangAnimationId() { return null; }
+        };
+        MolangPhysicsRuntime.begin(owner, 0, new AnimationProcessor<>(null), null, slots);
+        try {
+            return MolangPhysicsRuntime.bonePivot(MolangStringPool.intern("Child"), 'z');
+        } finally {
+            MolangPhysicsRuntime.end();
+        }
     }
 
     private static void checkCameraQueries() {

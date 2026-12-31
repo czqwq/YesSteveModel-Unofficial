@@ -1,14 +1,22 @@
 package com.fox.ysmu.client.renderer;
 
+import javax.annotation.Nullable;
+
+import net.minecraft.client.Minecraft;
 import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.api.rendering.BonePoseView;
 import com.fox.ysmu.api.rendering.event.RenderModelEvent;
 import com.fox.ysmu.client.ClientProxy;
+import com.fox.ysmu.client.render.AppliedModelRegistry;
 import com.fox.ysmu.data.NPCData;
 
+import software.bernie.geckolib3.resource.GeckoLibCache;
+
 /**
- * Client-side entry point for rendering a non-player entity through YSM's replacement renderer.
+ * Client-side entry point for player WORLD pose queries and rendering non-player entities.
  * <p>
  * A companion or NPC mod that owns its own renderer should register the entity's model once, then call
  * {@link #render} from its render pass - the same coordinates it would pass to a vanilla renderer. YSMU sets
@@ -25,6 +33,28 @@ import com.fox.ysmu.data.NPCData;
 public final class EntityModelRenderApi {
 
     private EntityModelRenderApi() {}
+
+    /**
+     * YSM 9f11443f EntityRenderOutputs.java:50-62 and EntityExecutionLifecycle.java:122-127.
+     * Borrows the player's last completed WORLD pose, possibly from an earlier frame. Returns null
+     * until a matching installation has published one. No animation, loading or rendering is triggered.
+     * Client thread only. Copy the desired matrices before the next extraction or resource change.
+     */
+    @Nullable
+    public static BonePoseView previousModelState(EntityPlayer player) {
+        Minecraft client = Minecraft.getMinecraft();
+        if (client == null) return null;
+        if (!client.func_152345_ab()) throw new IllegalStateException("WORLD pose requires the client thread");
+        if (player == null || player.isDead || client.theWorld == null || player.worldObj != client.theWorld
+            || player != client.thePlayer && client.theWorld.getEntityByID(player.getEntityId()) != player) return null;
+        var renderer = ClientProxy.getInstance();
+        var applied = AppliedModelRegistry.applied(player);
+        if (renderer == null || applied == null) return null;
+        var session = renderer.installedSession(player, applied.mainModelId());
+        if (session == null) return null;
+        var model = GeckoLibCache.getInstance().getGeoModels().get(applied.mainModelId());
+        return session.poses.previousModelState(player, model, applied.textureId());
+    }
 
     /** Whether the entity currently has a model override registered on this client. */
     public static boolean hasModel(EntityLivingBase entity) {

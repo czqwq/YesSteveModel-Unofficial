@@ -5,9 +5,13 @@ import java.util.EnumMap;
 import java.util.Set;
 import java.util.function.Supplier;
 
+import javax.annotation.Nullable;
+
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.world.World;
+
+import com.fox.ysmu.api.rendering.BonePoseView;
 
 import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.geo.RenderContext;
@@ -50,6 +54,18 @@ public final class PlayerPoses {
             slots = new Slots(player, model, texture);
         }
         return slots;
+    }
+
+    /** EntityRenderOutputs.java:50-62. A read must never create or replace a player's installation. */
+    @Nullable
+    public BonePoseView previousModelState(EntityPlayer player, GeoModel model, ResourceLocation texture) {
+        var current = installed(player, model, texture);
+        return current == null ? null : current.previousModelState();
+    }
+
+    @Nullable
+    public Slots installed(EntityPlayer player, GeoModel model, ResourceLocation texture) {
+        return slots != null && slots.matches(player, model, texture) ? slots : null;
     }
 
     /** Offscreen preparation can avoid borrowing the shared model entirely on a skipped frame. */
@@ -99,6 +115,7 @@ public final class PlayerPoses {
         private final ResourceLocation texture;
         private final EnumMap<Source, Output> outputs = new EnumMap<>(Source.class);
         private final AnimationFrameRate rate = new AnimationFrameRate();
+        private WorldPose world;
 
         private Slots(EntityPlayer player, GeoModel model, ResourceLocation texture) {
             this.player = new WeakReference<>(player);
@@ -163,7 +180,29 @@ public final class PlayerPoses {
             if (old != null) old.pose.release();
         }
 
+        /**
+         * PlayerPoses.java:204-221. The restore snapshot precedes code offsets and physics. The completed
+         * output includes both. A shared 1.7 HUD borrows WORLD with draw-local mirrored angles (restoreWorld).
+         */
+        public void complete(Source source, RenderContext pass) {
+            if (source != Source.WORLD || pass.paperDoll()) return;
+            if (world == null) world = new WorldPose(model);
+            world.extract();
+        }
+
+        @Nullable
+        public BonePoseView previousModelState() {
+            return world == null ? null : world.borrow();
+        }
+
+        /** ModelBuiltins.java:77-108. No complete WORLD output yet means a zero pivot. */
+        public double bonePivot(String name, char axis) {
+            return world == null ? 0 : world.bonePivot(name, axis);
+        }
+
         private void release() {
+            if (world != null) world.invalidate();
+            world = null;
             for (Output output : outputs.values()) output.pose.release();
             outputs.clear();
         }

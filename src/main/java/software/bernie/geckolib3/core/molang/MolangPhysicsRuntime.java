@@ -17,6 +17,7 @@ import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.ResourceLocation;
 
 import com.eliotlash.mclib.math.Operation;
+import com.fox.ysmu.client.render.PlayerPoses;
 import com.fox.ysmu.model.resource.ModelOriginVersion;
 
 import software.bernie.geckolib3.core.processor.AnimationProcessor;
@@ -134,6 +135,11 @@ public final class MolangPhysicsRuntime {
 
     public static void begin(IMolangPhysicsScope animatable, double renderTicks, AnimationProcessor<?> processor,
         MolangPhysicsState physics) {
+        begin(animatable, renderTicks, processor, physics, null);
+    }
+
+    public static void begin(IMolangPhysicsScope animatable, double renderTicks, AnimationProcessor<?> processor,
+        MolangPhysicsState physics, PlayerPoses.Slots poses) {
         if (animatable == null || processor == null) {
             end();
             return;
@@ -160,6 +166,7 @@ public final class MolangPhysicsRuntime {
                 state,
                 physics,
                 processor,
+                poses,
                 previous,
                 previousDivZeroFallback));
     }
@@ -204,7 +211,7 @@ public final class MolangPhysicsRuntime {
         FrameContext previous = CURRENT.get();
         boolean previousDivZeroFallback = Operation.usesDivZeroFallback();
         setDivisionPolicy(modelId);
-        FrameContext context = new FrameContext(modelId, state, state.physics, null, previous, previousDivZeroFallback);
+        FrameContext context = new FrameContext(modelId, state, state.physics, null, null, previous, previousDivZeroFallback);
         Scope scope = new PushedScope(context, CURRENT.get());
         CURRENT.set(context);
         return scope;
@@ -263,7 +270,7 @@ public final class MolangPhysicsRuntime {
             FrameContext previous = CURRENT.get();
             boolean previousDivZeroFallback = Operation.usesDivZeroFallback();
             setDivisionPolicy(modelId);
-            var active = new FrameContext(modelId, state, state.physics, null, previous, previousDivZeroFallback);
+            var active = new FrameContext(modelId, state, state.physics, null, null, previous, previousDivZeroFallback);
             CURRENT.set(active);
             return new PushedScope(active, previous);
         }
@@ -759,8 +766,8 @@ public final class MolangPhysicsRuntime {
 
     /**
      * 骨骼绝对枢轴（模型单位，16 单位 = 1 格；OpenYSM bone_pivot_abs 语义）。
-     * 优先读取渲染路径追踪到的骨骼矩阵（与几何渲染同一矩阵路径）；
-     * 未追踪到（首帧/预览等）时回退为沿父链矩阵重算。
+     * 世界玩家按上游 ModelBuiltins.java:77-108 借用该玩家最近完成的 WORLD 输出。
+     * 其他作用域沿用绘制追踪和父链重算，弹射物保持独立。
      * <p>
      * 三轴都用 M×pivot（枢轴点世界位置）——平移列会被目标骨骼自身 scale/rotation
      * 污染（如某个火把 locator 的 scale [1.25,2.5,1.5]：平移列 z 虚增~2 倍、
@@ -773,6 +780,11 @@ public final class MolangPhysicsRuntime {
      * {@code -bone_pivot_abs(...).z} 处理，y 轴无需取反。
      */
     public static double bonePivot(int nameId, char axis) {
+        FrameContext context = CURRENT.get();
+        if (projectileBones == null && context != null && context.poses != null) {
+            String name = MolangStringPool.get(nameId);
+            return name == null ? 0 : context.poses.bonePivot(name, axis);
+        }
         IBone bone = bone(nameId);
         if (bone == null) {
             return 0.0D;
@@ -1058,15 +1070,18 @@ public final class MolangPhysicsRuntime {
         private final ScopeState state;
         private final MolangPhysicsState physics;
         private final AnimationProcessor<?> processor;
+        private final PlayerPoses.Slots poses;
         private final FrameContext previous;
         private final boolean previousDivZeroFallback;
 
         private FrameContext(ResourceLocation modelId, ScopeState state, MolangPhysicsState physics,
-            AnimationProcessor<?> processor, FrameContext previous, boolean previousDivZeroFallback) {
+            AnimationProcessor<?> processor, PlayerPoses.Slots poses, FrameContext previous,
+            boolean previousDivZeroFallback) {
             this.modelId = modelId;
             this.state = state;
             this.physics = physics;
             this.processor = processor;
+            this.poses = poses;
             this.previous = previous;
             this.previousDivZeroFallback = previousDivZeroFallback;
         }

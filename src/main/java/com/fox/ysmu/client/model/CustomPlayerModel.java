@@ -272,6 +272,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
                 if (head != null) {
                     codeAnimation(customPlayer, head);
                     applyPhysics(manager, customPlayer, source, animationEvent, data, false, null);
+                    slots.complete(source, pass);
                     return;
                 }
                 animationEvent.setRenderContext(source.context);
@@ -281,7 +282,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
                 if (slots != null && source == PlayerPoses.Source.WORLD
                     && PhysicsDebug.recording(player)
                     && animationEvent.playback() == null) animationEvent.setPlaybackCapture(new PlaybackCapture());
-                evaluateFresh(animatable, instanceId, animationEvent, manager, sync, data, slots, source);
+                evaluateFresh(animatable, instanceId, animationEvent, manager, sync, data, slots, source, pass);
             } finally {
                 animationEvent.setRenderContext(pass);
                 QueryDebugOutputFunction.clear();
@@ -289,7 +290,8 @@ public class CustomPlayerModel extends AnimatedGeoModel {
             }
         } else {
             try {
-                evaluateFresh(animatable, instanceId, animationEvent, manager, sync, null, null, null);
+                evaluateFresh(animatable, instanceId, animationEvent, manager, sync, null, null, null,
+                    animationEvent.getRenderContext());
             } finally {
                 QueryDebugOutputFunction.clear();
                 MolangPhysicsRuntime.end();
@@ -303,7 +305,7 @@ public class CustomPlayerModel extends AnimatedGeoModel {
      */
     private void evaluateFresh(IAnimatable animatable, Integer instanceId, AnimationEvent event, AnimationData manager,
         YsmSyncFunction.Evaluation sync, @Nullable EntityModelData data, @Nullable PlayerPoses.Slots slots,
-        @Nullable PlayerPoses.Source source) {
+        @Nullable PlayerPoses.Source source, RenderContext pass) {
         var host = MolangExtensionLoader.host();
         if (host != null && !host.declarations()
             .isEmpty()
@@ -328,17 +330,17 @@ public class CustomPlayerModel extends AnimatedGeoModel {
                     target,
                     event,
                     advance,
-                    () -> evaluateBody(animatable, instanceId, event, manager, sync, data, slots, source));
+                    () -> evaluateBody(animatable, instanceId, event, manager, sync, data, slots, source, pass));
                 return;
             }
             manager.releaseDeclarationOwner();
         }
-        evaluateBody(animatable, instanceId, event, manager, sync, data, slots, source);
+        evaluateBody(animatable, instanceId, event, manager, sync, data, slots, source, pass);
     }
 
     private void evaluateBody(IAnimatable animatable, Integer instanceId, AnimationEvent event, AnimationData manager,
         YsmSyncFunction.Evaluation sync, @Nullable EntityModelData data, @Nullable PlayerPoses.Slots slots,
-        @Nullable PlayerPoses.Source source) {
+        @Nullable PlayerPoses.Source source, RenderContext pass) {
         super.setLivingAnimations(animatable, instanceId, event);
         sync.finish(true);
         if (data == null) {
@@ -355,7 +357,10 @@ public class CustomPlayerModel extends AnimatedGeoModel {
         var head = headAngles(event, player, data);
         if (slots != null) slots.publish(source, head);
         codeAnimation(customPlayer, head);
-        if (slots != null) applyPhysics(manager, customPlayer, source, event, data, true, event.playback());
+        if (slots != null) {
+            applyPhysics(manager, customPlayer, source, event, data, true, event.playback());
+            slots.complete(source, pass);
+        }
     }
 
     private static PlayerPoses.Head headAngles(AnimationEvent event, EntityPlayer player, EntityModelData data) {
@@ -533,7 +538,10 @@ public class CustomPlayerModel extends AnimatedGeoModel {
             context = WORLD_PHYSICS;
         }
         var physics = session.physics(context, owner instanceof CustomGuiPlayerEntity);
-        MolangPhysicsRuntime.begin(owner, event.getAnimationTick(), getAnimationProcessor(), physics);
+        var poses = owner.firesHumanoidHooks() && owner.getPlayer() != null && !context.firstPersonMod()
+            ? session.poses.installed(owner.getPlayer(), getCurrentModel(), owner.resolvedTexture())
+            : null;
+        MolangPhysicsRuntime.begin(owner, event.getAnimationTick(), getAnimationProcessor(), physics, poses);
         MolangParser parser = GeckoLibCache.getInstance().parser;
         if (owner instanceof CustomGuiPlayerEntity preview && preview.getQueryPlayer() != null) {
             // Upstream CustomGuiPlayerEntity owns its query entity, physics and processor. The approved off-model
