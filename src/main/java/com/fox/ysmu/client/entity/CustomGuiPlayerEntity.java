@@ -4,24 +4,28 @@ import java.util.Map;
 import java.util.UUID;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.entity.EntityOtherPlayerMP;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.ResourceLocation;
 
-import com.mojang.authlib.GameProfile;
+import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.animation.controller.OpenYsmPlayerControllerRuntime;
 import com.fox.ysmu.client.audio.MolangSoundPlayback;
 import com.fox.ysmu.client.model.CustomPlayerModel;
+import com.fox.ysmu.client.preview.DetachedPreviewTarget;
 import com.fox.ysmu.client.roaming.ClientRoamingKeys;
 import com.fox.ysmu.client.roaming.ClientRoamingStore;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.ResourceDiagnostics;
+import com.mojang.authlib.GameProfile;
 
-import cpw.mods.fml.common.FMLCommonHandler;
+import software.bernie.geckolib3.core.controller.AnimationController;
 import software.bernie.geckolib3.core.manager.AnimationData;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.geo.GeoReplacedEntityRenderer;
-import software.bernie.geckolib3.core.controller.AnimationController;
+import software.bernie.geckolib3.geo.RenderContext;
 
 /**
  * Screen-owned preview, following upstream client/gui/CustomGuiPlayerEntity.java:21-27,54-88.
@@ -39,16 +43,32 @@ import software.bernie.geckolib3.core.controller.AnimationController;
  * load-bearing; do not point it at a real player without re-checking both of those branches.
  */
 public final class CustomGuiPlayerEntity extends CustomPlayerEntity {
+
+    // Upstream CustomGuiPlayerEntity.java:154-168 and PreviewSoundPlayback.java:12-39.
+    private boolean soundInteraction;
+
+    public void setSoundInteraction(boolean interactive) {
+        if (soundInteraction && !interactive) MolangSoundPlayback.releaseOwner(this);
+        soundInteraction = interactive;
+    }
+
+    public boolean canPlayModelSound() {
+        return soundInteraction;
+    }
+
+    private final ModelTargetRetention.Binding binding = new ModelTargetRetention.Binding();
+    private DetachedPreviewTarget supplied;
     private EntityPlayer executionOwner;
     private EntityPlayer queryPlayer;
     private final CustomPlayerModel model = new CustomPlayerModel();
-    private final GeoReplacedEntityRenderer<CustomGuiPlayerEntity> renderer =
-        new GeoReplacedEntityRenderer<CustomGuiPlayerEntity>(model, this) {};
+    private final GeoReplacedEntityRenderer<CustomGuiPlayerEntity> renderer = new GeoReplacedEntityRenderer<CustomGuiPlayerEntity>(
+        model,
+        this) {};
 
     static {
         // A class-level fetcher does not retain closed screens, unlike one capturing every preview instance.
-        AnimationController.addModelFetcher(animatable -> animatable instanceof CustomGuiPlayerEntity preview
-            ? preview.model : null);
+        AnimationController
+            .addModelFetcher(animatable -> animatable instanceof CustomGuiPlayerEntity preview ? preview.model : null);
     }
 
     public CustomGuiPlayerEntity() {
@@ -65,13 +85,34 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity {
      * tile answering otherwise would run the player's state machine against a stand-in that never walks.
      */
     public void prepare(EntityPlayer owner, ResourceLocation baseModelId) {
-        executionOwner = owner;
+        supplied = DetachedPreviewTarget.current(baseModelId);
+        binding.bind(supplied == null ? baseModelId : null);
+        executionOwner = supplied == null ? owner : null;
         if (queryPlayer == null || queryPlayer.worldObj != Minecraft.getMinecraft().theWorld) {
-            queryPlayer = new net.minecraft.client.entity.EntityOtherPlayerMP(Minecraft.getMinecraft().theWorld,
-                new GameProfile(UUID.randomUUID(), "ysm_form_preview"));
+            queryPlayer = new EntityOtherPlayerMP(
+                Minecraft.getMinecraft().theWorld,
+                new GameProfile(UUID.randomUUID(), "ysm_form_preview")) {
+
+                // RenderUtil.java:128-131 gives the preview Pose.SLEEPING. In 1.7 the
+                // controller and entity queries both read this player method instead.
+                @Override
+                public boolean isPlayerSleeping() {
+                    return CustomGuiPlayerEntity.this.hasPreviewAnimation("sleep");
+                }
+            };
             queryPlayer.onGround = true;
+            // CustomGuiPlayerEntity.java:47-51. A 1.7 preview acquires its world here, after construction.
+            ResourceDiagnostics.track(
+                ResourceDiagnostics.Kind.GUI_ENTITY,
+                this,
+                "GUI entity world=" + System.identityHashCode(queryPlayer.worldObj));
         }
         setMainModel(ModelIdUtil.getMainId(baseModelId));
+    }
+
+    /** FrameInstallation.java:40-46. A detached target has no registration in the live catalog. */
+    public void recordDelivery(ResourceLocation drawn) {
+        binding.recordDelivery(drawn);
     }
 
     /**
@@ -80,38 +121,97 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity {
      * stand-in query player it created itself, and the stand-in's MoLang scope.
      * <p>
      * <b>The MoLang scope has to go too.</b> The engine keys a scope by {@code (entity UUID, model id)}
-     * ({@code MolangPhysicsRuntime.ScopeKey}), this preview's entity is a freshly created stand-in with a random UUID, and
+     * ({@code MolangPhysicsRuntime.ScopeKey}), this preview's entity is a freshly created stand-in with a random UUID,
+     * and
      * the scope is kept in {@code MolangPhysicsRuntime.STATES} after {@code end()} for the whole session. Nothing else
-     * drops it - {@code ClientModelManager.clearRuntimeModelCaches} clears the whole table on a re-sync, not per screen -
+     * drops it - {@code ClientModelManager.clearRuntimeModelCaches} clears the whole table on a re-sync, not per screen
+     * -
      * so every opening of a previewing screen used to leave one empty scope behind until the next model reload.
      */
     public void close() {
+        binding.close();
+        soundInteraction = false;
         MolangSoundPlayback.releaseOwner(this);
         AnimationData data = getFactory().getOrCreateAnimationData(hashCode());
-        if (data.ticker != null) {
-            FMLCommonHandler.instance().bus().unregister(data.ticker);
-            data.ticker = null;
-        }
+        // CustomGuiPlayerEntity.java:114-130. Retiring a one-shot GUI entity also releases any
+        // extension owner, controller playback and per-session physics held by its animation data.
+        data.dispose();
+        if (supplied != null) model.onModelReleased(supplied.model());
+        supplied = null;
         executionOwner = null;
         if (queryPlayer != null) {
             OpenYsmPlayerControllerRuntime.clearPlayer(queryPlayer.getUniqueID());
-            // There is exactly one model installed at a time for a preview, and its scope is keyed by the stand-in's UUID;
+            // There is exactly one model installed at a time for a preview, and its scope is keyed by the stand-in's
+            // UUID;
             // clearPlayer(scope) drops every model scope that UUID owns.
             MolangPhysicsRuntime.clearPlayer(queryPlayer.getUniqueID());
         }
         queryPlayer = null;
     }
 
+    /** CustomGuiPlayerEntity.java:76-95. A supplied target has no catalog fallback or activation. */
     @Override
-    public EntityPlayer getPlayer() { return null; }
-
-    public EntityPlayer getExecutionOwner() { return executionOwner; }
-    @Override
-    public EntityPlayer getQueryPlayer() { return queryPlayer; }
-    public GeoReplacedEntityRenderer<CustomGuiPlayerEntity> getPreviewRenderer() { return renderer; }
+    public ResourceLocation getMainModel() {
+        return supplied == null ? super.getMainModel() : supplied.mainId();
+    }
 
     @Override
-    public EntityLivingBase getMolangEntity() { return queryPlayer; }
+    public ResourceLocation getAnimation() {
+        return supplied == null ? super.getAnimation() : supplied.mainId();
+    }
+
+    @Override
+    public ResourceLocation resolvedTexture() {
+        return supplied == null ? super.resolvedTexture() : supplied.texture();
+    }
+
+    @Override
+    public float getHeightScale() {
+        return supplied == null ? super.getHeightScale()
+            : supplied.model().properties.getHeightScale()
+                .floatValue();
+    }
+
+    @Override
+    public float getWidthScale() {
+        return supplied == null ? super.getWidthScale()
+            : supplied.model().properties.getWidthScale()
+                .floatValue();
+    }
+
+    @Override
+    public boolean shouldRenderLayersFirst() {
+        return supplied == null ? super.shouldRenderLayersFirst()
+            : Boolean.TRUE.equals(supplied.model().properties.getRenderLayersFirst());
+    }
+
+    @Override
+    public boolean hasTranslucentVertices() {
+        return supplied == null ? super.hasTranslucentVertices() : supplied.translucent();
+    }
+
+    @Override
+    public EntityPlayer getPlayer() {
+        return null;
+    }
+
+    public EntityPlayer getExecutionOwner() {
+        return executionOwner;
+    }
+
+    @Override
+    public EntityPlayer getQueryPlayer() {
+        return queryPlayer;
+    }
+
+    public GeoReplacedEntityRenderer<CustomGuiPlayerEntity> getPreviewRenderer() {
+        return renderer;
+    }
+
+    @Override
+    public EntityLivingBase getMolangEntity() {
+        return queryPlayer;
+    }
 
     /**
      * What this preview should read for {@code v.*}/{@code v.roaming.*}.
@@ -140,13 +240,15 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity {
                 return snapshot;
             }
         }
-        Map<String, Double> stored = ClientRoamingStore.valuesFor(owner.getUniqueID(),
-            ClientRoamingKeys.keyFor(previewed));
+        Map<String, Double> stored = ClientRoamingStore
+            .valuesFor(owner.getUniqueID(), ClientRoamingKeys.keyFor(previewed));
         return stored.isEmpty() ? null : stored;
     }
 
     @Override
-    public boolean firesHumanoidHooks() { return false; }
+    public boolean firesHumanoidHooks() {
+        return false;
+    }
 
     /**
      * A preview presents one stable pose for the whole frame, so it declares itself immutable.
@@ -164,7 +266,7 @@ public final class CustomGuiPlayerEntity extends CustomPlayerEntity {
      * for that exception to test, and inventing a 1.7.10 stand-in would be a new predicate rather than a port.
      */
     @Override
-    public boolean determineImmutableContext(software.bernie.geckolib3.geo.RenderContext context) {
+    public boolean determineImmutableContext(RenderContext context) {
         return true;
     }
 }

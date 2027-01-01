@@ -8,6 +8,7 @@ import software.bernie.geckolib3.molang.function.entity.EntityFunction;
 import software.bernie.geckolib3.molang.runtime.ExecutionContext;
 
 public class PositionDelta extends EntityFunction {
+
     @Override
     protected Object eval(ExecutionContext<IContext<Entity>> context, ArgumentCollection arguments) {
         int axis = arguments.getAsInt(context, 0);

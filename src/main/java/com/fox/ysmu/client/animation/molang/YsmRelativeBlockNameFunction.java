@@ -1,9 +1,9 @@
 package com.fox.ysmu.client.animation.molang;
 
+import java.util.function.IntFunction;
+
 import net.minecraft.block.Block;
-import net.minecraft.entity.EntityLivingBase;
-import net.minecraft.init.Blocks;
-import net.minecraft.util.MathHelper;
+import net.minecraft.entity.Entity;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
@@ -25,8 +25,6 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
  */
 public class YsmRelativeBlockNameFunction extends Function {
 
-    private static final int MAX_OFFSET = 5;
-
     private final IValue[] arguments;
     private final boolean matchAny;
 
@@ -39,45 +37,31 @@ public class YsmRelativeBlockNameFunction extends Function {
 
     @Override
     public double get() {
-        if (this.arguments == null || this.arguments.length < 3) {
-            return 0;
-        }
-        String name = blockNameAt(getArg(0), getArg(1), getArg(2));
-        if (name == null) {
-            return 0;
-        }
-        if (!this.matchAny) {
-            return MolangStringPool.intern(name);
-        }
-        for (int index = 3; index < this.arguments.length; index++) {
-            String candidate = getStringArg(index);
-            if (candidate != null && candidate.equals(name)) {
-                return 1;
-            }
-        }
-        return 0;
+        if (arguments.length < 3) return 0;
+        return query(
+            MolangFrameContext.getFrameEntity(),
+            getArg(0),
+            getArg(1),
+            getArg(2),
+            matchAny,
+            arguments.length,
+            this::getStringArg);
     }
 
-    /** {@code modid:name} of the block at the offset, or {@code null} when there is nothing readable there. */
-    private static String blockNameAt(double offsetX, double offsetY, double offsetZ) {
-        EntityLivingBase entity = MolangFrameContext.getEntity();
-        if (entity == null || entity.worldObj == null) {
-            return null;
+    public static double query(Entity subject, double x, double y, double z, boolean any, int argc,
+        IntFunction<String> argument) {
+        if (any ? argc < 4 : argc != 3) return 0;
+        RelativeBlock target = RelativeBlock.at(subject, x, y, z);
+        if (target == null) return 0;
+        Object key = Block.blockRegistry.getNameForObject(target.block());
+        if (key == null) return 0;
+        String id = key.toString();
+        if (!any) return MolangStringPool.intern(id);
+        for (int i = 3; i < argc; i++) {
+            String candidate = argument.apply(i);
+            // Forge 1.7.10 registry keys can retain mixed case, so preserve direct matches too.
+            if (id.equals(candidate) || id.equals(RelativeBlock.id(candidate))) return 1;
         }
-        if (Math.abs(offsetX) > MAX_OFFSET || Math.abs(offsetY) > MAX_OFFSET || Math.abs(offsetZ) > MAX_OFFSET) {
-            return null;
-        }
-        int x = MathHelper.floor_double(entity.posX + offsetX - 0.5D);
-        int y = MathHelper.floor_double(entity.posY + offsetY - 0.5D);
-        int z = MathHelper.floor_double(entity.posZ + offsetZ - 0.5D);
-        if (!entity.worldObj.blockExists(x, y, z)) {
-            return null;
-        }
-        Block block = entity.worldObj.getBlock(x, y, z);
-        if (block == null || block == Blocks.air) {
-            return null;
-        }
-        Object key = Block.blockRegistry.getNameForObject(block);
-        return key == null ? null : key.toString();
+        return 0;
     }
 }

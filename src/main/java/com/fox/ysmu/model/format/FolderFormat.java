@@ -4,30 +4,47 @@ import static com.fox.ysmu.model.ServerModelManager.*;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Map;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.stream.Stream;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.filefilter.FileFileFilter;
-import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.data.ModelData;
 import com.fox.ysmu.model.resource.LegacyInfo;
+import com.fox.ysmu.model.resource.ModelHashCanonicalizer;
+import com.fox.ysmu.model.resource.YSMFolderDeserializer;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
-import com.google.common.collect.Maps;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 
 public final class FolderFormat {
 
+    /**
+     * 夹具用计数：{@link #isModelDirectory} 真正打开 main.json/arm.json 的次数。一次 {@code LongAdder} 自增相对一次
+     * 文件打开可以忽略，而它让"先看 png 就不再打开模型文件"成为可断言的（见 {@code LoadingPerfCheck}）。
+     */
+    private static final LongAdder MODEL_FILE_OPENS = new LongAdder();
+
     private FolderFormat() {}
+
+    static long modelFileOpenCount() {
+        return MODEL_FILE_OPENS.sum();
+    }
 
     /**
      * M-12:改用 {@code walkFileTree} + {@link OpenYsmFormat#toModelName}(与 OpenYsmFormat/YsmFormat
@@ -46,7 +63,7 @@ public final class FolderFormat {
             return;
         }
         try {
-            Files.walkFileTree(rootPath, new SimpleFileVisitor<Path>() {
+            ModelScanWork.walkTree(rootPath, new SimpleFileVisitor<Path>() {
 
                 @Override
                 public FileVisitResult preVisitDirectory(@NotNull Path dir, @NotNull BasicFileAttributes attrs) {
@@ -59,30 +76,22 @@ public final class FolderFormat {
                         // 会变成一个和包同名的模型，并把包封面 ysm-pack.png 当贴图收进去。
                         return FileVisitResult.CONTINUE;
                     }
-                    if (Files.isRegularFile(dir.resolve("ysm.json")) && hasOpenYsmRegistration(rootPath, dir)) {
+                    // 评审 17：目录探测由共享快照回答（符号链接节点仍回退到 Files.isRegularFile）。
+                    if (ModelScanWork.isRegularFile(dir.resolve("ysm.json")) && hasOpenYsmRegistration(rootPath, dir)) {
                         return FileVisitResult.SKIP_SUBTREE;
                     }
                     if (!isModelDirectory(dir)) {
                         return FileVisitResult.CONTINUE;
                     }
                     String modelId = ModelIdUtil.getInternalModelId(OpenYsmFormat.toModelName(rootPath, dir));
-                    ModelIndexCache.Source source = ModelIndexCache
-                        .Source.of(ModelIndexCache.Scanner.LEGACY_FOLDER, rootPath, dir);
-                    // 命中索引则跳过整个模型目录：不读 main.json/arm.json/贴图，不烘 ModelData，不加密。
-                    if (ModelIndexCache.restoreIfHit(source, modelId)) {
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
-                    BakedModel baked = cacheModel(dir, modelId);
-                    if (baked != null) {
-                        // 第 6 项：唯一登记入口（显式来源优先级 + 同名冲突日志），不再是裸 put。
-                        // phase78：设置声明快照与登记一起交出，服务端 config 动作/roaming 校验要用它。
-                        registerModel(modelId, baked.info, null, dir, rootPath, baked.declarations);
-                        ModelIndexCache.remember(source, modelId, baked.info, null, baked.declarations);
-                    }
+                    ModelIndexCache.Source source = ModelIndexCache.Source
+                        .of(ModelIndexCache.Scanner.LEGACY_FOLDER, rootPath, dir);
+                    ModelScanWork.submit(dir, () -> cacheDiscoveredFolder(rootPath, dir, modelId, source));
                     return FileVisitResult.SKIP_SUBTREE;
                 }
             });
         } catch (IOException e) {
+            scanFailure(rootPath, rootPath, e);
             ysmu.LOG.warn("Failed to scan legacy folder models under {}", rootPath, e);
         }
     }
@@ -96,33 +105,75 @@ public final class FolderFormat {
         return CACHE_NAME_INFO.containsKey(ModelIdUtil.getInternalModelId(OpenYsmFormat.toModelName(rootPath, dir)));
     }
 
-    /**
-     * dev 基线的判定条件原样保留:非空 main.json + 非空 arm.json + 至少一个 png。
-     * <p>包内可见是为了让 {@link ZipModelFormat} 用同一份规则判断 {@code .zip} 解出来的暂存目录是不是 legacy 平铺模型
-     * ——"怎么算一个平铺文件夹模型"只有这一处定义。
-     */
-    static boolean isModelDirectory(Path dir) {
-        boolean hasMainModelFile = false;
-        boolean hasArmModelFile = false;
-        boolean hasTextureFile = false;
-        Collection<File> files = FileUtils.listFiles(dir.toFile(), FileFileFilter.FILE, null);
-        for (File file : files) {
-            String fileName = file.getName();
-            if (MAIN_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
-                hasMainModelFile = true;
-            }
-            if (ARM_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
-                hasArmModelFile = true;
-            }
-            if (fileName.endsWith(".png")) {
-                hasTextureFile = true;
-            }
+    private static void cacheDiscoveredFolder(Path root, Path dir, String modelId, ModelIndexCache.Source source) {
+        // Modern work runs before this fallback, including when both were discovered before either was processed.
+        if (Files.isRegularFile(dir.resolve("ysm.json")) && hasOpenYsmRegistration(root, dir)) return;
+        if (ModelIndexCache.restoreIfHit(source, modelId)) return;
+        BakedModel baked = cacheModel(root, dir, modelId, dir);
+        if (baked != null) {
+            registerModel(modelId, baked.info, null, dir, root, baked.declarations);
+            ModelIndexCache.remember(source, modelId, baked.info, null, baked.declarations);
         }
-        return hasMainModelFile && hasArmModelFile && hasTextureFile;
     }
 
-    private static BakedModel cacheModel(Path modelPath, String modelId) {
-        return cacheModel(modelPath, modelId, modelPath);
+    /**
+     * dev 基线的判定条件原样保留:非空 main.json + 非空 arm.json + 至少一个 png。
+     * <p>
+     * 包内可见是为了让 {@link ZipModelFormat} 用同一份规则判断 {@code .zip} 解出来的暂存目录是不是 legacy 平铺模型
+     * ——"怎么算一个平铺文件夹模型"只有这一处定义。
+     * <p>
+     * 评审 17：先看文件名里有没有 {@code .png}，没有就直接判否。旧顺序对每个普通目录都会先打开 main.json/arm.json
+     * 各读 4 KiB 再发现没有贴图——目录树里这类目录占绝大多数，而 {@code hasTextureFile} 是三个条件里唯一只能看
+     * 文件名的一个。判定结果不变：缺 png 时旧实现同样返回 false。
+     */
+    static boolean isModelDirectory(Path dir) {
+        Collection<File> files = filesUnder(dir);
+        if (!hasTextureFile(files)) {
+            return false;
+        }
+        boolean hasMainModelFile = false;
+        boolean hasArmModelFile = false;
+        for (File file : files) {
+            String fileName = file.getName();
+            if (!hasMainModelFile && MAIN_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
+                hasMainModelFile = true;
+            }
+            if (!hasArmModelFile && ARM_MODEL_FILE_NAME.equals(fileName) && isNotBlankFile(file)) {
+                hasArmModelFile = true;
+            }
+            if (hasMainModelFile && hasArmModelFile) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasTextureFile(Collection<File> files) {
+        for (File file : files) {
+            if (file.getName()
+                .toLowerCase(Locale.ROOT)
+                .endsWith(".png")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 评审 13：扫描根下的候选目录直接用共享快照，不再为每个候选递归 {@code FileUtils.listFiles}。
+     * ZIP 暂存目录不在快照里，仍回退到文件系统列表。
+     */
+    private static Collection<File> filesUnder(Path dir) {
+        ModelScanWork.ScanTree tree = ModelScanWork.currentScanTree();
+        if (tree != null) {
+            List<Path> paths = tree.regularFilesUnder(dir);
+            if (paths != null) {
+                List<File> files = new ArrayList<>(paths.size());
+                for (Path path : paths) files.add(path.toFile());
+                return files;
+            }
+        }
+        return FileUtils.listFiles(dir.toFile(), FileFileFilter.FILE, null);
     }
 
     /**
@@ -133,112 +184,79 @@ public final class FolderFormat {
      *
      * @param displayPath 日志里显示的来源（ZIP 传 {@code .zip} 文件，不把暂存目录名写进日志）
      */
-    static BakedModel cacheExtractedFolderModel(Path modelPath, String modelId, Path displayPath) {
-        return cacheModel(modelPath, modelId, displayPath == null ? modelPath : displayPath);
+    static BakedModel cacheExtractedFolderModel(Path root, Path modelPath, String modelId, Path displayPath) {
+        return cacheModel(root, modelPath, modelId, displayPath == null ? modelPath : displayPath);
     }
 
-    private static BakedModel cacheModel(Path modelPath, String modelId, Path displayPath) {
+    private static BakedModel cacheModel(Path root, Path modelPath, String modelId, Path displayPath) {
         try {
-            ModelData data = getModelDataFromPath(modelPath, modelId);
+            ModelData data = getModelDataFromPath(root, modelPath, modelId);
             ServerModelInfo info = ModelCacheWriter.write(data);
             // 声明快照与登记来自同一个 ModelData；legacy 平铺模型没有 ysm.json，所以这里通常是空声明
             // （无 button，sha256 为空），roaming key 于是回落到 id 派生的那一个，与客户端一致。
-            return new BakedModel(info, ConfigDeclarations.from(data.getWheelDeclarations().values()));
+            return new BakedModel(
+                info,
+                ConfigDeclarations.from(
+                    data.getWheelDeclarations()
+                        .values()));
         } catch (Exception | LinkageError e) {
             // M-16/M-18:统一日志,且单个模型失败不影响其余模型。
+            scanFailure(root, displayPath, e);
             ysmu.LOG.warn("Failed to cache legacy folder model {}", displayPath, e);
         }
         return null;
     }
 
     /**
-     * Read-only twin of {@link #cacheExtractedFolderModel}: parses a legacy flat model directory and throws if it cannot
+     * Read-only twin of {@link #cacheExtractedFolderModel}: parses a legacy flat model directory and throws if it
+     * cannot
      * be parsed, without writing the server cache. Used by {@link ZipModelFormat.Archive#validate()} for
      * {@code /ysm upload}, whose contract is that the uploaded content passes the complete model parse; the scan itself
      * never uses this.
      */
     static void validateModelData(Path modelPath, String modelId) throws IOException {
-        getModelDataFromPath(modelPath, modelId);
+        getModelDataFromPath(null, modelPath, modelId);
     }
 
     @NotNull
     public static ModelData getModelData(Path rootPath, String modelName) throws IOException {
-        return getModelDataFromPath(rootPath.resolve(modelName), ModelIdUtil.getInternalModelId(modelName));
+        return getModelDataFromPath(rootPath, rootPath.resolve(modelName), ModelIdUtil.getInternalModelId(modelName));
     }
 
     @NotNull
-    private static ModelData getModelDataFromPath(Path modelPath, String modelId) throws IOException {
-        Map<String, byte[]> model = Maps.newHashMap();
-        byte[] mainModel = getBytes(modelPath, MAIN_MODEL_FILE_NAME);
-        // A flat (pre-ysm.json) model's metadata lives in info.json, which upstream reads as its legacy manifest
-        // (tmp/YesSteveModel-dev-1.20/.../format/parser/LegacyManifestBuilder.java:18,72-93). The legacy payload has no
-        // metadata field, so the manifest is folded into the geometry's `ysm_extra_info` block - the carrier the client
-        // already reads for name/tips/authors/license/extra labels (see model/resource/LegacyInfo). A model without
-        // info.json keeps its bytes untouched.
-        model.put(
-            "main",
-            LegacyInfo.mergeIntoGeometry(mainModel, LegacyInfo.readFile(modelPath)));
-        model.put("arm", getBytes(modelPath, ARM_MODEL_FILE_NAME));
-
-        Map<String, byte[]> texture = Maps.newHashMap();
-        Collection<File> textures = FileUtils.listFiles(modelPath.toFile(), new String[] { "png" }, false);
-        for (File png : textures) {
-            String fileName = png.getName();
-            if (PACK_ICON_FILE_NAME.equals(fileName)) {
-                // 包封面是包自己的资源，不是模型贴图；把它当贴图会让模型默认皮肤变成那张封面。
-                continue;
-            }
-            if (ARROW_TEXTURE_FILE_NAME.equals(fileName)) {
-                // 平铺模型根下这个 png 是**箭的**贴图，不是玩家皮肤：上游的 legacy 清单把根目录每个 png 都收成
-                // 玩家贴图，唯独把这个名字单独拿去建 arrow 替换目标
-                // （format/parser/LegacyManifestBuilder.java:22,49-66）。
-                // 本仓的平铺模型没有 arrow 替换目标（差异记在 .agent/phase66-texture-list-and-avatar-split.md），
-                // 所以这里只做上游那条"它不是玩家皮肤"的判定；把它当皮肤会让玩家能把自己画成一根箭。
-                continue;
-            }
-            texture.put(fileName, getBytes(modelPath, fileName));
+    private static ModelData getModelDataFromPath(Path root, Path modelPath, String modelId) throws IOException {
+        var sources = new ModelHashCanonicalizer();
+        YSMFolderDeserializer.addLegacyCommonSources(modelPath, sources);
+        List<String> names;
+        try (Stream<Path> files = Files.list(modelPath)) {
+            names = files.filter(Files::isRegularFile)
+                .map(
+                    path -> path.getFileName()
+                        .toString())
+                .toList();
         }
-
-        Map<String, byte[]> animation = Maps.newHashMap();
-        animation.put("main", getBytes(modelPath, MAIN_ANIMATION_FILE_NAME));
-        animation.put("arm", getBytes(modelPath, ARM_ANIMATION_FILE_NAME));
-        animation.put("extra", getBytes(modelPath, EXTRA_ANIMATION_FILE_NAME));
-
-        return new ModelData(modelId, Type.FOLDER, model, texture, animation);
+        return LegacyModelFiles.assemble(root, modelId, Type.FOLDER, sources, names, name -> {
+            if (MAIN_MODEL_FILE_NAME.equals(name) || ARM_MODEL_FILE_NAME.equals(name)) {
+                byte[] geometry = Files.readAllBytes(modelPath.resolve(name));
+                if (!isGeometryObject(new String(geometry, StandardCharsets.UTF_8)))
+                    throw new IOException("Invalid geometry JSON " + modelPath.resolve(name));
+                return geometry;
+            }
+            if (LegacyInfo.FILE_NAME.equals(name)) {
+                try {
+                    return readOptional(modelPath, name);
+                } catch (IOException failure) {
+                    ysmu.LOG.warn("Cannot read the legacy model manifest {}", modelPath.resolve(name), failure);
+                    return null;
+                }
+            }
+            return readOptional(modelPath, name);
+        });
     }
 
-    private static byte[] getBytes(Path root, String fileName) throws IOException {
-        Path filePath = root.resolve(fileName);
-        // M1/D7:模型自己没带这份动画时落到内置 default。SOURCE 的 FolderFormat.getBytes(:202-237) 只有
-        // CUSTOM/default 一条路径（连它自己都没修），本仓按实际布局补上内置回退，见
-        // ServerModelManager.defaultAnimationFile。
-        if (MAIN_ANIMATION_FILE_NAME.equals(fileName) && !filePath.toFile()
-            .isFile()) {
-            filePath = defaultAnimationFile(MAIN_ANIMATION_FILE_NAME);
-        }
-        if (ARM_ANIMATION_FILE_NAME.equals(fileName) && !filePath.toFile()
-            .isFile()) {
-            filePath = defaultAnimationFile(ARM_ANIMATION_FILE_NAME);
-        }
-        if (EXTRA_ANIMATION_FILE_NAME.equals(fileName) && !filePath.toFile()
-            .isFile()) {
-            filePath = defaultAnimationFile(EXTRA_ANIMATION_FILE_NAME);
-        }
-
-        if (MAIN_MODEL_FILE_NAME.equals(fileName) || ARM_MODEL_FILE_NAME.equals(fileName)) {
-            String modelJson = FileUtils.readFileToString(filePath.toFile(), StandardCharsets.UTF_8);
-            // Only refuse a file that is not a geometry object at all; the JSON itself is what gets cached.
-            // This used to run Converter.fromJsonString and throw the parsed model away, which built the whole
-            // Bundle of POJOs for every geometry of every changed folder on the server's scan. The client still
-            // parses the real JSON with Converter when it builds the model, and /ysm upload still runs the full
-            // ModelFileValidator, so no gate downstream loses its answer here.
-            if (!isGeometryObject(modelJson)) {
-                throw new IOException("Invalid geometry JSON " + filePath);
-            }
-            return modelJson.getBytes(StandardCharsets.UTF_8);
-        }
-
-        return FileUtils.readFileToByteArray(filePath.toFile());
+    private static byte[] readOptional(Path root, String fileName) throws IOException {
+        Path file = root.resolve(fileName);
+        return Files.isRegularFile(file) ? Files.readAllBytes(file) : null;
     }
 
     /**
@@ -249,7 +267,7 @@ public final class FolderFormat {
      */
     private static boolean isGeometryObject(String modelJson) {
         try {
-            com.google.gson.JsonElement element = new com.google.gson.JsonParser().parse(modelJson);
+            JsonElement element = new JsonParser().parse(modelJson);
             return element != null && element.isJsonObject()
                 && element.getAsJsonObject()
                     .has("minecraft:geometry");
@@ -259,9 +277,18 @@ public final class FolderFormat {
     }
 
     private static boolean isNotBlankFile(File file) {
-        try {
-            String fileText = FileUtils.readFileToString(file, StandardCharsets.UTF_8);
-            return StringUtils.isNoneBlank(fileText);
+        MODEL_FILE_OPENS.increment();
+        try (Reader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
+            char[] buffer = new char[4096];
+            int read;
+            while ((read = reader.read(buffer)) >= 0) {
+                for (int i = 0; i < read; i++) {
+                    if (!Character.isWhitespace(buffer[i])) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         } catch (IOException e) {
             // M-16:统一走日志。
             ysmu.LOG.warn("Failed to read model file {}", file, e);

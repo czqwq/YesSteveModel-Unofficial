@@ -12,6 +12,7 @@ import software.bernie.geckolib3.molang.util.MolangEquipmentUtil;
 import software.bernie.geckolib3.molang.util.MolangUtils;
 
 public class ItemNameAny extends LivingEntityFunction {
+
     @Override
     protected Object eval(ExecutionContext<IContext<EntityLivingBase>> context, ArgumentCollection arguments) {
         MolangEquipmentSlot slotType = MolangUtils.parseSlotType(context.entity(), arguments.getAsString(context, 0));

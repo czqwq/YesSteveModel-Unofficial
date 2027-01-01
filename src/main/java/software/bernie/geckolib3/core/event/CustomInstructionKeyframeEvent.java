@@ -13,7 +13,8 @@ public class CustomInstructionKeyframeEvent<T> extends KeyframeEvent<T> {
     /**
      * The timeline entry that fired, already parsed.
      *
-     * <p>YSMU: a parsed program, not the source text. Upstream parses an instruction keyframe's source once at bake
+     * <p>
+     * YSMU: a parsed program, not the source text. Upstream parses an instruction keyframe's source once at bake
      * time and its runtime only evaluates it ({@code AnimationProtoMapper.java:77-87} stores
      * {@code EventKeyFrame<IValue[]>}, {@code InstructionKeyFrameExecutor.java:18-35} only calls
      * {@code value.eval(evaluator)}); carrying the text here made every dispatch re-tokenise and re-parse it, which a

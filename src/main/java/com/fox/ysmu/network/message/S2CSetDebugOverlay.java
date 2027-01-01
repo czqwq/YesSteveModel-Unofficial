@@ -14,13 +14,17 @@ import io.netty.buffer.ByteBuf;
 /**
  * Server → Client: {@code /ysm debug overlay [on|off|toggle]} 的客户端执行体。
  *
- * <p>Debug Overlay 是纯客户端状态（{@code DebugOverlay} 直接引用
+ * <p>
+ * Debug Overlay 是纯客户端状态（{@code DebugOverlay} 直接引用
  * {@code net.minecraft.client.*} 与 LWJGL），原先服务端命令在服务端调用它：连专用服务器时
  * 服务端根本没有那些类，子命令会以类解析失败告终。服务端只负责转发请求，真正的切换与反馈
- * 在目标客户端做（与 {@link S2CPlaySound} 同一模式）。</p>
+ * 在目标客户端做（与 {@link S2CPlaySound} 同一模式）。
+ * </p>
  *
- * <p>overlay 本身挂在默认关闭的 {@code Config.DEBUG_MOLANG_OVERLAY} 之后：
- * {@link DebugOverlay#toggle()} 在开关关闭时不会打开它，所以这个包在默认配置下是空操作。</p>
+ * <p>
+ * overlay 本身挂在默认关闭的 {@code Config.DEBUG_MOLANG_OVERLAY} 之后：
+ * {@link DebugOverlay#toggle()} 在开关关闭时不会打开它，所以这个包在默认配置下是空操作。
+ * </p>
  */
 public class S2CSetDebugOverlay implements IMessage {
 
@@ -68,9 +72,10 @@ public class S2CSetDebugOverlay implements IMessage {
                     }
                     Minecraft mc = Minecraft.getMinecraft();
                     if (mc != null && mc.thePlayer != null) {
-                        mc.thePlayer.addChatMessage(MolangDebugSnapshot.prefixed(DebugOverlay.isActive()
-                            ? "message.yes_steve_model.debug.overlay_state_on"
-                            : "message.yes_steve_model.debug.overlay_state_off"));
+                        mc.thePlayer.addChatMessage(
+                            MolangDebugSnapshot.prefixed(
+                                DebugOverlay.isActive() ? "message.yes_steve_model.debug.overlay_state_on"
+                                    : "message.yes_steve_model.debug.overlay_state_off"));
                     }
                     if (DebugOverlay.isActive()) {
                         DebugOverlay.tryShowToggleHint();

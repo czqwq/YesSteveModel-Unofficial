@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -23,21 +21,19 @@ import static rip.ysm.zstd.Util.verify;
 import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
 
 @SuppressWarnings("removal")
-final class FiniteStateEntropy
-{
+final class FiniteStateEntropy {
+
     public static final int MAX_SYMBOL = 255;
     public static final int MAX_TABLE_LOG = 12;
     public static final int MIN_TABLE_LOG = 5;
 
-    private static final int[] REST_TO_BEAT = new int[] {0, 473195, 504333, 520860, 550000, 700000, 750000, 830000};
+    private static final int[] REST_TO_BEAT = new int[] { 0, 473195, 504333, 520860, 550000, 700000, 750000, 830000 };
     private static final short UNASSIGNED = -2;
 
-    private FiniteStateEntropy()
-    {
-    }
+    private FiniteStateEntropy() {}
 
-    public static int decompress(Table table, final Object inputBase, final long inputAddress, final long inputLimit, byte[] outputBuffer)
-    {
+    public static int decompress(Table table, final Object inputBase, final long inputAddress, final long inputLimit,
+        byte[] outputBuffer) {
         final Object outputBase = outputBuffer;
         final long outputAddress = ARRAY_BYTE_BASE_OFFSET;
         final long outputLimit = outputAddress + outputBuffer.length;
@@ -56,8 +52,8 @@ final class FiniteStateEntropy
         int state1 = (int) peekBits(bitsConsumed, bits, table.log2Size);
         bitsConsumed += table.log2Size;
 
-        BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-        loader.load();
+        BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, input);
+        loader.load(currentAddress, bits, bitsConsumed);
         bits = loader.getBits();
         bitsConsumed = loader.getBitsConsumed();
         currentAddress = loader.getCurrentAddress();
@@ -66,8 +62,7 @@ final class FiniteStateEntropy
         int state2 = (int) peekBits(bitsConsumed, bits, table.log2Size);
         bitsConsumed += table.log2Size;
 
-        loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-        loader.load();
+        loader.load(currentAddress, bits, bitsConsumed);
         bits = loader.getBits();
         bitsConsumed = loader.getBitsConsumed();
         currentAddress = loader.getCurrentAddress();
@@ -102,8 +97,7 @@ final class FiniteStateEntropy
 
             output += SIZE_OF_INT;
 
-            loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-            boolean done = loader.load();
+            boolean done = loader.load(currentAddress, bits, bitsConsumed);
             bitsConsumed = loader.getBitsConsumed();
             bits = loader.getBits();
             currentAddress = loader.getCurrentAddress();
@@ -119,8 +113,7 @@ final class FiniteStateEntropy
             state1 = (int) (newStates[state1] + peekBits(bitsConsumed, bits, numberOfBits));
             bitsConsumed += numberOfBits;
 
-            loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-            loader.load();
+            loader.load(currentAddress, bits, bitsConsumed);
             bitsConsumed = loader.getBitsConsumed();
             bits = loader.getBits();
             currentAddress = loader.getCurrentAddress();
@@ -136,8 +129,7 @@ final class FiniteStateEntropy
             state2 = (int) (newStates[state2] + peekBits(bitsConsumed, bits, numberOfBits1));
             bitsConsumed += numberOfBits1;
 
-            loader = new BitInputStream.Loader(inputBase, input, currentAddress, bits, bitsConsumed);
-            loader.load();
+            loader.load(currentAddress, bits, bitsConsumed);
             bitsConsumed = loader.getBitsConsumed();
             bits = loader.getBits();
             currentAddress = loader.getCurrentAddress();
@@ -151,13 +143,13 @@ final class FiniteStateEntropy
         return (int) (output - outputAddress);
     }
 
-    public static int compress(Object outputBase, long outputAddress, int outputSize, byte[] input, int inputSize, FseCompressionTable table)
-    {
+    public static int compress(Object outputBase, long outputAddress, int outputSize, byte[] input, int inputSize,
+        FseCompressionTable table) {
         return compress(outputBase, outputAddress, outputSize, input, ARRAY_BYTE_BASE_OFFSET, inputSize, table);
     }
 
-    public static int compress(Object outputBase, long outputAddress, int outputSize, Object inputBase, long inputAddress, int inputSize, FseCompressionTable table)
-    {
+    public static int compress(Object outputBase, long outputAddress, int outputSize, Object inputBase,
+        long inputAddress, int inputSize, FseCompressionTable table) {
         checkArgument(outputSize >= SIZE_OF_LONG, "Output buffer too small");
 
         final long start = inputAddress;
@@ -185,8 +177,7 @@ final class FiniteStateEntropy
             state1 = table.encode(stream, state1, UNSAFE.getByte(inputBase, input));
 
             stream.flush();
-        }
-        else {
+        } else {
             input--;
             state2 = table.begin(UNSAFE.getByte(inputBase, input));
 
@@ -197,7 +188,7 @@ final class FiniteStateEntropy
         // join to mod 4
         inputSize -= 2;
 
-        if ((SIZE_OF_LONG * 8 > MAX_TABLE_LOG * 4 + 7) && (inputSize & 2) != 0) {  /* test bit 2 */
+        if ((SIZE_OF_LONG * 8 > MAX_TABLE_LOG * 4 + 7) && (inputSize & 2) != 0) { /* test bit 2 */
             input--;
             state2 = table.encode(stream, state2, UNSAFE.getByte(inputBase, input));
 
@@ -236,15 +227,15 @@ final class FiniteStateEntropy
         return stream.close();
     }
 
-    public static int optimalTableLog(int maxTableLog, int inputSize, int maxSymbol)
-    {
+    public static int optimalTableLog(int maxTableLog, int inputSize, int maxSymbol) {
         if (inputSize <= 1) {
             throw new IllegalArgumentException(); // not supported. Use RLE instead
         }
 
         int result = maxTableLog;
 
-        result = Math.min(result, Util.highestBit((inputSize - 1)) - 2); // we may be able to reduce accuracy if input is small
+        result = Math.min(result, Util.highestBit((inputSize - 1)) - 2); // we may be able to reduce accuracy if input
+                                                                         // is small
 
         // Need a minimum to safely represent all symbol values
         result = Math.max(result, Util.minTableLog(inputSize, maxSymbol));
@@ -255,8 +246,7 @@ final class FiniteStateEntropy
         return result;
     }
 
-    public static int normalizeCounts(short[] normalizedCounts, int tableLog, int[] counts, int total, int maxSymbol)
-    {
+    public static int normalizeCounts(short[] normalizedCounts, int tableLog, int[] counts, int total, int maxSymbol) {
         checkArgument(tableLog >= MIN_TABLE_LOG, "Unsupported FSE table size");
         checkArgument(tableLog <= MAX_TABLE_LOG, "FSE table size too large");
         checkArgument(tableLog >= Util.minTableLog(total, maxSymbol), "FSE table size too small");
@@ -282,8 +272,7 @@ final class FiniteStateEntropy
             if (counts[symbol] <= lowThreshold) {
                 normalizedCounts[symbol] = -1;
                 stillToDistribute--;
-            }
-            else {
+            } else {
                 short probability = (short) ((counts[symbol] * step) >>> scale);
                 if (probability < 8) {
                     long restToBeat = vstep * REST_TO_BEAT[probability];
@@ -305,36 +294,34 @@ final class FiniteStateEntropy
             // corner case. Need another normalization method
             // TODO size_t const errorCode = FSE_normalizeM2(normalizedCounter, tableLog, count, total, maxSymbolValue);
             normalizeCounts2(normalizedCounts, tableLog, counts, total, maxSymbol);
-        }
-        else {
+        } else {
             normalizedCounts[largest] += (short) stillToDistribute;
         }
 
         return tableLog;
     }
 
-    private static int normalizeCounts2(short[] normalizedCounts, int tableLog, int[] counts, int total, int maxSymbol)
-    {
+    private static int normalizeCounts2(short[] normalizedCounts, int tableLog, int[] counts, int total,
+        int maxSymbol) {
         int distributed = 0;
 
-        int lowThreshold = total >>> tableLog; // minimum count below which frequency in the normalized table is "too small" (~ < 1)
-        int lowOne = (total * 3) >>> (tableLog + 1); // 1.5 * lowThreshold. If count in (lowThreshold, lowOne] => assign frequency 1
+        int lowThreshold = total >>> tableLog; // minimum count below which frequency in the normalized table is "too
+                                               // small" (~ < 1)
+        int lowOne = (total * 3) >>> (tableLog + 1); // 1.5 * lowThreshold. If count in (lowThreshold, lowOne] => assign
+                                                     // frequency 1
 
         for (int i = 0; i <= maxSymbol; i++) {
             if (counts[i] == 0) {
                 normalizedCounts[i] = 0;
-            }
-            else if (counts[i] <= lowThreshold) {
+            } else if (counts[i] <= lowThreshold) {
                 normalizedCounts[i] = -1;
                 distributed++;
                 total -= counts[i];
-            }
-            else if (counts[i] <= lowOne) {
+            } else if (counts[i] <= lowOne) {
                 normalizedCounts[i] = 1;
                 distributed++;
                 total -= counts[i];
-            }
-            else {
+            } else {
                 normalizedCounts[i] = UNASSIGNED;
             }
         }
@@ -385,7 +372,7 @@ final class FiniteStateEntropy
         // TODO: simplify/document this code
         long vStepLog = 62 - tableLog;
         long mid = (1L << (vStepLog - 1)) - 1;
-        long rStep = (((1L << vStepLog) * toDistribute) + mid) / total;   /* scale on remaining */
+        long rStep = (((1L << vStepLog) * toDistribute) + mid) / total; /* scale on remaining */
         long tmpTotal = mid;
         for (int i = 0; i <= maxSymbol; i++) {
             if (normalizedCounts[i] == UNASSIGNED) {
@@ -405,8 +392,8 @@ final class FiniteStateEntropy
         return 0;
     }
 
-    public static int writeNormalizedCounts(Object outputBase, long outputAddress, int outputSize, short[] normalizedCounts, int maxSymbol, int tableLog)
-    {
+    public static int writeNormalizedCounts(Object outputBase, long outputAddress, int outputSize,
+        short[] normalizedCounts, int maxSymbol, int tableLog) {
         checkArgument(tableLog <= MAX_TABLE_LOG, "FSE table too large");
         checkArgument(tableLog >= MIN_TABLE_LOG, "FSE table too small");
 
@@ -431,10 +418,10 @@ final class FiniteStateEntropy
         while (remaining > 1) {
             if (previousIs0) {
                 // From RFC 8478, section 4.1.1:
-                //   When a symbol has a probability of zero, it is followed by a 2-bit
-                //   repeat flag.  This repeat flag tells how many probabilities of zeroes
-                //   follow the current one.  It provides a number ranging from 0 to 3.
-                //   If it is a 3, another 2-bit repeat flag follows, and so on.
+                // When a symbol has a probability of zero, it is followed by a 2-bit
+                // repeat flag. This repeat flag tells how many probabilities of zeroes
+                // follow the current one. It provides a number ranging from 0 to 3.
+                // If it is a 3, another 2-bit repeat flag follows, and so on.
                 int start = symbol;
 
                 // find run of symbols with count 0
@@ -481,7 +468,7 @@ final class FiniteStateEntropy
             int count = normalizedCounts[symbol++];
             int max = (2 * threshold - 1) - remaining;
             remaining -= count < 0 ? -count : count;
-            count++;   /* +1 for extra accuracy */
+            count++; /* +1 for extra accuracy */
             if (count >= threshold) {
                 count += max;
             }
@@ -521,23 +508,21 @@ final class FiniteStateEntropy
         return (int) (output - outputAddress);
     }
 
-    public static final class Table
-    {
+    public static final class Table {
+
         int log2Size;
         final int[] newState;
         final byte[] symbol;
         final byte[] numberOfBits;
 
-        public Table(int log2Capacity)
-        {
+        public Table(int log2Capacity) {
             int capacity = 1 << log2Capacity;
             newState = new int[capacity];
             symbol = new byte[capacity];
             numberOfBits = new byte[capacity];
         }
 
-        public Table(int log2Size, int[] newState, byte[] symbol, byte[] numberOfBits)
-        {
+        public Table(int log2Size, int[] newState, byte[] symbol, byte[] numberOfBits) {
             int size = 1 << log2Size;
             if (newState.length != size || symbol.length != size || numberOfBits.length != size) {
                 throw new IllegalArgumentException("Expected arrays to match provided size");
@@ -550,4 +535,3 @@ final class FiniteStateEntropy
         }
     }
 }
-

@@ -4,6 +4,7 @@ import java.io.Serializable;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.Operation;
+
 import software.bernie.geckolib3.core.molang.MolangStringPool;
 
 public abstract class Function implements IValue, Serializable {

@@ -3,11 +3,11 @@ package software.bernie.geckolib3.molang.context;
 import java.util.List;
 import java.util.Random;
 
-import org.jetbrains.annotations.Nullable;
-
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.util.IChatComponent;
+
+import org.jetbrains.annotations.Nullable;
 
 import software.bernie.geckolib3.model.provider.data.EntityModelData;
 import software.bernie.geckolib3.molang.runtime.ExecutionContext;

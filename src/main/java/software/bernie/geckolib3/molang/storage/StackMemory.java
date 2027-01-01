@@ -1,18 +1,24 @@
 package software.bernie.geckolib3.molang.storage;
 
-import software.bernie.geckolib3.molang.runtime.ExecutionContext;
-import software.bernie.geckolib3.molang.runtime.Function;
-import it.unimi.dsi.fastutil.longs.LongArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Iterator;
+import java.util.List;
+import java.util.ListIterator;
+
 import org.jetbrains.annotations.NotNull;
 
-import java.util.*;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import software.bernie.geckolib3.molang.runtime.ExecutionContext;
+import software.bernie.geckolib3.molang.runtime.Function;
 
 /**
  * | ---- arg0 arg1 arg2 var0 var1 var2 ---| --- ... --- |
- *        ↑              ↑
- *        argOffset      varOffset
+ * ↑ ↑
+ * argOffset varOffset
  */
 public class StackMemory implements ITempVariableStorage {
+
     private static final int MAX_STACK_DEPTH = 32;
 
     private Object[] mem = new Object[16];
@@ -121,6 +127,7 @@ public class StackMemory implements ITempVariableStorage {
     }
 
     class ArgsIterator implements Iterator<Object> {
+
         private int ptr = argOffset;
         private final int end = varOffset;
 
@@ -139,6 +146,7 @@ public class StackMemory implements ITempVariableStorage {
     }
 
     class ArgsAccessor implements List<Object> {
+
         @Override
         public int size() {
             return argSize;

@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -16,8 +14,8 @@ package rip.ysm.zstd;
 import static rip.ysm.zstd.Constants.MAX_BLOCK_SIZE;
 import static rip.ysm.zstd.Util.checkArgument;
 
-class CompressionContext
-{
+class CompressionContext {
+
     public final CompressionParameters parameters;
     public final RepeatedOffsets offsets = new RepeatedOffsets();
     public final BlockCompressionState blockCompressionState;
@@ -27,8 +25,7 @@ class CompressionContext
 
     public final HuffmanCompressionContext huffmanContext = new HuffmanCompressionContext();
 
-    public CompressionContext(CompressionParameters parameters, long baseAddress, int inputSize)
-    {
+    public CompressionContext(CompressionParameters parameters, long baseAddress, int inputSize) {
         this.parameters = parameters;
 
         int windowSize = Math.max(1, Math.min(inputSize, parameters.getWindowSize()));
@@ -42,16 +39,13 @@ class CompressionContext
         blockCompressionState = new BlockCompressionState(parameters, baseAddress);
     }
 
-    public void slideWindow(int slideWindowSize)
-    {
+    public void slideWindow(int slideWindowSize) {
         checkArgument(slideWindowSize > 0, "slideWindowSize must be positive");
         blockCompressionState.slideWindow(slideWindowSize);
     }
 
-    public void commit()
-    {
+    public void commit() {
         offsets.commit();
         huffmanContext.saveChanges();
     }
 }
-

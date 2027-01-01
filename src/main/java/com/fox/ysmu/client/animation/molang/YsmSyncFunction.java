@@ -1,5 +1,6 @@
 package com.fox.ysmu.client.animation.molang;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import net.minecraft.client.Minecraft;
@@ -7,81 +8,141 @@ import net.minecraft.entity.player.EntityPlayer;
 
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.Function;
+import com.fox.ysmu.client.audio.MolangSoundContext;
+import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
+import com.fox.ysmu.diagnostics.TraceContext;
+import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.C2SMolangSync;
+import com.fox.ysmu.util.ModelIdUtil;
 
-/**
- * A-16: {@code ysm.sync(v0, v1, ...)} - a pack asking for values to reach every client that can see the model.
- * <p>
- * Upstream registers this function in the same list as the rest of its MoLang API
- * ({@code client/animation/molang/YSMBinding.java:190} {@code function("sync", new Sync())}), and its body forwards
- * the call's arguments to the server ({@code client/animation/molang/functions/Sync.java:29}). The echo comes back as
- * {@link com.fox.ysmu.network.message.S2CMolangSync} and runs the model's {@code @sync} script, so what a pack gets is
- * a value it can hand to other clients - wine_fox/15_kluonoa uses it for its horn event.
- * <p>
- * Sending needs a world and a client connection; outside one (a preview on the main menu, a dedicated server) the call
- * simply does nothing, the same way the other host functions answer their default when there is no frame.
- * <p>
- * There is one send point, {@link #request(EntityPlayer, List)}, shared by the two evaluation paths: this
- * mclib {@code Function} (the animation-file/keyframe path) and the controller-condition evaluator
- * ({@code OpenYsmControllerExpressionEvaluator.Context#functionValue}), whose arguments are plain numbers rather
- * than {@code IValue}s. Two copies of the packet body is exactly the drift this port keeps paying for.
- */
+import software.bernie.geckolib3.core.manager.AnimationData;
+import software.bernie.geckolib3.core.manager.AnimationData.PlayerSession;
+import software.bernie.geckolib3.core.molang.MolangActionPermission;
+
+/** EffectBuiltins.java:106-114. Only the local player evaluation owns a network producer. */
 public class YsmSyncFunction extends Function {
+
+    private static final ThreadLocal<Evaluation> CURRENT = new ThreadLocal<>();
+
+    // The 1.7 renderer uses a shared parser. Borrow the session only while its animation is evaluating.
+    public static final class Evaluation implements AutoCloseable {
+
+        private final Evaluation previous = CURRENT.get();
+        private final EntityPlayer player;
+        private final AnimationData manager;
+        private final PlayerSession session;
+        private PlayerEventBuffer events;
+        private TraceContext syncTrace;
+        private long intent;
+
+        private Evaluation(EntityPlayer player, AnimationData manager, PlayerSession session) {
+            this.player = player;
+            this.manager = manager;
+            this.session = session;
+            CURRENT.set(this);
+        }
+
+        private boolean installed() {
+            return player == Minecraft.getMinecraft().thePlayer
+                && manager.playerSession(session.mainModel()) == session;
+        }
+
+        // EntityExpressionRuntime.java:760-778,1297-1306. Descendants inherit the delivery's original pass.
+        private TraceContext trace() {
+            if (syncTrace != null) return syncTrace;
+            var context = DebugAnimationScreen.syncTrace(player);
+            var pass = MolangFrameContext.getRenderContext();
+            return pass.inventory() || pass.paperDoll() ? context.withGui() : context;
+        }
+
+        private void deliver(double[] values, TraceContext trace) {
+            var previousTrace = syncTrace;
+            syncTrace = trace;
+            try (var sound = MolangSoundContext.push(player, player, session.mainModel(), null, false, true)) {
+                PackUserFunctions.dispatchSync(
+                    session.mainModel(),
+                    values,
+                    trace,
+                    player.getUniqueID()
+                        .toString());
+            } finally {
+                syncTrace = previousTrace;
+            }
+        }
+
+        // FrameEffects.java:30-37. A model that is still drawn during a selection change cannot publish as its
+        // replacement.
+        private void send(double[] values) {
+            if (intent <= 0 || ClientSelectionOwner.isLocal()) return;
+            var info = ExtendedModelInfo.get(player);
+            if (info != null && info.getSelectionIntent() == intent
+                && info.getModelId() != null
+                && session.mainModel()
+                    .equals(ModelIdUtil.getMainId(info.getModelId()))) {
+                NetworkHandler.CHANNEL.sendToServer(new C2SMolangSync(values));
+            }
+        }
+
+        public void finish(boolean successful) {
+            if (events != null) events.finish(successful, this::installed, this::deliver, this::send);
+        }
+
+        @Override
+        public void close() {
+            try {
+                finish(false);
+            } finally {
+                if (previous == null) CURRENT.remove();
+                else CURRENT.set(previous);
+            }
+        }
+    }
+
+    public static Evaluation begin(EntityPlayer player, AnimationData manager, PlayerSession session) {
+        return new Evaluation(player, manager, session);
+    }
+
+    /** EffectBuiltins.java:106-114. A nested vehicle or projectile is never the local player producer. */
+    public static Evaluation withoutPlayer() {
+        return new Evaluation(null, null, null);
+    }
 
     public YsmSyncFunction(IValue[] values, String name) throws Exception {
         super(values, name);
+        if (values.length > C2SMolangSync.MAX_VALUES) throw new IllegalArgumentException("Too many sync arguments");
     }
 
     @Override
     public double get() {
-        if (this.args == null || this.args.length == 0) {
-            return 0.0D;
-        }
-        int count = Math.min(this.args.length, C2SMolangSync.MAX_VALUES);
-        java.util.List<Double> values = new java.util.ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-            values.add(this.args[i].get());
-        }
-        // No caller entity on this path: the function is evaluated inside the frame the animation file belongs to,
-        // and the pack cannot name one. `request` skips its local-player check for a null caller, which is the
-        // behaviour this path has always had.
+        if (!MolangActionPermission.isAllowed()) return 0;
+        var values = new ArrayList<Double>(args.length);
+        for (IValue arg : args) values.add(arg.get());
         return request(null, values);
     }
 
-    /**
-     * A pack's {@code ysm.sync(...)} request. Always answers 0: the wiki's "发起同步后将立刻结束并返回 null" is 0 in
-     * numeric form, and upstream's {@code Sync#eval} returns {@code null} on every branch
-     * ({@code functions/Sync.java:18-49}).
-     *
-     * @param caller the entity the expression belongs to, or {@code null} when the caller has no entity (the keyframe
-     *               path). Upstream emits only for the <em>local</em> player and leaves a remote player's model to
-     *               wait for the server's echo ({@code functions/Sync.java:26-33}); a non-local caller is therefore a
-     *               no-op here too - the packet this port sends is attributed to the local player, so emitting for a
-     *               remote entity would run the wrong player's {@code @sync} script.
-     * @param values the already-evaluated arguments; truncated to {@link C2SMolangSync#MAX_VALUES} like upstream's
-     *               {@code MAX_ARGS_SIZE = 16} ({@code functions/Sync.java:15})
-     */
     public static double request(EntityPlayer caller, List<Double> values) {
-        Minecraft mc = Minecraft.getMinecraft();
-        // `mc == null` cannot happen in game; it keeps a headless caller (a unit test, a dedicated-server command)
-        // from failing on the null check below instead of answering the pack's default.
-        if (mc == null || mc.theWorld == null || mc.thePlayer == null) {
-            return 0.0D;
+        if (!MolangActionPermission.isAllowed()) return 0;
+        // EffectBuiltins.java:106-114 validates EventArguments.java:12-35 before selecting a producer.
+        // Even a remote handler must fail on an invalid argument. Only the local player can enqueue it.
+        if (values.size() > C2SMolangSync.MAX_VALUES)
+            throw new IllegalArgumentException("sync arguments exceed protocol bound");
+        double[] packed = new double[values.size()];
+        for (int i = 0; i < packed.length; i++) {
+            float value = values.get(i)
+                .floatValue();
+            if (!Float.isFinite(value)) throw new IllegalArgumentException("event argument must be finite");
+            packed[i] = value;
         }
-        if (caller != null && caller != mc.thePlayer) {
-            return 0.0D;
+        var current = CURRENT.get();
+        if (current == null || current.session == null || caller != null && caller != current.player) return 0;
+        if (current.events == null) {
+            current.events = new PlayerEventBuffer();
+            current.intent = ClientSelectionOwner.get()
+                .intentId();
         }
-        if (values == null || values.isEmpty()) {
-            return 0.0D;
-        }
-        int count = Math.min(values.size(), C2SMolangSync.MAX_VALUES);
-        double[] packed = new double[count];
-        for (int i = 0; i < count; i++) {
-            Double value = values.get(i);
-            packed[i] = value == null ? 0.0D : value;
-        }
-        NetworkHandler.CHANNEL.sendToServer(new C2SMolangSync(packed));
-        return 0.0D;
+        current.events.enqueue(packed, current.trace());
+        return 0;
     }
 }

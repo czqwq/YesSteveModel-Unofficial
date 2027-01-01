@@ -6,8 +6,26 @@ public class MolangException extends Exception {
     // @Serial
     // private static final long serialVersionUID = 1470247726869768015L;
 
+    /** The recovering model frontend has source coordinates. Ordinary mclib failures have no span. */
+    public final int segmentIndex;
+    public final int sourceOffset;
+
     public MolangException(String message) {
+        this(message, -1, -1);
+    }
+
+    public MolangException(String message, int segmentIndex, int sourceOffset) {
         super(message);
+        this.segmentIndex = segmentIndex;
+        this.sourceOffset = sourceOffset;
+    }
+
+    /** A recovered model statement has an UNSET node. Ordinary parse failures do not imply replacement. */
+    public static final class RecoveredStatement extends MolangException {
+
+        public RecoveredStatement(String message, int segmentIndex, int sourceOffset) {
+            super(message, segmentIndex, sourceOffset);
+        }
     }
 
     /**
@@ -17,5 +35,7 @@ public class MolangException extends Exception {
      */
     public MolangException(String message, Throwable cause) {
         super(message, cause);
+        segmentIndex = -1;
+        sourceOffset = -1;
     }
 }

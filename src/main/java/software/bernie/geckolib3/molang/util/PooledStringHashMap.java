@@ -3,8 +3,8 @@ package software.bernie.geckolib3.molang.util;
 import it.unimi.dsi.fastutil.ints.Int2ReferenceOpenHashMap;
 
 public class PooledStringHashMap<V> extends Int2ReferenceOpenHashMap<V> {
-    public PooledStringHashMap() {
-    }
+
+    public PooledStringHashMap() {}
 
     public PooledStringHashMap(int initialCapacity) {
         super(initialCapacity);
@@ -16,7 +16,7 @@ public class PooledStringHashMap<V> extends Int2ReferenceOpenHashMap<V> {
 
     public V get(String key) {
         int intKey = StringPool.getName(key);
-        if(intKey == StringPool.NONE) {
+        if (intKey == StringPool.NONE) {
             return null;
         } else {
             return super.get(intKey);

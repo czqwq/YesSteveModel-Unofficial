@@ -15,6 +15,7 @@ import software.bernie.geckolib3.molang.util.MolangUtils;
  * 1.7.10 has no item tags; names are matched against the OreDictionary instead.
  */
 public class EquippedItemAllTags extends LivingEntityFunction {
+
     @Override
     protected Object eval(ExecutionContext<IContext<EntityLivingBase>> context, ArgumentCollection arguments) {
         MolangEquipmentSlot slotType = MolangUtils.parseSlotType(context.entity(), arguments.getAsString(context, 0));

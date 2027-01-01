@@ -11,7 +11,8 @@ import net.minecraft.client.resources.I18n;
  * Milestone 5).
  */
 public class ConfigCheckBox extends GuiButton {
-    //移除 ForgeConfigSpec，这个按钮只负责UI状态，配置的读写应由使用它的Screen负责
+
+    // 移除 ForgeConfigSpec，这个按钮只负责UI状态，配置的读写应由使用它的Screen负责
     private boolean isChecked;
     /** Translation key of a mod option, or {@code null} for a pack-declared label. */
     private final String key;
@@ -70,13 +71,15 @@ public class ConfigCheckBox extends GuiButton {
             return;
         }
         boolean hovered = mouseX >= this.xPosition && mouseY >= this.yPosition
-            && mouseX < this.xPosition + this.width && mouseY < this.yPosition + this.height;
+            && mouseX < this.xPosition + this.width
+            && mouseY < this.yPosition + this.height;
         int bgColor = hovered ? 0x55FFFFFF : 0x33000000;
         drawRect(this.xPosition, this.yPosition, this.xPosition + this.width, this.yPosition + this.height, bgColor);
         String checkMark = isChecked ? "[X]" : "[ ]";
         int checkColor = hovered ? 0xFFB100 : 0xF3EFE0;
         mc.fontRenderer.drawString(checkMark, this.xPosition + 2, this.yPosition + (this.height - 8) / 2, checkColor);
         int textColor = this.enabled ? (hovered ? 0xFFB100 : 0xF3EFE0) : 0x666666;
-        mc.fontRenderer.drawString(this.displayString, this.xPosition + 28, this.yPosition + (this.height - 8) / 2, textColor);
+        mc.fontRenderer
+            .drawString(this.displayString, this.xPosition + 28, this.yPosition + (this.height - 8) / 2, textColor);
     }
 }

@@ -53,7 +53,10 @@ public final class JsonAnimationBinder implements AnimationBinder {
 
     private final String key;
     private final MolangParser parser;
-    /** The declared names, captured once: the store keeps its own copy and this list must not change when a source is freed. */
+    /**
+     * The declared names, captured once: the store keeps its own copy and this list must not change when a source is
+     * freed.
+     */
     private final Set<String> names;
     /** Tree mode: the file's parsed JSON, or {@code null} in clip-text mode. Entries are dropped once bound. */
     @Nullable
@@ -63,8 +66,8 @@ public final class JsonAnimationBinder implements AnimationBinder {
     private final Map<String, String> clipTexts;
 
     /**
-     * @param key the payload key this file arrived under, for diagnostics
-     * @param json the file's bytes
+     * @param key    the payload key this file arrived under, for diagnostics
+     * @param json   the file's bytes
      * @param parser the engine's parser, which turns every keyframe expression into a MoLang value
      * @throws IllegalArgumentException when the bytes are not a JSON object
      */
@@ -73,9 +76,9 @@ public final class JsonAnimationBinder implements AnimationBinder {
     }
 
     /**
-     * @param key the payload key this file arrived under, for diagnostics
-     * @param tree the file's already-parsed JSON object, for callers that parse off the client thread (the loader
-     *        thread's {@code prepareAnimations} parses the same text today)
+     * @param key    the payload key this file arrived under, for diagnostics
+     * @param tree   the file's already-parsed JSON object, for callers that parse off the client thread (the loader
+     *               thread's {@code prepareAnimations} parses the same text today)
      * @param parser the engine's parser
      */
     public JsonAnimationBinder(String key, JsonObject tree, MolangParser parser) {
@@ -109,9 +112,9 @@ public final class JsonAnimationBinder implements AnimationBinder {
      * clip that is already resolved. A model whose every clip has been played therefore keeps only its keyframe graphs,
      * the same footprint as the old whole-file install.
      *
-     * @param key the payload key this file arrived under, for diagnostics
+     * @param key       the payload key this file arrived under, for diagnostics
      * @param clipTexts each animation name mapped to its own JSON text, in file order
-     * @param parser the engine's parser
+     * @param parser    the engine's parser
      */
     private JsonAnimationBinder(String key, Map<String, String> clipTexts, MolangParser parser) {
         this.key = key;
@@ -137,7 +140,8 @@ public final class JsonAnimationBinder implements AnimationBinder {
      * <p>
      * This is what the store takes as its declared names, and the port's counterpart of upstream's baked name index
      * ({@code BakedAssetView.java:36,95}): upstream enumerates the names from the manifest and binds the body later,
-     * the port enumerates them from the file's own animation entries. The set is a snapshot taken at construction, so it
+     * the port enumerates them from the file's own animation entries. The set is a snapshot taken at construction, so
+     * it
      * stays complete while the binder frees each name's source as it binds.
      */
     public Set<String> names() {
@@ -157,8 +161,7 @@ public final class JsonAnimationBinder implements AnimationBinder {
             element = this.animations.get(name);
         } else {
             String text = this.clipTexts.get(name);
-            element = text == null ? null
-                : GsonHelper.fromJson(ysmu.GSON, text, JsonElement.class);
+            element = text == null ? null : GsonHelper.fromJson(ysmu.GSON, text, JsonElement.class);
         }
         if (element == null) {
             return null;

@@ -1,10 +1,12 @@
 package software.bernie.geckolib3.molang.builtin.math;
 
-import software.bernie.geckolib3.molang.runtime.ExecutionContext;
-import software.bernie.geckolib3.molang.runtime.Function;
 import net.minecraft.util.MathHelper;
 
+import software.bernie.geckolib3.molang.runtime.ExecutionContext;
+import software.bernie.geckolib3.molang.runtime.Function;
+
 public class HermitBlend implements Function {
+
     @Override
     public Object evaluate(ExecutionContext<?> context, ArgumentCollection arguments) {
         double min = MathHelper.ceiling_float_int(arguments.getAsFloat(context, 0));

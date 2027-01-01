@@ -3,18 +3,34 @@ package com.fox.ysmu.client.animation.molang;
 /**
  * 动画控制脚本（{@code @player_ctrl_<slot>.molang}）一次求值的结果。
  *
- * <p>YSM-wiki: molang/script「动画控制」—— 脚本每帧执行一次，用 {@code ctrl.set_animation}
- * 指定要播的动画，并用 {@code return} 返回一个**谓词**告诉控制器这一帧怎么处理当前动画：</p>
+ * <p>
+ * YSM-wiki: molang/script「动画控制」—— 脚本每帧执行一次，用 {@code ctrl.set_animation}
+ * 指定要播的动画，并用 {@code return} 返回一个**谓词**告诉控制器这一帧怎么处理当前动画：
+ * </p>
  *
  * <table>
- * <tr><td>{@code ctrl.state_continue}</td><td>正常播放</td></tr>
- * <tr><td>{@code ctrl.state_pause}</td><td>暂停播放（不暂停时间轴）</td></tr>
- * <tr><td>{@code ctrl.state_stop}</td><td>平滑停止</td></tr>
- * <tr><td>{@code ctrl.state_bypass}</td><td>本帧不动，交回内置控制逻辑</td></tr>
+ * <tr>
+ * <td>{@code ctrl.state_continue}</td>
+ * <td>正常播放</td>
+ * </tr>
+ * <tr>
+ * <td>{@code ctrl.state_pause}</td>
+ * <td>暂停播放（不暂停时间轴）</td>
+ * </tr>
+ * <tr>
+ * <td>{@code ctrl.state_stop}</td>
+ * <td>平滑停止</td>
+ * </tr>
+ * <tr>
+ * <td>{@code ctrl.state_bypass}</td>
+ * <td>本帧不动，交回内置控制逻辑</td>
+ * </tr>
  * </table>
  *
- * <p>{@code set_animation(name, loop)} 的第二个参数可选，取值 {@code ctrl.loop} /
- * {@code ctrl.play_once} / {@code ctrl.hold_on_last_frame}。</p>
+ * <p>
+ * {@code set_animation(name, loop)} 的第二个参数可选，取值 {@code ctrl.loop} /
+ * {@code ctrl.play_once} / {@code ctrl.hold_on_last_frame}。
+ * </p>
  */
 public final class AnimationControlResult {
 
@@ -118,10 +134,16 @@ public final class AnimationControlResult {
     @Override
     public String toString() {
         return "AnimationControlResult{action=" + this.action
-            + ", animation=" + this.animationName
-            + ", loop=" + this.loopType
-            + ", transition=" + this.transitionSeconds
-            + ", reload=" + this.indicateReload
-            + ", reset=" + this.reset + "}";
+            + ", animation="
+            + this.animationName
+            + ", loop="
+            + this.loopType
+            + ", transition="
+            + this.transitionSeconds
+            + ", reload="
+            + this.indicateReload
+            + ", reset="
+            + this.reset
+            + "}";
     }
 }

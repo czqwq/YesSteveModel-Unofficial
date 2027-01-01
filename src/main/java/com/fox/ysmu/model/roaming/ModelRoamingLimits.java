@@ -1,5 +1,8 @@
 package com.fox.ysmu.model.roaming;
 
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 
 import javax.annotation.Nullable;
@@ -20,7 +23,7 @@ import javax.annotation.Nullable;
  * <li>Wire ({@code C2SRoamingChanges}/{@code S2CRoamingState}) and server NBT ({@code ExtendedRoamingVariables}):
  * <b>suffix</b>, exactly upstream's {@code RoamingState.variables[].name} (suffix, ≤32 bytes;
  * {@code network/protocol/ProtocolLimits.java:12-13}).</li>
- * <li>Client store / engine ({@code ClientRoamingStore}, {@code RemoteAnimationVariables},
+ * <li>Client store / engine ({@code ClientRoamingStore},
  * {@code MolangPhysicsRuntime}): <b>full</b> {@code v.roaming.x}, because the engine's scope is a
  * {@code Map<String, Double>} keyed by the Molang identifier.</li>
  * </ul>
@@ -41,8 +44,11 @@ public final class ModelRoamingLimits {
     /** The bound YSMU applies to the full variable name. */
     public static final int MAX_NAME_LENGTH = PREFIX.length() + MAX_SUFFIX_LENGTH;
 
-    /** Upstream's bound on the variable count of one model ({@code LocalRoamingStruct.MAX_SIZE}). */
-    public static final int MAX_VARIABLES_PER_MODEL = 64;
+    /** Upstream dev/1.20 ProtocolLimits.java:10 (81509d78): one selection has at most 128 fields. */
+    public static final int MAX_VARIABLES_PER_MODEL = 128;
+
+    /** RoamingState.java:116-123 indexes local fields by non-negative short, not by the smaller wire dictionary. */
+    public static final int MAX_LOCAL_VARIABLES = Short.MAX_VALUE + 1;
 
     /** Upstream's bound on the number of models one player may keep settings for. */
     public static final int MAX_MODELS_PER_PLAYER = 64;
@@ -55,7 +61,7 @@ public final class ModelRoamingLimits {
      * ({@code RemoteAnimationVariables.normalize}), so a bare name here means the caller forgot to normalise.
      */
     public static boolean isAcceptableName(@Nullable String name) {
-        return name != null && !name.isEmpty() && name.length() <= MAX_NAME_LENGTH && name.startsWith("v.");
+        return isAcceptableSuffix(suffixOf(name));
     }
 
     /**
@@ -71,7 +77,14 @@ public final class ModelRoamingLimits {
         if (suffix == null || suffix.isEmpty()) {
             return false;
         }
-        if (suffix.getBytes(StandardCharsets.UTF_8).length > MAX_SUFFIX_BYTES) {
+        try {
+            if (StandardCharsets.UTF_8.newEncoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .encode(CharBuffer.wrap(suffix))
+                .remaining() > MAX_SUFFIX_BYTES) {
+                return false;
+            }
+        } catch (CharacterCodingException invalid) {
             return false;
         }
         for (int i = 0; i < suffix.length(); i++) {
@@ -82,7 +95,9 @@ public final class ModelRoamingLimits {
         return true;
     }
 
-    /** The full MoLang name of a suffix; the caller is expected to have accepted it with {@link #isAcceptableSuffix}. */
+    /**
+     * The full MoLang name of a suffix; the caller is expected to have accepted it with {@link #isAcceptableSuffix}.
+     */
     public static String fullName(String suffix) {
         return PREFIX + suffix;
     }
@@ -102,6 +117,6 @@ public final class ModelRoamingLimits {
 
     /** Whether a value may be stored: finite, so a broken expression cannot reach a save file. */
     public static boolean isAcceptableValue(double value) {
-        return !Double.isNaN(value) && !Double.isInfinite(value);
+        return Float.isFinite((float) value);
     }
 }

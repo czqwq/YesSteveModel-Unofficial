@@ -39,11 +39,15 @@ public class MatrixStack {
     @SuppressWarnings("unused")
     private float[] tempArray = new float[16];
 
-    /** 骨骼渲染变换回调（YSMU 粒子/特效 bone_pivot_abs 追踪用，与几何渲染同一路径）。
-     *  null 时零开销（渲染热路径仅一次空判断）。
-     *  <p>传入骨链累计后的完整矩阵 {@code mat}（blocks，含模型缩放，预 yaw/预玩家位移），
-     *  以及该骨骼的枢轴点（blocks）。回调必须同步复制所需数据（Matrix4f 会被后续变换复用）。 */
+    /**
+     * 骨骼渲染变换回调（YSMU 粒子/特效 bone_pivot_abs 追踪用，与几何渲染同一路径）。
+     * null 时零开销（渲染热路径仅一次空判断）。
+     * <p>
+     * 传入骨链累计后的完整矩阵 {@code mat}（blocks，含模型缩放，预 yaw/预玩家位移），
+     * 以及该骨骼的枢轴点（blocks）。回调必须同步复制所需数据（Matrix4f 会被后续变换复用）。
+     */
     public interface BoneTransformSink {
+
         void onBoneTransform(GeoBone bone, Matrix4f mat, float pivotX, float pivotY, float pivotZ);
     }
 
@@ -309,15 +313,17 @@ public class MatrixStack {
      * YSMU perf: 算出这个 cube 的最终矩阵（栈顶 × 它的局部变换 {@code T(pivot)·Rz·Ry·Rx·T(-pivot)}），
      * **不改动栈**，随后用 {@link #getCubeModelMatrix()}/{@link #getCubeNormalMatrix()} 取。
      *
-     * <p>为什么不让 cube 入栈：旧实现是 {@code push() → moveToPivot → rotate → moveBackFromPivot → pop()}
+     * <p>
+     * 为什么不让 cube 入栈：旧实现是 {@code push() → moveToPivot → rotate → moveBackFromPivot → pop()}
      * —— 每个 cube 一次 16+9 个浮点拷贝的入栈、两次多余的平移乘法、三次旋转乘法（外加法线侧
      * 六次），而 cube 的数量通常比骨骼多一到两个数量级，一次烘焙要发几百到几千个。合成之后：
      * <ul>
-     *   <li>自身旋转为 0 的 cube（绝大多数）→ 局部变换恰好是单位矩阵，**直接引用栈顶，零拷贝零乘法**；</li>
-     *   <li>有旋转的 cube → 1 次 4x4 乘法 + 1 次 3x3 乘法，拷进专用的 cube 矩阵。</li>
+     * <li>自身旋转为 0 的 cube（绝大多数）→ 局部变换恰好是单位矩阵，**直接引用栈顶，零拷贝零乘法**；</li>
+     * <li>有旋转的 cube → 1 次 4x4 乘法 + 1 次 3x3 乘法，拷进专用的 cube 矩阵。</li>
      * </ul>
      *
-     * <p>对调用方语义不变：改前"push + renderCube + pop"得到的最终矩阵，与这里算出的
+     * <p>
+     * 对调用方语义不变：改前"push + renderCube + pop"得到的最终矩阵，与这里算出的
      * {@code 栈顶 × 局部} 完全相同；而 renderCube 不再改栈，所以外层的 push/pop 变成可省的
      * 冗余（{@code IGeoRenderer.renderBoneCubes} 已去掉）。
      */

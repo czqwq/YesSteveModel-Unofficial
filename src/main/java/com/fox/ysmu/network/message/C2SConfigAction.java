@@ -11,8 +11,9 @@ import com.fox.ysmu.Config;
 import com.fox.ysmu.data.ConfigAction;
 import com.fox.ysmu.data.ConfigDeclarations;
 import com.fox.ysmu.eep.ExtendedModelInfo;
-import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.model.ServerModelManager;
+import com.fox.ysmu.network.ModelSession;
+import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
@@ -31,7 +32,9 @@ import io.netty.buffer.ByteBuf;
  * 发送者自己，每端在 subject 玩家的真实模型作用域里跑本地程序（上游 {@code ControlHandler.handleSubmitConfigAction}，
  * {@code network/forge/ControlHandler.java:93-115}）。
  *
- * <p><b>布局（NETWORK_PROTOCOL 13 起）。</b></p>
+ * <p>
+ * <b>布局（NETWORK_PROTOCOL 13 起）。</b>
+ * </p>
  *
  * <pre>
  * identity   : UTF8 string，模型内容身份的 sha256，可为空串（空串=不比对身份）
@@ -43,14 +46,18 @@ import io.netty.buffer.ByteBuf;
  *              kind==3 -> unsigned short labelIndex, UTF8 labelName (1..128)
  * </pre>
  *
- * <p><b>服务端校验（契约 §6.2）。</b>sender 非空、{@link ConfigAction#valid()}、发送者 EEP 当前模型非空、
+ * <p>
+ * <b>服务端校验（契约 §6.2）。</b>sender 非空、{@link ConfigAction#valid()}、发送者 EEP 当前模型非空、
  * {@code ServerModelManager.configDeclarationsFor} 找得到声明、identity 与声明一致（声明有 sha256 时）、
  * {@link ConfigDeclarations#accepts(ConfigAction)} 命中 button/form/label。任何一步失败都静默丢弃（最多 debug
- * 日志），handler 体包在 try/catch 里，写操作走 {@link DeferredWork#server}。</p>
+ * 日志），handler 体包在 try/catch 里，写操作走 {@link DeferredWork#server}。
+ * </p>
  *
- * <p><b>移植边界（契约 §8 第 3/4 条）。</b>服务端没有该模型的声明快照时直接丢弃：客户端本地注册的模型
+ * <p>
+ * <b>移植边界（契约 §8 第 3/4 条）。</b>服务端没有该模型的声明快照时直接丢弃：客户端本地注册的模型
  * （{@code LocalModelLoader}/{@code /ysmclient}）在上游没有对应场景，这种动作不广播、不持久化。上游对未知模型同样
- * 拒绝——它的 {@code validCatalogAction} 只查自己 catalog 里的 {@code Settings}。</p>
+ * 拒绝——它的 {@code validCatalogAction} 只查自己 catalog 里的 {@code Settings}。
+ * </p>
  */
 public class C2SConfigAction implements IMessage {
 
@@ -250,7 +257,9 @@ public class C2SConfigAction implements IMessage {
                 EntityPlayerMP sender = ctx.getServerHandler().playerEntity;
                 if (sender == null || message == null || !message.parsed || message.action == null) {
                     // 解码失败的包在 fromBytes 里已经 warn；这里再留一条诊断，避免"点下去两端都没反应"无从排查。
-                    trace("server dropped: undecodable packet or no sender (parsed={})", message != null && message.parsed);
+                    trace(
+                        "server dropped: undecodable packet or no sender (parsed={})",
+                        message != null && message.parsed);
                     return null;
                 }
                 final String identity = message.identity;
@@ -266,6 +275,7 @@ public class C2SConfigAction implements IMessage {
         /** 照上游 {@code ControlHandler.authorizeConfigAction}（{@code :216-226}）的顺序逐条校验后广播。 */
         private static void handle(EntityPlayerMP sender, String identity, ConfigAction action) {
             try {
+                if (!ModelSession.active(sender) || !ServerModelManager.isCurrentConnection(sender)) return;
                 if (sender.isDead || sender.worldObj == null) {
                     trace("server dropped: sender {} is dead or has no world", sender.getCommandSenderName());
                     return;
@@ -303,9 +313,8 @@ public class C2SConfigAction implements IMessage {
                 // 上游广播的事件带服务端自己算出的 identity（:223-225 用 message.identity()，只在已与本地权威相等
                 // 时到达这里）；这里发服务端声明里的那一份，收件端拿它和本地模型内容哈希比对。
                 S2CConfigAction event = new S2CConfigAction(sender.getEntityId(), expectedIdentity, action);
-                // sendToTrackingPlayers 包含发送者自己（1.7.10 sendToAllAround 对自身距离 0 通过范围判定），
-                // 与上游 broadcastToVisiblePlayersAndSelf（ControlHandler.java:111）一致：发送端不本地执行，靠回显。
-                NetworkHandler.sendToTrackingPlayers(event, sender, 128.0d);
+                // ControlHandler.java:111. The sender executes the same echo as its observers.
+                NetworkHandler.sendTrackedState(event, sender, true);
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to authorize a YSM config action", e);
             }
@@ -322,4 +331,3 @@ public class C2SConfigAction implements IMessage {
         }
     }
 }
-

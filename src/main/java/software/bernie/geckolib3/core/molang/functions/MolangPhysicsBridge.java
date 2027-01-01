@@ -13,10 +13,15 @@ public final class MolangPhysicsBridge {
 
     /** 与 {@code MolangPhysicsRuntime} 的物理方法一一对应（由宿主 mod 实现）。 */
     public interface Physics {
+
         double bonePosition(int nameId, char axis);
+
         double boneRotation(int nameId, char axis);
+
         double boneScale(int nameId, char axis);
+
         double firstOrder(int nameId, double input, double response);
+
         double secondOrder(int nameId, double input, double frequency, double coefficient, double response);
     }
 

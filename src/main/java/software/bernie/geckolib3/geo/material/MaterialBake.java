@@ -10,15 +10,17 @@ import software.bernie.geckolib3.geo.render.built.GeoQuad;
 
 /** CPU port of native baked_model.cc:390-515,555-569,685-734. No GL or shared-geometry edits. */
 public final class MaterialBake {
+
     public static final int CURRENT_RAW_UV_VERSION = 29;
+
     private MaterialBake() {}
 
     public static List<BakedFace> bake(GeoQuad[] quads, BufferedImage image, boolean forceCulling) {
         return bake(quads, image, CURRENT_RAW_UV_VERSION, forceCulling, false);
     }
 
-    public static List<BakedFace> bake(GeoQuad[] quads, BufferedImage image, int version,
-        boolean forceCulling, boolean forceTranslucent) {
+    public static List<BakedFace> bake(GeoQuad[] quads, BufferedImage image, int version, boolean forceCulling,
+        boolean forceTranslucent) {
         java.util.Objects.requireNonNull(quads, "quads");
         java.util.Objects.requireNonNull(image, "image");
         if (version < 0 || version > 65535) throw new IllegalArgumentException("UV version outside uint16");
@@ -121,8 +123,10 @@ public final class MaterialBake {
                 u = Math.round(Math.max(0, Math.min(1, uv[i * 2])) * width);
                 v = Math.round(Math.max(0, Math.min(1, uv[i * 2 + 1])) * height);
             }
-            minU = Math.min(minU, u); maxU = Math.max(maxU, u);
-            minV = Math.min(minV, v); maxV = Math.max(maxV, v);
+            minU = Math.min(minU, u);
+            maxU = Math.max(maxU, u);
+            minV = Math.min(minV, v);
+            maxV = Math.max(maxV, v);
         }
         float uOffset = 0, vOffset = 0;
         if (processing == 6) {
@@ -131,19 +135,29 @@ public final class MaterialBake {
         } else {
             if (minU == maxU) {
                 if (maxU < width) maxU++;
-                else if (minU > 0) { minU--; uOffset = -1f / width; }
+                else if (minU > 0) {
+                    minU--;
+                    uOffset = -1f / width;
+                }
             }
             if (minV == maxV) {
                 if (processing == 0 && maxV < height) maxV++;
-                else if (minV > 0) { minV--; vOffset = -1f / height; }
-                else if (maxV < height) maxV++;
+                else if (minV > 0) {
+                    minV--;
+                    vOffset = -1f / height;
+                } else if (maxV < height) maxV++;
             }
         }
         if (processing == 17 || processing == 6) {
-            for (int i = 0; i < 4; i++) { uv[i * 2] += uOffset; uv[i * 2 + 1] += vOffset; }
+            for (int i = 0; i < 4; i++) {
+                uv[i * 2] += uOffset;
+                uv[i * 2 + 1] += vOffset;
+            }
         } else {
-            uv[0] += uOffset; uv[6] += uOffset;
-            uv[5] += vOffset; uv[7] += vOffset;
+            uv[0] += uOffset;
+            uv[6] += uOffset;
+            uv[5] += vOffset;
+            uv[7] += vOffset;
         }
         if (opaque) {
             // No alpha channel: every texel of the (always non-empty) region is alpha 255.
@@ -159,7 +173,6 @@ public final class MaterialBake {
                 } else transparent = true;
             }
         }
-        return empty ? BakedFace.AlphaKind.EMPTY
-            : transparent ? BakedFace.AlphaKind.CUTOUT : BakedFace.AlphaKind.SOLID;
+        return empty ? BakedFace.AlphaKind.EMPTY : transparent ? BakedFace.AlphaKind.CUTOUT : BakedFace.AlphaKind.SOLID;
     }
 }

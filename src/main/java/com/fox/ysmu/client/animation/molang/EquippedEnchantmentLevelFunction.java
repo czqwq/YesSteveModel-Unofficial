@@ -3,16 +3,16 @@ package com.fox.ysmu.client.animation.molang;
 import java.util.HashMap;
 import java.util.Map;
 
-import com.eliotlash.mclib.math.IValue;
-import com.eliotlash.mclib.math.functions.Function;
-
 import net.minecraft.enchantment.Enchantment;
 import net.minecraft.enchantment.EnchantmentHelper;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.item.ItemStack;
 
+import com.eliotlash.mclib.math.IValue;
+import com.eliotlash.mclib.math.functions.Function;
 import com.fox.ysmu.client.particle.ParticleEffectUtil;
+import com.fox.ysmu.expression.host.MolangExecutionFailures;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.core.molang.MolangStringPool;
@@ -20,17 +20,23 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
 /**
  * {@code ysm.equipped_enchantment_level(slotType, enchantmentId...)} 的 mclib 实现。
  *
- * <p>OpenYSM 语义（见 OpenYSM {@code EquippedEnchantmentLevel}）：
+ * <p>
+ * OpenYSM 语义（见 OpenYSM {@code EquippedEnchantmentLevel}）：
  * 返回指定槽位物品上所有给定附魔的等级之和。slotType 取值：
- * mainhand / offhand / head / chest / legs / feet。</p>
+ * mainhand / offhand / head / chest / legs / feet。
+ * </p>
  *
- * <p>1.7.10 附魔没有 {@code ForgeRegistries.ENCHANTMENTS} 注册表，这里用
+ * <p>
+ * 1.7.10 附魔没有 {@code ForgeRegistries.ENCHANTMENTS} 注册表，这里用
  * 1.19+ 注册名（snake_case，如 {@code fire_aspect}）→ 1.7.10 {@link Enchantment}
  * id（{@code effectId}）的映射表，再经 {@link EnchantmentHelper#getEnchantmentLevel}
- * 取等级。</p>
+ * 取等级。
+ * </p>
  *
- * <p>字符串参数（slotType / 附魔名）在解析时被 {@code MolangParser.replaceStringLiterals}
- * 池化为 int id，本类在 get() 时用 {@link MolangStringPool#get(int)} 还原。</p>
+ * <p>
+ * 字符串参数（slotType / 附魔名）在解析时被 {@code MolangParser.replaceStringLiterals}
+ * 池化为 int id，本类在 get() 时用 {@link MolangStringPool#get(int)} 还原。
+ * </p>
  */
 public class EquippedEnchantmentLevelFunction extends Function {
 
@@ -89,11 +95,18 @@ public class EquippedEnchantmentLevelFunction extends Function {
             Entity entity = ParticleEffectUtil.getCurrentEntity();
             if (slotType == null || !(entity instanceof EntityPlayer)) {
                 // 空手/无玩家是常态（这个查询每帧被模型包调用），只按槽位记一次，否则一次会话能刷出几十万行。
-                String contextKey = "bad-ctx|" + slotType + "|"
-                    + (entity == null ? "null" : entity.getClass().getSimpleName());
+                String contextKey = "bad-ctx|" + slotType
+                    + "|"
+                    + (entity == null ? "null"
+                        : entity.getClass()
+                            .getSimpleName());
                 if (com.fox.ysmu.Config.DEBUG_CONTROLLER && LOGGED_ENCH.add(contextKey)) {
-                    ysmu.LOG.info("[YSMU-ENCH] slotType={} entity={} -> 0 (bad ctx)",
-                        slotType, entity == null ? "null" : entity.getClass().getSimpleName());
+                    ysmu.LOG.info(
+                        "[YSMU-ENCH] slotType={} entity={} -> 0 (bad ctx)",
+                        slotType,
+                        entity == null ? "null"
+                            : entity.getClass()
+                                .getSimpleName());
                 }
                 return 0.0d;
             }
@@ -115,8 +128,13 @@ public class EquippedEnchantmentLevelFunction extends Function {
                         int lvl = EnchantmentHelper.getEnchantmentLevel(ench.effectId, stack);
                         total += lvl;
                         if (com.fox.ysmu.Config.DEBUG_CONTROLLER) {
-                            dbg.append("[").append(enchName).append(" id=").append(enchId)
-                               .append(" lvl=").append(lvl).append("]");
+                            dbg.append("[")
+                                .append(enchName)
+                                .append(" id=")
+                                .append(enchId)
+                                .append(" lvl=")
+                                .append(lvl)
+                                .append("]");
                         }
                     }
                 }
@@ -124,12 +142,17 @@ public class EquippedEnchantmentLevelFunction extends Function {
             if (com.fox.ysmu.Config.DEBUG_CONTROLLER) {
                 String key = slotType + "|" + stack.getUnlocalizedName() + "|" + dbg;
                 if (LOGGED_ENCH.add(key)) {
-                    ysmu.LOG.info("[YSMU-ENCH] slot={} stack={} ench={} total={}",
-                        slotType, stack.getUnlocalizedName(), dbg, total);
+                    ysmu.LOG.info(
+                        "[YSMU-ENCH] slot={} stack={} ench={} total={}",
+                        slotType,
+                        stack.getUnlocalizedName(),
+                        dbg,
+                        total);
                 }
             }
             return total;
         } catch (Exception e) {
+            MolangExecutionFailures.rethrowIfExtensionFailure(e);
             return 0.0d;
         }
     }

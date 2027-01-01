@@ -9,27 +9,30 @@ import net.minecraft.util.ResourceLocation;
  * The one place this port reaches into 1.7.10's {@link TextureManager} to drop a released texture.
  *
  * <h3>Why this exists at all</h3>
- * <p>1.7.10's texture manager has no way to remove an id. Its map is private
+ * <p>
+ * 1.7.10's texture manager has no way to remove an id. Its map is private
  * ({@code TextureManager.java:26}, {@code private final Map mapTextureObjects = Maps.newHashMap();}), the only
  * method that touches it destructively is {@code deleteTexture(ResourceLocation)}
  * ({@code TextureManager.java:153-161}), and that one <em>frees the GL texture but keeps the entry</em>:
  *
  * <ul>
- *   <li>the entry is the <b>strong reference</b> that keeps the released {@code OuterFileTexture} (and the decoded
- *       {@code BufferedImage} it holds) alive for the rest of the session, so without removing it the release frees
- *       VRAM but nothing on the heap - which is half of what the owner asked for;</li>
- *   <li>{@code TextureManager.onResourceManagerReload} ({@code :163-175}) re-uploads every entry in that map, so a
- *       kept entry would resurrect a texture the mod had released on the next F3+T / resource-pack reload.</li>
+ * <li>the entry is the <b>strong reference</b> that keeps the released {@code OuterFileTexture} (and the decoded
+ * {@code BufferedImage} it holds) alive for the rest of the session, so without removing it the release frees
+ * VRAM but nothing on the heap - which is half of what the owner asked for;</li>
+ * <li>{@code TextureManager.onResourceManagerReload} ({@code :163-175}) re-uploads every entry in that map, so a
+ * kept entry would resurrect a texture the mod had released on the next F3+T / resource-pack reload.</li>
  * </ul>
  *
- * <p>There is therefore no platform call that means "release this texture" on 1.7.10; the closest is
+ * <p>
+ * There is therefore no platform call that means "release this texture" on 1.7.10; the closest is
  * {@code AbstractTexture.deleteGlTexture()} (which is what {@link CustomTextureManager.MinecraftHost} calls for the
  * GL half) plus this removal. Nothing here invents a GL path: {@code deleteGlTexture} is the same
  * {@code GL11.glDeleteTextures} call vanilla's own {@code TextureManager.deleteTexture} performs
  * ({@code TextureUtil.java:38-41}).
  *
  * <h3>How the field is reached, and why not reflection</h3>
- * <p>By an <b>access transformer</b>: {@code src/main/resources/META-INF/ysmu_at.cfg} widens the SRG field
+ * <p>
+ * By an <b>access transformer</b>: {@code src/main/resources/META-INF/ysmu_at.cfg} widens the SRG field
  * {@code field_110585_a} (MCP {@code mapTextureObjects}) to {@code public}, the same file that already widens
  * {@code Minecraft.timer}. This replaced a reflective lookup that tried the MCP name and then the SRG name - the
  * pattern {@code FpsQuery.java:43-44} uses for a <em>static</em> field. It could never have worked here, and it

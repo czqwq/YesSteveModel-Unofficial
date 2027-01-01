@@ -2,13 +2,17 @@ package com.fox.ysmu.client;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import javax.annotation.Nullable;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.network.message.S2CPreviewCatalog.Entry;
 import com.fox.ysmu.util.ModelIdUtil;
 
 /**
@@ -24,10 +28,10 @@ import com.fox.ysmu.util.ModelIdUtil;
  * question this class does:
  *
  * <pre>
+ *
  * // client/gui/PlayerModelScreen.java:255-257
- * var needAuth = entry.authorizationRequired()
- *         &amp;&amp; sessionGrants.map(grants -&gt; !grants.contains(entry.modelHash()))
- *         .orElseGet(() -&gt; auth == null || !auth.containModel(entry.modelHash()));
+ * var needAuth = entry.authorizationRequired() &amp;&amp; sessionGrants.map(grants -&gt; !grants.contains(entry.modelHash()))
+ *     .orElseGet(() -&gt; auth == null || !auth.containModel(entry.modelHash()));
  * </pre>
  *
  * with {@code authorizationRequired()} being {@code entry.access() == CatalogAccess.AUTHORIZED}
@@ -41,7 +45,8 @@ import com.fox.ysmu.util.ModelIdUtil;
  * every model. The GUI therefore draws no lock on a vanilla server, on a server without this mod's channel, or in the
  * window before the login packet arrives; the server is still the authority that refuses the selection.
  * <p>
- * <b>Identity.</b> The wire strings are the server's internal model ids - the {@code ServerModelManager.CACHE_NAME_INFO}
+ * <b>Identity.</b> The wire strings are the server's internal model ids - the
+ * {@code ServerModelManager.CACHE_NAME_INFO}
  * keys, which is also the path half of the {@code ysmu:<internal id>} ids the client registers
  * ({@code client/ClientModelManager.java:1855-1860} keys {@code MODELS} by the synced model id). A caller may hand
  * this class any of the spellings the server itself accepts, so the lookup repeats the four steps of
@@ -50,19 +55,32 @@ import com.fox.ysmu.util.ModelIdUtil;
  * {@code ServerModelManager.accessOf}/{@code hasModel} use.
  * <p>
  * No {@code @SideOnly(Side.CLIENT)}: like {@code ClientRoamingStore} and {@code ModelPreviewAnimationState}, this
- * class is a plain data structure so it can be covered by a unit test without a game. The fields are {@code volatile}
- * because the two writers do not run on the same thread: {@link #update} is queued to the client thread by the packet
+ * class is a plain data structure so it can be covered by a unit test without a game. The view is {@code volatile}
+ * because the writers do not run on the same thread: {@link #update} is queued to the client thread by the packet
  * handler, while {@link #clear} runs wherever the connection ends - Netty for a multiplayer disconnect, the server
  * thread for an integrated-server logout ({@code ClientEventHandler#clearClientRuntimeState}'s javadoc records that
  * split).
  */
 public final class ClientModelAccess {
 
-    /** The restricted internal model ids, or {@code null} while no packet has been received. */
-    private static volatile Set<String> restrictedIds;
+    /** One publication, including the server's runtime content policy. The client config may differ. */
+    private record View(Set<String> restricted, Set<String> granted, boolean strict, Map<String, Entry> previews) {
 
-    /** The player's granted internal model ids, or {@code null} while no packet has been received. */
-    private static volatile Set<String> grantedIds;
+        private boolean needsAuth(ResourceLocation modelId) {
+            return contains(restricted, modelId) && !contains(granted, modelId);
+        }
+
+        private boolean previewOnly(String model) {
+            return strict && restricted.contains(model) && !granted.contains(model);
+        }
+
+        private View withPreviews(Map<String, Entry> entries) {
+            return new View(restricted, granted, strict, Collections.unmodifiableMap(entries));
+        }
+    }
+
+    @Nullable
+    private static volatile View view;
 
     private ClientModelAccess() {}
 
@@ -73,8 +91,67 @@ public final class ClientModelAccess {
      * too instead of leaving a tile unlocked that the server would refuse.
      */
     public static void update(Collection<String> restrictedIds, Collection<String> grantedIds) {
-        ClientModelAccess.restrictedIds = copy(restrictedIds);
-        ClientModelAccess.grantedIds = copy(grantedIds);
+        update(restrictedIds, grantedIds, false);
+    }
+
+    public static synchronized void update(Collection<String> restrictedIds, Collection<String> grantedIds,
+        boolean strict) {
+        var current = view;
+        var publication = new View(copy(restrictedIds), copy(grantedIds), strict, Map.of());
+        if (current != null) {
+            if (current.strict == strict && current.restricted.equals(publication.restricted)
+                && current.granted.equals(publication.granted)) return;
+            if (strict && !current.previews.isEmpty()) {
+                var retained = new LinkedHashMap<>(current.previews);
+                retained.keySet()
+                    .removeIf(model -> !publication.previewOnly(model));
+                view = publication.withPreviews(retained);
+                return;
+            }
+        }
+        view = publication;
+    }
+
+    // SessionCollectionPublication.java:560-573 and ServerModelSession.java:191-199. A restricted catalog
+    // member still has a presentation. On 1.7 its paged presentation ids travel separately from runtime offers.
+    public static synchronized void acceptPreviews(List<Entry> entries) {
+        var current = view;
+        if (current == null || !current.strict || entries == null || entries.isEmpty()) return;
+        Map<String, Entry> merged = null;
+        for (var entry : entries) {
+            if (entry == null) continue;
+            String model = entry.key()
+                .model();
+            if (!current.previewOnly(model)) continue;
+            if (merged == null) {
+                if (entry.equals(current.previews.get(model))) continue;
+                merged = new LinkedHashMap<>(current.previews);
+            }
+            merged.put(model, entry);
+        }
+        if (merged != null && !merged.equals(current.previews)) view = current.withPreviews(merged);
+    }
+
+    public static synchronized void clearPreviews() {
+        var current = view;
+        if (current != null && !current.previews.isEmpty()) view = current.withPreviews(Map.of());
+    }
+
+    public static Collection<Entry> previews() {
+        var current = view;
+        return current == null ? List.of() : current.previews.values();
+    }
+
+    @Nullable
+    public static Entry preview(@Nullable ResourceLocation id) {
+        var current = view;
+        return current == null || id == null ? null : current.previews.get(id.getResourcePath());
+    }
+
+    /** The model browser compares the exact publication it last displayed. */
+    @Nullable
+    public static Object snapshot() {
+        return view;
     }
 
     /**
@@ -82,9 +159,8 @@ public final class ClientModelAccess {
      * disconnect cleanup ({@code ClientEventHandler#clearClientRuntimeState}), because the sets describe the server
      * that just went away and the next connection publishes its own.
      */
-    public static void clear() {
-        restrictedIds = null;
-        grantedIds = null;
+    public static synchronized void clear() {
+        view = null;
     }
 
     /**
@@ -93,7 +169,7 @@ public final class ClientModelAccess {
      * for every model while it is true, so an uninformed client locks nothing.
      */
     public static boolean isEmpty() {
-        return restrictedIds == null || grantedIds == null;
+        return view == null;
     }
 
     /**
@@ -101,12 +177,14 @@ public final class ClientModelAccess {
      * ({@code :43-45}). {@code false} while {@link #isEmpty()}, and {@code false} for an unknown or {@code null} id.
      */
     public static boolean requiresAuth(@Nullable ResourceLocation modelId) {
-        return contains(restrictedIds, modelId);
+        var current = view;
+        return current != null && contains(current.restricted, modelId);
     }
 
     /** Whether this player has been granted this model. {@code false} while {@link #isEmpty()}. */
     public static boolean isGranted(@Nullable ResourceLocation modelId) {
-        return contains(grantedIds, modelId);
+        var current = view;
+        return current != null && contains(current.granted, modelId);
     }
 
     /**
@@ -114,10 +192,19 @@ public final class ClientModelAccess {
      * {@link #isEmpty()} - see the class javadoc on why an unknown state is not a denial.
      */
     public static boolean needsAuth(@Nullable ResourceLocation modelId) {
-        if (isEmpty()) {
-            return false;
-        }
-        return requiresAuth(modelId) && !isGranted(modelId);
+        var current = view;
+        return current != null && current.needsAuth(modelId);
+    }
+
+    /** ClientCatalogSnapshot.java:40-54. A selection lock alone does not deny runtime content. */
+    public static boolean permitsRuntimeContent(@Nullable ResourceLocation modelOrSubId) {
+        var current = view;
+        if (current == null || !current.strict || current.restricted.isEmpty() || modelOrSubId == null) return true;
+        // The runtime and S2CModelGrants both hold internal ids. Sub-targets share their owner's permission.
+        String path = modelOrSubId.getResourcePath();
+        int separator = path.indexOf('/');
+        String model = separator < 0 ? path : path.substring(0, separator);
+        return !current.restricted.contains(model) || current.granted.contains(model);
     }
 
     /**
@@ -150,6 +237,6 @@ public final class ClientModelAccess {
                 copied.add(id);
             }
         }
-        return copied;
+        return Set.copyOf(copied);
     }
 }

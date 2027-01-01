@@ -13,9 +13,6 @@ import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.GuiTextField;
 import net.minecraft.client.resources.I18n;
 
-import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
-
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.gui.button.FlatColorButton;
 import com.fox.ysmu.client.gui.button.ModelInfoButton;
@@ -31,16 +28,23 @@ import com.fox.ysmu.network.message.RefreshModelManage;
 import com.fox.ysmu.network.message.RequestServerModelInfo;
 import com.fox.ysmu.ysmu;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /**
  * 服务端模型管理界面（phase55，LgeacyYSM {@code ModelManageScreen} 的 1.7.10 移植）：由 {@code /ysm manage}
  * 打开，列出 custom/auth 两个根的条目，支持上传、删除、移动（custom↔auth）、重命名。
  *
- * <p>与 Lgeacy 的差异：选文件用 AWT {@link FileDialog}（1.7.10 没有 TinyFileDialogs）并保留可手填
+ * <p>
+ * 与 Lgeacy 的差异：选文件用 AWT {@link FileDialog}（1.7.10 没有 TinyFileDialogs）并保留可手填
  * 路径；上传走本仓的分片 + 完整校验通道而不是单包 {@code UploadFile}；管理动作失败由服务端回聊天提示；
- * 重命名输入框预填当前名字。危险操作都在服务端 {@code ServerModelManage} 校验，本界面不暂停单人游戏。</p>
+ * 重命名输入框预填当前名字。危险操作都在服务端 {@code ServerModelManage} 校验，本界面不暂停单人游戏。
+ * </p>
  *
- * <p>原生文件框（本轮修复）：一次点击只允许一个窗口，并且必须由 AWT 事件线程创建/显示，结果经
- * {@code Minecraft.func_152344_a} 交回客户端线程——见 {@link #openFileChooser()}。</p>
+ * <p>
+ * 原生文件框（本轮修复）：一次点击只允许一个窗口，并且必须由 AWT 事件线程创建/显示，结果经
+ * {@code Minecraft.func_152344_a} 交回客户端线程——见 {@link #openFileChooser()}。
+ * </p>
  */
 @SideOnly(Side.CLIENT)
 public class ModelManageScreen extends GuiScreen {
@@ -364,6 +368,8 @@ public class ModelManageScreen extends GuiScreen {
             stem = stem.substring(0, stem.length() - ModelUploadInstaller.MODEL_SUFFIX.length());
         } else if (lower.endsWith(ZipModelFormat.SUFFIX)) {
             stem = stem.substring(0, stem.length() - ZipModelFormat.SUFFIX.length());
+        } else if (lower.endsWith(".7z") || lower.endsWith(".mxc")) {
+            stem = stem.substring(0, stem.lastIndexOf('.'));
         }
         return stem + suffix;
     }
@@ -374,7 +380,9 @@ public class ModelManageScreen extends GuiScreen {
             return false;
         }
         String lower = name.toLowerCase(Locale.ROOT);
-        return lower.endsWith(ModelUploadInstaller.MODEL_SUFFIX) || lower.endsWith(ZipModelFormat.SUFFIX);
+        return lower.endsWith(ModelUploadInstaller.MODEL_SUFFIX) || lower.endsWith(ZipModelFormat.SUFFIX)
+            || lower.endsWith(".7z")
+            || lower.endsWith(".mxc");
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -477,15 +485,15 @@ public class ModelManageScreen extends GuiScreen {
         switch (this.action) {
             case DELETE:
                 if (info != null) {
-                    NetworkHandler.CHANNEL.sendToServer(
-                        new HandleFile(this.target(), info.getFileName(), HandleFile.Action.DELETE, ""));
+                    NetworkHandler.CHANNEL
+                        .sendToServer(new HandleFile(this.target(), info.getFileName(), HandleFile.Action.DELETE, ""));
                     refresh = true;
                 }
                 break;
             case MOVE:
                 if (info != null) {
-                    NetworkHandler.CHANNEL.sendToServer(
-                        new HandleFile(this.target(), info.getFileName(), HandleFile.Action.MOVE, ""));
+                    NetworkHandler.CHANNEL
+                        .sendToServer(new HandleFile(this.target(), info.getFileName(), HandleFile.Action.MOVE, ""));
                     refresh = true;
                 }
                 break;
@@ -553,9 +561,7 @@ public class ModelManageScreen extends GuiScreen {
             return I18n.format("gui.yes_steve_model.model_manage.error.format_incorrect");
         }
         if (file.length() > ModelFileValidator.maxUploadBytes()) {
-            return I18n.format(
-                "gui.yes_steve_model.model_manage.error.too_large",
-                ModelFileValidator.maxUploadMb());
+            return I18n.format("gui.yes_steve_model.model_manage.error.too_large", ModelFileValidator.maxUploadMb());
         }
         return null;
     }
@@ -585,23 +591,27 @@ public class ModelManageScreen extends GuiScreen {
     /**
      * 打开系统原生文件框——<b>一次点击只允许一个窗口</b>。
      *
-     * <p>上游 Lgeacy 用 {@code TinyFileDialogs.tinyfd_openFileDialog}，1.7.10 没有该依赖，这里改用 AWT
+     * <p>
+     * 上游 Lgeacy 用 {@code TinyFileDialogs.tinyfd_openFileDialog}，1.7.10 没有该依赖，这里改用 AWT
      * {@link FileDialog}（phase55 已记录的移植特有差异）。旧实现每次调用都新起一个守护线程、各自
      * {@code new FileDialog(...)} 并 {@code setVisible(true)}，既没有"已经开了一个"的判定，也不记录当前窗口，
-     * 于是：</p>
+     * 于是：
+     * </p>
      * <ul>
-     *   <li>1.7.10 的 {@code GuiScreen.mouseClicked} 对<b>每个</b>鼠标按下事件调用一次
-     *       {@code actionPerformed}（{@code GuiScreen.java:237-258}，没有双击去抖），所以双击"浏览"就是两次
-     *       弹框请求；</li>
-     *   <li>AWT 第一次使用要初始化 Toolkit、原生窗口出现有延迟，而 LWJGL2 的游戏窗口在这期间照常吃输入，
-     *       用户"点了没反应再点一次"又是第二次请求；</li>
-     *   <li>两个模态框各自等用户关闭，谁也不会关掉对方——屏幕上就同时有两个文件框。</li>
+     * <li>1.7.10 的 {@code GuiScreen.mouseClicked} 对<b>每个</b>鼠标按下事件调用一次
+     * {@code actionPerformed}（{@code GuiScreen.java:237-258}，没有双击去抖），所以双击"浏览"就是两次
+     * 弹框请求；</li>
+     * <li>AWT 第一次使用要初始化 Toolkit、原生窗口出现有延迟，而 LWJGL2 的游戏窗口在这期间照常吃输入，
+     * 用户"点了没反应再点一次"又是第二次请求；</li>
+     * <li>两个模态框各自等用户关闭，谁也不会关掉对方——屏幕上就同时有两个文件框。</li>
      * </ul>
      *
-     * <p>现在用进程级开关（{@link #CHOOSER_LOCK} + {@link #chooserOpen}）把它收敛成"最多一个"：已有窗口时
+     * <p>
+     * 现在用进程级开关（{@link #CHOOSER_LOCK} + {@link #chooserOpen}）把它收敛成"最多一个"：已有窗口时
      * 第二次请求只把那个窗口提到前面，不再新建。文件框在 AWT 事件线程创建与显示（{@link EventQueue}），
      * {@code setVisible(true)} 的模态阻塞发生在事件线程的嵌套事件循环里，客户端线程不被阻塞；结果用
-     * {@code Minecraft.func_152344_a} 交回客户端线程（{@link #applyChosenPath(String)}）。</p>
+     * {@code Minecraft.func_152344_a} 交回客户端线程（{@link #applyChosenPath(String)}）。
+     * </p>
      */
     private void openFileChooser() {
         // 标题在客户端线程取好：I18n 不在 AWT 线程上调用。
@@ -689,9 +699,11 @@ public class ModelManageScreen extends GuiScreen {
     /**
      * 客户端线程：把文件框的答案填进路径框。
      *
-     * <p>取消时什么都不做——上游 {@code getUploadFilePath} 同样是静默返回
+     * <p>
+     * 取消时什么都不做——上游 {@code getUploadFilePath} 同样是静默返回
      * （{@code LgeacyYSM ModelManageScreen.java:222-224}），旧实现把取消也写成"请先选择一个文件"的错误，
-     * 用户一按取消就看到一条红字。</p>
+     * 用户一按取消就看到一条红字。
+     * </p>
      */
     private void applyChosenPath(String selected) {
         if (selected == null) {
@@ -799,9 +811,8 @@ public class ModelManageScreen extends GuiScreen {
                 "gui.yes_steve_model.model_manage." + this.action.name()
                     .toLowerCase(Locale.ROOT));
             String statue = I18n.format(
-                "gui.yes_steve_model.model_manage.upload.statue."
-                    + UploadManager.STATUE.name()
-                        .toLowerCase(Locale.ROOT));
+                "gui.yes_steve_model.model_manage.upload.statue." + UploadManager.STATUE.name()
+                    .toLowerCase(Locale.ROOT));
             this.drawString(
                 this.fontRendererObj,
                 I18n.format("gui.yes_steve_model.model_manage.selected", folder),

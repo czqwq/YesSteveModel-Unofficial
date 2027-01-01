@@ -20,7 +20,11 @@ public class Ternary implements IValue, Serializable {
 
     public double get() {
         // 上游三元只访问被选中的那一支，条件过 asBoolean（ExpressionEvaluatorImpl.java:105-111）。
-        return Operation.asBoolean(this.condition.get()) ? this.ifTrue.get() : this.ifFalse.get();
+        return selected().get();
+    }
+
+    public IValue selected() {
+        return Operation.asBoolean(this.condition.get()) ? this.ifTrue : this.ifFalse;
     }
 
     @Override

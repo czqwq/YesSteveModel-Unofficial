@@ -30,7 +30,9 @@ public final class TacGunAnimationState {
         }
     }
 
-    /** Reads and clears the flag, like upstream's {@code isTacGunAnimationNeedReload()} + {@code set...(false)} pair. */
+    /**
+     * Reads and clears the flag, like upstream's {@code isTacGunAnimationNeedReload()} + {@code set...(false)} pair.
+     */
     public static boolean consumeNeedReload(EntityLivingBase entity) {
         return entity != null && NEED_RELOAD.remove(entity) != null;
     }

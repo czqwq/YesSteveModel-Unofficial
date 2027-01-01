@@ -13,6 +13,7 @@ import software.bernie.geckolib3.molang.util.MolangUtils;
  * 1.7.10 has no biome tags, so a name is matched against the registered biome name instead.
  */
 public class BiomeHasAllTags extends EntityFunction {
+
     @Override
     protected Object eval(ExecutionContext<IContext<Entity>> context, ArgumentCollection arguments) {
         Entity entity = context.entity()
@@ -20,8 +21,8 @@ public class BiomeHasAllTags extends EntityFunction {
         if (entity == null || entity.worldObj == null) {
             return null;
         }
-        BiomeGenBase biome = entity.worldObj.getBiomeGenForCoords((int) Math.floor(entity.posX),
-            (int) Math.floor(entity.posZ));
+        BiomeGenBase biome = entity.worldObj
+            .getBiomeGenForCoords((int) Math.floor(entity.posX), (int) Math.floor(entity.posZ));
 
         for (int i = 0; i < arguments.size(); i++) {
             ResourceLocation id = arguments.getAsResourceLocation(context, i);

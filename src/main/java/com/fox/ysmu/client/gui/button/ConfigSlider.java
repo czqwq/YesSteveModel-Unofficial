@@ -18,6 +18,7 @@ import org.lwjgl.input.Mouse;
  * 点击轨道任意位置直接跳到该处，拖动过程中实时回调 onChange 写回配置。
  */
 public class ConfigSlider extends GuiButton {
+
     private final double min;
     private final double max;
     private final double step;
@@ -26,8 +27,8 @@ public class ConfigSlider extends GuiButton {
     private double value;
     private boolean dragging;
 
-    public ConfigSlider(int id, int x, int y, int width, String labelKey,
-        double min, double max, double step, double initialValue, DoubleConsumer onChange) {
+    public ConfigSlider(int id, int x, int y, int width, String labelKey, double min, double max, double step,
+        double initialValue, DoubleConsumer onChange) {
         super(id, x, y, width, 20, "");
         this.min = min;
         this.max = max;
@@ -55,7 +56,8 @@ public class ConfigSlider extends GuiButton {
             return;
         }
         boolean hovered = mouseX >= this.xPosition && mouseY >= this.yPosition
-            && mouseX < this.xPosition + this.width && mouseY < this.yPosition + this.height;
+            && mouseX < this.xPosition + this.width
+            && mouseY < this.yPosition + this.height;
 
         int trackX = this.xPosition + 2;
         int trackW = this.width - 4;
@@ -82,7 +84,11 @@ public class ConfigSlider extends GuiButton {
         }
 
         // 行背景
-        drawRect(this.xPosition, this.yPosition, this.xPosition + this.width, this.yPosition + this.height,
+        drawRect(
+            this.xPosition,
+            this.yPosition,
+            this.xPosition + this.width,
+            this.yPosition + this.height,
             hovered ? 0x55FFFFFF : 0x33000000);
 
         // 标签（左）+ 当前值（右）
@@ -91,7 +97,10 @@ public class ConfigSlider extends GuiButton {
         int decimals = step > 0 ? Math.max(0, (int) Math.ceil(-Math.log10(step))) : 2;
         String valStr = String.format(Locale.ROOT, "%." + decimals + "f", value);
         int valW = mc.fontRenderer.getStringWidth(valStr);
-        mc.fontRenderer.drawString(valStr, this.xPosition + this.width - valW - 2, this.yPosition + 2,
+        mc.fontRenderer.drawString(
+            valStr,
+            this.xPosition + this.width - valW - 2,
+            this.yPosition + 2,
             hovered ? 0xFFB100 : 0xF3EFE0);
 
         // 轨道（灰底）+ 填充（黄）

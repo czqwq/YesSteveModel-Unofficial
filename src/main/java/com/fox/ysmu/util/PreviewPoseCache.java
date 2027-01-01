@@ -10,7 +10,8 @@ import net.minecraft.util.ResourceLocation;
  * 连续姿态采用 1/64 量化以减少微小变化带来的重画；这是近似缓存，非逐像素相等。
  * 显隐（包括精确零缩放）必须单独编码，不能被量化吞掉。
  *
- * <p><b>谁在用它。</b>{@code util/RenderUtil.java} 的缩略图烘焙路径
+ * <p>
+ * <b>谁在用它。</b>{@code util/RenderUtil.java} 的缩略图烘焙路径
  * （{@code renderEntityInInventory(..., clearBeforeDraw, allowPoseSkip)}）：签名由
  * {@code previewPoseSignature}（几何 identity + 贴图 + 逐骨骼 {@link #appendBone}）算，命中时跳过几何
  * 提交、只跑动画 tick，并把"这一帧到底画没画"作为布尔值返回给 {@code ModelButton}，由它决定要不要把耗时
@@ -19,7 +20,8 @@ import net.minecraft.util.ResourceLocation;
  * {@code :351-356}（跳过时不喂预算）。
  *
  * <h3>失效点就是这套机制的失败模式</h3>
- * <p>命中时几何不提交、FBO 里的旧画面直接复用，所以任何"画面已经不该是这个"的时刻都必须
+ * <p>
+ * 命中时几何不提交、FBO 里的旧画面直接复用，所以任何"画面已经不该是这个"的时刻都必须
  * {@link #invalidate}，漏一个就是**空白或过期**缩略图。已接的点（{@code ModelButton#bakePreviewIfDue}）：
  * <ol>
  * <li>{@code FboCache#checkAndResize} 返回 true —— FBO 被（重）建、画面物理上已经没了：首次烘焙、
@@ -29,11 +31,13 @@ import net.minecraft.util.ResourceLocation;
  * <li>{@link #clear()} —— 断线/模型重载（{@code ClientEventHandler#clearClientRuntimeState}）：签名按
  * 模型 id 存，换服务器后同一个 id 可能指向另一份几何。</li>
  * </ol>
- * <p><b>贴图页不接</b>：同一个主模型有 N 张贴图、共用同一个签名 key，打开只会互相顶掉（参考
+ * <p>
+ * <b>贴图页不接</b>：同一个主模型有 N 张贴图、共用同一个签名 key，打开只会互相顶掉（参考
  * {@code util/RenderUtil.java:532-533} 的同一句说明），所以 {@code TextureButton} 仍传
  * {@code allowPoseSkip=false}。
  *
- * <p>单独一个类而不是塞进 {@code RenderUtil}：{@code RenderUtil} 的静态初始化会加载
+ * <p>
+ * 单独一个类而不是塞进 {@code RenderUtil}：{@code RenderUtil} 的静态初始化会加载
  * GL/LWJGL（`org.lwjgl.LWJGLException`），单测 JVM 里没有，所以判定逻辑放在这里才可测。
  */
 public final class PreviewPoseCache {
@@ -75,8 +79,10 @@ public final class PreviewPoseCache {
         return false;
     }
 
-    /** 作废某模型的签名：FBO 被重建、翻页/换模型、悬停或 gui 动画切换后调用，
-     *  下一次渲染必然执行（否则会留下空白或过期的缩略图）。 */
+    /**
+     * 作废某模型的签名：FBO 被重建、翻页/换模型、悬停或 gui 动画切换后调用，
+     * 下一次渲染必然执行（否则会留下空白或过期的缩略图）。
+     */
     public static void invalidate(ResourceLocation modelId) {
         if (modelId != null) {
             POSES.remove(modelId);

@@ -5,12 +5,14 @@ import software.bernie.geckolib3.molang.runtime.ExpressionEvaluator;
 import software.bernie.geckolib3.molang.runtime.binding.ValueConversions;
 
 public interface IValue {
+
     /**
      * 依次执行表达式，返回最后一个表达式的值，或第一个 return 语句的值，并转换为 float 类型。
      */
     default float evalAsFloat(ExpressionEvaluator<?> evaluator) {
         return ValueConversions.asFloat(eval(evaluator));
     }
+
     /**
      * 依次执行表达式，返回最后一个表达式的值，或第一个 return 语句的值，并转换为 int 类型。
      */

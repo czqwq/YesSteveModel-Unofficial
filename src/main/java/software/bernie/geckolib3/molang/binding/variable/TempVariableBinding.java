@@ -1,16 +1,17 @@
 package software.bernie.geckolib3.molang.binding.variable;
 
+import org.jetbrains.annotations.NotNull;
+
+import it.unimi.dsi.fastutil.objects.Object2ReferenceMap;
+import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
 import software.bernie.geckolib3.molang.binding.TransientObject;
 import software.bernie.geckolib3.molang.context.IContext;
 import software.bernie.geckolib3.molang.runtime.AssignableVariable;
 import software.bernie.geckolib3.molang.runtime.ExecutionContext;
 import software.bernie.geckolib3.molang.runtime.binding.ObjectBinding;
-import it.unimi.dsi.fastutil.objects.Object2ReferenceMap;
-import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
-
-import org.jetbrains.annotations.NotNull;
 
 public class TempVariableBinding implements ObjectBinding, TransientObject {
+
     private final Object2ReferenceMap<String, TempVariable> variableMap = new Object2ReferenceOpenHashMap<>();
     private int topPointer = 0;
 
@@ -25,6 +26,7 @@ public class TempVariableBinding implements ObjectBinding, TransientObject {
     }
 
     private static class TempVariable implements AssignableVariable {
+
         private final int address;
 
         private TempVariable(int address) {
@@ -34,13 +36,15 @@ public class TempVariableBinding implements ObjectBinding, TransientObject {
         @Override
         @SuppressWarnings("unchecked")
         public Object evaluate(final @NotNull ExecutionContext<?> context) {
-            return ((IContext<Object>) context.entity()).tempStorage().getTemp(address);
+            return ((IContext<Object>) context.entity()).tempStorage()
+                .getTemp(address);
         }
 
         @Override
         @SuppressWarnings("unchecked")
         public void assign(@NotNull ExecutionContext<?> context, Object value) {
-            ((IContext<Object>) context.entity()).tempStorage().setTemp(address, value);
+            ((IContext<Object>) context.entity()).tempStorage()
+                .setTemp(address, value);
         }
     }
 }

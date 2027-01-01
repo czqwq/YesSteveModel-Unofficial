@@ -76,13 +76,11 @@ public final class OpenYsmScriptScope implements MolangScriptInterpreter.MolangS
 
     @Override
     public double functionValue(String name, List<MolangScriptInterpreter.Argument> args) {
-        List<OpenYsmControllerExpressionEvaluator.Argument> converted =
-            new ArrayList<>(args == null ? 0 : args.size());
+        List<OpenYsmControllerExpressionEvaluator.Argument> converted = new ArrayList<>(args == null ? 0 : args.size());
         if (args != null) {
             for (MolangScriptInterpreter.Argument argument : args) {
                 converted.add(
-                    argument.isString()
-                        ? OpenYsmControllerExpressionEvaluator.Argument.string(argument.asString())
+                    argument.isString() ? OpenYsmControllerExpressionEvaluator.Argument.string(argument.asString())
                         : OpenYsmControllerExpressionEvaluator.Argument.number(argument.asNumber()));
             }
         }

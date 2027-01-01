@@ -1,6 +1,7 @@
 package rip.ysm.zstd;
 
 public class MalformedInputException extends RuntimeException {
+
     private final long offset;
 
     public MalformedInputException(long offset) {
@@ -16,4 +17,3 @@ public class MalformedInputException extends RuntimeException {
         return offset;
     }
 }
-

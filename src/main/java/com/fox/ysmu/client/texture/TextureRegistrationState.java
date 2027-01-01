@@ -8,23 +8,25 @@ import java.util.Optional;
  * (state fields at {@code :6-12}, {@code activate} at {@code :22-29}, {@code release} at {@code :47-57},
  * {@code tickRemoval} at {@code :59-69}, {@code shouldRelease}/{@code markReleased} at {@code :71-83}).
  *
- * <p>A slot is one <em>texture identity</em> (this port keys it by the model's own texture
+ * <p>
+ * A slot is one <em>texture identity</em> (this port keys it by the model's own texture
  * {@code ResourceLocation}; upstream keys it by its synthetic {@code textures/<counter>} id) that can be registered,
  * released and registered again. The state machine is what makes the two halves of the mechanism safe:
  *
  * <ul>
- *   <li><b>{@code activate} hands out a nonce</b> ({@code current}), so a delayed release queued for one registration
- *       can never act on a later one: {@code release(old)} / {@code shouldRelease(old)} answer
- *       {@link ReleaseResult#IGNORED}/{@code false} outside their own activation.</li>
- *   <li><b>{@code DISCARD}</b> is release-before-register: nothing was ever handed to the platform, so there is
- *       nothing to release later and the slot can be forgotten immediately.</li>
- *   <li><b>{@code DELAYED}</b> is release-after-register: the platform still owns a texture, so the physical release
- *       waits {@code delayTicks} ticks (upstream's re-registration grace).</li>
- *   <li><b>{@code releasePending}</b> stops {@code tickRemoval} from allocating a second removal nonce for a slot
- *       whose release is already queued, which is what keeps {@code markReleased} idempotent.</li>
+ * <li><b>{@code activate} hands out a nonce</b> ({@code current}), so a delayed release queued for one registration
+ * can never act on a later one: {@code release(old)} / {@code shouldRelease(old)} answer
+ * {@link ReleaseResult#IGNORED}/{@code false} outside their own activation.</li>
+ * <li><b>{@code DISCARD}</b> is release-before-register: nothing was ever handed to the platform, so there is
+ * nothing to release later and the slot can be forgotten immediately.</li>
+ * <li><b>{@code DELAYED}</b> is release-after-register: the platform still owns a texture, so the physical release
+ * waits {@code delayTicks} ticks (upstream's re-registration grace).</li>
+ * <li><b>{@code releasePending}</b> stops {@code tickRemoval} from allocating a second removal nonce for a slot
+ * whose release is already queued, which is what keeps {@code markReleased} idempotent.</li>
  * </ul>
  *
- * <p>Pure state: no GL, no Minecraft, no clock of its own - the tick count is supplied by the caller.
+ * <p>
+ * Pure state: no GL, no Minecraft, no clock of its own - the tick count is supplied by the caller.
  */
 final class TextureRegistrationState<I> {
 
@@ -154,15 +156,14 @@ final class TextureRegistrationState<I> {
     }
 
     /** What {@link #activate} reports: the activation's nonce plus whether the platform already holds a texture. */
-    record Activation(Token token, boolean registered) {
-    }
+    record Activation(Token token, boolean registered) {}
 
     /**
      * The per-activation nonce. Identity, not value, is the point: it is what makes a stale cleanup event or a stale
      * removal request harmless (upstream {@code :94-97}).
      */
     static final class Token {
-        private Token() {
-        }
+
+        private Token() {}
     }
 }

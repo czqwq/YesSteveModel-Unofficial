@@ -4,10 +4,12 @@ import java.text.DecimalFormat;
 
 /**
  * 把字节数格式化成人类可读的字符串；模型管理 GUI 的列表行用它显示条目大小。
- * <p>逐字移植自参考分支 {@code tmp/YesSteveModel-Unofficial-perf-previewUI/src/main/java/com/fox/ysmu/util/
+ * <p>
+ * 逐字移植自参考分支 {@code tmp/YesSteveModel-Unofficial-perf-previewUI/src/main/java/com/fox/ysmu/util/
  * FileSizeUtils.java}（其本身来自 LgeacyYSM 的 {@code util/FileSizeUtils.java}，注释里的 StackOverflow 链接
  * 也保留着），唯一变化是数字格式串按 {@code Locale.ROOT} 生成，避免部分语言下出现逗号/点混用导致 GUI 文本
- * 抖动。 </p>
+ * 抖动。
+ * </p>
  */
 public final class FileSizeUtils {
 

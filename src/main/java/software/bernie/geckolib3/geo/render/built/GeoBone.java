@@ -8,10 +8,12 @@ import javax.annotation.Nullable;
 
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.api.rendering.Bone;
+
 import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 
-public class GeoBone implements IBone, Serializable {
+public class GeoBone implements IBone, Bone.Pose, Serializable {
 
     private static final long serialVersionUID = 42L;
     public GeoBone parent;
@@ -51,12 +53,25 @@ public class GeoBone implements IBone, Serializable {
     public transient Object extraData;
 
     /**
+     * YSMU: index of this bone in the native bake's depth-first order, or {@code -1} when this bone was
+     * built by the Java {@code GeoBuilder} path (which never writes it).
+     * <p>
+     * The native render fast path ({@code IGeoRenderer} via {@code NativeGeometry}/the model's
+     * {@code nativeHandle}) addresses bones by this index, so it only ever reads a bone of a natively baked
+     * model, where {@code NativeGeometryReader} set it. It is a plain {@code int} field on purpose: default
+     * Java serialisation of the baked-geometry cache writes it as-is, and the cache is only ever read for
+     * models whose {@code GeoModel.nativeHandle} is {@code 0} (transient), so a deserialised stale value is
+     * unreachable from the native path.
+     */
+    public int nativeBoneIndex = -1;
+
+    /**
      * Per-bone render state: the port of upstream's packed transparency+glow attribute
      * ({@code com/elfmcys/ysm/geckolib3/model/AnimatedGeoBone.java:9-16, 201-211}), which lives in slot 13 of that
      * fork's 14-float-per-bone attribute array. The colour is a multiplier whose default is white, the transparency
      * is an alpha in 0..255 whose default is opaque, and the glow is an emissive level where -1 means "not
-     * emissive" - upstream stores that as {@code 0xFF} in the high byte. Upstream rebuilds the array every frame;
-     * this bone is cached per model, so {@code MolangPhysicsRuntime} resets these at the start of each frame.
+     * emissive" - upstream stores that as {@code 0xFF} in the high byte. Appearance persists per installation
+     * (AnimatedGeoBone.java:216-230); this port restores each entity scope into shared model bones before sampling.
      */
     private int renderColor = 0xFFFFFF;
     private int renderTransparency = 255;
@@ -90,7 +105,10 @@ public class GeoBone implements IBone, Serializable {
         return this.renderGlow;
     }
 
-    /** Packs each channel into 0..255 the way upstream's {@code setColor} does, then packs red|green&lt;&lt;8|blue&lt;&lt;16. */
+    /**
+     * Packs each channel into 0..255 the way upstream's {@code setColor} does, then packs
+     * red|green&lt;&lt;8|blue&lt;&lt;16.
+     */
     public void setRenderColor(int red, int green, int blue) {
         this.renderColor = (red & 0xFF) | ((green & 0xFF) << 8) | ((blue & 0xFF) << 16);
     }
@@ -107,7 +125,12 @@ public class GeoBone implements IBone, Serializable {
     public void resetRenderState() {
         this.renderColor = 0xFFFFFF;
         this.renderTransparency = 255;
-        this.renderGlow = -1;
+        this.renderGlow = defaultGlow();
+    }
+
+    // GeoBone.java:26 and AnimatedGeoBone.java:47 initialize ysmGlow* to 0x0FFF (level 15).
+    private int defaultGlow() {
+        return name != null && name.startsWith("ysmGlow") ? 15 : -1;
     }
 
     /**
@@ -125,6 +148,7 @@ public class GeoBone implements IBone, Serializable {
     @Override
     public void setModelRendererName(String modelRendererName) {
         this.name = modelRendererName;
+        this.renderGlow = defaultGlow();
     }
 
     @Override

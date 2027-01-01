@@ -1,18 +1,14 @@
 /*
  * This file is part of molang, licensed under the MIT license
- *
  * Copyright (c) 2021-2023 Unnamed Team
- *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
  * furnished to do so, subject to the following conditions:
- *
  * The above copyright notice and this permission notice shall be included in all
  * copies or substantial portions of the Software.
- *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -24,12 +20,12 @@
 
 package software.bernie.geckolib3.molang.lexer;
 
-import org.jetbrains.annotations.NotNull;
+import static java.util.Objects.requireNonNull;
 
 import java.io.IOException;
 import java.io.Reader;
 
-import static java.util.Objects.requireNonNull;
+import org.jetbrains.annotations.NotNull;
 
 final class MolangLexerImpl implements MolangLexer {
 
@@ -101,7 +97,7 @@ final class MolangLexerImpl implements MolangLexer {
         boolean isLastIdentifier = (lastToken != null && lastToken.kind() == TokenKind.IDENTIFIER);
         if (Characters.isDigit(c) || (!isLastIdentifier && c == '.')) {
             StringBuilder builder = new StringBuilder(8);
-            if(!isLastIdentifier) {
+            if (!isLastIdentifier) {
                 builder.appendCodePoint(c);
 
                 // first char is a digit, continue reading number
@@ -126,7 +122,8 @@ final class MolangLexerImpl implements MolangLexer {
             do {
                 builder.appendCodePoint(c);
             } while (Characters.isValidForWordContinuation(c = read()));
-            String word = builder.toString().toLowerCase();
+            String word = builder.toString()
+                .toLowerCase();
             TokenKind kind;
             switch (word) {
                 //@formatter:off
@@ -140,12 +137,11 @@ final class MolangLexerImpl implements MolangLexer {
             }
 
             return new Token(
-                    kind,
-                    // keywords do not have values
-                    kind == TokenKind.IDENTIFIER ? word : null,
-                    start,
-                    cursor.index()
-            );
+                kind,
+                // keywords do not have values
+                kind == TokenKind.IDENTIFIER ? word : null,
+                start,
+                cursor.index());
         } else if (c == '\'') { // single quote means string start
             StringBuilder value = new StringBuilder(16);
             while (true) {
@@ -193,7 +189,8 @@ final class MolangLexerImpl implements MolangLexer {
                         tokenKind = TokenKind.AMPAMP;
                     } else {
                         tokenKind = TokenKind.ERROR;
-                        value = "Unexpected token '" + ((char) c1) + "', expected '&' (Molang doesn't support bitwise operators)";
+                        value = "Unexpected token '" + ((char) c1)
+                            + "', expected '&' (Molang doesn't support bitwise operators)";
                     }
                     break;
                 }
@@ -204,7 +201,8 @@ final class MolangLexerImpl implements MolangLexer {
                         tokenKind = TokenKind.BARBAR;
                     } else {
                         tokenKind = TokenKind.ERROR;
-                        value = "Unexpected token '" + ((char) c1) + "', expected '|' (Molang doesn't support bitwise operators)";
+                        value = "Unexpected token '" + ((char) c1)
+                            + "', expected '|' (Molang doesn't support bitwise operators)";
                     }
                     break;
                 }

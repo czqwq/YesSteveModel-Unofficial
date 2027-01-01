@@ -1,8 +1,5 @@
 package com.fox.ysmu.mixin;
 
-import com.fox.ysmu.client.compat.AngelicaCompat;
-import com.fox.ysmu.client.renderer.FirstPersonHandRenderer;
-import com.fox.ysmu.compat.BackhandCompat;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.ItemRenderer;
 
@@ -10,6 +7,10 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import com.fox.ysmu.client.compat.AngelicaCompat;
+import com.fox.ysmu.client.renderer.FirstPersonHandRenderer;
+import com.fox.ysmu.compat.BackhandCompat;
 
 @Mixin(value = ItemRenderer.class, priority = 900)
 public abstract class MixinItemRenderer {
@@ -35,17 +36,21 @@ public abstract class MixinItemRenderer {
      * {@code mixins/early/celeritas/terrain/MixinRenderGlobal.java:348-356})。那一笔画的是<b>原版手臂</b>，
      * 会与本 mod 从 {@code RenderHandEvent} 画的手臂叠在同一个位置，所以在这里取消掉。
      *
-     * <p><b>手臂本身不从这条回调里画</b>：Iris 的 deferred pass 在 Forge {@code RenderHandEvent} 之前就被
+     * <p>
+     * <b>手臂本身不从这条回调里画</b>：Iris 的 deferred pass 在 Forge {@code RenderHandEvent} 之前就被
      * 合成到主帧缓冲（{@code MixinEntityRenderer#iris$endLevelRender} 注入在
      * {@code ForgeHooksClient.dispatchRenderLast} 之前，而事件在
      * {@code EntityRenderer.renderWorld} 的 {@code renderFirstPersonHand} 才发），而端口的手臂是直接
      * {@code Tessellator} 提交的固定管线绘制——它在 hand pass 里画出来不可见（2.2.37 的手是被它的 hand
      * program / display list 状态渲染的），于是"在 pass 里画 + 取消原版"这条组合在实机上得到的是<b>两只手
      * 都没有</b>，而"在 pass 里不画 + 不取消原版"得到的是原版手臂。事件路径是光影开关两种情况下都能出图的
-     * 那条路（关光影时实机可见），因此它保持唯一绘制点，这里只负责把宿主自己的手臂从画面里去掉。</p>
+     * 那条路（关光影时实机可见），因此它保持唯一绘制点，这里只负责把宿主自己的手臂从画面里去掉。
+     * </p>
      *
-     * <p>取消会跳过宿主 RETURN 注入里的 {@code ItemIdManager.resetItemId()}，所以这里照旧自己清一次
-     * （{@link AngelicaCompat#resetFirstPersonItemId()}）。</p>
+     * <p>
+     * 取消会跳过宿主 RETURN 注入里的 {@code ItemIdManager.resetItemId()}，所以这里照旧自己清一次
+     * （{@link AngelicaCompat#resetFirstPersonItemId()}）。
+     * </p>
      */
     @Inject(method = "renderItemInFirstPerson", at = @At("HEAD"), cancellable = true)
     private void ysmu$suppressVanillaHandInShaderPass(float partialTicks, CallbackInfo ci) {

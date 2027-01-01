@@ -21,8 +21,10 @@ import cpw.mods.fml.relauncher.SideOnly;
  * <p>
  * Three blocks of a pack's {@code properties} arrive here:
  * <ul>
- * <li>{@code extra_animation} - an <b>ordered</b> map. Its key is the animation name to play, or a {@code '#<classifyId>'}
- * sub-page marker, or {@code '#return'}; its value is the display label, or a {@code '#<buttonId>'} reference that turns
+ * <li>{@code extra_animation} - an <b>ordered</b> map. Its key is the animation name to play, or a
+ * {@code '#<classifyId>'}
+ * sub-page marker, or {@code '#return'}; its value is the display label, or a {@code '#<buttonId>'} reference that
+ * turns
  * the entry into the entry point of that button's settings panel. This is the wheel's table, and it is the reason the
  * wheel cannot work from a bare label array: which entry plays, which descends and which opens a panel is decided by
  * <em>both</em> halves of the pair. Upstream carries the same pairs
@@ -44,7 +46,8 @@ import cpw.mods.fml.relauncher.SideOnly;
  * <b>Port shape.</b> The reference keeps the same three tables in a separate class
  * ({@code client/ExtraWheelData.java}, registered by {@code ClientModelManager.registerExtraWheel}). This port keeps
  * them in the registry that already owned the other two blocks, because a second class holding the same two maps would
- * be the "same table in two places" defect: every reader here ({@code AnimationRouletteScreen}, {@code ModelConfigScreen},
+ * be the "same table in two places" defect: every reader here ({@code AnimationRouletteScreen},
+ * {@code ModelConfigScreen},
  * {@code PlayerModelScreen}) already asks this class.
  */
 @SideOnly(Side.CLIENT)
@@ -142,7 +145,8 @@ public final class ModelConfigRegistry {
 
     /** One declared sub-page by id, or {@code null} when the model declares no such category. */
     @Nullable
-    public static RawYsmModel.ExtraAnimationClassify classifyFor(@Nullable ResourceLocation modelId, String classifyId) {
+    public static RawYsmModel.ExtraAnimationClassify classifyFor(@Nullable ResourceLocation modelId,
+        String classifyId) {
         if (classifyId == null || classifyId.isEmpty()) {
             return null;
         }
@@ -221,11 +225,13 @@ public final class ModelConfigRegistry {
      * Records a model's metadata links, in declaration order. Self-healing like the tables above: a payload that
      * declares none removes the previous bytes' links rather than leaving them on the id.
      *
-     * <p>An entry missing either half is dropped rather than indexed: one button is drawn per entry, its label is the
+     * <p>
+     * An entry missing either half is dropped rather than indexed: one button is drawn per entry, its label is the
      * type and its target is the URL, and upstream's own click handler ignores a blank URL anyway
      * ({@code tmp/YesSteveModel-dev-1.20/.../client/gui/ModelInfoScreen.java:130-139} checks
      * {@code StringUtils.isNoneBlank} before opening). Drawing a button that can never open anything - or handing
-     * 1.7.10's tooltip renderer a null string - would be the worse half of that behaviour to copy.</p>
+     * 1.7.10's tooltip renderer a null string - would be the worse half of that behaviour to copy.
+     * </p>
      *
      * @param links link type to URL; {@code null} and an empty map both mean "this model declares none"
      */

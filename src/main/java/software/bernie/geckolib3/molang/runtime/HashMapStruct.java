@@ -1,10 +1,11 @@
 package software.bernie.geckolib3.molang.runtime;
 
+import it.unimi.dsi.fastutil.ints.Int2ReferenceMap;
 import software.bernie.geckolib3.molang.util.PooledStringHashMap;
 import software.bernie.geckolib3.molang.util.StringPool;
-import it.unimi.dsi.fastutil.ints.Int2ReferenceMap;
 
 public class HashMapStruct implements Struct {
+
     private final PooledStringHashMap<Object> properties;
     private final boolean isRightValue;
 
@@ -51,7 +52,13 @@ public class HashMapStruct implements Struct {
                 builder.append(", ");
             }
             first = false;
-            builder.append(String.format("%s=%s", StringPool.getString(entry.getIntKey()), entry.getValue() == null ? "null" : entry.getValue().toString()));
+            builder.append(
+                String.format(
+                    "%s=%s",
+                    StringPool.getString(entry.getIntKey()),
+                    entry.getValue() == null ? "null"
+                        : entry.getValue()
+                            .toString()));
         }
         builder.append("}");
         return builder.toString();

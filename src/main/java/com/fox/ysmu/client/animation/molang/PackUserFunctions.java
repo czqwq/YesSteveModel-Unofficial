@@ -15,6 +15,11 @@ import net.minecraft.util.ResourceLocation;
 import com.eliotlash.mclib.math.Constant;
 import com.eliotlash.mclib.math.IValue;
 import com.eliotlash.mclib.math.functions.UserFunctionArguments;
+import com.fox.ysmu.client.preview.DetachedPreviewTarget;
+import com.fox.ysmu.diagnostics.SyncTrace;
+import com.fox.ysmu.diagnostics.TraceContext;
+import com.fox.ysmu.expression.host.ExtensionPrograms;
+import com.fox.ysmu.expression.host.MolangContext.UserFunctionDepthExceeded;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
@@ -61,9 +66,10 @@ public final class PackUserFunctions {
      * ({@code 碰墙抬手初始化@player_init.molang} and {@code 随机眨眼初始化@player_init.molang}), so a single-slot map
      * would silently drop one of them.
      */
-    private static final Map<ResourceLocation, Map<String, List<PackFunctionScript>>> HOOKS_BY_MODEL =
-        Maps.newConcurrentMap();
+    private static final Map<ResourceLocation, Map<String, List<PackFunctionScript>>> HOOKS_BY_MODEL = Maps
+        .newConcurrentMap();
     private static final ThreadLocal<Map<String, PackFunctionScript>> CURRENT = new ThreadLocal<>();
+    private static final ThreadLocal<Invocation> CALLS = ThreadLocal.withInitial(() -> new Invocation(false));
     private static final ThreadLocal<Map<String, List<PackFunctionScript>>> CURRENT_HOOKS = new ThreadLocal<>();
     private static final Set<String> WARNED = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     /**
@@ -81,9 +87,33 @@ public final class PackUserFunctions {
      * Parses and stores a model's script files. Must run on the client thread, and before the model is rendered.
      */
     public static void register(ResourceLocation modelId, Map<String, RawYsmModel.RawDataFile> files) {
-        if (modelId == null || files == null || files.isEmpty()) {
+        if (modelId == null) return;
+        BY_MODEL.remove(modelId);
+        HOOKS_BY_MODEL.remove(modelId);
+        if (files == null || files.isEmpty()) {
             return;
         }
+        var compiled = compile(files);
+        if (!compiled.scripts.isEmpty() || !compiled.hooks.isEmpty()) {
+            BY_MODEL.put(modelId, compiled.scripts);
+            if (!compiled.hooks.isEmpty()) HOOKS_BY_MODEL.put(modelId, compiled.hooks);
+            ysmu.LOG.info("YSM client registered {} OpenYSM pack function(s) for {}", compiled.scripts.size(), modelId);
+        }
+    }
+
+    /** Detached targets own their function tables without publishing them to BY_MODEL. */
+    public static final class Compiled {
+
+        private final Map<String, PackFunctionScript> scripts;
+        private final Map<String, List<PackFunctionScript>> hooks;
+
+        private Compiled(Map<String, PackFunctionScript> scripts, Map<String, List<PackFunctionScript>> hooks) {
+            this.scripts = scripts;
+            this.hooks = Collections.unmodifiableMap(hooks);
+        }
+    }
+
+    public static Compiled compile(Map<String, RawYsmModel.RawDataFile> files) {
         Map<String, PackFunctionScript> scripts = Maps.newHashMap();
         Map<String, List<PackFunctionScript>> hooks = Maps.newHashMap();
         for (Map.Entry<String, RawYsmModel.RawDataFile> entry : files.entrySet()) {
@@ -92,46 +122,67 @@ public final class PackUserFunctions {
             if (fileName == null || file == null || file.data == null) {
                 continue;
             }
+            String name = stripExtension(fileName);
+            int separator = name.indexOf('@');
+            String event = separator < 0 ? null : MolangEventCatalog.declaredSuffix(name.substring(separator + 1));
+            String callable = MolangScriptRegistry.functionNameOf(name);
+            if (event == null && callable == null) continue;
             try {
-                PackFunctionScript script = PackFunctionScript.parse(new String(file.data, StandardCharsets.UTF_8));
+                PackFunctionScript script = PackFunctionScript
+                    .parse(new String(file.data, StandardCharsets.UTF_8), name);
                 if (script == null) {
                     continue;
                 }
-                String name = stripExtension(fileName);
                 // An assignment to a name the parser does not know becomes a local of that one statement, and this
                 // interpreter parses each statement separately (block ternaries cannot be one expression), so the
                 // script's own t.*/v.* names have to exist before it runs.
                 script.registerVariables(GeckoLibCache.getInstance().parser);
-                scripts.put(name, script);
-                int hook = name.indexOf('@');
-                if (hook > 0 && hook + 1 < name.length()) {
-                    // `name@hook.molang` is a hook script upstream; the pack may still call it as `fn.name(...)`, and
-                    // the part after `@` is what binds it to a controller.
-                    scripts.putIfAbsent(name.substring(0, hook), script);
-                    hooks.computeIfAbsent(name.substring(hook + 1), key -> new ArrayList<>())
-                        .add(script);
+                // ModelProgramInventory.java:450-492. A rejected event can still have a callable
+                // prefix. Conversely a pure event does not introduce a callable symbol.
+                if (callable != null) {
+                    if (separator < 0) scripts.put(callable, script);
+                    else scripts.putIfAbsent(callable, script);
                 }
+                if (event != null) hooks.computeIfAbsent(event, key -> new ArrayList<>())
+                    .add(script);
             } catch (Exception | LinkageError e) {
-                warnOnce(fileName, e.getClass()
-                    .getSimpleName());
+                warnOnce(
+                    fileName,
+                    e.getClass()
+                        .getSimpleName());
             }
         }
-        if (!scripts.isEmpty()) {
-            BY_MODEL.put(modelId, scripts);
-            if (!hooks.isEmpty()) {
-                HOOKS_BY_MODEL.put(modelId, hooks);
-            }
-            ysmu.LOG.info("YSM client registered {} OpenYSM pack function(s) for {}", scripts.size(), modelId);
-        }
+        return new Compiled(scripts, hooks);
+    }
+
+    public static boolean hasBoundEvents() {
+        var hooks = CURRENT_HOOKS.get();
+        return hooks != null && !hooks.isEmpty();
+    }
+
+    /** ClientRootCommand.java:96-100. Only the installed model's callable functions are candidates. */
+    public static Set<String> functionNames(ResourceLocation mainId) {
+        var scripts = BY_MODEL.get(ModelIdUtil.getParentModelId(mainId));
+        return scripts == null ? Set.of() : Set.copyOf(scripts.keySet());
+    }
+
+    /** Same event inventory used by scriptForController, including unnamed fp.arm event programs. */
+    public static Set<String> eventNames(ResourceLocation mainId) {
+        var preview = DetachedPreviewTarget.current(mainId);
+        if (preview == null && HOOKS_BY_MODEL.isEmpty()) return Collections.emptySet();
+        var hooks = preview == null ? HOOKS_BY_MODEL.get(ModelIdUtil.getParentModelId(mainId))
+            : preview.functions().hooks;
+        return hooks == null ? Collections.emptySet() : hooks.keySet();
     }
 
     /**
      * Installs the parser hook that turns an otherwise unknown {@code fn.<name>(...)} into a call into this registry.
      */
     public static void installResolver(MolangParser parser) {
+        parser.setExtensionResolver(ExtensionPrograms.RESOLVER);
         parser.setFunctionResolver((name, arguments) -> {
             if (name == null || !name.startsWith(PREFIX)) {
-                return null;
+                return ExtensionPrograms.resolve(name, arguments);
             }
             return new Call(name.substring(PREFIX.length()), arguments.toArray(new IValue[0]));
         });
@@ -148,8 +199,28 @@ public final class PackUserFunctions {
             return;
         }
         ResourceLocation parent = ModelIdUtil.getParentModelId(mainModelId);
-        CURRENT.set(BY_MODEL.get(parent));
-        CURRENT_HOOKS.set(HOOKS_BY_MODEL.get(parent));
+        var preview = DetachedPreviewTarget.current(mainModelId);
+        CURRENT.set(preview == null ? BY_MODEL.get(parent) : preview.functions().scripts);
+        CURRENT_HOOKS.set(preview == null ? HOOKS_BY_MODEL.get(parent) : preview.functions().hooks);
+    }
+
+    /** Temporarily select the replacement model's definitions without losing a nested caller's function table. */
+    public static final class Scope implements AutoCloseable {
+
+        private final Map<String, PackFunctionScript> previous = CURRENT.get();
+        private final Map<String, List<PackFunctionScript>> previousHooks = CURRENT_HOOKS.get();
+
+        public Scope(ResourceLocation mainModel) {
+            begin(mainModel);
+        }
+
+        @Override
+        public void close() {
+            if (previous == null) CURRENT.remove();
+            else CURRENT.set(previous);
+            if (previousHooks == null) CURRENT_HOOKS.remove();
+            else CURRENT_HOOKS.set(previousHooks);
+        }
     }
 
     public static void end() {
@@ -163,6 +234,8 @@ public final class PackUserFunctions {
         CURRENT.remove();
         CURRENT_HOOKS.remove();
         INITIALIZED.clear();
+        LAST_TICK.clear();
+        CALLS.remove();
     }
 
     /**
@@ -180,14 +253,16 @@ public final class PackUserFunctions {
         if (hooks == null || hooks.isEmpty() || controllerName == null || controllerName.isEmpty()) {
             return null;
         }
-        List<PackFunctionScript> byUpstreamName = hooks.get(controllerName.replace(".", "_ctrl_"));
+        List<PackFunctionScript> byUpstreamName = hooks.get(MolangEventCatalog.controllerEventName(controllerName));
         if (byUpstreamName != null && !byUpstreamName.isEmpty()) {
             return byUpstreamName.get(0);
         }
+        // Qualified names (including fp.arm) must never fall through to the player's slots.
+        if (controllerName.indexOf('.') >= 0) return null;
         String name = controllerName.endsWith(CONTROLLER_SUFFIX)
             ? controllerName.substring(0, controllerName.length() - CONTROLLER_SUFFIX.length())
             : controllerName;
-        List<PackFunctionScript> byPortName = hooks.get("player_ctrl_" + name);
+        List<PackFunctionScript> byPortName = hooks.get(MolangEventCatalog.controllerEventName("player." + name));
         return byPortName == null || byPortName.isEmpty() ? null : byPortName.get(0);
     }
 
@@ -206,17 +281,32 @@ public final class PackUserFunctions {
      * @param arguments the values the script reads as {@code args[0..]}
      */
     public static void fireHook(String hook, ResourceLocation modelId, double... arguments) {
+        fireHook(hook, modelId, arguments, null, null);
+    }
+
+    /** EntityExpressionRuntime.java:1288-1306. A replay may arrive before the first rendered frame. */
+    public static void dispatchSync(ResourceLocation main, double[] arguments, @Nullable TraceContext trace,
+        @Nullable String playerKey) {
+        fireHook("sync", main, arguments, trace, playerKey);
+    }
+
+    private static void fireHook(String hook, ResourceLocation modelId, double[] arguments,
+        @Nullable TraceContext trace, @Nullable String playerKey) {
         if (modelId == null) {
             return;
         }
-        Map<String, List<PackFunctionScript>> hooks = HOOKS_BY_MODEL.get(ModelIdUtil.getParentModelId(modelId));
-        if (hooks == null || hooks.isEmpty()) {
-            return;
+        var preview = DetachedPreviewTarget.current(modelId);
+        Map<String, List<PackFunctionScript>> hooks = preview == null
+            ? HOOKS_BY_MODEL.get(ModelIdUtil.getParentModelId(modelId))
+            : preview.functions().hooks;
+        List<PackFunctionScript> scripts = hooks == null ? null : hooks.get(hook);
+        boolean hasHandler = scripts != null && !scripts.isEmpty();
+        boolean sync = "sync".equals(hook);
+        if (sync) {
+            SyncTrace.event(trace, hasHandler ? SyncTrace.Stage.HAS_HANDLER : SyncTrace.Stage.NO_HANDLER, 1);
+            if (hasHandler && consumeInitPending(playerKey, modelId)) fireHook("player_init", modelId);
         }
-        List<PackFunctionScript> scripts = hooks.get(hook);
-        if (scripts == null || scripts.isEmpty()) {
-            return;
-        }
+        if (!hasHandler) return;
         IValue[] values = new IValue[arguments.length];
         for (int i = 0; i < arguments.length; i++) {
             values[i] = new Constant(arguments[i]);
@@ -224,10 +314,42 @@ public final class PackUserFunctions {
         UserFunctionArguments.push(values);
         try {
             for (PackFunctionScript script : scripts) {
-                script.evaluate(GeckoLibCache.getInstance().parser);
+                if (sync) executeSync(script, modelId, trace);
+                else script.evaluate(GeckoLibCache.getInstance().parser);
             }
         } finally {
             UserFunctionArguments.pop();
+        }
+    }
+
+    // EntityExpressionRuntime.java:1433-1457,1480-1497. Only a depth failure ends just this one handler.
+    private static void executeSync(PackFunctionScript script, ResourceLocation modelId, @Nullable TraceContext trace) {
+        var previous = CALLS.get();
+        CALLS.set(new Invocation(true));
+        try {
+            var parser = GeckoLibCache.getInstance().parser;
+            SyncTrace.event(trace, SyncTrace.Stage.CALL, 1);
+            script.evaluate(parser);
+            SyncTrace.event(trace, SyncTrace.Stage.RETURN, 1);
+        } catch (RuntimeException | Error cause) {
+            if (trace != null) {
+                var model = ModelIdUtil.getModelDisplayName(ModelIdUtil.getParentModelId(modelId));
+                SyncTrace.failed(trace, model, "player", script.sourceInSet(), cause, true);
+            }
+            if (!(cause instanceof UserFunctionDepthExceeded)) throw cause;
+        } finally {
+            CALLS.set(previous);
+        }
+    }
+
+    /** The embedded fn.* resolver shares the parser but each top-level event has its own function depth. */
+    private static final class Invocation {
+
+        final boolean sync;
+        int depth;
+
+        Invocation(boolean sync) {
+            this.sync = sync;
         }
     }
 
@@ -256,6 +378,11 @@ public final class PackUserFunctions {
         return previous == null || previous != animationTick;
     }
 
+    public static void retirePlayer(String playerKey, ResourceLocation mainModel) {
+        INITIALIZED.remove(playerKey + '|' + mainModel);
+        LAST_TICK.remove(playerKey);
+    }
+
     public static void clearTicks() {
         LAST_TICK.clear();
     }
@@ -266,8 +393,7 @@ public final class PackUserFunctions {
     }
 
     private static String stripExtension(String fileName) {
-        return fileName.endsWith(EXTENSION) ? fileName.substring(0, fileName.length() - EXTENSION.length())
-            : fileName;
+        return fileName.endsWith(EXTENSION) ? fileName.substring(0, fileName.length() - EXTENSION.length()) : fileName;
     }
 
     private static void warnOnce(String key, String reason) {
@@ -299,11 +425,21 @@ public final class PackUserFunctions {
                 warnOnce(PREFIX + this.name, "no pack function with this name was loaded for the rendered model");
                 return 0;
             }
-            UserFunctionArguments.push(this.arguments);
+            // Upstream ExpressionPolicy.java:14: at most 32 active user functions per top-level invocation.
+            var invocation = CALLS.get();
+            if (invocation.depth >= MolangScriptInterpreter.MAX_CALL_DEPTH) {
+                if (invocation.sync) throw new UserFunctionDepthExceeded(MolangScriptInterpreter.MAX_CALL_DEPTH);
+                return 0;
+            }
+            invocation.depth++;
+            boolean pushed = false;
             try {
+                UserFunctionArguments.push(this.arguments);
+                pushed = true;
                 return script.evaluate(GeckoLibCache.getInstance().parser);
             } finally {
-                UserFunctionArguments.pop();
+                if (pushed) UserFunctionArguments.pop();
+                invocation.depth--;
             }
         }
     }

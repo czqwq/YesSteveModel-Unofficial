@@ -11,6 +11,7 @@ import java.util.function.Supplier;
 public final class MolangSoundManagers {
 
     private static final IMolangSoundManager NOOP = new IMolangSoundManager() {
+
         @Override
         public void playSound(Object animatable, int channel, String soundName, boolean looping, Object extra) {}
 

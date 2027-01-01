@@ -19,9 +19,12 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.fox.ysmu.Config;
 import com.fox.ysmu.model.ServerModelManager;
 import com.fox.ysmu.util.Md5Utils;
 import com.google.gson.JsonObject;
@@ -43,6 +46,18 @@ class ModelIndexCacheTest {
     private static final String PASSWORD_FP = "password-fingerprint";
     /** 模型目录名同时也是三个扫描器算出来的 modelId（{@code custom/example} → {@code example}）。 */
     private static final String MODEL_ID = "example";
+    private boolean previousOpenYsmSyncEnabled;
+
+    @BeforeEach
+    void disableOpenYsmWhileTestingLegacyAndHistoricalSidecars() {
+        previousOpenYsmSyncEnabled = Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL;
+        Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL = false;
+    }
+
+    @AfterEach
+    void restoreOpenYsmSyncSetting() {
+        Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL = previousOpenYsmSyncEnabled;
+    }
 
     // ---------------------------------------------------------------- 夹具
 
@@ -160,6 +175,37 @@ class ModelIndexCacheTest {
         assertEquals(sync.getHash2(), restoredSync.getHash2());
         assertEquals(sync.getFormat(), restoredSync.getFormat());
         assertEquals(sync.isCustomSkinModel(), restoredSync.isCustomSkinModel());
+    }
+
+    @Test
+    void anOpenYsmOwnedEntryDoesNotNeedALegacyCache(@TempDir Path temp) throws Exception {
+        World world = new World(temp);
+        OpenYsmSyncInfo sync = writeOpenYsmCache(world.cacheDir, world.serverKey, 0x1020304050607080L,
+            0x0102030405060708L);
+        world.bake(world.source(), legacyInfo(null, "skin.png", "arm.png"), sync);
+
+        Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL = true;
+        Optional<ModelIndexCache.Entry> hit = world.lookup(world.source());
+        assertTrue(hit.isPresent(), "有效的 OpenYSM 缓存是此条目的完整载荷");
+        assertNull(hit.get().toServerModelInfo().getMd5(), "OpenYSM 独占条目不应虚构 legacy MD5");
+        assertEquals(sync.getCacheFileName(), hit.get().toOpenYsmSyncInfo().getCacheFileName());
+
+        Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL = false;
+        assertFalse(world.lookup(world.source()).isPresent(),
+            "关闭 OpenYSM 时不能把没有 legacy 缓存的条目当成可用模型");
+    }
+
+    @Test
+    void enabledOpenYsmRebuildsAnOlderDualChannelEntry(@TempDir Path temp) throws Exception {
+        World world = new World(temp);
+        String md5 = writeLegacyCache(world.cacheDir, "old-legacy-cache");
+        OpenYsmSyncInfo sync = writeOpenYsmCache(world.cacheDir, world.serverKey, 0x1122334455667788L,
+            0x0102030405060708L);
+        world.bake(world.source(), legacyInfo(md5, "skin.png"), sync);
+
+        Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL = true;
+        assertFalse(world.lookup(world.source()).isPresent(),
+            "启用 OpenYSM 时，旧双缓存条目应重扫并转成单通道条目");
     }
 
     @Test

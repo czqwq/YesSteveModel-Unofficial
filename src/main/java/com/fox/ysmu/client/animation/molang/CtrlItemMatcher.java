@@ -11,13 +11,17 @@ import com.fox.ysmu.client.animation.condition.InnerClassify;
  * {@code ctrl.hold(slot, matcher)} / {@code ctrl.use} / {@code ctrl.swing} / {@code ctrl.armor}
  * 共用的**物品匹配**规则（YSM-wiki: molang/ref「Ctrl 部分」）。
  *
- * <p>wiki 的 matcher 写法：{@code $物品ID}、{@code #物品tag}、{@code :特殊类别}（也可以直接写类别）。
+ * <p>
+ * wiki 的 matcher 写法：{@code $物品ID}、{@code #物品tag}、{@code :特殊类别}（也可以直接写类别）。
  * 1.7.10 没有数据驱动的物品标签，所以 {@code #} 一律 false（在
- * {@code DebugController} 下由调用方按需提示，不要假装匹配）。</p>
+ * {@code DebugController} 下由调用方按需提示，不要假装匹配）。
+ * </p>
  *
- * <p>这段规则原本只写在 {@code OpenYsmControllerExpressionEvaluator.Context} 里（控制器条件路径），
+ * <p>
+ * 这段规则原本只写在 {@code OpenYsmControllerExpressionEvaluator.Context} 里（控制器条件路径），
  * 于是关键帧/时间轴与 {@code .molang} 脚本里的同名调用只会命中恒 0 的桩函数。抽出来之后两条路径
- * 用同一套判断，避免"控制器里能识别、脚本里识别不了"这种漂移。</p>
+ * 用同一套判断，避免"控制器里能识别、脚本里识别不了"这种漂移。
+ * </p>
  */
 public final class CtrlItemMatcher {
 
@@ -48,8 +52,9 @@ public final class CtrlItemMatcher {
             return "";
         }
         Object rawName = Item.itemRegistry == null ? null : Item.itemRegistry.getNameForObject(stack.getItem());
-        return rawName == null ? "" : rawName.toString()
-            .toLowerCase(Locale.ROOT);
+        return rawName == null ? ""
+            : rawName.toString()
+                .toLowerCase(Locale.ROOT);
     }
 
     /**
@@ -69,8 +74,9 @@ public final class CtrlItemMatcher {
         }
         String id = itemId(stack);
         if (matcher.startsWith("$")) {
-            return id.equals(matcher.substring(1)
-                .toLowerCase(Locale.ROOT));
+            return id.equals(
+                matcher.substring(1)
+                    .toLowerCase(Locale.ROOT));
         }
         if (matcher.startsWith("#")) {
             // 1.7.10 没有物品标签系统。
@@ -92,8 +98,9 @@ public final class CtrlItemMatcher {
             return false;
         }
         if (matcher.startsWith("$")) {
-            return itemId(stack).equals(matcher.substring(1)
-                .toLowerCase(Locale.ROOT));
+            return itemId(stack).equals(
+                matcher.substring(1)
+                    .toLowerCase(Locale.ROOT));
         }
         // 与 handMatch 一致：护甲槽只认 $id 与 empty。
         return false;

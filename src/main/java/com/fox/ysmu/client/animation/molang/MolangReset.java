@@ -20,17 +20,19 @@ import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
  *
  * 分层：
  * - {@link #resetSelf()}：只清当前本地玩家自己的状态（按 playerId + 当前模型过滤），
- *   由客户端命令 {@code /ysmclient reset} 或服务端 {@code /ysm reset <selector>}
- *   转发的 {@code PacketResetMolang} 调用。
+ * 由客户端命令 {@code /ysmclient reset} 或服务端 {@code /ysm reset <selector>}
+ * 转发的 {@code PacketResetMolang} 调用。
  * - {@link #resetAll()}：清全部玩家状态（/ysm reset @a 时每个客户端都执行）。
  *
  * 与模型文件缓存无关，因此 reset 不需要重载模型。
  *
- * <p><b>移植注：</b>参考分支的两层都作用在它自己那份宿主 {@code MolangPhysicsRuntime} 与
+ * <p>
+ * <b>移植注：</b>参考分支的两层都作用在它自己那份宿主 {@code MolangPhysicsRuntime} 与
  * {@code OpenYsmPlayerControllerRuntime.PENDING_ROAMING} 上。本仓对应的是引擎的
  * {@code software.bernie.geckolib3.core.molang.MolangPhysicsRuntime}（活作用域）与
  * {@code ClientRoamingStore}（按玩家 + 模型命名空间键存的漫游数据），所以调用点换成了那两个；
- * 清理的语义与顺序与参考分支逐条对应。</p>
+ * 清理的语义与顺序与参考分支逐条对应。
+ * </p>
  */
 public final class MolangReset {
 
@@ -55,14 +57,14 @@ public final class MolangReset {
             OpenYsmPlayerControllerRuntime.resetUserRoamingVars(modelId);
         }
         // 4. 清 MolangParser.VARIABLES 里的 v.* 残留（computeIfAbsent 或动画写入的），
-        //    保留 query.*/ysm.*/math.*/ctrl.* 等注册项（每帧重填或常量）。
+        // 保留 query.*/ysm.*/math.*/ctrl.* 等注册项（每帧重填或常量）。
         clearParserVariablesByPrefix("v.");
         // 5. 清掉本玩家帧快照（overlay 数据源），让 overlay 立即反映重置后的状态
         MolangPhysicsRuntime.clearLastFrameSnapshot();
         // 6. 停止 EEP 动画播放：轮盘/快捷键选择的 loop 动画不会自然停止（GeckoLib loop 控制器
-        //    不会进入 Stopped），且其 timeline 每循环都会重新写入变量（如 v.z_cs=1）。
-        //    若 reset 只清变量而动画继续播，下一循环变量又被写回，reset 的效果会被覆盖。
-        //    因此 reset 一并停止 EEP 动画，确保真正清干净。
+        // 不会进入 Stopped），且其 timeline 每循环都会重新写入变量（如 v.z_cs=1）。
+        // 若 reset 只清变量而动画继续播，下一循环变量又被写回，reset 的效果会被覆盖。
+        // 因此 reset 一并停止 EEP 动画，确保真正清干净。
         ExtendedModelInfo eep = ExtendedModelInfo.get(player);
         if (eep != null) {
             eep.stopAnimation();

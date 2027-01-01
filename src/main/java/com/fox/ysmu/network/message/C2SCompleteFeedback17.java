@@ -2,6 +2,7 @@ package com.fox.ysmu.network.message;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.ysmu;
 
@@ -31,8 +32,7 @@ public class C2SCompleteFeedback17 implements IMessage {
 
     public C2SCompleteFeedback17() {}
 
-    public C2SCompleteFeedback17(int sessionId, int status, int loaded, int downloaded, int cacheHits,
-        String message) {
+    public C2SCompleteFeedback17(int sessionId, int status, int loaded, int downloaded, int cacheHits, String message) {
         this.sessionId = sessionId;
         this.status = status;
         this.loaded = loaded;
@@ -103,7 +103,7 @@ public class C2SCompleteFeedback17 implements IMessage {
         public IMessage onMessage(C2SCompleteFeedback17 message, MessageContext ctx) {
             try {
                 EntityPlayerMP sender = ctx.getServerHandler().playerEntity;
-                if (sender != null) {
+                if (ModelSession.active(sender)) {
                     OpenYsmModelSyncServer.complete(
                         message.sessionId,
                         sender.getUniqueID(),

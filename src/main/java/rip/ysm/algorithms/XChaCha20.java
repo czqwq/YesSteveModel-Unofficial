@@ -36,17 +36,28 @@ public class XChaCha20 extends ChaCha20Base {
 
         shuffleState(x, rounds);
 
-        return new int[]{x[0], x[1], x[2], x[3], x[12], x[13], x[14], x[15]};
+        return new int[] { x[0], x[1], x[2], x[3], x[12], x[13], x[14], x[15] };
     }
 
     public byte[] processBytes(byte[] in, int offset, int length) {
         byte[] out = new byte[length];
+        processBytes(in, offset, length, out, 0);
+        return out;
+    }
+
+    /** XORs the keystream into {@code in} in place; the caller owns {@code in} and wants no second array. */
+    public void processBytesInPlace(byte[] in, int offset, int length) {
+        processBytes(in, offset, length, in, offset);
+    }
+
+    /** Writes the keystream-XORed bytes into {@code out} without allocating per 64-byte block. */
+    public void processBytes(byte[] in, int offset, int length, byte[] out, int outOffset) {
         int inIdx = offset;
-        int outIdx = 0;
+        int outIdx = outOffset;
         int len = length;
 
         while (len > 0) {
-            byte[] keystream = processBlock();
+            processBlock(keystream, 0);
             int blockLen = Math.min(64, len);
 
             for (int i = 0; i < blockLen; i++) {
@@ -57,7 +68,6 @@ public class XChaCha20 extends ChaCha20Base {
             outIdx += blockLen;
             len -= blockLen;
         }
-        return out;
     }
 
     public int updateStateYSM(long hash) {

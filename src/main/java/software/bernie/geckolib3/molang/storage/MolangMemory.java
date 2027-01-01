@@ -1,14 +1,15 @@
 package software.bernie.geckolib3.molang.storage;
 
+import java.util.function.Consumer;
+
+import org.jetbrains.annotations.Nullable;
+
 import software.bernie.geckolib3.molang.util.PooledStringHashMap;
 import software.bernie.geckolib3.molang.util.PooledStringHashSet;
 import software.bernie.geckolib3.molang.util.StringPool;
 
-import org.jetbrains.annotations.Nullable;
-
-import java.util.function.Consumer;
-
 public class MolangMemory implements IScopedVariableStorage, IForeignVariableStorage {
+
     private static final int SCOPED_INIT_CAPACITY = 16;
 
     private final StackMemory stackMemory = new StackMemory();
@@ -30,7 +31,7 @@ public class MolangMemory implements IScopedVariableStorage, IForeignVariableSto
     @Override
     public Object getPublic(int name) {
         VariableValueHolder valueHolder = publicMap.get(name);
-        if(valueHolder != null) {
+        if (valueHolder != null) {
             return valueHolder.value;
         } else {
             return null;
@@ -46,7 +47,8 @@ public class MolangMemory implements IScopedVariableStorage, IForeignVariableSto
         scopedMap.clear();
 
         if (publicVariableNames != null && !publicVariableNames.isEmpty()) {
-            PooledStringHashMap<VariableValueHolder> newPublicMap = new PooledStringHashMap<>(publicVariableNames.size());
+            PooledStringHashMap<VariableValueHolder> newPublicMap = new PooledStringHashMap<>(
+                publicVariableNames.size());
             for (int publicVariableName : publicVariableNames) {
                 VariableValueHolder value = new VariableValueHolder();
                 scopedMap.put(publicVariableName, value);
@@ -65,6 +67,7 @@ public class MolangMemory implements IScopedVariableStorage, IForeignVariableSto
     }
 
     private static class VariableValueHolder {
+
         public Object value = null;
     }
 }

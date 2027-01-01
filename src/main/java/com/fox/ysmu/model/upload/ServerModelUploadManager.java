@@ -28,16 +28,19 @@ import com.fox.ysmu.ysmu;
  * 服务端的上传协调器（phase55）：谁可以传、什么时候向客户端要文件、分片怎么收、校验与落盘放在哪个线程、
  * 完成后怎么回执。
  *
- * <p><b>两条入口，一个落盘器。</b></p>
+ * <p>
+ * <b>两条入口，一个落盘器。</b>
+ * </p>
  * <ul>
- *   <li>玩家执行 {@code /ysm upload}：服务端向该玩家的客户端发 {@link S2CRequestModelUpload}，客户端
- *       读本地路径、预检、分片发回；服务端收齐后独立校验并交给 {@link ModelUploadInstaller} 落盘。
- *       1.7.10 服务端进程读不到玩家客户端磁盘，所以路径只能由客户端解析。</li>
- *   <li>控制台/命令方块执行：路径是服务端本机路径，直接读、校验、落盘
- *       （{@link #installFromServerPath(ICommandSender, ModelUploadTarget, String)}）。</li>
+ * <li>玩家执行 {@code /ysm upload}：服务端向该玩家的客户端发 {@link S2CRequestModelUpload}，客户端
+ * 读本地路径、预检、分片发回；服务端收齐后独立校验并交给 {@link ModelUploadInstaller} 落盘。
+ * 1.7.10 服务端进程读不到玩家客户端磁盘，所以路径只能由客户端解析。</li>
+ * <li>控制台/命令方块执行：路径是服务端本机路径，直接读、校验、落盘
+ * （{@link #installFromServerPath(ICommandSender, ModelUploadTarget, String)}）。</li>
  * </ul>
  *
- * <p><b>为什么记握手状态。</b>客户端装了 YSMU 时会在进世界时无条件发送 {@code HandshakeMessage}
+ * <p>
+ * <b>为什么记握手状态。</b>客户端装了 YSMU 时会在进世界时无条件发送 {@code HandshakeMessage}
  * （{@code client/ClientEventHandler.java:239}）。服务端把收到握手的玩家记进 {@link #YSM_CLIENTS}，命令分支
  * 据此判断"这次上传能不能指望客户端读文件"：没收到握手的客户端（原版客户端/未装模组）不可能响应
  * {@link S2CRequestModelUpload}，直接给聊天栏提示比静默无响应好。这不是新的信任面——上传数据包本身仍然每次
@@ -45,16 +48,21 @@ import com.fox.ysmu.ysmu;
  * {@link #acceptChunk(EntityPlayerMP, ModelUploadTarget, String, int, int, byte[])}），握手只影响回执时机。
  * 权限检查的 ServerUtilities 覆盖：rank 显式 ALLOW {@code command.ysmu.ysm.upload} 时跳过 4 级复检
  * （{@link ServerUtilitiesCompat#isExplicitlyAllowed}，与 {@code YsmCommand#processUpload} 同一节点、
- * 同一判定）；未安装 ServerUtilities 或无 rank 条目时就是原来的原版 4 级检查。</p>
+ * 同一判定）；未安装 ServerUtilities 或无 rank 条目时就是原来的原版 4 级检查。
+ * </p>
  *
- * <p><b>线程。</b>分片包处理器在 Netty 线程上：只做字段校验、计数与内存拷贝（有界），校验/写盘退到
+ * <p>
+ * <b>线程。</b>分片包处理器在 Netty 线程上：只做字段校验、计数与内存拷贝（有界），校验/写盘退到
  * {@link ThreadTools#THREAD_POOL}，聊天回执经 {@code DeferredWork.server} 回服务端线程。累加器按玩家 UUID
- * 唯一，登录之外的清理见 {@link #forgetPlayer(UUID)} 与 {@link #sweepStale(long)}（服务端 tick 调用）。</p>
+ * 唯一，登录之外的清理见 {@link #forgetPlayer(UUID)} 与 {@link #sweepStale(long)}（服务端 tick 调用）。
+ * </p>
  *
- * <p><b>安全边界。</b>总长度受 {@link com.fox.ysmu.Config#MAX_MODEL_UPLOAD_MB} 限制且先比较再分配；分片必须
+ * <p>
+ * <b>安全边界。</b>总长度受 {@link com.fox.ysmu.Config#MAX_MODEL_UPLOAD_MB} 限制且先比较再分配；分片必须
  * 从偏移 0 开始、严格连续、单片不超过 {@link C2SUploadModelFile#MAX_CHUNK_BYTES}；目标目录只能是
  * {@link ModelUploadTarget} 的值；内容必须通过 {@link ModelFileValidator} 的完整模型解析。任何伪造/乱序/超限
- * 的分片都会丢弃整个传输，而不是让服务端半信半疑地写盘。</p>
+ * 的分片都会丢弃整个传输，而不是让服务端半信半疑地写盘。
+ * </p>
  */
 public final class ServerModelUploadManager {
 
@@ -255,10 +263,13 @@ public final class ServerModelUploadManager {
                 String.valueOf(ModelFileValidator.maxUploadMb()));
             return;
         }
-        String sourceName = source.getFileName() == null ? "model.ysm" : source.getFileName()
-            .toString();
+        String sourceName = source.getFileName() == null ? "model.ysm"
+            : source.getFileName()
+                .toString();
         ModelUploadInstaller.InstallResult result = ModelUploadInstaller.install(target, sourceName, data);
-        replyInstallResult(result, reply -> replyTo(sender, reply[0], (Object[]) Arrays.copyOfRange(reply, 1, reply.length)));
+        replyInstallResult(
+            result,
+            reply -> replyTo(sender, reply[0], (Object[]) Arrays.copyOfRange(reply, 1, reply.length)));
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -289,7 +300,10 @@ public final class ServerModelUploadManager {
             if (!ServerUtilitiesCompat.isExplicitlyAllowed(player, ServerUtilitiesCompat.Subcommand.UPLOAD)
                 && !player.canCommandSenderUseCommand(UPLOAD_PERMISSION_LEVEL, "ysm")) {
                 TRANSFERS.remove(playerId);
-                notifyRejectedOnce(playerId, "permission level " + UPLOAD_PERMISSION_LEVEL + " is required", "commands.generic.permission");
+                notifyRejectedOnce(
+                    playerId,
+                    "permission level " + UPLOAD_PERMISSION_LEVEL + " is required",
+                    "commands.generic.permission");
                 // phase55: the manage GUI shows "processing" until this packet arrives, so a refusal has to
                 // release it too - otherwise a non-op who guessed the GUI would be stuck forever.
                 sendCompleteFeedback(playerId);
@@ -342,15 +356,14 @@ public final class ServerModelUploadManager {
             throw new MalformedChunkException(
                 "declared total length " + totalLength + " is outside (0, " + maxUploadBytes + "]");
         }
-        if (offset < 0 || length <= 0 || length > C2SUploadModelFile.MAX_CHUNK_BYTES
-            || offset > totalLength - length) {
+        if (offset < 0 || length <= 0 || length > C2SUploadModelFile.MAX_CHUNK_BYTES || offset > totalLength - length) {
             throw new MalformedChunkException(
                 "offset " + offset + " / length " + length + " is not a valid chunk of " + totalLength);
         }
     }
 
-    private static Transfer resolveTransfer(UUID playerId, ModelUploadTarget target, String fileName,
-        int totalLength, int offset) {
+    private static Transfer resolveTransfer(UUID playerId, ModelUploadTarget target, String fileName, int totalLength,
+        int offset) {
         Transfer existing = TRANSFERS.get(playerId);
         if (existing != null && existing.matches(target, fileName, totalLength)) {
             return existing;
@@ -396,12 +409,11 @@ public final class ServerModelUploadManager {
     }
 
     private static void completeTransfer(UUID playerId, Transfer transfer) {
-        ModelUploadInstaller.InstallResult result = ModelUploadInstaller.install(
-            transfer.target,
-            transfer.fileName,
-            transfer.buffer);
-        replyInstallResult(result, reply -> replyToPlayer(playerId, reply[0],
-            (Object[]) Arrays.copyOfRange(reply, 1, reply.length)));
+        ModelUploadInstaller.InstallResult result = ModelUploadInstaller
+            .install(transfer.target, transfer.fileName, transfer.buffer);
+        replyInstallResult(
+            result,
+            reply -> replyToPlayer(playerId, reply[0], (Object[]) Arrays.copyOfRange(reply, 1, reply.length)));
         // phase55: the client's manage GUI leaves its "processing" state on this packet; it is sent for every
         // terminal outcome (success, rejected content, write failure), so the GUI can never stay locked.
         sendCompleteFeedback(playerId);
@@ -437,13 +449,13 @@ public final class ServerModelUploadManager {
         }
         switch (result.outcome()) {
             case OK:
-                rejectOrAccept
-                    .accept(new String[] { "commands.yes_steve_model.upload.done", result.relativePath() });
+                rejectOrAccept.accept(new String[] { "commands.yes_steve_model.upload.done", result.relativePath() });
                 break;
             case INVALID: {
                 ModelFileValidator.Result validation = result.validation();
-                String reason = validation == null ? "?" : validation.reason()
-                    .name();
+                String reason = validation == null ? "?"
+                    : validation.reason()
+                        .name();
                 ysmu.LOG.warn("[YSMU-UPLOAD] Rejected an uploaded model file: {}", result.detail());
                 rejectOrAccept.accept(new String[] { "commands.yes_steve_model.upload.invalid", reason });
                 break;
@@ -451,8 +463,9 @@ public final class ServerModelUploadManager {
             case WRITE_FAILED:
             default:
                 ysmu.LOG.warn("[YSMU-UPLOAD] Could not write an uploaded model file: {}", result.detail());
-                rejectOrAccept.accept(new String[] { "commands.yes_steve_model.upload.write_failed",
-                    result.relativePath() == null ? "?" : result.relativePath() });
+                rejectOrAccept.accept(
+                    new String[] { "commands.yes_steve_model.upload.write_failed",
+                        result.relativePath() == null ? "?" : result.relativePath() });
                 break;
         }
     }

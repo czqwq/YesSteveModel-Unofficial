@@ -13,10 +13,12 @@ import com.fox.ysmu.eep.ExtendedModelInfo;
  * Client half of {@code /ysm molang execute <targets> <expression>}: resolves the target ids in this client's world
  * and runs the expression inside each target player's model scope.
  *
- * <p>Port of upstream's {@code network/forge/ControlHandler.executeMolang} ({@code
+ * <p>
+ * Port of upstream's {@code network/forge/ControlHandler.executeMolang} ({@code
  * tmp/YesSteveModel-dev-1.20/src/main/java/com/elfmcys/ysm/network/forge/ControlHandler.java:253-272}), which is the
  * consumer of the {@code ExecuteMolangEvent} that {@code command/sub/MolangCommand.java:44-50} broadcasts to every
- * player:</p>
+ * player:
+ * </p>
  * <ul>
  * <li>upstream reads {@code Minecraft.getInstance().level} and returns when there is no level ({@code :254-255}) -
  * here {@link Minecraft#theWorld}, the same "current client level" fact;</li>
@@ -30,15 +32,19 @@ import com.fox.ysmu.eep.ExtendedModelInfo;
  * {@code ModelFormExecution} and only skips that target, like upstream's {@code catch (ParseException)}.</li>
  * </ul>
  *
- * <p><b>No model identity on the wire.</b> Upstream's message carries only ids and the source, and its capability is
+ * <p>
+ * <b>No model identity on the wire.</b> Upstream's message carries only ids and the source, and its capability is
  * asked for whatever model the player currently wears; the port's {@code ModelFormExecution} has to name one because
  * it only runs once the renderer has established that model's scope, so this class passes the target's own current
  * model from its {@link ExtendedModelInfo} - the client's copy of exactly the fact upstream's capability holds. If
  * the selection changes before the animatable renders, {@code ModelFormExecution} drops the request rather than
- * running it on a model it was not asked for.</p>
+ * running it on a model it was not asked for.
+ * </p>
  *
- * <p>Runs on the client thread (the packet handler hops through {@code DeferredWork.client}), so world and entity
- * lookups are safe; entity ids that are not in the current world are skipped, which is also upstream's behaviour.</p>
+ * <p>
+ * Runs on the client thread (the packet handler hops through {@code DeferredWork.client}), so world and entity
+ * lookups are safe; entity ids that are not in the current world are skipped, which is also upstream's behaviour.
+ * </p>
  */
 public final class RemoteMolangExecution {
 
@@ -64,8 +70,10 @@ public final class RemoteMolangExecution {
                 continue;
             }
             // WORLD: upstream's executeMolangExp runs against the player's own capability/runtime, never against a GUI
-            // preview. The port's preview animatables share the render entry point, so the request must say which kind of
-            // animatable may consume it - otherwise a detached preview with the same owner+model (a catalog tile, or the
+            // preview. The port's preview animatables share the render entry point, so the request must say which kind
+            // of
+            // animatable may consume it - otherwise a detached preview with the same owner+model (a catalog tile, or
+            // the
             // settings screen's preview) could execute an admin expression off-screen (phase78 audit RC-6).
             ModelFormExecution.submit(player, modelId, expression, ModelFormExecution.Target.WORLD, null, () -> true);
         }

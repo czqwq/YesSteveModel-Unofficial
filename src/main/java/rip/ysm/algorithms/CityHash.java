@@ -1,11 +1,14 @@
 package rip.ysm.algorithms;
 
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
-
 public class CityHash {
-    private static final boolean IS_BIG_EDIAN = !"little".equals(System.getProperty("sun.cpu.endian"));
+
     public static final long k0 = 0xE4986A230E5AAA17L;
     public static final long k1 = 0x91AF10802CAB25A5L;
     public static final long k2 = 0xAF29CE778879D9C7L;
@@ -17,7 +20,8 @@ public class CityHash {
         byte[] byteArray = convertString2UTF8(raw);
         int len = byteArray.length;
         if (len <= 24) {
-            return len <= 12 ? (len <= 4 ? hash32Len0to4(byteArray) : hash32Len5to12(byteArray)) : hash32Len13to24(byteArray);
+            return len <= 12 ? (len <= 4 ? hash32Len0to4(byteArray) : hash32Len5to12(byteArray))
+                : hash32Len13to24(byteArray);
         }
 
         // len > 24
@@ -90,50 +94,102 @@ public class CityHash {
     }
 
     public long hash64(byte[] byteArray) {
-        int len = byteArray.length;
+        return hash64(byteArray, 0, byteArray.length);
+    }
+
+    /** Hashes a range without copying it into a temporary array. */
+    public long hash64(byte[] byteArray, int start, int length) {
+        if (start < 0 || length < 0 || start > byteArray.length - length) {
+            throw new IndexOutOfBoundsException("Invalid CityHash range");
+        }
+        int len = length;
         if (len <= 32) {
             if (len <= 16) {
-                return hashLen0to16(byteArray);
+                return hashLen0to16(byteArray, start, len);
             } else {
-                return hashLen17to32(byteArray);
+                return hashLen17to32(byteArray, start, len);
             }
         } else if (len <= 64) {
-            return hashLen33to64(byteArray);
+            return hashLen33to64(byteArray, start, len);
         }
 
-        // For strings over 64 bytes we hash the end first, and then as we
-        // loop we keep 56 bytes of state: v, w, x, y, and z.
-        long x = fetch64(byteArray, len - 40);
-        long y = fetch64(byteArray, len - 16) + fetch64(byteArray, len - 56);
-        long z = hashLen16(fetch64(byteArray, len - 48) + len, fetch64(byteArray, len - 24));
-        Number128 v = weakHashLen32WithSeeds(byteArray, len - 64, len, z);
-        Number128 w = weakHashLen32WithSeeds(byteArray, len - 32, y + k1, x);
-        x = x * k1 + fetch64(byteArray, 0);
+        LongHashState state = new LongHashState(byteArray, start + len - 64, len);
+        state.update(byteArray, start, (len - 1) & ~63, true);
+        return state.finish();
+    }
 
-        // Decrease len to the nearest multiple of 64, and operate on 64-byte chunks.
-        len = (len - 1) & ~63;
-        int pos = 0;
-        do {
-            x = rotate(x + y + v.getLowValue() + fetch64(byteArray, pos + 8), 37) * k1;
-            y = rotate(y + v.getHiValue() + fetch64(byteArray, pos + 48), 42) * k1;
-            x ^= w.getHiValue();
-            y += v.getLowValue() + fetch64(byteArray, pos + 40);
-            z = rotate(z + w.getLowValue(), 33) * k1;
-            v = weakHashLen32WithSeeds(byteArray, pos, v.getHiValue() * k1, x + w.getLowValue());
-            w = weakHashLen32WithSeeds(byteArray, pos + 32, z + w.getHiValue(), y + fetch64(byteArray, pos + 16));
-            // swap z,x value
-            long swapValue = x;
-            x = z;
-            z = swapValue;
-            pos += 64;
-            len -= 64;
-        } while (len != 0);
-        return hashLen16(hashLen16(v.getLowValue(), w.getLowValue()) + shiftMix(y) * k1 + z,
+    // Same tail-first layout as modules/legacy/src/v3/codec/modified_city_hash.cc:165-231.
+    // The port's signed server cache is a separate file. Read only the payload, excluding its trailer.
+    public long hash64WithSeed(SeekableByteChannel file, int length, long seed, byte[] scratch) throws IOException {
+        if (length < 0 || scratch.length < 64) throw new IllegalArgumentException("Invalid hash input");
+        ByteBuffer buffer = ByteBuffer.wrap(scratch);
+        if (length <= scratch.length) {
+            readFully(file.position(0), buffer, length);
+            return hash64WithSeed(scratch, 0, length, seed);
+        }
+        readFully(file.position(length - 64), buffer, 64);
+        LongHashState state = new LongHashState(scratch, 0, length);
+        file.position(0);
+        int blocks = (length - 1) & ~63;
+        for (int offset = 0; offset < blocks;) {
+            int count = Math.min(blocks - offset, scratch.length & ~63);
+            readFully(file, buffer, count);
+            state.update(scratch, 0, count, offset == 0);
+            offset += count;
+        }
+        return hashLen16(state.finish() - k2, seed);
+    }
+
+    private static void readFully(SeekableByteChannel file, ByteBuffer buffer, int count) throws IOException {
+        buffer.clear();
+        buffer.limit(count);
+        while (buffer.hasRemaining()) {
+            if (file.read(buffer) <= 0) throw new EOFException("Incomplete cache payload");
+        }
+    }
+
+    private final class LongHashState {
+
+        private long x, y, z;
+        private final Number128 v, w;
+
+        LongHashState(byte[] tail, int pos, int length) {
+            x = fetch64(tail, pos + 24);
+            y = fetch64(tail, pos + 48) + fetch64(tail, pos + 8);
+            z = hashLen16(fetch64(tail, pos + 16) + length, fetch64(tail, pos + 40));
+            v = weakHashLen32WithSeeds(tail, pos, length, z);
+            w = weakHashLen32WithSeeds(tail, pos + 32, y + k1, x);
+        }
+
+        void update(byte[] byteArray, int start, int count, boolean first) {
+            if (first) x = x * k1 + fetch64(byteArray, start);
+            for (int pos = start; pos < start + count; pos += 64) {
+                x = rotate(x + y + v.getLowValue() + fetch64(byteArray, pos + 8), 37) * k1;
+                y = rotate(y + v.getHiValue() + fetch64(byteArray, pos + 48), 42) * k1;
+                x ^= w.getHiValue();
+                y += v.getLowValue() + fetch64(byteArray, pos + 40);
+                z = rotate(z + w.getLowValue(), 33) * k1;
+                weakHashLen32WithSeeds(byteArray, pos, v.getHiValue() * k1, x + w.getLowValue(), v);
+                weakHashLen32WithSeeds(byteArray, pos + 32, z + w.getHiValue(), y + fetch64(byteArray, pos + 16), w);
+                long swapValue = x;
+                x = z;
+                z = swapValue;
+            }
+        }
+
+        long finish() {
+            return hashLen16(
+                hashLen16(v.getLowValue(), w.getLowValue()) + shiftMix(y) * k1 + z,
                 hashLen16(v.getHiValue(), w.getHiValue()) + x);
+        }
     }
 
     public long hash64WithSeeds(byte[] raw, long seed0, long seed1) {
         return hashLen16(hash64(raw) - seed0, seed1);
+    }
+
+    public long hash64WithSeeds(byte[] raw, int start, int length, long seed0, long seed1) {
+        return hashLen16(hash64(raw, start, length) - seed0, seed1);
     }
 
     public long hash64WithSeed(String raw, long seed) {
@@ -145,12 +201,16 @@ public class CityHash {
         return hash64WithSeeds(raw, k2, seed);
     }
 
+    public long hash64WithSeed(byte[] raw, int start, int length, long seed) {
+        return hash64WithSeeds(raw, start, length, k2, seed);
+    }
+
     public Number128 hash128(String raw) {
         byte[] byteArray = this.convertString2UTF8(raw);
         int len = byteArray.length;
-        return len >= 16 ? hash128WithSeed(byteArray, 16,
-                new Number128(fetch64(byteArray, 0), fetch64(byteArray, 8) + k0))
-                : hash128WithSeed(byteArray, 0, new Number128(k0, k1));
+        return len >= 16
+            ? hash128WithSeed(byteArray, 16, new Number128(fetch64(byteArray, 0), fetch64(byteArray, 8) + k0))
+            : hash128WithSeed(byteArray, 0, new Number128(k0, k1));
     }
 
     public Number128 hash128WithSeed(String raw, final Number128 seed) {
@@ -220,8 +280,9 @@ public class CityHash {
         }
         x = hashLen16(x, v.getLowValue());
         y = hashLen16(y + z, w.getLowValue());
-        return new Number128(hashLen16(x + v.getHiValue(), w.getHiValue()) + y,
-                hashLen16(x + w.getHiValue(), y + v.getHiValue()));
+        return new Number128(
+            hashLen16(x + v.getHiValue(), w.getHiValue()) + y,
+            hashLen16(x + w.getHiValue(), y + v.getHiValue()));
 
     }
 
@@ -260,24 +321,27 @@ public class CityHash {
     }
 
     private long hashLen0to16(byte[] byteArray) {
-        int len = byteArray.length;
+        return hashLen0to16(byteArray, 0, byteArray.length);
+    }
+
+    private long hashLen0to16(byte[] byteArray, int start, int len) {
         if (len >= 8) {
             long mul = k2 + len * 2;
-            long a = fetch64(byteArray, 0) + k2;
-            long b = fetch64(byteArray, len - 8);
+            long a = fetch64(byteArray, start) + k2;
+            long b = fetch64(byteArray, start + len - 8);
             long c = rotate(b, 37) * mul + a;
             long d = (rotate(a, 25) + b) * mul;
             return hashLen16(c, d, mul);
         }
         if (len >= 4) {
             long mul = k2 + len * 2;
-            long a = fetch32(byteArray, 0) & 0xffffffffL;
-            return hashLen16(len + (a << 3), fetch32(byteArray, len - 4) & 0xffffffffL, mul);
+            long a = fetch32(byteArray, start) & 0xffffffffL;
+            return hashLen16(len + (a << 3), fetch32(byteArray, start + len - 4) & 0xffffffffL, mul);
         }
         if (len > 0) {
-            int a = byteArray[0] & 0xff;
-            int b = byteArray[len >>> 1] & 0xff;
-            int c = byteArray[len - 1] & 0xff;
+            int a = byteArray[start] & 0xff;
+            int b = byteArray[start + (len >>> 1)] & 0xff;
+            int c = byteArray[start + len - 1] & 0xff;
             int y = a + (b << 8);
             int z = len + (c << 2);
             return shiftMix(y * k2 ^ z * k0) * k2;
@@ -286,27 +350,32 @@ public class CityHash {
     }
 
     private long hashLen17to32(byte[] byteArray) {
-        int len = byteArray.length;
+        return hashLen17to32(byteArray, 0, byteArray.length);
+    }
+
+    private long hashLen17to32(byte[] byteArray, int start, int len) {
         long mul = k2 + len * 2;
-        long a = fetch64(byteArray, 0) * k1;
-        long b = fetch64(byteArray, 8);
-        long c = fetch64(byteArray, len - 8) * mul;
-        long d = fetch64(byteArray, len - 16) * k2;
-        return hashLen16(rotate(a + b, 43) + rotate(c, 30) + d,
-                a + rotate(b + k2, 18) + c, mul);
+        long a = fetch64(byteArray, start) * k1;
+        long b = fetch64(byteArray, start + 8);
+        long c = fetch64(byteArray, start + len - 8) * mul;
+        long d = fetch64(byteArray, start + len - 16) * k2;
+        return hashLen16(rotate(a + b, 43) + rotate(c, 30) + d, a + rotate(b + k2, 18) + c, mul);
     }
 
     private long hashLen33to64(byte[] byteArray) {
-        int len = byteArray.length;
+        return hashLen33to64(byteArray, 0, byteArray.length);
+    }
+
+    private long hashLen33to64(byte[] byteArray, int start, int len) {
         long mul = k2 + len * 2;
-        long a = fetch64(byteArray, 0) * k2;
-        long b = fetch64(byteArray, 8);
-        long c = fetch64(byteArray, len - 24);
-        long d = fetch64(byteArray, len - 32);
-        long e = fetch64(byteArray, 16) * k2;
-        long f = fetch64(byteArray, 24) * 9;
-        long g = fetch64(byteArray, len - 8);
-        long h = fetch64(byteArray, len - 16) * mul;
+        long a = fetch64(byteArray, start) * k2;
+        long b = fetch64(byteArray, start + 8);
+        long c = fetch64(byteArray, start + len - 24);
+        long d = fetch64(byteArray, start + len - 32);
+        long e = fetch64(byteArray, start + 16) * k2;
+        long f = fetch64(byteArray, start + 24) * 9;
+        long g = fetch64(byteArray, start + len - 8);
+        long h = fetch64(byteArray, start + len - 16) * mul;
         long u = rotate(a + g, 43) + (rotate(b, 30) + c) * 9;
         long v = ((a + g) ^ d) + f + 1;
         long w = Long.reverseBytes((u + v) * mul) + h;
@@ -319,25 +388,19 @@ public class CityHash {
     }
 
     private long loadUnaligned64(final byte[] byteArray, final int start) {
-        long result = 0;
-        OrderIter orderIter = new OrderIter(8, this.IS_BIG_EDIAN);
-        while (orderIter.hasNext()) {
-            int next = orderIter.next();
-            long value = (byteArray[next + start] & 0xffL) << (next * 8);
-            result |= value;
-        }
-        return result;
+        return (byteArray[start] & 0xffL) | ((byteArray[start + 1] & 0xffL) << 8)
+            | ((byteArray[start + 2] & 0xffL) << 16)
+            | ((byteArray[start + 3] & 0xffL) << 24)
+            | ((byteArray[start + 4] & 0xffL) << 32)
+            | ((byteArray[start + 5] & 0xffL) << 40)
+            | ((byteArray[start + 6] & 0xffL) << 48)
+            | ((byteArray[start + 7] & 0xffL) << 56);
     }
 
     private int loadUnaligned32(final byte[] byteArray, final int start) {
-        int result = 0;
-        OrderIter orderIter = new OrderIter(4, this.IS_BIG_EDIAN);
-        while (orderIter.hasNext()) {
-            int next = orderIter.next();
-            int value = (byteArray[next + start] & 0xff) << (next * 8);
-            result |= value;
-        }
-        return result;
+        return (byteArray[start] & 0xff) | ((byteArray[start + 1] & 0xff) << 8)
+            | ((byteArray[start + 2] & 0xff) << 16)
+            | ((byteArray[start + 3] & 0xff) << 24);
     }
 
     private long fetch64(byte[] byteArray, final int start) {
@@ -402,20 +465,25 @@ public class CityHash {
         return h * 5 + 0xe6546b64;
     }
 
-    private Number128 weakHashLen32WithSeeds(
-            long w, long x, long y, long z, long a, long b) {
+    private Number128 weakHashLen32WithSeeds(byte[] byteArray, int start, long a, long b) {
+        Number128 result = new Number128(0L, 0L);
+        weakHashLen32WithSeeds(byteArray, start, a, b, result);
+        return result;
+    }
+
+    private void weakHashLen32WithSeeds(byte[] byteArray, int start, long a, long b, Number128 result) {
+        long w = fetch64(byteArray, start);
+        long x = fetch64(byteArray, start + 8);
+        long y = fetch64(byteArray, start + 16);
+        long z = fetch64(byteArray, start + 24);
         a += w;
         b = rotate(b + a + z, 21);
         long c = a;
         a += x;
         a += y;
         b += rotate(a, 44);
-        return new Number128(a + z, b + c);
-    }
-
-    private Number128 weakHashLen32WithSeeds(
-            byte[] byteArray, int start, long a, long b) {
-        return weakHashLen32WithSeeds(fetch64(byteArray, start), fetch64(byteArray, start + 8), fetch64(byteArray, start + 16), fetch64(byteArray, start + 24), a, b);
+        result.setLowValue(a + z);
+        result.setHiValue(b + c);
     }
 
     private Number128 cityMurmur(final byte[] byteArray, Number128 seed) {
@@ -450,34 +518,12 @@ public class CityHash {
         return new Number128(a ^ b, hashLen16(b, a));
     }
 
-    private static class OrderIter {
-        private final int size;
-        private final boolean isBigEdian;
-        private int index;
-
-        OrderIter(int size, boolean isBigEdian) {
-            this.size = size;
-            this.isBigEdian = isBigEdian;
-        }
-
-        boolean hasNext() {
-            return index < size;
-        }
-
-        int next() {
-            if (!isBigEdian) {
-                return index++;
-            } else {
-                return size - 1 - index++;
-            }
-        }
-    }
-
     private byte[] convertString2UTF8(String raw) {
         return raw.getBytes(StandardCharsets.UTF_8);
     }
 
     class Number128 {
+
         private long lowValue;
         private long hiValue;
 

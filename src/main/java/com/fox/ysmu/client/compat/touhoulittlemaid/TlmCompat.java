@@ -13,7 +13,8 @@ import software.bernie.geckolib3.core.molang.MolangParser;
  * <p>
  * Upstream has since removed that integration: {@code docs/status/known-issues/animation.md:60} says "女仆模组联动已
  * 移除；模型中的 {@code tlm} 动画集读取与内置动画资源暂时保留，不提供女仆实体接入或脚本接口". The 25-file
- * {@code client/compat/touhoulittlemaid} package in the upstream tree is therefore orphaned leftover code - no caller of
+ * {@code client/compat/touhoulittlemaid} package in the upstream tree is therefore orphaned leftover code - no caller
+ * of
  * its entry points, no TLM dependency in its build, and the current tree cannot even compile it - so this port does not
  * resurrect it; see {@code .agent/phase79-tlm-compat-live.md}. Only the surfaces upstream still runs are aligned here:
  *
@@ -29,16 +30,19 @@ import software.bernie.geckolib3.core.molang.MolangParser;
  * file), so it is deliberately not ported.
  *
  * <p>
- * <b>Classloading.</b> This facade references no {@code com.github.tartaricacid.touhoulittlemaid} type, so it is safe to
+ * <b>Classloading.</b> This facade references no {@code com.github.tartaricacid.touhoulittlemaid} type, so it is safe
+ * to
  * load with the mod absent. The TLM-typed half lives in {@link TlmCompatInner} / {@link TlmBindingInner} and is reached
  * only behind {@link #isInstalled()}, i.e. after {@link Loader#isModLoaded(String)} has answered yes - the same
  * outer/inner split the TacZ adapter uses ({@code client/compat/tacz/TACZCompat}).
  *
  * <p>
- * <b>Direction.</b> In 1.7.10 the integration runs the other way round from 1.20.1: TLM's own {@code compat.ysm} package
+ * <b>Direction.</b> In 1.7.10 the integration runs the other way round from 1.20.1: TLM's own {@code compat.ysm}
+ * package
  * reflects into YSMU's published API ({@code EntityModelApi}/{@code EntityModelRenderApi}/{@code ModelGuiApi}/
  * {@code EntityAnimationApi}), and TLM keeps the maid's YSM state in its own data watcher. So this adapter reads a
- * maid's own public state only; it never calls TLM's bridge classes and never adds a YSMU host API that only the current
+ * maid's own public state only; it never calls TLM's bridge classes and never adds a YSMU host API that only the
+ * current
  * TLM build would use - the TLM port is expected to return to upstream behaviour, and only the TLM-typed expressions in
  * {@link TlmCompatInner}/{@link TlmBindingInner} should need revisiting when it does.
  */

@@ -84,6 +84,7 @@ public final class RoamingProgram {
     }
 
     public static final class Compiled {
+
         private final String source;
         private final MolangExpression expression;
 

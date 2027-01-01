@@ -8,19 +8,22 @@ import net.minecraft.entity.Entity;
 /**
  * 箭头表达式（{@code a -> b}）左侧那个"上下文"在本引擎里的表示：一张句柄表。
  *
- * <p>上游 Molang 的值是对象，{@code ysm.projectile_owner} 直接返回一个 context
+ * <p>
+ * 上游 Molang 的值是对象，{@code ysm.projectile_owner} 直接返回一个 context
  * （{@code tmp/YesSteveModel-dev-1.20 .../client/animation/molang/YSMBinding.java:193}
  * {@code projectileVar("projectile_owner", ctx -> ctx.createChild(ctx.entity().getOwner()))}），箭头运算符把右边放进
  * 这个子上下文里求值。本引擎的关键帧路径值只有 {@code double}（{@code IValue} 就是 {@code double}），所以上下文
  * 只能以**句柄**（一个正整数）表示——与字符串走 {@link software.bernie.geckolib3.core.molang.MolangStringPool}
  * 是同一套办法，同一个理由。
  *
- * <p>句柄只在**一个求值周期内**有效：{@link #beginFrame()} 在每帧开头清空，所以表不会随会话增长。上游的
+ * <p>
+ * 句柄只在**一个求值周期内**有效：{@link #beginFrame()} 在每帧开头清空，所以表不会随会话增长。上游的
  * {@code projectile_owner} 是活对象且 wiki 自己标了"目前存在内存泄漏问题，不推荐使用"
  * （{@code tmp/wiki/molang_ref.md:229}）——那是上游的缺陷，这里不复制：句柄在帧末随表一起消失，不会把实体留在
  * 静态表里。
  *
- * <p>渲染线程专用，和这条路径上其他帧作用域的东西（{@code MolangFrameContext}、{@link EntityQueryScope}）一样。
+ * <p>
+ * 渲染线程专用，和这条路径上其他帧作用域的东西（{@code MolangFrameContext}、{@link EntityQueryScope}）一样。
  */
 public final class MolangContextHandles {
 

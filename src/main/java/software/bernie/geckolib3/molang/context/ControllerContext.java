@@ -1,6 +1,7 @@
 package software.bernie.geckolib3.molang.context;
 
 public class ControllerContext {
+
     private final boolean hasSoundManager;
     private IMolangSoundManager soundManager;
     private boolean allAnimationsFinished;

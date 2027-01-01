@@ -3,6 +3,7 @@ package com.fox.ysmu.network.message;
 import net.minecraft.entity.player.EntityPlayerMP;
 
 import com.fox.ysmu.Config;
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.util.DeferredWork;
@@ -52,7 +53,7 @@ public class C2SVersionCheck17 implements IMessage {
             // N-10: guard the handler body (startSync iterates the server model index, which /ysm reload rebuilds).
             try {
                 EntityPlayerMP sender = ctx.getServerHandler().playerEntity;
-                if (sender == null || !Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
+                if (!ModelSession.active(sender) || !Config.ENABLE_OPEN_YSM_SYNC_PROTOCOL) {
                     return null;
                 }
                 if (!NetworkHandler.PROTOCOL_VERSION.equals(message.version)) {

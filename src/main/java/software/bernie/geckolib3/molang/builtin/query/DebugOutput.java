@@ -5,9 +5,11 @@ import software.bernie.geckolib3.molang.function.ContextFunction;
 import software.bernie.geckolib3.molang.runtime.ExecutionContext;
 
 public class DebugOutput extends ContextFunction<Object> {
+
     @Override
     protected Object eval(ExecutionContext<IContext<Object>> context, ArgumentCollection arguments) {
-        if(!context.entity().isDebugEnabled()) {
+        if (!context.entity()
+            .isDebugEnabled()) {
             return null;
         }
         StringBuilder builder = new StringBuilder();
@@ -15,7 +17,8 @@ public class DebugOutput extends ContextFunction<Object> {
             Object param = arguments.getValue(context, i);
             builder.append(param == null ? "null" : param);
         }
-        context.entity().debugPrint(builder.toString());
+        context.entity()
+            .debugPrint(builder.toString());
         return null;
     }
 

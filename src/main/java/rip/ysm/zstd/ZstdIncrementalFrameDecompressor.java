@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -13,9 +11,10 @@
  */
 package rip.ysm.zstd;
 
-
-import java.util.Arrays;
-
+import static java.lang.Math.max;
+import static java.lang.Math.min;
+import static java.lang.Math.toIntExact;
+import static java.lang.String.format;
 import static rip.ysm.zstd.Constants.COMPRESSED_BLOCK;
 import static rip.ysm.zstd.Constants.MAX_BLOCK_SIZE;
 import static rip.ysm.zstd.Constants.RAW_BLOCK;
@@ -32,15 +31,13 @@ import static rip.ysm.zstd.ZstdFrameDecompressor.decodeRawBlock;
 import static rip.ysm.zstd.ZstdFrameDecompressor.decodeRleBlock;
 import static rip.ysm.zstd.ZstdFrameDecompressor.readFrameHeader;
 import static rip.ysm.zstd.ZstdFrameDecompressor.verifyMagic;
-import static java.lang.Math.max;
-import static java.lang.Math.min;
-import static java.lang.Math.toIntExact;
-import static java.lang.String.format;
 import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
 
+import java.util.Arrays;
+
 @SuppressWarnings("removal")
-public class ZstdIncrementalFrameDecompressor
-{
+public class ZstdIncrementalFrameDecompressor {
+
     private enum State {
         INITIAL,
         READ_FRAME_MAGIC,
@@ -71,41 +68,31 @@ public class ZstdIncrementalFrameDecompressor
 
     private XxHash64 partialHash;
 
-    public boolean isAtStoppingPoint()
-    {
+    public boolean isAtStoppingPoint() {
         return state == State.READ_FRAME_MAGIC;
     }
 
-    public int getInputConsumed()
-    {
+    public int getInputConsumed() {
         return inputConsumed;
     }
 
-    public int getOutputBufferUsed()
-    {
+    public int getOutputBufferUsed() {
         return outputBufferUsed;
     }
 
-    public int getInputRequired()
-    {
+    public int getInputRequired() {
         return inputRequired;
     }
 
-    public int getRequestedOutputSize()
-    {
+    public int getRequestedOutputSize() {
         return requestedOutputSize;
     }
 
-    public void partialDecompress(
-            final Object inputBase,
-            final long inputAddress,
-            final long inputLimit,
-            final byte[] outputArray,
-            final int outputOffset,
-            final int outputLimit)
-    {
+    public void partialDecompress(final Object inputBase, final long inputAddress, final long inputLimit,
+        final byte[] outputArray, final int outputOffset, final int outputLimit) {
         if (inputRequired > inputLimit - inputAddress) {
-            throw new IllegalArgumentException(format(
+            throw new IllegalArgumentException(
+                format(
                     "Required %s input bytes, but only %s input bytes were supplied",
                     inputRequired,
                     inputLimit - inputAddress));
@@ -125,7 +112,12 @@ public class ZstdIncrementalFrameDecompressor
                     int freeOutputSize = outputLimit - output;
                     if (freeOutputSize > 0) {
                         int copySize = min(freeOutputSize, flushableOutputSize);
-                        System.arraycopy(windowBase, toIntExact(windowAddress - ARRAY_BYTE_BASE_OFFSET), outputArray, output, copySize);
+                        System.arraycopy(
+                            windowBase,
+                            toIntExact(windowAddress - ARRAY_BYTE_BASE_OFFSET),
+                            outputArray,
+                            output,
+                            copySize);
                         if (partialHash != null) {
                             partialHash.update(outputArray, output, copySize);
                         }
@@ -170,8 +162,7 @@ public class ZstdIncrementalFrameDecompressor
                 if (frameHeader.hasChecksum) {
                     partialHash = new XxHash64();
                 }
-            }
-            else {
+            } else {
                 verify(frameHeader != null, input, "Frame header is not set");
             }
 
@@ -183,18 +174,16 @@ public class ZstdIncrementalFrameDecompressor
                 }
                 if (inputBufferSize >= SIZE_OF_INT) {
                     blockHeader = UNSAFE.getInt(inputBase, input) & 0xFF_FFFF;
-                }
-                else {
-                    blockHeader = UNSAFE.getByte(inputBase, input) & 0xFF |
-                            (UNSAFE.getByte(inputBase, input + 1) & 0xFF) << 8 |
-                            (UNSAFE.getByte(inputBase, input + 2) & 0xFF) << 16;
+                } else {
+                    blockHeader = UNSAFE.getByte(inputBase, input) & 0xFF
+                        | (UNSAFE.getByte(inputBase, input + 1) & 0xFF) << 8
+                        | (UNSAFE.getByte(inputBase, input + 2) & 0xFF) << 16;
                     int expected = UNSAFE.getInt(inputBase, input) & 0xFF_FFFF;
                     verify(blockHeader == expected, input, "oops");
                 }
                 input += SIZE_OF_BLOCK_HEADER;
                 state = State.READ_BLOCK;
-            }
-            else {
+            } else {
                 verify(blockHeader != -1, input, "Block header is not set");
             }
 
@@ -213,7 +202,13 @@ public class ZstdIncrementalFrameDecompressor
                             return;
                         }
                         verify(windowLimit - windowPosition >= blockSize, input, "window buffer is too small");
-                        decodedSize = decodeRawBlock(inputBase, input, blockSize, windowBase, windowPosition, windowLimit);
+                        decodedSize = decodeRawBlock(
+                            inputBase,
+                            input,
+                            blockSize,
+                            windowBase,
+                            windowPosition,
+                            windowLimit);
                         input += blockSize;
                         break;
                     }
@@ -223,7 +218,13 @@ public class ZstdIncrementalFrameDecompressor
                             return;
                         }
                         verify(windowLimit - windowPosition >= blockSize, input, "window buffer is too small");
-                        decodedSize = decodeRleBlock(blockSize, inputBase, input, windowBase, windowPosition, windowLimit);
+                        decodedSize = decodeRleBlock(
+                            blockSize,
+                            inputBase,
+                            input,
+                            windowBase,
+                            windowPosition,
+                            windowLimit);
                         input += 1;
                         break;
                     }
@@ -233,7 +234,15 @@ public class ZstdIncrementalFrameDecompressor
                             return;
                         }
                         verify(windowLimit - windowPosition >= MAX_BLOCK_SIZE, input, "window buffer is too small");
-                        decodedSize = frameDecompressor.decodeCompressedBlock(inputBase, input, blockSize, windowBase, windowPosition, windowLimit, frameHeader.windowSize, windowAddress);
+                        decodedSize = frameDecompressor.decodeCompressedBlock(
+                            inputBase,
+                            input,
+                            blockSize,
+                            windowBase,
+                            windowPosition,
+                            windowLimit,
+                            frameHeader.windowSize,
+                            windowAddress);
                         input += blockSize;
                         break;
                     }
@@ -243,8 +252,7 @@ public class ZstdIncrementalFrameDecompressor
                 windowPosition += decodedSize;
                 if (lastBlock) {
                     state = State.READ_BLOCK_CHECKSUM;
-                }
-                else {
+                } else {
                     state = State.READ_BLOCK_HEADER;
                 }
             }
@@ -264,12 +272,18 @@ public class ZstdIncrementalFrameDecompressor
 
                     // hash remaining frame data
                     int pendingOutputSize = toIntExact(windowPosition - windowAddress);
-                    partialHash.update(windowBase, toIntExact(windowAddress - ARRAY_BYTE_BASE_OFFSET), pendingOutputSize);
+                    partialHash
+                        .update(windowBase, toIntExact(windowAddress - ARRAY_BYTE_BASE_OFFSET), pendingOutputSize);
 
                     // verify hash
                     long hash = partialHash.hash();
                     if (checksum != (int) hash) {
-                        throw new MalformedInputException(input, format("Bad checksum. Expected: %s, actual: %s", Integer.toHexString(checksum), Integer.toHexString((int) hash)));
+                        throw new MalformedInputException(
+                            input,
+                            format(
+                                "Bad checksum. Expected: %s, actual: %s",
+                                Integer.toHexString(checksum),
+                                Integer.toHexString((int) hash)));
                     }
                 }
                 state = State.READ_FRAME_MAGIC;
@@ -279,26 +293,26 @@ public class ZstdIncrementalFrameDecompressor
         }
     }
 
-    private void reset()
-    {
+    private void reset() {
         frameDecompressor.reset();
 
         windowAddress = ARRAY_BYTE_BASE_OFFSET;
         windowPosition = ARRAY_BYTE_BASE_OFFSET;
     }
 
-    private int computeFlushableOutputSize(FrameHeader frameHeader)
-    {
-        return max(0, toIntExact(windowPosition - windowAddress - (frameHeader == null ? 0 : frameHeader.computeRequiredOutputBufferLookBackSize())));
+    private int computeFlushableOutputSize(FrameHeader frameHeader) {
+        return max(
+            0,
+            toIntExact(
+                windowPosition - windowAddress
+                    - (frameHeader == null ? 0 : frameHeader.computeRequiredOutputBufferLookBackSize())));
     }
 
-    private void resizeWindowBufferIfNecessary(FrameHeader frameHeader, int blockType, int blockSize)
-    {
+    private void resizeWindowBufferIfNecessary(FrameHeader frameHeader, int blockType, int blockSize) {
         int maxBlockOutput;
         if (blockType == RAW_BLOCK || blockType == RLE_BLOCK) {
             maxBlockOutput = blockSize;
-        }
-        else {
+        } else {
             maxBlockOutput = MAX_BLOCK_SIZE;
         }
 
@@ -313,7 +327,12 @@ public class ZstdIncrementalFrameDecompressor
             // if window content is currently offset from the array base, move to the front
             if (windowAddress != ARRAY_BYTE_BASE_OFFSET) {
                 // copy the window contents to the head of the window buffer
-                System.arraycopy(windowBase, toIntExact(windowAddress - ARRAY_BYTE_BASE_OFFSET), windowBase, 0, windowContentsSize);
+                System.arraycopy(
+                    windowBase,
+                    toIntExact(windowAddress - ARRAY_BYTE_BASE_OFFSET),
+                    windowBase,
+                    0,
+                    windowContentsSize);
                 windowAddress = ARRAY_BYTE_BASE_OFFSET;
                 windowPosition = windowAddress + windowContentsSize;
             }
@@ -325,8 +344,7 @@ public class ZstdIncrementalFrameDecompressor
                 int newWindowSize;
                 if (frameHeader.contentSize >= 0 && frameHeader.contentSize < requiredWindowSize) {
                     newWindowSize = toIntExact(frameHeader.contentSize);
-                }
-                else {
+                } else {
                     // double the current necessary window size
                     newWindowSize = (windowContentsSize + maxBlockOutput) * 2;
                     // limit to 4x the required window size (or block size if larger)
@@ -335,7 +353,9 @@ public class ZstdIncrementalFrameDecompressor
                     newWindowSize = min(newWindowSize, MAX_WINDOW_SIZE + MAX_BLOCK_SIZE);
                     // must allocate at least enough space for a max sized block
                     newWindowSize = max(windowContentsSize + maxBlockOutput, newWindowSize);
-                    checkState(windowContentsSize + maxBlockOutput <= newWindowSize, "Computed new window size buffer is not large enough");
+                    checkState(
+                        windowContentsSize + maxBlockOutput <= newWindowSize,
+                        "Computed new window size buffer is not large enough");
                 }
                 windowBase = Arrays.copyOf(windowBase, newWindowSize);
                 windowLimit = newWindowSize + ARRAY_BYTE_BASE_OFFSET;
@@ -345,8 +365,8 @@ public class ZstdIncrementalFrameDecompressor
         }
     }
 
-    private static int determineFrameHeaderSize(final Object inputBase, final long inputAddress, final long inputLimit)
-    {
+    private static int determineFrameHeaderSize(final Object inputBase, final long inputAddress,
+        final long inputLimit) {
         verify(inputAddress < inputLimit, inputAddress, "Not enough input bytes");
 
         int frameHeaderDescriptor = UNSAFE.getByte(inputBase, inputAddress) & 0xFF;
@@ -354,14 +374,12 @@ public class ZstdIncrementalFrameDecompressor
         int dictionaryDescriptor = frameHeaderDescriptor & 0b11;
         int contentSizeDescriptor = frameHeaderDescriptor >>> 6;
 
-        return 1 +
-                (singleSegment ? 0 : 1) +
-                (dictionaryDescriptor == 0 ? 0 : (1 << (dictionaryDescriptor - 1))) +
-                (contentSizeDescriptor == 0 ? (singleSegment ? 1 : 0) : (1 << contentSizeDescriptor));
+        return 1 + (singleSegment ? 0 : 1)
+            + (dictionaryDescriptor == 0 ? 0 : (1 << (dictionaryDescriptor - 1)))
+            + (contentSizeDescriptor == 0 ? (singleSegment ? 1 : 0) : (1 << contentSizeDescriptor));
     }
 
-    private void requestOutput(long inputAddress, int outputOffset, long input, int output, int requestedOutputSize)
-    {
+    private void requestOutput(long inputAddress, int outputOffset, long input, int output, int requestedOutputSize) {
         updateInputOutputState(inputAddress, outputOffset, input, output);
 
         checkArgument(requestedOutputSize >= 0, "requestedOutputSize is negative");
@@ -370,8 +388,7 @@ public class ZstdIncrementalFrameDecompressor
         this.inputRequired = 0;
     }
 
-    private void inputRequired(long inputAddress, int outputOffset, long input, int output, int inputRequired)
-    {
+    private void inputRequired(long inputAddress, int outputOffset, long input, int output, int inputRequired) {
         updateInputOutputState(inputAddress, outputOffset, input, output);
 
         checkState(inputRequired >= 0, "inputRequired is negative");
@@ -380,12 +397,10 @@ public class ZstdIncrementalFrameDecompressor
         this.requestedOutputSize = 0;
     }
 
-    private void updateInputOutputState(long inputAddress, int outputOffset, long input, int output)
-    {
+    private void updateInputOutputState(long inputAddress, int outputOffset, long input, int output) {
         inputConsumed = (int) (input - inputAddress);
         checkState(inputConsumed >= 0, "inputConsumed is negative");
         outputBufferUsed = output - outputOffset;
         checkState(outputBufferUsed >= 0, "outputBufferUsed is negative");
     }
 }
-

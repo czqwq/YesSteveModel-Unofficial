@@ -19,18 +19,21 @@ import com.fox.ysmu.ysmu;
  * {@code ModelFailureNotificationAggregator} does it
  * ({@code tmp/YesSteveModel-dev-1.20/.../model/resource/client/failure/ModelFailureNotificationAggregator.java:16-101}).
  *
- * <p>Upstream's shape, kept here: reports are collected for {@code DELAY_MILLIS} (1500 ms) after the first one, a
+ * <p>
+ * Upstream's shape, kept here: reports are collected for {@code DELAY_MILLIS} (1500 ms) after the first one, a
  * given model is announced <b>once</b> per outcome, several failures collapse into a single chat line carrying the
  * count, the line uses the worst outcome of the batch, and a model that is later loaded successfully is forgotten on
  * both sides ({@code recovered}, {@code :42-46}). What differs is only the plumbing: upstream schedules the flush on a
  * {@code ScheduledExecutorService} and hops to the render thread, while this port has a client tick it already runs
  * timers from and 1.7.10's chat has to be touched there anyway, so {@link #tick()} drains it.
  *
- * <p>The message keys are upstream's ({@code :84-88}), and the count is passed as a string: 1.7.10's
+ * <p>
+ * The message keys are upstream's ({@code :84-88}), and the count is passed as a string: 1.7.10's
  * {@code ChatComponentTranslation} rejects every conversion but {@code %s} (AGENTS.md, "ChatComponentTranslation
  * 消费的翻译字符串只能使用 %s").
  *
- * <p>The fourth entry point, {@link #reportFallbackUnavailable()}, has no upstream counterpart because upstream's
+ * <p>
+ * The fourth entry point, {@link #reportFallbackUnavailable()}, has no upstream counterpart because upstream's
  * built-in default is a startup requirement whose failure is exceptional
  * ({@code docs/product-decisions/decisions/model-fallback.md:29-39,49-53}). This port keeps running in that state and
  * hands the entities back to the vanilla renderer, so it says so once - loudly and to the player - instead of leaving
@@ -81,21 +84,21 @@ public final class ModelFailureNotifier {
     }
 
     /** {@link #report(ResourceLocation, Outcome)} with the batch clock supplied, so the window can be pinned; tests. */
-    static void report(ResourceLocation modelId, Outcome outcome, long now) {
+    static synchronized void report(ResourceLocation modelId, Outcome outcome, long now) {
         if (modelId == null || EMITTED.contains(key(modelId, outcome))) {
             return;
         }
+        // ModelFailureNotificationAggregator.java:42-51 schedules only on the first entry.
+        // A failing target may be requested every frame until the entity leaves view.
+        if (PENDING.isEmpty()) batchStartedAt = now;
         PENDING.merge(modelId, outcome, (left, right) -> left.ordinal() >= right.ordinal() ? left : right);
-        if (PENDING.size() == 1) {
-            batchStartedAt = now;
-        }
     }
 
     /**
      * Forgets a model that is now loaded, so a failure of a later payload is announced again - upstream's
      * {@code recovered} ({@code :42-46}).
      */
-    public static void recovered(@Nullable ResourceLocation modelId) {
+    public static synchronized void recovered(@Nullable ResourceLocation modelId) {
         if (modelId == null) {
             return;
         }
@@ -130,16 +133,14 @@ public final class ModelFailureNotifier {
 
     /** {@link #tick()} with the clock supplied, so the window can be pinned; tests only. */
     static void tick(long now) {
-        if (PENDING.isEmpty() || now - batchStartedAt < DELAY_MILLIS) {
-            return;
-        }
-        Map<ResourceLocation, Outcome> batch = new LinkedHashMap<>(PENDING);
-        PENDING.clear();
-        for (Map.Entry<ResourceLocation, Outcome> entry : batch.entrySet()) {
-            EMITTED.add(key(entry.getKey(), entry.getValue()));
-        }
-        if (batch.isEmpty()) {
-            return;
+        Map<ResourceLocation, Outcome> batch;
+        synchronized (ModelFailureNotifier.class) {
+            if (PENDING.isEmpty() || now - batchStartedAt < DELAY_MILLIS) return;
+            batch = new LinkedHashMap<>(PENDING);
+            PENDING.clear();
+            for (Map.Entry<ResourceLocation, Outcome> entry : batch.entrySet()) {
+                EMITTED.add(key(entry.getKey(), entry.getValue()));
+            }
         }
         Outcome worst = batch.values()
             .stream()
@@ -149,7 +150,7 @@ public final class ModelFailureNotifier {
     }
 
     /** Drops everything, including the "already reported" markers: a new session reports again. */
-    public static void clear() {
+    public static synchronized void clear() {
         PENDING.clear();
         EMITTED.clear();
         batchStartedAt = 0L;
@@ -181,8 +182,7 @@ public final class ModelFailureNotifier {
             return;
         }
         minecraft.thePlayer.addChatMessage(
-            count == null ? new ChatComponentTranslation(translationKey) : new ChatComponentTranslation(
-                translationKey,
-                count));
+            count == null ? new ChatComponentTranslation(translationKey)
+                : new ChatComponentTranslation(translationKey, count));
     }
 }

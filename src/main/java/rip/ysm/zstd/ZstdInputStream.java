@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -13,20 +11,19 @@
  */
 package rip.ysm.zstd;
 
+import static java.lang.Math.max;
+import static java.util.Objects.requireNonNull;
+import static rip.ysm.zstd.Util.checkPositionIndexes;
+import static rip.ysm.zstd.Util.checkState;
+import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Arrays;
 
-import static rip.ysm.zstd.Util.checkPositionIndexes;
-import static rip.ysm.zstd.Util.checkState;
-import static java.lang.Math.max;
-import static java.util.Objects.requireNonNull;
-import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
-
 @SuppressWarnings("removal")
-public class ZstdInputStream
-        extends InputStream
-{
+public class ZstdInputStream extends InputStream {
+
     private static final int MIN_BUFFER_SIZE = 4096;
 
     private final InputStream inputStream;
@@ -40,15 +37,12 @@ public class ZstdInputStream
 
     private boolean closed;
 
-    public ZstdInputStream(InputStream inputStream)
-    {
+    public ZstdInputStream(InputStream inputStream) {
         this.inputStream = requireNonNull(inputStream, "inputStream is null");
     }
 
     @Override
-    public int read()
-            throws IOException
-    {
+    public int read() throws IOException {
         if (singleByteOutputBuffer == null) {
             singleByteOutputBuffer = new byte[1];
         }
@@ -61,9 +55,7 @@ public class ZstdInputStream
     }
 
     @Override
-    public int read(final byte[] outputBuffer, final int outputOffset, final int outputLength)
-            throws IOException
-    {
+    public int read(final byte[] outputBuffer, final int outputOffset, final int outputLength) throws IOException {
         if (closed) {
             throw new IOException("Stream is closed");
         }
@@ -88,12 +80,12 @@ public class ZstdInputStream
             }
 
             decompressor.partialDecompress(
-                    inputBuffer,
-                    inputBufferOffset + ARRAY_BYTE_BASE_OFFSET,
-                    inputBufferLimit + ARRAY_BYTE_BASE_OFFSET,
-                    outputBuffer,
-                    outputOffset + outputUsed,
-                    outputLimit);
+                inputBuffer,
+                inputBufferOffset + ARRAY_BYTE_BASE_OFFSET,
+                inputBufferLimit + ARRAY_BYTE_BASE_OFFSET,
+                outputBuffer,
+                outputOffset + outputUsed,
+                outputLimit);
 
             inputBufferOffset += decompressor.getInputConsumed();
             outputUsed += decompressor.getOutputBufferUsed();
@@ -101,9 +93,7 @@ public class ZstdInputStream
         return outputUsed;
     }
 
-    private boolean fillInputBufferIfNecessary(int requiredSize)
-            throws IOException
-    {
+    private boolean fillInputBufferIfNecessary(int requiredSize) throws IOException {
         if (inputBufferLimit - inputBufferOffset >= requiredSize) {
             return true;
         }
@@ -131,9 +121,7 @@ public class ZstdInputStream
     }
 
     @Override
-    public int available()
-            throws IOException
-    {
+    public int available() throws IOException {
         if (closed) {
             return 0;
         }
@@ -141,13 +129,10 @@ public class ZstdInputStream
     }
 
     @Override
-    public void close()
-            throws IOException
-    {
+    public void close() throws IOException {
         if (!closed) {
             closed = true;
             inputStream.close();
         }
     }
 }
-

@@ -22,12 +22,14 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
  * {@code attack_time}, {@code attack_damage}, {@code movement_speed}, {@code knockback_resistance},
  * {@code xxa}, {@code yya}, {@code zza}, {@code input_horizontal}, {@code ground_speed2} and {@code time_delta}.
  *
- * <p>Each value is upstream's, with the upstream line named at the method and the 1.7.10 substitute in the comment.
+ * <p>
+ * Each value is upstream's, with the upstream line named at the method and the 1.7.10 substitute in the comment.
  * The frame entity comes from {@link MolangFrameContext}, which is what makes a sub-entity frame answer about itself
  * (upstream's typed {@code entityVar} / {@code livingEntityVar} / {@code playerVar} bindings do the same); an
  * out-of-frame call answers 0.
  *
- * <p><b>What is not here.</b> Upstream's {@code xxa}/{@code yya}/{@code zza} for a <em>remote</em> player come from its
+ * <p>
+ * <b>What is not here.</b> Upstream's {@code xxa}/{@code yya}/{@code zza} for a <em>remote</em> player come from its
  * own player-state protocol ({@code capability/PlayerStateTracker.java:64-66},
  * {@code ServerDrivenPlayerPropertiesTracker.java:83-85} - {@code moveXQ7}/{@code moveYQ7}/{@code moveZQ7}). 1.7.10
  * does not sync an entity's movement input at all, and this task explicitly does not add a network field for it, so a
@@ -66,7 +68,8 @@ public final class YsmEntityQueries {
      * living entity (and for a non-living frame, where upstream's typed binding answers the registered default).
      * 1.7.10's counterpart is the {@code EntityPlayer} check itself.
      *
-     * <p>This one matters for a pack that writes "only do X when this is a player": before it was registered, the name
+     * <p>
+     * This one matters for a pack that writes "only do X when this is a player": before it was registered, the name
      * read a silent 0 and every such branch took its non-player side.
      */
     public static double isPlayer() {
@@ -82,7 +85,8 @@ public final class YsmEntityQueries {
      * counterpart (there is no maid mod here), so the name falls through to the registry string, which is what a maid
      * entity would answer if it existed as an ordinary modded entity.
      *
-     * <p>Returned as a {@link MolangStringPool} id, so a pack's {@code ysm.entity_type == 'Pig'} comparison lands on
+     * <p>
+     * Returned as a {@link MolangStringPool} id, so a pack's {@code ysm.entity_type == 'Pig'} comparison lands on
      * the same id (the parser interns its literal). A non-living frame answers the empty string, upstream's
      * {@code livingEntityVar} default.
      */
@@ -98,7 +102,10 @@ public final class YsmEntityQueries {
         return name == null || name.isEmpty() ? MolangStringPool.EMPTY_ID : MolangStringPool.intern(name);
     }
 
-    /** {@code playerVar("attack_damage", ctx -> ctx.entity().getAttributeValue(Attributes.ATTACK_DAMAGE))}, upstream {@code YSMBinding.java:158}. */
+    /**
+     * {@code playerVar("attack_damage", ctx -> ctx.entity().getAttributeValue(Attributes.ATTACK_DAMAGE))}, upstream
+     * {@code YSMBinding.java:158}.
+     */
     public static double attackDamage() {
         return playerAttribute(SharedMonsterAttributes.attackDamage);
     }
@@ -130,7 +137,8 @@ public final class YsmEntityQueries {
      * {@code :290-296}: the living entity's vertical movement input, the y component of the modern input vector
      * {@code Entity#moveRelative} consumes.
      *
-     * <p>1.7.10 has no such field. The only vertical movement input the client has is the key state on
+     * <p>
+     * 1.7.10 has no such field. The only vertical movement input the client has is the key state on
      * {@code EntityPlayerSP#movementInput} - jump held means "up", sneak held means "down", which is exactly what the
      * input does for a flying or swimming player, the case this component exists for - so the local player answers that
      * mapping and everybody else (a remote player, whose input is not synced, and a non-player, which has no input
@@ -171,7 +179,8 @@ public final class YsmEntityQueries {
      * movement direction relative to where it faces, as a sine - the sibling of {@code ysm.input_vertical}, which is
      * the cosine.
      *
-     * <p>The port's {@code input_vertical} already exists as {@link EntityQueryBindings}'s derivation of the same
+     * <p>
+     * The port's {@code input_vertical} already exists as {@link EntityQueryBindings}'s derivation of the same
      * quantity from the frame's position delta and facing ({@code EntityQueryBindings#moveInputVertical:270-288}, which
      * documents its two 1.7.10 substitutions: the body yaw for a living entity and the interpolated
      * {@code rotationYaw} otherwise). The horizontal component is the same rule with {@code sin} instead of
@@ -186,7 +195,8 @@ public final class YsmEntityQueries {
      * {@code entityVar("ground_speed2", YSMBinding::getGroundSpeed2)}, upstream {@code YSMBinding.java:94} with the
      * body at {@code :276-280}: {@code 20 * |horizontal position delta| / renderTickDelta}, i.e. blocks per second.
      *
-     * <p>Its two inputs are the state tracker's position delta for this render frame and the ticks elapsed since the
+     * <p>
+     * Its two inputs are the state tracker's position delta for this render frame and the ticks elapsed since the
      * previous one ({@code model/EntityStateTracker.java:57-75}), and their quotient is the per-tick speed - the same
      * number 1.7.10's per-tick delta ({@code posX - prevPosX}) already is, since an entity only moves on its own tick.
      * So the port reuses the definition it already has for the sibling name {@code query.ground_speed}
@@ -203,7 +213,8 @@ public final class YsmEntityQueries {
      * {@code var("time_delta", ctx -> ctx.animatableEntity().getStateTracker().getRenderTickDelta() / 20)}, upstream
      * {@code YSMBinding.java:92}: the seconds elapsed since the previous rendered frame.
      *
-     * <p>Upstream binds the same quantity a second time as {@code query.delta_time}
+     * <p>
+     * Upstream binds the same quantity a second time as {@code query.delta_time}
      * ({@code geckolib3/core/molang/builtin/QueryBinding.java:63} is the same expression, and the YSM
      * {@code QueryBinding.java:63} likewise), and the engine here already publishes that name for the animation being
      * processed - {@code AnimationController#processCurrentAnimation} writes the real delta for an

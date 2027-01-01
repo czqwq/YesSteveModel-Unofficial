@@ -7,8 +7,10 @@ import cpw.mods.fml.common.Loader;
  * 每个依赖关联一个 Forge mod ID 和一组字符串模式，
  * 用于在控制器条件/动画条件/动画关键帧中检测对该模组的引用。
  *
- * <p>当运行时检测到某控制器的条件/动画引用了某个模组的变量，
- * 但该模组未加载时，控制器会被跳过以避免无效动画。</p>
+ * <p>
+ * 当运行时检测到某控制器的条件/动画引用了某个模组的变量，
+ * 但该模组未加载时，控制器会被跳过以避免无效动画。
+ * </p>
  */
 public final class ModDependency {
 
@@ -16,7 +18,7 @@ public final class ModDependency {
     private final String[] detectionPatterns;
 
     /**
-     * @param modId            Forge mod ID（如 {@code "tacz"}），用于 {@link Loader#isModLoaded}
+     * @param modId             Forge mod ID（如 {@code "tacz"}），用于 {@link Loader#isModLoaded}
      * @param detectionPatterns 用于在条件/动画文本中检测的字符串模式
      *                          （如 {@code "ctrl.tac_"} 匹配 ctrl.tac_hold_gun 等变量）
      */

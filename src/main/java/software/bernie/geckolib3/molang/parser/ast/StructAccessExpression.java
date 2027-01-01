@@ -1,10 +1,11 @@
 package software.bernie.geckolib3.molang.parser.ast;
 
-import software.bernie.geckolib3.molang.util.StringPool;
-
 import org.jetbrains.annotations.NotNull;
 
+import software.bernie.geckolib3.molang.util.StringPool;
+
 public class StructAccessExpression implements Expression {
+
     private final Expression left;
     private final int path;
 

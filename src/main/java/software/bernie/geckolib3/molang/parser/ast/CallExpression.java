@@ -1,18 +1,14 @@
 /*
  * This file is part of molang, licensed under the MIT license
- *
  * Copyright (c) 2021-2023 Unnamed Team
- *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
  * furnished to do so, subject to the following conditions:
- *
  * The above copyright notice and this permission notice shall be included in all
  * copies or substantial portions of the Software.
- *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -24,37 +20,37 @@
 
 package software.bernie.geckolib3.molang.parser.ast;
 
-import it.unimi.dsi.fastutil.objects.ObjectLists;
-import org.jetbrains.annotations.NotNull;
-import software.bernie.geckolib3.molang.runtime.Function;
-
 import static java.util.Objects.requireNonNull;
+
+import org.jetbrains.annotations.NotNull;
+
+import it.unimi.dsi.fastutil.objects.ObjectLists;
+import software.bernie.geckolib3.molang.runtime.Function;
 
 /**
  * Call expression implementation, executes function
  * with certain arguments.
  *
- * <p>Example call expressions: {@code print('hello')},
- * {@code math.sqrt(9)}, {@code math.pow(3, 2)}</p>
+ * <p>
+ * Example call expressions: {@code print('hello')},
+ * {@code math.sqrt(9)}, {@code math.pow(3, 2)}
+ * </p>
  *
  * @since 3.0.0
  */
 public final class CallExpression implements Expression {
-    public static final Function.ArgumentCollection PLACE_HOLDER = new Function.ArgumentCollection(ObjectLists.emptyList());
+
+    public static final Function.ArgumentCollection PLACE_HOLDER = new Function.ArgumentCollection(
+        ObjectLists.emptyList());
 
     private final Function function;
     private final Function.ArgumentCollection arguments;
 
-    public CallExpression(
-            final @NotNull Function function
-    ) {
+    public CallExpression(final @NotNull Function function) {
         this(function, PLACE_HOLDER);
     }
 
-    public CallExpression(
-            final @NotNull Function function,
-            final @NotNull Function.ArgumentCollection arguments
-    ) {
+    public CallExpression(final @NotNull Function function, final @NotNull Function.ArgumentCollection arguments) {
         this.function = requireNonNull(function, "function");
         this.arguments = requireNonNull(arguments, "arguments");
     }

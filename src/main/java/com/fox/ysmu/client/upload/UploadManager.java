@@ -18,14 +18,18 @@ import com.fox.ysmu.ysmu;
 /**
  * 客户端的模型上传执行器（phase55）。
  *
- * <p>两个入口共用这一条路径：服务端在玩家执行 {@code /ysm upload <auth|custom> <path>} 后发来
+ * <p>
+ * 两个入口共用这一条路径：服务端在玩家执行 {@code /ysm upload <auth|custom> <path>} 后发来
  * {@link com.fox.ysmu.network.message.S2CRequestModelUpload}；或者玩家在 {@code /ysm manage} 管理 GUI 里
  * 选好文件点确认（{@link #startUpload}）。两者都在**后台线程**读取玩家本机的 {@code path}、用与服务端相同的
  * {@link ModelFileValidator} 预检、再按 {@link C2SUploadModelFile#MAX_CHUNK_BYTES} 大小分片经
  * {@link C2SUploadModelFile} 发回服务端。服务端会独立再校验一次并写盘——客户端这一次只为省带宽与快速报错，
- * 不是信任边界。</p>
+ * 不是信任边界。
+ * </p>
  *
- * <p>这个类替代了 phase7 `R-02` 记下的"未实现占位"。当时要求实现时补上的两点现在都在：</p>
+ * <p>
+ * 这个类替代了 phase7 `R-02` 记下的"未实现占位"。当时要求实现时补上的两点现在都在：
+ * </p>
  * <ol>
  * <li><b>线程</b>：读盘/解析/发送都在 {@link ThreadTools#THREAD_POOL} 的后台任务里；任何聊天/游戏状态改动都
  * 经 {@link DeferredWork#client(Runnable)} 回客户端线程。</li>
@@ -33,9 +37,11 @@ import com.fox.ysmu.ysmu;
  * "正在上传"的锁；后台任务在每片发送前检查连接是否还在。</li>
  * </ol>
  *
- * <p><b>失败时客户端后台日志打 ERROR</b>（所有者要求：文件只在客户端时由客户端后台读取并上传，失败才在客户端
+ * <p>
+ * <b>失败时客户端后台日志打 ERROR</b>（所有者要求：文件只在客户端时由客户端后台读取并上传，失败才在客户端
  * 日志打 ERROR），同时聊天栏给玩家一行可读提示。成功不额外提示——服务端落盘后会回执最终文件名，并发送
- * {@code CompleteFeedback}（S2C id 12）让管理 GUI 离开"处理中"状态、重新拉取列表。</p>
+ * {@code CompleteFeedback}（S2C id 12）让管理 GUI 离开"处理中"状态、重新拉取列表。
+ * </p>
  */
 public final class UploadManager {
 
@@ -54,13 +60,17 @@ public final class UploadManager {
 
     /**
      * 最后一次"有进展"的时刻（毫秒）：进入 {@link Statue#PROCESSING} 时置上，每发出一片更新一次。
-     * <p>{@code 0} 表示没有上传在跑。</p>
+     * <p>
+     * {@code 0} 表示没有上传在跑。
+     * </p>
      */
     private static volatile long lastProgressMillis = 0L;
     /**
      * 多久没有进展就认为"服务端不会再有回执"并自行解锁（{@link #releaseStalledUpload()}）。
-     * <p>与 {@code ServerModelUploadManager.TRANSFER_TTL_MILLIS}（2 分钟）同一量级：服务端在分片半路丢失时
-     * 只是把这个累加器静默清掉，<b>不发</b> {@code CompleteFeedback}，所以客户端必须有自己的一侧兜底。</p>
+     * <p>
+     * 与 {@code ServerModelUploadManager.TRANSFER_TTL_MILLIS}（2 分钟）同一量级：服务端在分片半路丢失时
+     * 只是把这个累加器静默清掉，<b>不发</b> {@code CompleteFeedback}，所以客户端必须有自己的一侧兜底。
+     * </p>
      */
     private static final long STALL_TIMEOUT_MILLIS = 2L * 60L * 1000L;
 
@@ -68,7 +78,8 @@ public final class UploadManager {
     private static final AtomicBoolean BUSY = new AtomicBoolean();
     /**
      * 建议文件名的字符上限。
-     * <p>磁盘文件名可能很长（尤其含非 ASCII 字符时 UTF-8 字节数会超过包字段上限
+     * <p>
+     * 磁盘文件名可能很长（尤其含非 ASCII 字符时 UTF-8 字节数会超过包字段上限
      * {@code C2SUploadModelFile.MAX_FILE_NAME_BYTES}），客户端先截断到远小于上限的字符数；服务端还会再清洗
      * 一次，所以截断不会改变落盘名的合法性。
      * </p>
@@ -96,8 +107,9 @@ public final class UploadManager {
      * @return 是否已开始；已有上传在跑或路径为空时返回 {@code false}（GUI 保持原状态并提示）
      */
     public static boolean startUpload(ModelUploadTarget target, String path) {
-        if (target == null || path == null || path.trim()
-            .isEmpty()) {
+        if (target == null || path == null
+            || path.trim()
+                .isEmpty()) {
             return false;
         }
         if (!BUSY.compareAndSet(false, true)) {
@@ -211,7 +223,8 @@ public final class UploadManager {
             byte[] chunk = new byte[length];
             System.arraycopy(data, offset, chunk, 0, length);
             try {
-                NetworkHandler.CHANNEL.sendToServer(new C2SUploadModelFile(target, fileName, totalLength, offset, chunk));
+                NetworkHandler.CHANNEL
+                    .sendToServer(new C2SUploadModelFile(target, fileName, totalLength, offset, chunk));
             } catch (RuntimeException e) {
                 ysmu.LOG.error("[YSMU-UPLOAD] Failed to send chunk at offset {} of '{}'", offset, fileName, e);
                 return false;
@@ -301,14 +314,18 @@ public final class UploadManager {
     /**
      * 客户端侧的"卡住"兜底：{@link Statue#PROCESSING} 期间长时间没有任何进展就自行解锁。
      *
-     * <p><b>为什么需要它。</b>解锁的唯一正常路径是服务端的 {@code CompleteFeedback}（S2C id 12），而服务端在
+     * <p>
+     * <b>为什么需要它。</b>解锁的唯一正常路径是服务端的 {@code CompleteFeedback}（S2C id 12），而服务端在
      * <b>它观察到的每个终态</b>都会发（成功/内容被拒/写盘失败/权限拒绝/乱序分片），但有一类它观察不到：分片在
      * 半路丢了，累加器一直凑不满，{@code ServerModelUploadManager.sweepStale} 到 TTL（2 分钟）只是把累加器
      * 静默移除，<b>不发</b>该包。这时管理界面会永远停在"上传中"：确认按钮与上传按钮都被挡住，只有重连
-     * （{@code ClientEventHandler.onClientDisconnect} → {@link #reset()}）才恢复。服务端崩溃/重启同理。</p>
+     * （{@code ClientEventHandler.onClientDisconnect} → {@link #reset()}）才恢复。服务端崩溃/重启同理。
+     * </p>
      *
-     * <p>由打开着的管理界面每帧调用（{@code ModelManageScreen#updateScreen}）；没有上传在跑时是纯读，开销是
-     * 一个 volatile 读加一次比较。</p>
+     * <p>
+     * 由打开着的管理界面每帧调用（{@code ModelManageScreen#updateScreen}）；没有上传在跑时是纯读，开销是
+     * 一个 volatile 读加一次比较。
+     * </p>
      *
      * @return 本次调用是否刚刚解锁（用于让调用方重绘）
      */
@@ -350,8 +367,7 @@ public final class UploadManager {
         reset();
         DeferredWork.client(() -> {
             Minecraft minecraft = Minecraft.getMinecraft();
-            if (minecraft != null
-                && minecraft.currentScreen instanceof com.fox.ysmu.client.gui.ModelManageScreen) {
+            if (minecraft != null && minecraft.currentScreen instanceof com.fox.ysmu.client.gui.ModelManageScreen) {
                 ((com.fox.ysmu.client.gui.ModelManageScreen) minecraft.currentScreen).refreshingAfterUpload();
             }
         });

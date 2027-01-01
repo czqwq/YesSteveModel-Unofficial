@@ -1,155 +1,137 @@
 package software.bernie.geckolib3.core.molang;
 
+import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
-final class MolangPhysicsState {
+/** One manager per animation timeline. See EntityAnimation.java:160-167, ModelBuiltins.java:110-185. */
+public final class MolangPhysicsState {
 
-    private static final String FIRST_ORDER_PREFIX = "first:";
-    private static final String SECOND_ORDER_PREFIX = "second:";
+    private static final float PI = (float) Math.PI;
+    private final Map<Integer, IPhysics> values = new HashMap<>();
+    private float lastRenderTicks;
 
-    private final Map<String, IPhysicsValue> values = new ConcurrentHashMap<>();
-    private double lastRenderTicks;
-
-    void update(double renderTicks) {
-        if (lastRenderTicks > 0.0D && renderTicks > lastRenderTicks) {
-            float timeStep = (float) ((renderTicks - lastRenderTicks) / 20.0D);
-            lastRenderTicks = renderTicks;
-            if (timeStep > 0.0F) {
-                for (IPhysicsValue value : values.values()) {
-                    value.update(timeStep);
-                }
+    public void update(float renderTicks) {
+        if (lastRenderTicks > 0) {
+            if (renderTicks > lastRenderTicks) {
+                float interval = (renderTicks - lastRenderTicks) / 20F;
+                lastRenderTicks = renderTicks;
+                for (IPhysics value : values.values()) value.update(interval);
             }
-        } else if (lastRenderTicks <= 0.0D) {
+        } else {
             lastRenderTicks = renderTicks;
         }
     }
 
-    double firstOrder(int nameId, double input, double response) {
-        String key = FIRST_ORDER_PREFIX + nameId;
-        IPhysicsValue value = values.get(key);
-        if (!(value instanceof FirstOrderPhysics)) {
-            value = new FirstOrderPhysics(input, response);
-            values.put(key, value);
+    // Both functions use the same string id. The first call chooses the equation for this installation.
+    public float sample(int key, float input, boolean first, float a, float b, float c) {
+        if (key == MolangStringPool.EMPTY_ID) return 0;
+        IPhysics current = values.get(key);
+        if (current == null) {
+            values.put(key, first ? new FirstOrder(input, a) : new SecondOrder(input, a, b, c));
             return input;
         }
-        value.setArgs(input, response, 0.0D, 0.0D);
-        return value.getValue();
+        current.setArgs(input, a, b, c);
+        return current.getValue();
     }
 
-    double secondOrder(int nameId, double input, double frequency, double coefficient, double response) {
-        String key = SECOND_ORDER_PREFIX + nameId;
-        IPhysicsValue value = values.get(key);
-        if (!(value instanceof SecondOrderPhysics)) {
-            value = new SecondOrderPhysics(input, frequency, coefficient, response);
-            values.put(key, value);
-            return input;
-        }
-        value.setArgs(input, frequency, coefficient, response);
-        return value.getValue();
+    private static float clamp(float value, float min, float max) {
+        return Math.max(min, Math.min(max, value));
     }
 
-    private interface IPhysicsValue {
+    private interface IPhysics {
 
         void update(float timeStep);
 
-        void setArgs(double arg0, double arg1, double arg2, double arg3);
+        void setArgs(float input, float a, float b, float c);
 
-        double getValue();
+        float getValue();
     }
 
-    private static final class FirstOrderPhysics implements IPhysicsValue {
+    private static final class FirstOrder implements IPhysics {
 
-        private double input;
-        private double response;
-        private double lastSimulation;
+        private float input;
+        private float response;
+        private float lastSimulation = 0;
 
-        private FirstOrderPhysics(double input, double response) {
+        public FirstOrder(float input, float response) {
             this.input = input;
             this.response = response;
         }
 
         @Override
         public void update(float timeStep) {
-            lastSimulation = ((1.0D - (timeStep / response)) * lastSimulation) + ((timeStep / response) * input);
+            lastSimulation = (1 - timeStep / response) * lastSimulation + timeStep / response * input;
         }
 
         @Override
-        public void setArgs(double input, double response, double arg2, double arg3) {
-            this.input = input;
-            this.response = response;
+        public void setArgs(float arg0, float arg1, float arg2, float arg3) {
+            this.input = arg0;
+            this.response = arg1;
         }
 
         @Override
-        public double getValue() {
+        public float getValue() {
             return lastSimulation;
         }
     }
 
-    private static final class SecondOrderPhysics implements IPhysicsValue {
+    private static final class SecondOrder implements IPhysics {
 
-        private double inputFunction;
-        private double lastSimulation;
-        private double lastSimulationDot;
-        private double input;
-        private double frequency;
-        private double coefficient;
-        private double response;
+        private float inputFunction = 0;
+        private float lastSimulation = 0;
+        private float lastSimulationDot = 0;
+        private float arg0;
+        private float arg1;
+        private float arg2;
+        private float arg3;
 
-        private SecondOrderPhysics(double input, double frequency, double coefficient, double response) {
-            this.input = input;
-            this.frequency = frequency;
-            this.coefficient = coefficient;
-            this.response = response;
+        public SecondOrder(float input, float frequency, float coefficient, float response) {
+            this.arg0 = input;
+            this.arg1 = clamp(frequency, 0, 5);
+            this.arg2 = clamp(coefficient, 0, 1);
+            this.arg3 = response;
         }
 
         @Override
         public void update(float timeStep) {
-            if (timeStep <= 0.0F) {
-                return;
-            }
-            double safeFrequency = Math.max(0.0001D, clamp(frequency, 0.0D, 5.0D));
-            double safeCoefficient = clamp(coefficient, 0.0D, 1.0D);
-            double k1 = safeCoefficient / Math.PI / safeFrequency;
-            double k2 = 1.0D / (2.0D * Math.PI * safeFrequency) / (2.0D * Math.PI * safeFrequency);
-            double k3 = response * safeCoefficient / 2.0D / Math.PI / safeFrequency;
+            float input = arg0;
+            float frequency = clamp(arg1, 0, 5);
+            float coefficient = clamp(arg2, 0, 1);
+            float response = arg3;
 
-            double inputFunctionDot = (input - inputFunction) / timeStep;
-            inputFunction = input;
+            float k1 = coefficient / PI / frequency;
+            float k2 = 1 / (2 * PI * frequency) / (2 * PI * frequency);
+            float k3 = response * coefficient / 2 / PI / frequency;
 
-            double maxTimeStep = Math.sqrt(4.0D * k2 + k1 * k1) - k1;
-            if (maxTimeStep <= 0.000001D || Double.isNaN(maxTimeStep) || Double.isInfinite(maxTimeStep)) {
-                maxTimeStep = timeStep;
-            }
-            int cycleTime = (int) Math.max(1.0D, Math.ceil(timeStep / maxTimeStep));
-            double step = timeStep / cycleTime;
+            float inputFunctionDot = (input - this.inputFunction) / timeStep;
+            this.inputFunction = input;
 
-            double simulation = lastSimulation;
-            double simulationDot = lastSimulationDot;
+            float maxTimeStep = (float) Math.sqrt(4 * k2 + k1 * k1) - k1;
+            int cycleTime = (int) Math.ceil(timeStep / maxTimeStep);
+            timeStep = timeStep / cycleTime;
+
+            var lastSimulationDot = this.lastSimulationDot;
+            var lastSimulation = this.lastSimulation;
             for (; cycleTime > 0; cycleTime--) {
-                simulation = simulation + step * simulationDot;
-                simulationDot = simulationDot
-                    + step * (k3 * inputFunctionDot + input - simulation - k1 * simulationDot) / k2;
+                lastSimulation = lastSimulation + timeStep * lastSimulationDot;
+                lastSimulationDot = lastSimulationDot
+                    + timeStep * (k3 * inputFunctionDot + input - lastSimulation - k1 * lastSimulationDot) / k2;
             }
-            lastSimulation = simulation;
-            lastSimulationDot = simulationDot;
+            this.lastSimulation = lastSimulation;
+            this.lastSimulationDot = lastSimulationDot;
         }
 
         @Override
-        public void setArgs(double input, double frequency, double coefficient, double response) {
-            this.input = input;
-            this.frequency = frequency;
-            this.coefficient = coefficient;
-            this.response = response;
+        public void setArgs(float arg0, float arg1, float arg2, float arg3) {
+            this.arg0 = arg0;
+            this.arg1 = arg1;
+            this.arg2 = arg2;
+            this.arg3 = arg3;
         }
 
         @Override
-        public double getValue() {
+        public float getValue() {
             return lastSimulation;
         }
-    }
-
-    private static double clamp(double value, double min, double max) {
-        return Math.max(min, Math.min(max, value));
     }
 }

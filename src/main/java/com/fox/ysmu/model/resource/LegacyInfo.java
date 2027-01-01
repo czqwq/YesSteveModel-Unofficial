@@ -21,7 +21,8 @@ import com.google.gson.JsonPrimitive;
  * file-list {@code .ysm} container, carries next to {@code main.json} / {@code arm.json}.
  *
  * <h2>Upstream</h2>
- * Upstream reads exactly this file when the source has no {@code ysm.json}, and it is the <b>only</b> metadata source on
+ * Upstream reads exactly this file when the source has no {@code ysm.json}, and it is the <b>only</b> metadata source
+ * on
  * that path: {@code tmp/YesSteveModel-dev-1.20/format/parser/LegacyManifestBuilder.java:18,72-93} loads
  * {@code info.json} as an {@code ExtraInfo} and copies
  * {@code name}, {@code tips}, {@code license}, {@code authors} (a plain list of names),
@@ -105,6 +106,7 @@ public final class LegacyInfo {
             metadata = new RawYsmModel.RawMetadata();
             model.metadata = metadata;
         }
+        metadata.declared = true;
         String name = text(info, "name");
         if (isBlank(metadata.name) && !isBlank(name)) {
             metadata.name = name;
@@ -113,9 +115,10 @@ public final class LegacyInfo {
         if (isBlank(metadata.tips) && !isBlank(tips)) {
             metadata.tips = tips;
         }
-        String license = text(info, "license");
-        if (isBlank(metadata.licenseType) && !isBlank(license)) {
-            metadata.licenseType = license;
+        // LegacyManifestBuilder.java:84-91 and ExtraInfo.java:15 preserve an explicit empty license.
+        if (isBlank(metadata.licenseType)) {
+            String license = text(info, "license");
+            metadata.licenseType = license == null ? "All Rights Reserved" : license;
         }
         if (metadata.authors.isEmpty()) {
             JsonArray authors = array(info, "authors");
@@ -142,8 +145,10 @@ public final class LegacyInfo {
                 model.properties.extraAnimations.put("extra" + index, label);
             }
         }
-        if (info.has("free") && info.get("free").isJsonPrimitive()) {
-            model.properties.isFree = info.get("free").getAsBoolean();
+        if (info.has("free") && info.get("free")
+            .isJsonPrimitive()) {
+            model.properties.isFree = info.get("free")
+                .getAsBoolean();
         }
     }
 
@@ -163,7 +168,8 @@ public final class LegacyInfo {
             return mainJson;
         }
         JsonObject fields = newExtraInfoFields(info);
-        if (fields.entrySet().isEmpty()) {
+        if (fields.entrySet()
+            .isEmpty()) {
             return mainJson;
         }
         JsonObject root;
@@ -181,7 +187,8 @@ public final class LegacyInfo {
             return mainJson;
         }
         JsonObject target;
-        if (description.has(EXTRA_INFO_KEY) && description.get(EXTRA_INFO_KEY).isJsonObject()) {
+        if (description.has(EXTRA_INFO_KEY) && description.get(EXTRA_INFO_KEY)
+            .isJsonObject()) {
             target = description.getAsJsonObject(EXTRA_INFO_KEY);
         } else {
             target = new JsonObject();
@@ -201,7 +208,8 @@ public final class LegacyInfo {
             // been added above, and that wrapper is only added when fields exist, which is this method's entry gate).
             return mainJson;
         }
-        return ysmu.GSON.toJson(root).getBytes(StandardCharsets.UTF_8);
+        return ysmu.GSON.toJson(root)
+            .getBytes(StandardCharsets.UTF_8);
     }
 
     /** The geometry ExtraInfo fields {@code info.json} declares, in the engine's {@code ExtraInfo} naming. */
@@ -237,7 +245,8 @@ public final class LegacyInfo {
             return !isBlank(element.getAsString());
         }
         if (element.isJsonArray()) {
-            return element.getAsJsonArray().size() > 0;
+            return element.getAsJsonArray()
+                .size() > 0;
         }
         return true;
     }
@@ -258,7 +267,8 @@ public final class LegacyInfo {
                 continue;
             }
             JsonObject geometry = element.getAsJsonObject();
-            if (geometry.has(DESCRIPTION_KEY) && geometry.get(DESCRIPTION_KEY).isJsonObject()) {
+            if (geometry.has(DESCRIPTION_KEY) && geometry.get(DESCRIPTION_KEY)
+                .isJsonObject()) {
                 return geometry.getAsJsonObject(DESCRIPTION_KEY);
             }
             JsonObject description = new JsonObject();
@@ -328,6 +338,7 @@ public final class LegacyInfo {
     }
 
     private static boolean isBlank(@Nullable String value) {
-        return value == null || value.trim().isEmpty();
+        return value == null || value.trim()
+            .isEmpty();
     }
 }

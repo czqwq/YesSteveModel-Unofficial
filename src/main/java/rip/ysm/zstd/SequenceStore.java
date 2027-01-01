@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -18,8 +16,8 @@ import static rip.ysm.zstd.UnsafeUtil.UNSAFE;
 import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
 
 @SuppressWarnings("removal")
-final class SequenceStore
-{
+final class SequenceStore {
+
     public final byte[] literalsBuffer;
     public int literalsLength;
 
@@ -35,31 +33,22 @@ final class SequenceStore
     public LongField longLengthField;
     public int longLengthPosition;
 
-    public enum LongField
-    {
-        LITERAL, MATCH
+    public enum LongField {
+        LITERAL,
+        MATCH
     }
 
-    private static final byte[] LITERAL_LENGTH_CODE = {0, 1, 2, 3, 4, 5, 6, 7,
-                                                       8, 9, 10, 11, 12, 13, 14, 15,
-                                                       16, 16, 17, 17, 18, 18, 19, 19,
-                                                       20, 20, 20, 20, 21, 21, 21, 21,
-                                                       22, 22, 22, 22, 22, 22, 22, 22,
-                                                       23, 23, 23, 23, 23, 23, 23, 23,
-                                                       24, 24, 24, 24, 24, 24, 24, 24,
-                                                       24, 24, 24, 24, 24, 24, 24, 24};
+    private static final byte[] LITERAL_LENGTH_CODE = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16,
+        17, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23,
+        23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24 };
 
-    private static final byte[] MATCH_LENGTH_CODE = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-                                                     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-                                                     32, 32, 33, 33, 34, 34, 35, 35, 36, 36, 36, 36, 37, 37, 37, 37,
-                                                     38, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39,
-                                                     40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
-                                                     41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-                                                     42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
-                                                     42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42};
+    private static final byte[] MATCH_LENGTH_CODE = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36, 36, 36, 36, 37, 37, 37,
+        37, 38, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+        40, 40, 40, 40, 40, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 42, 42, 42, 42, 42, 42, 42,
+        42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42 };
 
-    public SequenceStore(int blockSize, int maxSequences)
-    {
+    public SequenceStore(int blockSize, int maxSequences) {
         offsets = new int[maxSequences];
         literalLengths = new int[maxSequences];
         matchLengths = new int[maxSequences];
@@ -73,14 +62,13 @@ final class SequenceStore
         reset();
     }
 
-    public void appendLiterals(Object inputBase, long inputAddress, int inputSize)
-    {
+    public void appendLiterals(Object inputBase, long inputAddress, int inputSize) {
         UNSAFE.copyMemory(inputBase, inputAddress, literalsBuffer, ARRAY_BYTE_BASE_OFFSET + literalsLength, inputSize);
         literalsLength += inputSize;
     }
 
-    public void storeSequence(Object literalBase, long literalAddress, int literalLength, int offsetCode, int matchLengthBase)
-    {
+    public void storeSequence(Object literalBase, long literalAddress, int literalLength, int offsetCode,
+        int matchLengthBase) {
         long input = literalAddress;
         long output = ARRAY_BYTE_BASE_OFFSET + literalsLength;
         int copied = 0;
@@ -89,8 +77,7 @@ final class SequenceStore
             input += SIZE_OF_LONG;
             output += SIZE_OF_LONG;
             copied += SIZE_OF_LONG;
-        }
-        while (copied < literalLength);
+        } while (copied < literalLength);
 
         literalsLength += literalLength;
 
@@ -112,15 +99,13 @@ final class SequenceStore
         sequenceCount++;
     }
 
-    public void reset()
-    {
+    public void reset() {
         literalsLength = 0;
         sequenceCount = 0;
         longLengthField = null;
     }
 
-    public void generateCodes()
-    {
+    public void generateCodes() {
         for (int i = 0; i < sequenceCount; ++i) {
             literalLengthCodes[i] = (byte) literalLengthToCode(literalLengths[i]);
             offsetCodes[i] = (byte) Util.highestBit(offsets[i]);
@@ -135,12 +120,10 @@ final class SequenceStore
         }
     }
 
-    private static int literalLengthToCode(int literalLength)
-    {
+    private static int literalLengthToCode(int literalLength) {
         if (literalLength >= 64) {
             return Util.highestBit(literalLength) + 19;
-        }
-        else {
+        } else {
             return LITERAL_LENGTH_CODE[literalLength];
         }
     }
@@ -149,14 +132,11 @@ final class SequenceStore
      * matchLengthBase = matchLength - MINMATCH
      * (that's how it's stored in SequenceStore)
      */
-    private static int matchLengthToCode(int matchLengthBase)
-    {
+    private static int matchLengthToCode(int matchLengthBase) {
         if (matchLengthBase >= 128) {
             return Util.highestBit(matchLengthBase) + 36;
-        }
-        else {
+        } else {
             return MATCH_LENGTH_CODE[matchLengthBase];
         }
     }
 }
-

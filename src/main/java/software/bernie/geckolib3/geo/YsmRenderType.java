@@ -57,6 +57,16 @@ public final class YsmRenderType {
         return new YsmRenderType(texture, true, true, false, 0.0F);
     }
 
+    /**
+     * 1.7.10 fixed-function fallback for a layered player skin supplied by the platform. Unlike upstream's
+     * entityTranslucent shader (CustomTranslucentRenderType.java:12-41), blending alone still writes depth
+     * for transparent texels. Steve's outer jacket precedes his torso, so discard alpha zero while keeping
+     * every nonzero overlay opacity and the model's existing culling choice.
+     */
+    public static YsmRenderType layeredSkin(ResourceLocation texture, boolean cull) {
+        return new YsmRenderType(texture, true, cull, true, 0.0F);
+    }
+
     @Nullable
     public ResourceLocation getTexture() {
         return texture;

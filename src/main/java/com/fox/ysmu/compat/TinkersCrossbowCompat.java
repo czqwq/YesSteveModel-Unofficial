@@ -3,17 +3,20 @@ package com.fox.ysmu.compat;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 
-import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.registry.GameRegistry;
 
 /**
  * Tinkers' Construct 十字弩状态检测兼容层
  *
- * <p>TiCon 的 Crossbow 在 GTNH 中注册名为 {@code TConstruct:Crossbow}，
+ * <p>
+ * TiCon 的 Crossbow 在 GTNH 中注册名为 {@code TConstruct:Crossbow}，
  * 装填状态存储在 NBT {@code InfiTool.Loaded} (boolean) 和
- * {@code InfiTool.Reloading} (int 倒计时刻数) 中。</p>
+ * {@code InfiTool.Reloading} (int 倒计时刻数) 中。
+ * </p>
  *
- * <p>此类提供无编译依赖的纯 NBT 检测方法，不依赖 TiCon 接口。</p>
+ * <p>
+ * 此类提供无编译依赖的纯 NBT 检测方法，不依赖 TiCon 接口。
+ * </p>
  */
 public final class TinkersCrossbowCompat {
 
@@ -58,6 +61,7 @@ public final class TinkersCrossbowCompat {
      */
     private static NBTTagCompound getInfiTool(ItemStack stack) {
         if (stack == null || !stack.hasTagCompound()) return null;
-        return stack.getTagCompound().getCompoundTag("InfiTool");
+        return stack.getTagCompound()
+            .getCompoundTag("InfiTool");
     }
 }

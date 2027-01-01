@@ -1,30 +1,35 @@
 package com.fox.ysmu.client;
 
-import java.io.ByteArrayInputStream;
+import java.awt.image.BufferedImage;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 
 import javax.annotation.Nullable;
-import javax.imageio.ImageIO;
-import javax.imageio.stream.ImageInputStream;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.Language;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.sync.OpenYsmModelSyncClient;
 import com.fox.ysmu.client.texture.CustomTextureManager;
 import com.fox.ysmu.client.texture.OuterFileTexture;
 import com.fox.ysmu.client.texture.TextureHolder;
-import com.fox.ysmu.model.resource.YSMFolderDeserializer;
+import com.fox.ysmu.model.resource.ModelImageConverter;
+import com.fox.ysmu.model.resource.mxc.MxcPresentation;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
+import com.fox.ysmu.model.resource.pojo.RawYsmModel.RawImage;
+import com.fox.ysmu.model.storage.GlobalCache;
+import com.fox.ysmu.util.ModelIdUtil;
+import com.fox.ysmu.util.ThreadTools;
 import com.fox.ysmu.ysmu;
 import com.google.common.collect.Maps;
 
@@ -42,8 +47,9 @@ import software.bernie.geckolib3.geo.raw.pojo.ExtraInfo;
  * {@code ysm.json} manifest points at ({@code "avatar": "avatar/zljjxmm.png"}), which is what upstream renders in its
  * model information screen. {@link #acceptStructuredAuthors} therefore replaces the flat list.
  * <p>
- * Avatar uploads happen on the client thread; the registry is client-only state that lives as long as the models do
- * (see {@code ClientModelManager.clearRuntimeModelCaches}).
+ * Avatar uploads happen on the client thread and are deferred until an author page draws the tile (评审 07); the
+ * registry is client-only state that lives as long as the models do (see
+ * {@code ClientModelManager.clearRuntimeModelCaches}).
  */
 @SideOnly(Side.CLIENT)
 public final class ClientModelMetadataRegistry {
@@ -57,12 +63,49 @@ public final class ClientModelMetadataRegistry {
         public final Map<String, String> contacts;
         /** Uploaded avatar texture, or {@code null} when the model carries no avatar image. */
         public ResourceLocation avatar;
+        /** Only structured authors can supply an avatar. Both lists may omit blank names from the visible row. */
+        private final ResourceLocation avatarOwner;
+        private final int sourceIndex;
+        private final RawImage avatarImage;
+        private WeakReference<Object> remoteOwner;
+        private CompletableFuture<RawImage> source;
+        private CompletableFuture<BufferedImage> prepared;
+        private WeakReference<OuterFileTexture> resident;
+        private TextureHolder holder;
+        private boolean avatarAttempted;
+        private boolean avatarDisplayed;
 
         public Author(String name, String role, String comment, Map<String, String> contacts) {
+            this(name, role, comment, contacts, null, -1, null);
+        }
+
+        private Author(String name, String role, String comment, Map<String, String> contacts, ResourceLocation owner,
+            int index, RawImage avatarImage) {
             this.name = name == null ? "" : name;
             this.role = role == null ? "" : role;
             this.comment = comment == null ? "" : comment;
             this.contacts = contacts == null ? Collections.emptyMap() : contacts;
+            this.avatarOwner = owner;
+            this.sourceIndex = index;
+            this.avatarImage = avatarImage;
+        }
+
+        /** ModelInfoScreen.java:100-118. The manifest index exists even before the avatar bytes arrive. */
+        public int avatarIndex() {
+            return avatarOwner == null ? -1 : sourceIndex;
+        }
+
+        /** LanguageManager.java:16-18. Use the unfiltered author's index for all fields and contacts. */
+        public String key(int visibleIndex, String field) {
+            return "metadata.authors." + (sourceIndex < 0 ? visibleIndex : sourceIndex) + "." + field;
+        }
+
+        /** PageImages.java:235-245. Rebuilding the widgets after a resize preserves the image's first delivery. */
+        public void recordAvatarDelivery() {
+            if (avatarDisplayed || avatar == null) return;
+            avatarDisplayed = true;
+            var container = ClientModelManager.remoteContainer(avatarOwner);
+            if (container != null) GlobalCache.recordUsage(container);
         }
     }
 
@@ -73,12 +116,19 @@ public final class ClientModelMetadataRegistry {
         public String tips = "";
         public String license = "";
         public final List<Author> authors = new ArrayList<>();
+        private int revision;
+
         /**
          * The model's language tables, locale to key/value, exactly as its pack's {@code lang/*.json} declare them
          * ({@code ModelData#getLanguageFiles}). Empty when the model declares none, which is also what every payload
          * that arrived over a channel predating the field carries.
          */
         public final Map<String, Map<String, String>> languageFiles = new LinkedHashMap<>();
+
+        /** ModelInfoScreen.java:154-163. This port publishes one model's metadata in several steps. */
+        public int revision() {
+            return revision;
+        }
 
         /**
          * A key resolved for a display locale, using upstream's exact lookup: the requested locale, else
@@ -93,6 +143,33 @@ public final class ClientModelMetadataRegistry {
             return value != null ? value : localizedIn(key, "en_us");
         }
 
+        // ModelInfoView.java:96-108. translateOr picks the English table only when the locale is absent,
+        // whereas config controls using translateWithEnglishFallback may fall back on individual keys.
+        public String localizedOr(String key, String locale, String fallback) {
+            var table = languageFiles.get(locale);
+            if (table == null) table = languageFiles.get("en_us");
+            String translated = table == null ? null : table.get(key);
+            return translated == null ? fallback : translated;
+        }
+
+        /** CatalogBrowserState.java:110-150. The caller has already normalized the query. */
+        public boolean matchesSearch(String locale, String query) {
+            boolean authorOnly = query.startsWith("@");
+            if (!authorOnly && (localizedOr("metadata.name", locale, name).toLowerCase(Locale.ENGLISH)
+                .contains(query)
+                || localizedOr("metadata.tips", locale, tips).toLowerCase(Locale.ENGLISH)
+                    .contains(query)))
+                return true;
+            String needle = authorOnly ? query.substring(1) : query;
+            for (int index = 0; index < authors.size(); index++) {
+                var entry = authors.get(index);
+                String author = localizedOr(entry.key(index, "name"), locale, entry.name);
+                if (author.toLowerCase(Locale.ENGLISH)
+                    .contains(needle)) return true;
+            }
+            return false;
+        }
+
         @Nullable
         private String localizedIn(String key, String locale) {
             if (key == null || locale == null) {
@@ -104,41 +181,25 @@ public final class ClientModelMetadataRegistry {
     }
 
     private static final Map<ResourceLocation, Metadata> METADATA = Maps.newConcurrentMap();
-    /**
-     * The published author-avatar textures, keyed by the id they are published under, with the holder that keeps each
-     * registration alive.
-     * <p>
-     * They are registered through {@link CustomTextureManager}, not straight into the platform's texture map, so that
-     * {@link #clear()} can release them: 1.7.10's {@code TextureManager.mapTextureObjects} holds the texture object -
-     * and with it the decoded {@code BufferedImage} - for the rest of the session, so dropping the {@code ResourceLocation}
-     * from the metadata alone frees neither the GL texture nor the heap. Upstream gives its author avatars the same
-     * owner: its model-information screen registers each one with {@code CustomTextureManager} and releases them when
-     * the page closes ({@code client/gui/ModelInfoScreen.java:157-159} and {@code :173}). This registry uploads eagerly
-     * when the model is registered rather than when the screen opens, so its release point is {@link #clear()}, the
-     * boundary the metadata itself is dropped at.
-     * <p>
-     * The holder is kept as a field of {@link AvatarTexture} for the reason given on {@code GuiImageTexture} in
-     * {@code ClientModelManager}: dropping it is what arms {@code CustomTextureManager}'s delayed release.
-     */
-    private static final Map<ResourceLocation, AvatarTexture> AVATARS = new LinkedHashMap<>();
-    /** Avatar formats already reported as undecodable, so one warning covers every avatar of that format. */
-    private static final Set<Integer> WARNED_AVATAR_FORMATS = Collections
-        .newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
     private static volatile int version;
 
-    /** One published author-avatar texture; see {@link #AVATARS}. */
-    private static final class AvatarTexture {
+    private ClientModelMetadataRegistry() {}
 
-        private final OuterFileTexture texture;
-        private final TextureHolder holder;
-
-        private AvatarTexture(OuterFileTexture texture, TextureHolder holder) {
-            this.texture = texture;
-            this.holder = holder;
+    /**
+     * CatalogModelMetadata.java:21-24 and ModelInfoView.java:55-76 rebuild text, languages and authors from the
+     * current member. On 1.7 the member is indexed first and geometry and structured authors arrive separately.
+     * Retire the previous member's page images here (PageImages.java:329-342), even when the new one declares none.
+     */
+    static void replaceCatalogInfo(ResourceLocation modelId, @Nullable ExtraInfo extraInfo) {
+        if (modelId == null) return;
+        Metadata previous = METADATA.remove(modelId);
+        if (previous != null) releaseAvatars(previous);
+        if (extraInfo != null) {
+            acceptExtraInfo(modelId, extraInfo);
+        } else if (previous != null) {
+            version++;
         }
     }
-
-    private ClientModelMetadataRegistry() {}
 
     /**
      * Records the text a model's geometry declares. Authors are taken from here only while nothing richer is known,
@@ -159,17 +220,23 @@ public final class ClientModelMetadataRegistry {
             metadata.license = extraInfo.getLicense();
         }
         if (metadata.authors.isEmpty() && extraInfo.getAuthors() != null) {
-            for (String author : extraInfo.getAuthors()) {
+            String[] authors = extraInfo.getAuthors();
+            for (int index = 0; index < authors.length; index++) {
+                String author = authors[index];
                 if (isNotBlank(author)) {
-                    metadata.authors.add(new Author(author, "", "", Collections.emptyMap()));
+                    metadata.authors.add(new Author(author, "", "", Collections.emptyMap(), null, index, null));
                 }
             }
         }
-        version++;
+        metadata.revision = ++version;
     }
 
     /**
-     * Records the structured authors of a model, uploading their avatars. Must run on the client thread.
+     * Records the structured authors of a model. Must run on the client thread.
+     * <p>
+     * 评审 07：这里不再立即解码/上传头像；只保存源图及其描述，等作者页真正绘制时才经
+     * {@link #ensureAvatar(Author)} 上传。无 GUI 进服时头像零解码、零上传。
+     * </p>
      */
     public static void acceptStructuredAuthors(ResourceLocation modelId, List<RawYsmModel.RawMetadata.Author> authors) {
         if (modelId == null || authors == null || authors.isEmpty()) {
@@ -182,30 +249,118 @@ public final class ClientModelMetadataRegistry {
             if (raw == null || !isNotBlank(raw.name)) {
                 continue;
             }
-            Author author = new Author(raw.name, raw.role, raw.comment, raw.contacts);
-            author.avatar = uploadAvatar(modelId, index, raw.avatarImage);
-            structured.add(author);
+            structured.add(new Author(raw.name, raw.role, raw.comment, raw.contacts, modelId, index, raw.avatarImage));
         }
         if (structured.isEmpty()) {
             return;
         }
-        // The authors being replaced own the previously published avatar textures. Release only the ones the new list
-        // does not reuse: an author at the same index keeps its id, and uploadAvatar has already replaced the
-        // registration published under that id, so releasing the id here would release the *new* texture.
-        Set<ResourceLocation> reused = new HashSet<>();
-        for (Author author : structured) {
-            if (author.avatar != null) {
-                reused.add(author.avatar);
-            }
-        }
-        for (Author previous : metadata.authors) {
-            if (previous.avatar != null && !reused.contains(previous.avatar)) {
-                releaseAvatar(previous.avatar);
-            }
-        }
+        releaseAvatars(metadata);
         metadata.authors.clear();
         metadata.authors.addAll(structured);
-        version++;
+        metadata.revision = ++version;
+    }
+
+    @FunctionalInterface
+    interface PresentationSource {
+
+        @Nullable
+        CompletableFuture<RawImage> request(ResourceLocation model, MxcPresentation.Kind kind, int index);
+    }
+
+    /**
+     * PageImages.java:176-225,271-305. Advance a visible slot without waiting. The client thread alone
+     * registers the pixels after the worker finishes, so closing the page cannot publish stale results.
+     */
+    @Nullable
+    public static ResourceLocation ensureAvatar(@Nullable Author author) {
+        if (author == null || author.avatarOwner == null) return null;
+        Object owner = author.avatarImage == null ? OpenYsmModelSyncClient.presentationIdentity(author.avatarOwner)
+            : null;
+        return ensureAvatar(author, owner, OpenYsmModelSyncClient::requestPresentation, ThreadTools.THREAD_POOL);
+    }
+
+    @Nullable
+    static ResourceLocation ensureAvatar(@Nullable Author author, @Nullable Object owner, PresentationSource acquire,
+        Executor worker) {
+        if (author == null || author.avatarOwner == null) return null;
+        // ClientAssetRepository.java:313-341 and PageImages.java:235-248. The same model id may have
+        // a new catalog member before this page receives fresh author metadata. Never borrow the old
+        // member's pending work or texture, or retain its connection through a closed page.
+        if (author.avatarImage == null) {
+            if (author.remoteOwner != null && (owner == null || author.remoteOwner.get() != owner)) {
+                releaseAvatar(author);
+                author.resident = null;
+                author.remoteOwner = null;
+            }
+            if (owner == null) return null;
+            if (author.remoteOwner == null) author.remoteOwner = new WeakReference<>(owner);
+        }
+        if (author.avatarAttempted && author.source == null && author.prepared == null) return author.avatar;
+        try {
+            if (!author.avatarAttempted) {
+                Metadata current = get(author.avatarOwner);
+                if (current == null || !current.authors.contains(author)) return null;
+                author.avatarAttempted = true;
+                var resident = author.resident == null ? null : author.resident.get();
+                if (resident != null) return publish(author, resident);
+                // ClientAssetRepository.java:218-226,313-337. Only a detached MXC image needs an
+                // acquisition. Use the original manifest position, even when earlier names were blank.
+                author.source = author.avatarImage != null ? CompletableFuture.completedFuture(author.avatarImage)
+                    : acquire.request(author.avatarOwner, MxcPresentation.Kind.AUTHOR_AVATAR, author.avatarIndex());
+                if (author.source == null) return null;
+            }
+            if (author.source != null) {
+                if (!author.source.isDone()) return null;
+                var image = author.source.getNow(null);
+                author.source = null;
+                if (image == null) return null;
+                author.prepared = CompletableFuture.supplyAsync(() -> prepare(image), worker);
+            }
+            if (!author.prepared.isDone()) return null;
+            var prepared = author.prepared;
+            author.prepared = null;
+            var pixels = prepared.getNow(null);
+            if (pixels != null) return publish(author, new OuterFileTexture(pixels));
+        } catch (RuntimeException failure) {
+            author.source = null;
+            author.prepared = null;
+            ysmu.LOG.warn("Failed to load avatar {} of model {}", author.avatarIndex(), author.avatarOwner, failure);
+        }
+        return null;
+    }
+
+    // ResidentImages.java:230-257. Raw RGBA/ZTX also need their source format and dimensions.
+    private static BufferedImage prepare(RawImage source) {
+        try {
+            return OuterFileTexture.decode(ModelImageConverter.presentationPng(source));
+        } catch (IOException failure) {
+            throw new CompletionException(failure);
+        }
+    }
+
+    // ResidentImages.java:119-143,194-203. Borrow the manager's generated id and reuse a resident
+    // during the 1.7.10 delayed release window, without retaining its decoded pixels in the catalog.
+    private static ResourceLocation publish(Author author, OuterFileTexture texture) {
+        author.holder = CustomTextureManager.register(texture);
+        author.resident = new WeakReference<>(texture);
+        author.avatar = author.holder.id();
+        return author.avatar;
+    }
+
+    /** PageImages.java:123-151,329-342. Retire both the batch's source and its dependent decode. */
+    public static void releaseAvatar(Author author) {
+        if (author.source != null) author.source.cancel(false);
+        author.source = null;
+        if (author.prepared != null) author.prepared.cancel(false);
+        author.prepared = null;
+        if (author.holder != null) {
+            var texture = author.resident.get();
+            if (texture != null) CustomTextureManager.release(texture);
+            author.holder = null;
+        }
+        author.avatar = null;
+        author.avatarAttempted = false;
+        author.avatarDisplayed = false;
     }
 
     /** Metadata for a model, or {@code null} when the client never received any. */
@@ -230,15 +385,15 @@ public final class ClientModelMetadataRegistry {
         Metadata metadata = metadata(modelId);
         metadata.languageFiles.clear();
         for (Map.Entry<String, Map<String, String>> entry : files.entrySet()) {
-            if (entry.getKey() == null || entry.getValue() == null || entry.getValue()
-                .isEmpty()) {
+            if (entry.getKey() == null || entry.getValue() == null
+                || entry.getValue()
+                    .isEmpty()) {
                 continue;
             }
-            metadata.languageFiles.put(
-                entry.getKey(),
-                Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
+            metadata.languageFiles
+                .put(entry.getKey(), Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
         }
-        version++;
+        metadata.revision = ++version;
     }
 
     /**
@@ -255,35 +410,37 @@ public final class ClientModelMetadataRegistry {
 
     /** Lower-cases a locale code and folds {@code '-'} to {@code '_'} (see {@link #currentLocale()}). */
     static String normalizeLocale(@Nullable String locale) {
-        return locale == null ? "" : locale.toLowerCase(Locale.ROOT)
-            .replace('-', '_');
+        return locale == null ? ""
+            : locale.toLowerCase(Locale.ROOT)
+                .replace('-', '_');
     }
 
     /**
      * The name to draw for a model: the pack's own localized {@code metadata.name} for the running locale, else the
      * name the model's geometry declares, else the caller's leaf name.
      * <p>
-     * That is upstream's fallback chain: {@code ModelInfoView.translateOr:91-93} returns the caller's default when
-     * neither the requested locale nor {@code en_us} declares the key, and the port's default for the name is the
-     * geometry's {@code extra_info} name followed by the leaf name - the order the three name-drawing sites already
-     * used before they consulted a language table at all.
+     * ModelInfoView.java:96-108 resolves the model's declared name when the selected table lacks the key.
+     * PlayerModelScreen.java:448-455 substitutes the path leaf if that result is blank.
      *
-     * @param locale the running locale, as produced by {@link #currentLocale()}. It is passed in rather than read
-     *               here so the resolution rule is testable without a Minecraft instance.
+     * @param locale   the running locale, as produced by {@link #currentLocale()}. It is passed in rather than read
+     *                 here so the resolution rule is testable without a Minecraft instance.
      * @param leafName the last resort, normally the model's file name
      */
     public static String displayName(ResourceLocation modelId, String locale, String leafName) {
         Metadata metadata = get(modelId);
         if (metadata != null) {
-            String localized = metadata.localized("metadata.name", locale);
-            if (isNotBlank(localized)) {
-                return localized;
-            }
-            if (isNotBlank(metadata.name)) {
-                return metadata.name;
-            }
+            String name = metadata.localizedOr("metadata.name", locale, metadata.name);
+            if (isNotBlank(name)) return name;
         }
         return leafName == null ? "" : leafName;
+    }
+
+    /** RawModelAssembler.java:287-298,719-735 uses the basename without the port's image extension. */
+    public static String textureName(ResourceLocation texture) {
+        String name = ModelIdUtil.getSubNameFromId(texture);
+        if (name == null || name.isEmpty()) name = texture.getResourcePath();
+        int extension = name.lastIndexOf('.');
+        return extension >= 0 ? name.substring(0, extension) : name;
     }
 
     /** Bumped on every change, so an open GUI can refresh instead of polling. */
@@ -291,102 +448,18 @@ public final class ClientModelMetadataRegistry {
         return version;
     }
 
+    private static void releaseAvatars(Metadata metadata) {
+        for (Author author : metadata.authors) releaseAvatar(author);
+    }
+
     public static void clear() {
-        // Release the avatars before dropping the metadata that names them: the platform's texture map keeps every
-        // registered texture reachable, so a dropped ResourceLocation releases neither the GL texture nor the decoded
-        // image. See AVATARS.
-        for (AvatarTexture avatar : AVATARS.values()) {
-            CustomTextureManager.release(avatar.texture);
-        }
-        AVATARS.clear();
+        for (Metadata metadata : METADATA.values()) releaseAvatars(metadata);
         METADATA.clear();
         version++;
     }
 
     private static Metadata metadata(ResourceLocation modelId) {
         return METADATA.computeIfAbsent(modelId, key -> new Metadata());
-    }
-
-    private static ResourceLocation uploadAvatar(ResourceLocation modelId, int index, RawYsmModel.RawImage image) {
-        if (image == null || image.data == null || image.data.length == 0) {
-            return null;
-        }
-        if (!isDecodable(image.data)) {
-            // TextureManager logs a full stack trace for every texture it cannot read, and the Wine Fox pack alone
-            // ships 23 AVIF and 3 WebP avatars, so this would be one stack per author. The JRE has no reader for
-            // either format and no decoder is bundled, so the avatar is skipped - the author tile then draws its
-            // placeholder - and the reason is reported once per format instead of once per avatar.
-            int format = YSMFolderDeserializer.detectFormat(image.data);
-            if (WARNED_AVATAR_FORMATS.add(format)) {
-                ysmu.LOG.warn(
-                    "Author avatars in {} cannot be decoded by this JVM (no ImageIO reader, no decoder bundled);"
-                        + " those avatars are skipped and their tiles show a placeholder",
-                    formatName(format));
-            }
-            return null;
-        }
-        ResourceLocation id = new ResourceLocation(
-            ysmu.MODID,
-            "avatar/" + Integer.toHexString(modelId.getResourcePath()
-                .hashCode()) + "/" + index);
-        try {
-            // A re-registration of the same model replaces the avatar; release the previous registration first so its
-            // GL texture and decoded image do not stay reachable from the platform's texture map (see AVATARS).
-            releaseAvatar(id);
-            // Registered through the mod's own texture manager rather than straight into the platform's map, which is
-            // what gives the avatar an owner whose release frees both the GL copy and the platform's strong reference
-            // to the decoded image. Upstream registers its author avatars the same way
-            // (client/gui/ModelInfoScreen.java:157-159) and releases them on page close (:173); this registry uploads
-            // eagerly at registration instead, so clear() is its release point.
-            OuterFileTexture texture = new OuterFileTexture(image.data);
-            AVATARS.put(id, new AvatarTexture(texture, CustomTextureManager.register(texture, id)));
-            return id;
-        } catch (RuntimeException e) {
-            ysmu.LOG.warn("Failed to upload author avatar {} of model {}", index, modelId, e);
-            return null;
-        }
-    }
-
-    /**
-     * Starts the delayed release of one published avatar and forgets it; a {@code null} or never-published id is a
-     * no-op. Client thread only, like the rest of this registry.
-     */
-    private static void releaseAvatar(@Nullable ResourceLocation id) {
-        if (id == null) {
-            return;
-        }
-        AvatarTexture avatar = AVATARS.remove(id);
-        if (avatar != null) {
-            CustomTextureManager.release(avatar.texture);
-        }
-    }
-
-    /** Whether this JVM has an {@code ImageIO} reader for the payload; only the header is examined. */
-    private static boolean isDecodable(byte[] data) {
-        try (ImageInputStream input = ImageIO.createImageInputStream(new ByteArrayInputStream(data))) {
-            return input != null && ImageIO.getImageReaders(input)
-                .hasNext();
-        } catch (IOException e) {
-            return false;
-        }
-    }
-
-    /** Format names for the warning, matching {@code YSMFolderDeserializer.detectFormat}. */
-    private static String formatName(int format) {
-        switch (format) {
-            case 1:
-                return "BMP";
-            case 2:
-                return "PNG";
-            case 3:
-                return "JPEG";
-            case 4:
-                return "WebP";
-            case 5:
-                return "AVIF/HEIF";
-            default:
-                return "an unknown format";
-        }
     }
 
     private static boolean isNotBlank(String value) {

@@ -1,0 +1,184 @@
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.HexFormat
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.Opcodes
+import org.objectweb.asm.tree.ClassNode
+import org.objectweb.asm.tree.MethodInsnNode
+import org.objectweb.asm.tree.VarInsnNode
+
+buildscript {
+    dependencies {
+        classpath files('libs/asm-9.9.1.jar', 'libs/asm-tree-9.9.1.jar')
+    }
+}
+
+// 9f11443 gradle/expression-compatibility.gradle:1-52. The port's own host inputs form its ABI.
+def compatibilityRoot = projectDir.absolutePath
+def compatibilityOutput = layout.buildDirectory.dir('generated/sources/expressionCompatibility/java')
+def generateExpressionCompatibility = tasks.register('generateExpressionCompatibility') {
+    inputs.files(fileTree('.') {
+        include 'build.gradle.kts', 'dependencies.gradle', 'gradle/declarations.gradle'
+        include 'src/main/java/com/fox/ysmu/api/annotation/**', 'src/main/java/com/fox/ysmu/api/molang/**'
+        include 'src/main/java/com/fox/ysmu/expression/**', 'src/main/java/com/fox/ysmu/compatibility/AbiVersion.java'
+        include 'src/main/java/com/fox/ysmu/api/internal/MolangDefaultValues.java'
+        include 'src/main/java/com/fox/ysmu/api/internal/processor/UnifiedDeclarationProcessor.java'
+        include 'src/main/java/com/fox/ysmu/client/entity/AnimatableEntity.java'
+        include 'src/main/java/com/fox/ysmu/model/resource/client/ModelRenderTarget.java'
+        include 'src/main/java/software/bernie/geckolib3/core/controller/**'
+        include 'src/main/java/software/bernie/geckolib3/core/molang/MolangParser.java'
+    }).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(compatibilityOutput)
+    doLast { task ->
+        def root = Path.of(compatibilityRoot)
+        def entries = task.inputs.files.files.collect { source ->
+            def name = root.relativize(source.toPath()).toString().replace('\\', '/')
+            def text = source.getText('UTF-8').replace('\r\n', '\n').replace('\r', '\n')
+            [name, text]
+        }.sort { a, b -> a[0] <=> b[0] }
+        def digest = MessageDigest.getInstance('SHA-256')
+        def field = { String value ->
+            byte[] bytes = value.getBytes(StandardCharsets.UTF_8)
+            digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array())
+            digest.update(bytes)
+        }
+        field('ysm:expression-compatibility-content')
+        digest.update(ByteBuffer.allocate(4).putInt(entries.size()).array())
+        entries.each { entry -> field(entry[0]); field(entry[1]) }
+        def hash = HexFormat.of().formatHex(digest.digest())
+        def output = new File(task.outputs.files.singleFile,
+                'com/fox/ysmu/expression/host/HostCompatibility.java')
+        output.parentFile.mkdirs()
+        output.setText("package com.fox.ysmu.expression.host;\n" +
+                "public final class HostCompatibility {\n" +
+                "    public static final String SHA256 = \"${hash}\";\n" +
+                "    private HostCompatibility() {}\n}\n", 'UTF-8')
+    }
+}
+sourceSets.main.java.srcDir(generateExpressionCompatibility)
+tasks.named('compileJava') { dependsOn generateExpressionCompatibility }
+tasks.matching { it.name == 'sourcesJar' }.configureEach { dependsOn generateExpressionCompatibility }
+
+// gradle/declaration.gradle:10-29,52-62. A consumer's processor path does not contain Forge ASM.
+// Use the existing Shadow plugin for the private copy and never relocate the ASM exposed by mixin interfaces.
+configurations {
+    processorAsm {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+}
+def releaseShadow = tasks.named('shadowJar')
+def shadowType = releaseShadow.get().class.classLoader.loadClass('com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar')
+def processorAsmJar = tasks.register('relocateProcessorAsm', shadowType) {
+    group = 'build setup'
+    configurations = [project.configurations.processorAsm]
+    archiveFileName = 'ysmu-processor-asm.jar'
+    destinationDirectory = layout.buildDirectory.dir('processor-libs')
+    exclude 'META-INF/versions/**', 'module-info.class'
+    relocate 'org.objectweb.asm', 'com.fox.ysmu.api.internal.processor.asm'
+}
+dependencies {
+    // The port's compiler runs on JDK 25. Checker discovery may encounter major-version 69 classes.
+    processorAsm files('libs/asm-9.9.1.jar', 'libs/asm-tree-9.9.1.jar')
+    compileOnly files(processorAsmJar.flatMap { it.archiveFile })
+}
+releaseShadow.configure {
+    dependsOn processorAsmJar
+    from(processorAsmJar.flatMap { it.archiveFile }.map { project.zipTree(it.asFile) }) {
+        include 'com/fox/ysmu/api/internal/processor/asm/**'
+    }
+}
+
+def main = sourceSets.main
+def modJar = fileTree(layout.buildDirectory.dir('libs')) { include "*-${project.version}.jar" }
+// The fixture Entity runs in the MCP-named development game. Its actual callbacks must use the matching
+// shaded development artifact. The annotation processor and standalone compatibility probes use the release JAR.
+def mcpJar = fileTree(layout.buildDirectory.dir('libs')) { include "*-${project.version}-dev.jar" }
+def platform = layout.buildDirectory.dir('extension-review/platform')
+def fixtures = layout.buildDirectory.dir('extension-review/classes')
+def reviewClasses = layout.buildDirectory.dir('port-review-classes')
+def compilePlatform = tasks.register('compileExtensionPlatform', JavaCompile) {
+    source = fileTree('tools/extension-review/platform') { include '**/*.java' }
+    destinationDirectory = platform
+    classpath = files()
+    options.release = 17
+    options.compilerArgs += ['-proc:none']
+    options.encoding = 'UTF-8'
+}
+def compileExtensions = tasks.register('compileExtensionReview', JavaCompile) {
+    dependsOn 'assemble', 'compilePortReview'
+    source = fileTree('tools/extension-review/src') { include '**/*.java' }
+    destinationDirectory = fixtures
+    classpath = files(modJar, reviewClasses, main.compileClasspath)
+    options.incremental = false
+    options.annotationProcessorPath = files(modJar)
+    options.release = 17
+    options.compilerArgs += ['-proc:full', '-Aysm.compat.moduleId=ysmu-extension-review']
+    options.encoding = 'UTF-8'
+}
+def extensionChecks = [
+    declarationProbe: 'review.molang.DeclarationProbe',
+    compatibilityProbe: 'review.extension.CompatibilityProbe',
+    providerProbe: 'com.fox.ysmu.expression.host.ProviderProbe'
+]
+extensionChecks.each { probeName, entry ->
+    tasks.register(probeName, JavaExec) {
+        group = 'verification'
+        dependsOn compileExtensions, compilePlatform
+        def runtimeMod = probeName == 'providerProbe' ? mcpJar : modJar
+        classpath = files(fixtures, runtimeMod, reviewClasses, main.compileClasspath, main.runtimeClasspath)
+        mainClass.set(entry)
+        if (probeName == 'compatibilityProbe') args platform.get().asFile.absolutePath
+    }
+}
+tasks.register('extensionReviewCheck') {
+    group = 'verification'
+    dependsOn extensionChecks.keySet(), 'providerLifecycleCheck'
+}
+
+// Semaweave 60f664f6 ExpressionRegistry.Builder.requirePublicAndExported:594 calls Module.isExported,
+// which the 2.0.1 base-class stubs do not implement. Keep the public/enclosing-class and module checks.
+// Only the downgraded class uses this bridge. Versioned entries keep the engine's original implementation.
+tasks.named('downgradeJar').configure {
+    doLast { task ->
+        def artifact = task.archiveFile.get().asFile
+        def owner = 'com/fox/ysmu/expression/host/ModuleExports'
+        def base = 'com/fox/ysmu/shadow/dev/semaweave/registry/ExpressionRegistry$Builder.class'
+        FileSystems.newFileSystem(artifact.toPath(), [:]).withCloseable { fileSystem ->
+            def path = fileSystem.getPath('/' + base)
+            def stamp = Files.getLastModifiedTime(path)
+            def reader = new ClassReader(Files.readAllBytes(path))
+            def type = new ClassNode()
+            reader.accept(type, 0)
+            def method = type.methods.find { it.name == 'requirePublicAndExported' && it.desc == '(Ljava/lang/Class;)V' }
+            if (!method) throw new GradleException('Review updated Semaweave module visibility check')
+            def calls = method.instructions.toArray().findAll { insn ->
+                insn instanceof MethodInsnNode && insn.name == 'isExported' &&
+                    insn.owner == 'xyz/wagyourtail/jvmdg/j9/stub/java_base/J_L_Module' &&
+                    insn.desc == '(Ljava/lang/String;)Z'
+            }
+            if (calls.size() != 1) throw new GradleException('Review changed Java 8 Module.isExported lowering')
+            def call = calls.first()
+            def packageName = call.previous
+            def loadType = packageName.previous
+            def loadModule = loadType.previous
+            if (!(packageName instanceof MethodInsnNode) || packageName.name != 'getPackageName' ||
+                !(loadType instanceof VarInsnNode) || loadType.opcode != Opcodes.ALOAD || loadType.var != 0 ||
+                !(loadModule instanceof VarInsnNode) || loadModule.opcode != Opcodes.ALOAD || loadModule.var != 1)
+                throw new GradleException('Unexpected module visibility operand layout')
+            // Preserve the package argument and stack height. Supply the actual class in place of the stub module.
+            loadModule.var = 0
+            method.instructions.set(call, new MethodInsnNode(Opcodes.INVOKESTATIC, owner, 'isExported',
+                '(Ljava/lang/Class;Ljava/lang/String;)Z', false))
+            def writer = new ClassWriter(0)
+            type.accept(writer)
+            Files.write(path, writer.toByteArray())
+            Files.setLastModifiedTime(path, stamp)
+        }
+    }
+}

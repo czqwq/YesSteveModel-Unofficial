@@ -12,7 +12,8 @@ import com.fox.ysmu.compat.ServerUtilitiesCompat;
  * 把 {@code /ysm} 的 15 个子命令节点塞进 ServerUtilities rank GUI 的“命令”权限组 —— 这是
  * {@code compat/ServerUtilitiesCompat} 那些节点的<b>图形入口</b>（类注释“rank GUI 可见性”一节）。
  *
- * <p><b>为什么需要注入。</b>ServerUtilities 的 rank GUI 有两个权限来源：通用列表
+ * <p>
+ * <b>为什么需要注入。</b>ServerUtilities 的 rank GUI 有两个权限来源：通用列表
  * （{@code PermissionAPI.getRegisteredNodes()}，{@code net/MessageRanks.java:115-135}）和命令组
  * （{@code CommandUtils.getPermissionCommands()}，{@code net/MessageRanks.java:138-156}）。本仓注册的节点名都以
  * {@code command.} 开头，通用列表在 {@code MessageRanks.java:120} 用
@@ -21,9 +22,11 @@ import com.fox.ysmu.compat.ServerUtilitiesCompat;
  * {@code CommandBase}，子命令不是命令对象。两者都不覆盖 → 15 个节点只出现在 {@code /dump permissions} 与
  * {@code /ranks set_permission} 的补全里，GUI 里看不到。ServerUtilities 没有“追加自定义节点到命令组”的公开钩子
  * （{@code ServerUtilitiesPermissions.earlyPermissions} 只喂 {@code registerNode}，最终还是被 {@code :120} 跳过），
- * 所以只能注入它自己组装命令组的那个方法。</p>
+ * 所以只能注入它自己组装命令组的那个方法。
+ * </p>
  *
- * <p><b>注入点。</b>{@code serverutils.net.MessageRanks#writeData(DataOut)}（{@code net/MessageRanks.java:165-170}）
+ * <p>
+ * <b>注入点。</b>{@code serverutils.net.MessageRanks#writeData(DataOut)}（{@code net/MessageRanks.java:165-170}）
  * 的 HEAD。这个方法是服务器把这个 GUI 数据包序列化出去的唯一入口
  * （{@code lib/net/MessageBase.java:15-17} 的 {@code toBytes} 调它），此时
  * {@code MessageRanks.commandPermissions}（{@code :52} 的 {@code private static ConfigGroup}）已经建好，
@@ -31,11 +34,14 @@ import com.fox.ysmu.compat.ServerUtilitiesCompat;
  * （{@code :54} 的无参重载在<b>客户端</b>反序列化时也跑），而 {@code writeData} 只会在服务器这一侧执行 ——
  * 客户端不该往自己收到的那份组里加节点（服务端没装 YSMU 时那会造出 15 个点了也没用的条目）。
  * 追加动作本身全部在 {@link ServerUtilitiesCompat#appendRankGuiCommandNodes()} 里，用反射完成：本类没有
- * {@code @Shadow}、没有 {@code serverutils.*} 的类型，所以 ServerUtilities 缺席时本类照样能加载。</p>
+ * {@code @Shadow}、没有 {@code serverutils.*} 的类型，所以 ServerUtilities 缺席时本类照样能加载。
+ * </p>
  *
- * <p><b>ServerUtilities 缺席时（交付要求的一部分）。</b>本类用 {@link Pseudo} +
+ * <p>
+ * <b>ServerUtilities 缺席时（交付要求的一部分）。</b>本类用 {@link Pseudo} +
  * {@code @Mixin(targets = "serverutils.net.MessageRanks")}（字符串目标，编译期不需要那个类），
- * 所以：</p>
+ * 所以：
+ * </p>
  * <ul>
  * <li><b>编译期</b>：{@code @Pseudo} 让注解处理器把目标当作 simulated handle 处理
  * （{@code org/spongepowered/tools/obfuscation/AnnotatedMixin.java:230-241}：virtual 时走
@@ -65,15 +71,18 @@ import com.fox.ysmu.compat.ServerUtilitiesCompat;
  * 但那需要改 {@code gradle.properties} 的 {@code mixinPlugin}（构建级改动，需 Lead 裁决，本任务未做）。</li>
  * </ul>
  *
- * <p><b>ServerUtilities 改了形状时。</b>注入点用方法名 {@code writeData} 定位（它是
+ * <p>
+ * <b>ServerUtilities 改了形状时。</b>注入点用方法名 {@code writeData} 定位（它是
  * {@code MessageBase#writeData} 的覆写，名字被 ServerUtilities 自己的类层次钉住），并声明 {@code require = 0}
  * （{@code InjectionInfo.parseRequirements:400-405}：{@code require = 0} 表示“不要求命中数”，
  * 于是选择器一条也匹配不上时不会抛 {@code InjectionError}，见 {@code :529-533}）。类名或字段/方法名变了则
  * {@link ServerUtilitiesCompat#appendRankGuiCommandNodes()} 的反射解析失败，只告警一次并放弃这个 GUI 入口，
  * 已注册的节点与命令判定完全不受影响（那条路径是 {@code ServerUtilitiesCompat.Api}，与这里分开解析）。
- * {@code remap = false}：ServerUtilities 的类从不混淆，注入的 {@code writeData} 也没有 refmap 需求。</p>
+ * {@code remap = false}：ServerUtilities 的类从不混淆，注入的 {@code writeData} 也没有 refmap 需求。
+ * </p>
  *
- * <p><b>版本基准。</b>被注入的 {@code MessageRanks} 与另外 12 个被引用的 ServerUtilities 类在两个版本里
+ * <p>
+ * <b>版本基准。</b>被注入的 {@code MessageRanks} 与另外 12 个被引用的 ServerUtilities 类在两个版本里
  * <b>字节相同</b>（SHA-256 逐个比对过）：本仓的参考快照 {@code tmp/ServerUtilities-master}，与 GTNH 2.9.0 清单
  * 钉住的 <b>ServerUtilities 2.4.22</b>（{@code build/elytra_conventions/2.9.0.json}，来源
  * {@code ServerUtilities-2.4.22-sources.jar}，gradle 缓存里就有）。所以本文引用的每一个
@@ -82,7 +91,8 @@ import com.fox.ysmu.compat.ServerUtilitiesCompat;
  * 因此 dev {@code runClient}/{@code runServer} 会真的解析到目标、这个 mixin 会真的应用 —— 也就是说 dev 跑起来
  * 验证的是“装了 ServerUtilities”这一支；<b>缺席那一支只能在生产服务器上体现</b>，上面的证明来自读 Mixin 实现，
  * 不是来自某次 dev 启动。编译期仍然看不到 {@code serverutils.*}（本类一个类型都没引用），这条约束由
- * {@code @Pseudo} + 字符串目标 + 反射保证，与运行期依赖无关。</p>
+ * {@code @Pseudo} + 字符串目标 + 反射保证，与运行期依赖无关。
+ * </p>
  */
 @Pseudo
 @Mixin(targets = "serverutils.net.MessageRanks", remap = false)

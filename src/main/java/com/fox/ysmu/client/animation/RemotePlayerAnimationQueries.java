@@ -42,7 +42,8 @@ public final class RemotePlayerAnimationQueries {
 
         float renderTick = player.ticksExisted + animationEvent.getPartialTick();
         State state = STATES.computeIfAbsent(id, ignored -> new State());
-        return state.update(renderTick, clampHeadYaw(rawHeadYaw), clampGroundSpeed(groundSpeed), clampYawSpeed(yawSpeed));
+        return state
+            .update(renderTick, clampHeadYaw(rawHeadYaw), clampGroundSpeed(groundSpeed), clampYawSpeed(yawSpeed));
     }
 
     public static void clear() {

@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -12,8 +10,6 @@
  * limitations under the License.
  */
 package rip.ysm.zstd;
-
-import java.util.Arrays;
 
 import static rip.ysm.zstd.BitInputStream.isEndOfStream;
 import static rip.ysm.zstd.BitInputStream.peekBitsFast;
@@ -23,9 +19,11 @@ import static rip.ysm.zstd.UnsafeUtil.UNSAFE;
 import static rip.ysm.zstd.Util.isPowerOf2;
 import static rip.ysm.zstd.Util.verify;
 
+import java.util.Arrays;
+
 @SuppressWarnings("removal")
-class Huffman
-{
+class Huffman {
+
     public static final int MAX_SYMBOL = 255;
     public static final int MAX_SYMBOL_COUNT = MAX_SYMBOL + 1;
 
@@ -45,13 +43,11 @@ class Huffman
     private final FseTableReader reader = new FseTableReader();
     private final FiniteStateEntropy.Table fseTable = new FiniteStateEntropy.Table(MAX_FSE_TABLE_LOG);
 
-    public boolean isLoaded()
-    {
+    public boolean isLoaded() {
         return tableLog != -1;
     }
 
-    public int readTable(final Object inputBase, final long inputAddress, final int size)
-    {
+    public int readTable(final Object inputBase, final long inputAddress, final int size) {
         Arrays.fill(ranks, 0);
         long input = inputAddress;
 
@@ -72,19 +68,19 @@ class Huffman
                 weights[i] = (byte) (value >>> 4);
                 weights[i + 1] = (byte) (value & 0b1111);
             }
-        }
-        else {
+        } else {
             verify(inputSize + 1 <= size, input, "Not enough input bytes");
 
             long inputLimit = input + inputSize;
-            input += reader.readFseTable(fseTable, inputBase, input, inputLimit, FiniteStateEntropy.MAX_SYMBOL, MAX_FSE_TABLE_LOG);
+            input += reader
+                .readFseTable(fseTable, inputBase, input, inputLimit, FiniteStateEntropy.MAX_SYMBOL, MAX_FSE_TABLE_LOG);
             outputSize = FiniteStateEntropy.decompress(fseTable, inputBase, input, inputLimit, weights);
         }
 
         int totalWeight = 0;
         for (int i = 0; i < outputSize; i++) {
             ranks[weights[i]]++;
-            totalWeight += (1 << weights[i]) >> 1;   // TODO same as 1 << (weights[n] - 1)?
+            totalWeight += (1 << weights[i]) >> 1; // TODO same as 1 << (weights[n] - 1)?
         }
         verify(totalWeight != 0, input, "Input is corrupted");
 
@@ -112,7 +108,7 @@ class Huffman
 
         for (int n = 0; n < numberOfSymbols; n++) {
             int weight = weights[n];
-            int length = (1 << weight) >> 1;  // TODO: 1 << (weight - 1) ??
+            int length = (1 << weight) >> 1; // TODO: 1 << (weight - 1) ??
 
             byte symbol = (byte) n;
             byte numberOfBits = (byte) (tableLog + 1 - weight);
@@ -128,8 +124,8 @@ class Huffman
         return inputSize + 1;
     }
 
-    public void decodeSingleStream(final Object inputBase, final long inputAddress, final long inputLimit, final Object outputBase, final long outputAddress, final long outputLimit)
-    {
+    public void decodeSingleStream(final Object inputBase, final long inputAddress, final long inputLimit,
+        final Object outputBase, final long outputAddress, final long outputLimit) {
         BitInputStream.Initializer initializer = new BitInputStream.Initializer(inputBase, inputAddress, inputLimit);
         initializer.initialize();
 
@@ -144,9 +140,9 @@ class Huffman
         // 4 symbols at a time
         long output = outputAddress;
         long fastOutputLimit = outputLimit - 4;
+        BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, inputAddress);
         while (output < fastOutputLimit) {
-            BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, inputAddress, currentAddress, bits, bitsConsumed);
-            boolean done = loader.load();
+            boolean done = loader.load(currentAddress, bits, bitsConsumed);
             bits = loader.getBits();
             bitsConsumed = loader.getBitsConsumed();
             currentAddress = loader.getCurrentAddress();
@@ -161,11 +157,11 @@ class Huffman
             output += SIZE_OF_INT;
         }
 
-        decodeTail(inputBase, inputAddress, currentAddress, bitsConsumed, bits, outputBase, output, outputLimit);
+        decodeTail(loader, inputAddress, currentAddress, bitsConsumed, bits, outputBase, output, outputLimit);
     }
 
-    public void decode4Streams(final Object inputBase, final long inputAddress, final long inputLimit, final Object outputBase, final long outputAddress, final long outputLimit)
-    {
+    public void decode4Streams(final Object inputBase, final long inputAddress, final long inputLimit,
+        final Object outputBase, final long outputAddress, final long outputLimit) {
         verify(inputLimit - inputAddress >= 10, inputAddress, "Input is corrupted"); // jump table + 1 byte per stream
 
         long start1 = inputAddress + 3 * SIZE_OF_SHORT; // for the shorts we read below
@@ -215,90 +211,236 @@ class Huffman
         byte[] numbersOfBits = this.numbersOfBits;
         byte[] symbols = this.symbols;
 
+        BitInputStream.Loader loader1 = new BitInputStream.Loader(inputBase, start1);
+        BitInputStream.Loader loader2 = new BitInputStream.Loader(inputBase, start2);
+        BitInputStream.Loader loader3 = new BitInputStream.Loader(inputBase, start3);
+        BitInputStream.Loader loader4 = new BitInputStream.Loader(inputBase, start4);
         while (output4 < fastOutputLimit) {
-            stream1bitsConsumed = decodeSymbol(outputBase, output1, stream1bits, stream1bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream2bitsConsumed = decodeSymbol(outputBase, output2, stream2bits, stream2bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream3bitsConsumed = decodeSymbol(outputBase, output3, stream3bits, stream3bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream4bitsConsumed = decodeSymbol(outputBase, output4, stream4bits, stream4bitsConsumed, tableLog, numbersOfBits, symbols);
+            stream1bitsConsumed = decodeSymbol(
+                outputBase,
+                output1,
+                stream1bits,
+                stream1bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream2bitsConsumed = decodeSymbol(
+                outputBase,
+                output2,
+                stream2bits,
+                stream2bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream3bitsConsumed = decodeSymbol(
+                outputBase,
+                output3,
+                stream3bits,
+                stream3bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream4bitsConsumed = decodeSymbol(
+                outputBase,
+                output4,
+                stream4bits,
+                stream4bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
 
-            stream1bitsConsumed = decodeSymbol(outputBase, output1 + 1, stream1bits, stream1bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream2bitsConsumed = decodeSymbol(outputBase, output2 + 1, stream2bits, stream2bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream3bitsConsumed = decodeSymbol(outputBase, output3 + 1, stream3bits, stream3bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream4bitsConsumed = decodeSymbol(outputBase, output4 + 1, stream4bits, stream4bitsConsumed, tableLog, numbersOfBits, symbols);
+            stream1bitsConsumed = decodeSymbol(
+                outputBase,
+                output1 + 1,
+                stream1bits,
+                stream1bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream2bitsConsumed = decodeSymbol(
+                outputBase,
+                output2 + 1,
+                stream2bits,
+                stream2bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream3bitsConsumed = decodeSymbol(
+                outputBase,
+                output3 + 1,
+                stream3bits,
+                stream3bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream4bitsConsumed = decodeSymbol(
+                outputBase,
+                output4 + 1,
+                stream4bits,
+                stream4bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
 
-            stream1bitsConsumed = decodeSymbol(outputBase, output1 + 2, stream1bits, stream1bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream2bitsConsumed = decodeSymbol(outputBase, output2 + 2, stream2bits, stream2bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream3bitsConsumed = decodeSymbol(outputBase, output3 + 2, stream3bits, stream3bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream4bitsConsumed = decodeSymbol(outputBase, output4 + 2, stream4bits, stream4bitsConsumed, tableLog, numbersOfBits, symbols);
+            stream1bitsConsumed = decodeSymbol(
+                outputBase,
+                output1 + 2,
+                stream1bits,
+                stream1bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream2bitsConsumed = decodeSymbol(
+                outputBase,
+                output2 + 2,
+                stream2bits,
+                stream2bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream3bitsConsumed = decodeSymbol(
+                outputBase,
+                output3 + 2,
+                stream3bits,
+                stream3bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream4bitsConsumed = decodeSymbol(
+                outputBase,
+                output4 + 2,
+                stream4bits,
+                stream4bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
 
-            stream1bitsConsumed = decodeSymbol(outputBase, output1 + 3, stream1bits, stream1bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream2bitsConsumed = decodeSymbol(outputBase, output2 + 3, stream2bits, stream2bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream3bitsConsumed = decodeSymbol(outputBase, output3 + 3, stream3bits, stream3bitsConsumed, tableLog, numbersOfBits, symbols);
-            stream4bitsConsumed = decodeSymbol(outputBase, output4 + 3, stream4bits, stream4bitsConsumed, tableLog, numbersOfBits, symbols);
+            stream1bitsConsumed = decodeSymbol(
+                outputBase,
+                output1 + 3,
+                stream1bits,
+                stream1bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream2bitsConsumed = decodeSymbol(
+                outputBase,
+                output2 + 3,
+                stream2bits,
+                stream2bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream3bitsConsumed = decodeSymbol(
+                outputBase,
+                output3 + 3,
+                stream3bits,
+                stream3bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
+            stream4bitsConsumed = decodeSymbol(
+                outputBase,
+                output4 + 3,
+                stream4bits,
+                stream4bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
 
             output1 += SIZE_OF_INT;
             output2 += SIZE_OF_INT;
             output3 += SIZE_OF_INT;
             output4 += SIZE_OF_INT;
 
-            BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, start1, stream1currentAddress, stream1bits, stream1bitsConsumed);
-            boolean done = loader.load();
-            stream1bitsConsumed = loader.getBitsConsumed();
-            stream1bits = loader.getBits();
-            stream1currentAddress = loader.getCurrentAddress();
+            boolean done = loader1.load(stream1currentAddress, stream1bits, stream1bitsConsumed);
+            stream1bitsConsumed = loader1.getBitsConsumed();
+            stream1bits = loader1.getBits();
+            stream1currentAddress = loader1.getCurrentAddress();
 
             if (done) {
                 break;
             }
 
-            loader = new BitInputStream.Loader(inputBase, start2, stream2currentAddress, stream2bits, stream2bitsConsumed);
-            done = loader.load();
-            stream2bitsConsumed = loader.getBitsConsumed();
-            stream2bits = loader.getBits();
-            stream2currentAddress = loader.getCurrentAddress();
+            done = loader2.load(stream2currentAddress, stream2bits, stream2bitsConsumed);
+            stream2bitsConsumed = loader2.getBitsConsumed();
+            stream2bits = loader2.getBits();
+            stream2currentAddress = loader2.getCurrentAddress();
 
             if (done) {
                 break;
             }
 
-            loader = new BitInputStream.Loader(inputBase, start3, stream3currentAddress, stream3bits, stream3bitsConsumed);
-            done = loader.load();
-            stream3bitsConsumed = loader.getBitsConsumed();
-            stream3bits = loader.getBits();
-            stream3currentAddress = loader.getCurrentAddress();
+            done = loader3.load(stream3currentAddress, stream3bits, stream3bitsConsumed);
+            stream3bitsConsumed = loader3.getBitsConsumed();
+            stream3bits = loader3.getBits();
+            stream3currentAddress = loader3.getCurrentAddress();
             if (done) {
                 break;
             }
 
-            loader = new BitInputStream.Loader(inputBase, start4, stream4currentAddress, stream4bits, stream4bitsConsumed);
-            done = loader.load();
-            stream4bitsConsumed = loader.getBitsConsumed();
-            stream4bits = loader.getBits();
-            stream4currentAddress = loader.getCurrentAddress();
+            done = loader4.load(stream4currentAddress, stream4bits, stream4bitsConsumed);
+            stream4bitsConsumed = loader4.getBitsConsumed();
+            stream4bits = loader4.getBits();
+            stream4currentAddress = loader4.getCurrentAddress();
             if (done) {
                 break;
             }
         }
 
-        verify(output1 <= outputStart2 && output2 <= outputStart3 && output3 <= outputStart4, inputAddress, "Input is corrupted");
+        verify(
+            output1 <= outputStart2 && output2 <= outputStart3 && output3 <= outputStart4,
+            inputAddress,
+            "Input is corrupted");
 
         /// finish streams one by one
-        decodeTail(inputBase, start1, stream1currentAddress, stream1bitsConsumed, stream1bits, outputBase, output1, outputStart2);
-        decodeTail(inputBase, start2, stream2currentAddress, stream2bitsConsumed, stream2bits, outputBase, output2, outputStart3);
-        decodeTail(inputBase, start3, stream3currentAddress, stream3bitsConsumed, stream3bits, outputBase, output3, outputStart4);
-        decodeTail(inputBase, start4, stream4currentAddress, stream4bitsConsumed, stream4bits, outputBase, output4, outputLimit);
+        decodeTail(
+            loader1,
+            start1,
+            stream1currentAddress,
+            stream1bitsConsumed,
+            stream1bits,
+            outputBase,
+            output1,
+            outputStart2);
+        decodeTail(
+            loader2,
+            start2,
+            stream2currentAddress,
+            stream2bitsConsumed,
+            stream2bits,
+            outputBase,
+            output2,
+            outputStart3);
+        decodeTail(
+            loader3,
+            start3,
+            stream3currentAddress,
+            stream3bitsConsumed,
+            stream3bits,
+            outputBase,
+            output3,
+            outputStart4);
+        decodeTail(
+            loader4,
+            start4,
+            stream4currentAddress,
+            stream4bitsConsumed,
+            stream4bits,
+            outputBase,
+            output4,
+            outputLimit);
     }
 
-    private void decodeTail(final Object inputBase, final long startAddress, long currentAddress, int bitsConsumed, long bits, final Object outputBase, long outputAddress, final long outputLimit)
-    {
+    private void decodeTail(BitInputStream.Loader loader, final long startAddress, long currentAddress,
+        int bitsConsumed, long bits, final Object outputBase, long outputAddress, final long outputLimit) {
         int tableLog = this.tableLog;
         byte[] numbersOfBits = this.numbersOfBits;
         byte[] symbols = this.symbols;
 
         // closer to the end
         while (outputAddress < outputLimit) {
-            BitInputStream.Loader loader = new BitInputStream.Loader(inputBase, startAddress, currentAddress, bits, bitsConsumed);
-            boolean done = loader.load();
+            boolean done = loader.load(currentAddress, bits, bitsConsumed);
             bitsConsumed = loader.getBitsConsumed();
             bits = loader.getBits();
             currentAddress = loader.getCurrentAddress();
@@ -306,22 +448,38 @@ class Huffman
                 break;
             }
 
-            bitsConsumed = decodeSymbol(outputBase, outputAddress++, bits, bitsConsumed, tableLog, numbersOfBits, symbols);
+            bitsConsumed = decodeSymbol(
+                outputBase,
+                outputAddress++,
+                bits,
+                bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
         }
 
         // not more data in bit stream, so no need to reload
         while (outputAddress < outputLimit) {
-            bitsConsumed = decodeSymbol(outputBase, outputAddress++, bits, bitsConsumed, tableLog, numbersOfBits, symbols);
+            bitsConsumed = decodeSymbol(
+                outputBase,
+                outputAddress++,
+                bits,
+                bitsConsumed,
+                tableLog,
+                numbersOfBits,
+                symbols);
         }
 
-        verify(isEndOfStream(startAddress, currentAddress, bitsConsumed), startAddress, "Bit stream is not fully consumed");
+        verify(
+            isEndOfStream(startAddress, currentAddress, bitsConsumed),
+            startAddress,
+            "Bit stream is not fully consumed");
     }
 
-    private static int decodeSymbol(Object outputBase, long outputAddress, long bitContainer, int bitsConsumed, int tableLog, byte[] numbersOfBits, byte[] symbols)
-    {
+    private static int decodeSymbol(Object outputBase, long outputAddress, long bitContainer, int bitsConsumed,
+        int tableLog, byte[] numbersOfBits, byte[] symbols) {
         int value = (int) peekBitsFast(bitsConsumed, bitContainer, tableLog);
         UNSAFE.putByte(outputBase, outputAddress, symbols[value]);
         return bitsConsumed + numbersOfBits[value];
     }
 }
-

@@ -7,8 +7,8 @@ import net.minecraft.block.BlockLadder;
 import net.minecraft.block.material.Material;
 import net.minecraft.client.Minecraft;
 import net.minecraft.entity.Entity;
-import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.EntityList;
+import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.MathHelper;
 import net.minecraft.util.MovingObjectPosition;
@@ -23,12 +23,15 @@ import software.bernie.geckolib3.core.molang.MolangStringPool;
  * {@code sky_light}, {@code is_open_air}, {@code eye_in_water}, {@code ladder_facing}, {@code hit_target_id} and
  * {@code hit_target_type}.
  *
- * <p>Every value is upstream's, evaluated against the port's own source for it; the upstream line and the 1.7.10
+ * <p>
+ * Every value is upstream's, evaluated against the port's own source for it; the upstream line and the 1.7.10
  * substitute are named at each method. The frame's entity comes from {@link MolangFrameContext}, so a sub-entity frame
- * (an arrow, a vehicle) answers about itself - which is what upstream's typed {@code entityVar} / {@code livingEntityVar}
+ * (an arrow, a vehicle) answers about itself - which is what upstream's typed {@code entityVar} /
+ * {@code livingEntityVar}
  * bindings do - and an out-of-frame call answers 0 rather than the previous entity's value.
  *
- * <p><b>Strings.</b> Upstream returns a string for {@code dimension_name} and {@code hit_target_id}; this runtime
+ * <p>
+ * <b>Strings.</b> Upstream returns a string for {@code dimension_name} and {@code hit_target_id}; this runtime
  * compares strings as {@link MolangStringPool} ids (see {@code ysm.relative_block_name}), and the parser interns the
  * literal on the other side of a comparison ({@code core/molang/MolangParser.java:963}), so both sides land on the same
  * id. {@code MolangStringPool.EMPTY_ID} is upstream's {@code StringUtils.EMPTY} / {@code ""}.
@@ -57,7 +60,8 @@ public final class YsmWorldQueries {
      * {@code var("dimension_name", ctx -> ctx.level().dimension().location().toString())}, upstream
      * {@code YSMBinding.java:90} - a namespaced dimension id.
      *
-     * <p>1.7.10 has no such identifier: a dimension is an int, and the only names it carries are
+     * <p>
+     * 1.7.10 has no such identifier: a dimension is an int, and the only names it carries are
      * {@code WorldProvider#getDimensionName()}'s translated display string and {@code DimensionManager}'s provider
      * <em>class</em>. The three ids that the modern names denote are therefore answered by name, and a modded dimension
      * answers the empty string rather than an invented id - recorded in this task's report as an open item instead of
@@ -106,7 +110,8 @@ public final class YsmWorldQueries {
      * body at {@code :428-437}: true when the entity's block can see the sky and the motion-blocking heightmap is not
      * above it.
      *
-     * <p>1.7.10's {@code World#canBlockSeeTheSky} is the same question ({@code World.java:835-838} decides it from the
+     * <p>
+     * 1.7.10's {@code World#canBlockSeeTheSky} is the same question ({@code World.java:835-838} decides it from the
      * stored sky light of the block). The heightmap half uses {@code World#getHeightValue} - the 1.7.10
      * {@code WORLD_SURFACE} map, i.e. "first air above the highest non-air block", the same meaning as the modern
      * {@code MOTION_BLOCKING} height {@code getHeightmapPos} returns; the two differ only for blocks that do not block
@@ -155,7 +160,8 @@ public final class YsmWorldQueries {
      * {@code Direction#get2DDataValue()} - "0-3, south-west-north-east" in that class's own words - and 0 when there is
      * no climbable or the block has no facing property.
      *
-     * <p>1.7.10 stores the ladder's facing in the block metadata. {@code BlockLadder#func_149797_b} places the ladder's
+     * <p>
+     * 1.7.10 stores the ladder's facing in the block metadata. {@code BlockLadder#func_149797_b} places the ladder's
      * collision box at the {@code +Z} edge for metadata 2, the {@code -Z} edge for 3, the {@code +X} edge for 4 and the
      * {@code -X} edge for 5, and the modern {@code NORTH_AABB}/{@code SOUTH_AABB}/{@code WEST_AABB}/{@code EAST_AABB}
      * are the same four boxes - so metadata 2/3/4/5 are {@code NORTH}/{@code SOUTH}/{@code WEST}/{@code EAST}, whose
@@ -200,7 +206,8 @@ public final class YsmWorldQueries {
      * {@code localPlayerVar("hit_target_id", YSMBinding::getHitId)}, upstream {@code YSMBinding.java:177} with the body
      * at {@code :209-239}: the registry name of the block or entity the crosshair is on, else the empty string.
      *
-     * <p>The typing is part of the value: upstream binds this against {@code LocalPlayer}, so a frame belonging to
+     * <p>
+     * The typing is part of the value: upstream binds this against {@code LocalPlayer}, so a frame belonging to
      * anybody else (another player, a projectile) answers the empty string rather than the local client's crosshair.
      * 1.7.10's crosshair result is {@code Minecraft#objectMouseOver}; a block is named by
      * {@code Block.blockRegistry} (which is namespaced in 1.7.10, {@code minecraft:ladder}), while a non-player entity

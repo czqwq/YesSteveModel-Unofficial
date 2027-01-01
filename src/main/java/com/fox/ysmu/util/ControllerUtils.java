@@ -68,16 +68,14 @@ public final class ControllerUtils {
 
     /**
      * 具名并行槽位（{@code player.pre_parallel_<非数字后缀>} / {@code player.parallel_<...>}）
-     * 备用池大小的**默认值**。wiki 只定义数字槽位，但官方对非数字后缀也发控制器；池子固定是为了
-     * 不受"模型切换而 {@code registerControllers} 只跑一次"的影响。
+     * 每个并行族的预留数。PlayerControllerOrder 在模型需要时按声明数量扩容。
      * <p>
      * 实际生效的值是 {@code Config.NAMED_PARALLEL_EXTRA_SLOTS}（配置项 {@code NamedParallelExtraSlots}，
      * 本常量只提供默认值）；路由见 {@code OpenYsmPlayerControllerRuntime.routeNamedParallel()}。
      */
     public static final int DEFAULT_NAMED_PARALLEL_EXTRA_SLOTS = 8;
 
-    /** 配置允许的备用池大小上限：池是**每个实体**注册的控制器，不能无限制地加。
-     *  16 = 每族 16 个（两族共 32 个）已经是"具名槽位极端多"的模型才需要的规模。 */
+    /** 配置允许的预留数量上限，模型声明数不受此限。 */
     public static final int MAX_NAMED_PARALLEL_EXTRA_SLOTS = 16;
 
     /**
@@ -93,18 +91,13 @@ public final class ControllerUtils {
      * （如 {@code player.pre_main} 与 {@code player.pre_main_mecha_mgr}）。YSMU 的 GeckoLib
      * 控制器是**按名字固定**注册的，一个槽位只有一个，所以用下面的共享备用池承载后缀控制器。
      */
-    public static final java.util.List<String> OPENYSM_SLOTS = java.util.List.of(
-        "pre_main",
-        "post_main",
-        "pre_hold",
-        "post_hold",
-        "pre_swing",
-        "post_swing",
-        "pre_use",
-        "post_use");
+    public static final java.util.List<String> OPENYSM_SLOTS = java.util.List
+        .of("pre_main", "post_main", "pre_hold", "post_hold", "pre_swing", "post_swing", "pre_use", "post_use");
 
-    /** 槽位后缀控制器备用池的控制器名前缀（{@code openysm_slot_extra_<i>_controller}）。
-     *  名字里没有模型信息：第 i 个池控制器承载当前模型第 i 个 {@code player.<slot>_<后缀>}。 */
+    /**
+     * 槽位后缀控制器备用池的控制器名前缀（{@code openysm_slot_extra_<i>_controller}）。
+     * 名字里没有模型信息：第 i 个池控制器承载当前模型第 i 个 {@code player.<slot>_<后缀>}。
+     */
     public static final String SLOT_EXTRA_CONTROLLER_PREFIX = "openysm_slot_extra_";
 
     /**

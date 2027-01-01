@@ -17,7 +17,9 @@ public class AnimationTicker {
     /** The bus must not keep an abandoned entity/factory alive. Explicit disposal stops immediately. */
     public void stop() {
         data.clear();
-        cpw.mods.fml.common.FMLCommonHandler.instance().bus().unregister(this);
+        cpw.mods.fml.common.FMLCommonHandler.instance()
+            .bus()
+            .unregister(this);
     }
 
     @SubscribeEvent

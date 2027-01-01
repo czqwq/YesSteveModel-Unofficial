@@ -1,12 +1,4 @@
 dependencies {
-    elytraModpackVersion {
-        // 在这配置的gtnh版本 用于自动拉取依赖版本
-        gtnhVersion = "2.9.0"
-        // 是否不缓存拉取的依赖清单文件
-        manifestNoCache = false
-        // 是否自动为输出的jar添加 `gtnhVersion` 后缀
-        attachManifestVersionToJar = false
-    }
     runtimeOnlyNonPublishable("com.github.GTNewHorizons:NotEnoughItems:2.7.69-GTNH:dev")
     runtimeOnlyNonPublishable("curse.maven:Nashorn-374413:2924946")
     runtimeOnlyNonPublishable("com.github.GTNewHorizons:Angelica:2.1.19:dev")
@@ -24,6 +16,25 @@ dependencies {
     shadowImplementation("com.fasterxml.jackson.core:jackson-databind:2.9.0")
     shadowImplementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.9.0")
     compileOnly("it.unimi.dsi:fastutil:8.5.18")
+    // Upstream NativeArchive's 7z reader, adapted to the port's bounded JVM staging path.
+    implementation("org.apache.commons:commons-compress:1.28.0")
+    shadowImplementation("org.apache.commons:commons-compress:1.28.0")
+    implementation("org.tukaani:xz:1.9")
+    shadowImplementation("org.tukaani:xz:1.9")
+    implementation("commons-codec:commons-codec:1.19.0")
+    shadowImplementation("commons-codec:commons-codec:1.19.0")
+    // Pure Java Opus; upstream's mono 48 kHz PCM contract is adapted through the host ICodec API.
+    implementation("io.github.jaredmdobson:concentus:1.0.2")
+    shadowImplementation("io.github.jaredmdobson:concentus:1.0.2")
+
+    // Upstream 9f11443 build.gradle:174-192,387-389. File dependencies do not resolve Janino's POM.
+    // Keep the paired compiler and its API with the engine for both development and offline release builds.
+    def expressionRuntime = files(
+        "libs/semaweave-engine-0.1.0-SNAPSHOT.jar",
+        "libs/janino-3.1.12-semaweave.jar",
+        "libs/commons-compiler-3.1.12.jar")
+    implementation expressionRuntime
+    shadowImplementation expressionRuntime
 
     //Optional Addon
     devOnlyNonPublishable("com.github.czqwq:TacZ:1.0:dev") {transitive=false}
@@ -33,5 +44,5 @@ dependencies {
 
 @SuppressWarnings('GrMethodMayBeStatic')
 String gtnhDev(String name, String classifier = "dev") {
-    return elytraModpackVersion.gtnh(name, classifier)
+    return messCollection.gtnh(name, classifier)
 }

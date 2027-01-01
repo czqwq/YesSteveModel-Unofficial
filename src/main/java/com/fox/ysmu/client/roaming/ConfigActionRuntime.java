@@ -1,7 +1,6 @@
 package com.fox.ysmu.client.roaming;
 
 import java.math.BigDecimal;
-import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 
@@ -14,20 +13,22 @@ import net.minecraft.util.ResourceLocation;
 
 import com.fox.ysmu.Config;
 import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.ClientProxy;
+import com.fox.ysmu.client.animation.molang.YsmRequireResetFunction;
 import com.fox.ysmu.client.audio.MolangSoundContext;
 import com.fox.ysmu.client.gui.ModelConfigRegistry;
 import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.data.ConfigAction;
+import com.fox.ysmu.data.selection.ClientSelectionOwner;
 import com.fox.ysmu.eep.ExtendedModelInfo;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
-import com.fox.ysmu.model.roaming.ModelRoamingLimits;
 import com.fox.ysmu.network.NetworkHandler;
 import com.fox.ysmu.network.message.C2SConfigAction;
 import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
+import software.bernie.geckolib3.core.molang.MolangActionPermission;
 import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
-import software.bernie.geckolib3.core.molang.RemoteAnimationVariables;
 
 /**
  * 「模型设置」表单的类型化读写运行时：在受试玩家<b>真实的 {@code (entity, model)} MoLang 作用域</b>里同步执行本地模型载荷
@@ -127,6 +128,7 @@ public final class ConfigActionRuntime {
         }
         ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
         try (MolangPhysicsRuntime.Scope scope = MolangPhysicsRuntime.pushScope(local, mainId);
+            MolangActionPermission action = MolangActionPermission.push(false);
             MolangSoundContext sound = soundContext(local, local, mainId)) {
             return program.evaluate();
         } catch (Exception failure) {
@@ -226,6 +228,7 @@ public final class ConfigActionRuntime {
             return;
         }
         // 远端权威 = 有 YSMU 服务端在听，且这个模型是服务端目录里也有的（客户端独有模型没有服务端声明，见类注释）。
+        boolean localSession = ClientSelectionOwner.isLocal();
         boolean remote = ServerSwitchState.isRemoteChannelPresent();
         boolean clientOnly = ClientModelManager.isClientOnlyModel(modelId);
         trace(
@@ -235,9 +238,10 @@ public final class ConfigActionRuntime {
             remote,
             clientOnly,
             ClientRoamingKeys.contentHashFor(modelId));
-        if (remote && !clientOnly) {
+        if (!localSession && remote && !clientOnly) {
             try {
-                NetworkHandler.CHANNEL.sendToServer(new C2SConfigAction(ClientRoamingKeys.contentHashFor(modelId), action));
+                NetworkHandler.CHANNEL
+                    .sendToServer(new C2SConfigAction(ClientRoamingKeys.contentHashFor(modelId), action));
             } catch (Exception failure) {
                 // 连接正在消失等发送失败：上游 best-effort（NetworkHandler.sendToServer 无重放），这里同样丢弃。
                 ysmu.LOG.warn("Failed to submit YSM config action {}", action.buttonId, failure);
@@ -267,8 +271,15 @@ public final class ConfigActionRuntime {
         ResourceLocation mainId = ModelIdUtil.getMainId(modelId);
         try (MolangPhysicsRuntime.Scope scope = MolangPhysicsRuntime.pushScope(subject, mainId);
             MolangSoundContext sound = soundContext(subject, subject, mainId)) {
-            program.evaluate();
-            publishRoamingToRuntime(subject, mainId);
+            var renderer = ClientProxy.getInstance();
+            var session = subject == localPlayer() && renderer != null ? renderer.installedSession(subject, mainId)
+                : null;
+            var previous = YsmRequireResetFunction.bind(session);
+            try {
+                program.evaluate();
+            } finally {
+                YsmRequireResetFunction.bind(previous);
+            }
             if (debugEnabled()) {
                 Map<String, Double> snapshot = MolangPhysicsRuntime.snapshotVariables(subject, mainId);
                 String target = form.defaultValue == null ? "" : form.defaultValue.trim();
@@ -283,35 +294,6 @@ public final class ConfigActionRuntime {
             }
         } catch (Exception failure) {
             ysmu.LOG.warn("Failed to execute model form action '{}': {}", source, failure.getMessage());
-        }
-    }
-
-    /**
-     * 把本次程序在作用域里写下的 {@code v.roaming.*} 同步进该实体的远端变量表（{@link RemoteAnimationVariables}）。
-     * <p>
-     * <b>为什么需要。</b>{@code MolangPhysicsRuntime.begin} 每帧把远端变量表铺进作用域，而本仓的渲染作用域是按
-     * {@code (entity, model)} 常驻的表；不把这次写回灌，下一次渲染 pass 就会用服务端上一份权威值把刚写下的 roaming 值盖回去，
-     * GUI 与角色都回到旧值，客户端 tick 的采样也永远看不到变化（roaming 上报因此丢失）。上游 PRODUCER 写的是运行时自己的
-     * roaming state，权威状态只在服务端 FULL/DELTA 到达时替换它，本机写入在回声之前一直有效
-     * （{@code capability/ClientRoamingSession.java:32-62,169-175}）；本仓的"运行时 roaming state"就是这张按实体存的表，
-     * 所以这里把本地写入先灌进去，服务端广播的 FULL/DELTA 随后仍是最终权威（{@code S2CRoamingState.Handler} 会替换它）。
-     * <p>
-     * 只取 {@code v.roaming.*}：普通 {@code v.*} 不经过网络，留在作用域里即可。
-     */
-    private static void publishRoamingToRuntime(EntityPlayer subject, ResourceLocation mainId) {
-        Map<String, Double> snapshot = MolangPhysicsRuntime.snapshotVariables(subject, mainId);
-        if (snapshot.isEmpty()) {
-            return;
-        }
-        Map<String, Double> roaming = new HashMap<>();
-        for (Map.Entry<String, Double> entry : snapshot.entrySet()) {
-            if (entry.getKey() != null && entry.getKey()
-                .startsWith(ModelRoamingLimits.PREFIX)) {
-                roaming.put(entry.getKey(), entry.getValue());
-            }
-        }
-        if (!roaming.isEmpty()) {
-            RemoteAnimationVariables.apply(subject, roaming, false);
         }
     }
 
@@ -337,7 +319,10 @@ public final class ConfigActionRuntime {
         }
     }
 
-    /** {@code form.value + "=literal"}；空 value 的 checkbox/range 上游直接拒绝整个模型（{@code ModelInfoBuilder.java:158-160}），没有可写目标。 */
+    /**
+     * {@code form.value + "=literal"}；空 value 的 checkbox/range
+     * 上游直接拒绝整个模型（{@code ModelInfoBuilder.java:158-160}），没有可写目标。
+     */
     @Nullable
     private static String writeSource(RawYsmModel.ConfigForm form, String literal) {
         String target = form.defaultValue == null ? "" : form.defaultValue.trim();
@@ -429,4 +414,3 @@ public final class ConfigActionRuntime {
         }
     }
 }
-

@@ -2,9 +2,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
+ * http://www.apache.org/licenses/LICENSE-2.0
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -13,22 +11,22 @@
  */
 package rip.ysm.zstd;
 
-import java.io.IOException;
-import java.io.InputStream;
-
+import static java.lang.Long.rotateLeft;
+import static java.lang.Math.min;
 import static rip.ysm.zstd.Constants.SIZE_OF_LONG;
 import static rip.ysm.zstd.UnsafeUtil.UNSAFE;
 import static rip.ysm.zstd.Util.checkPositionIndexes;
-import static java.lang.Long.rotateLeft;
-import static java.lang.Math.min;
 import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
+
+import java.io.IOException;
+import java.io.InputStream;
 
 // Forked from https://github.com/airlift/slice
 // This Unsafe-based implementation exists only to serve the Zstd Java implementation,
 // which also uses Unsafe throughout. For public use, see rip.ysm.zstd.xxhash.XxHash64Hasher
 @SuppressWarnings("removal")
-final class XxHash64
-{
+final class XxHash64 {
+
     private static final long PRIME64_1 = 0x9E3779B185EBCA87L;
     private static final long PRIME64_2 = 0xC2B2AE3D27D4EB4FL;
     private static final long PRIME64_3 = 0x165667B19E3779F9L;
@@ -50,13 +48,11 @@ final class XxHash64
     private long v3;
     private long v4;
 
-    public XxHash64()
-    {
+    public XxHash64() {
         this(DEFAULT_SEED);
     }
 
-    private XxHash64(long seed)
-    {
+    private XxHash64(long seed) {
         this.seed = seed;
         this.v1 = seed + PRIME64_1 + PRIME64_2;
         this.v2 = seed + PRIME64_2;
@@ -64,25 +60,21 @@ final class XxHash64
         this.v4 = seed - PRIME64_1;
     }
 
-    public XxHash64 update(byte[] data)
-    {
+    public XxHash64 update(byte[] data) {
         return update(data, 0, data.length);
     }
 
-    public XxHash64 update(byte[] data, int offset, int length)
-    {
+    public XxHash64 update(byte[] data, int offset, int length) {
         checkPositionIndexes(offset, offset + length, data.length);
         updateHash(data, ARRAY_BYTE_BASE_OFFSET + offset, length);
         return this;
     }
 
-    public long hash()
-    {
+    public long hash() {
         long hash;
         if (bodyLength > 0) {
             hash = computeBody();
-        }
-        else {
+        } else {
             hash = seed + PRIME64_5;
         }
 
@@ -91,8 +83,7 @@ final class XxHash64
         return updateTail(hash, buffer, BUFFER_ADDRESS, 0, bufferSize);
     }
 
-    private long computeBody()
-    {
+    private long computeBody() {
         long hash = rotateLeft(v1, 1) + rotateLeft(v2, 7) + rotateLeft(v3, 12) + rotateLeft(v4, 18);
 
         hash = update(hash, v1);
@@ -103,8 +94,7 @@ final class XxHash64
         return hash;
     }
 
-    private void updateHash(Object base, long address, int length)
-    {
+    private void updateHash(Object base, long address, int length) {
         if (bufferSize > 0) {
             int available = min(32 - bufferSize, length);
 
@@ -132,8 +122,7 @@ final class XxHash64
         }
     }
 
-    private int updateBody(Object base, long address, int length)
-    {
+    private int updateBody(Object base, long address, int length) {
         int remaining = length;
         while (remaining >= 32) {
             v1 = mix(v1, UNSAFE.getLong(base, address));
@@ -150,8 +139,7 @@ final class XxHash64
         return index;
     }
 
-    public static long hash(long value)
-    {
+    public static long hash(long value) {
         long hash = DEFAULT_SEED + PRIME64_5 + SIZE_OF_LONG;
         hash = updateTail(hash, value);
         hash = finalShuffle(hash);
@@ -159,15 +147,11 @@ final class XxHash64
         return hash;
     }
 
-    public static long hash(InputStream in)
-            throws IOException
-    {
+    public static long hash(InputStream in) throws IOException {
         return hash(DEFAULT_SEED, in);
     }
 
-    public static long hash(long seed, InputStream in)
-            throws IOException
-    {
+    public static long hash(long seed, InputStream in) throws IOException {
         XxHash64 hash = new XxHash64(seed);
         byte[] buffer = new byte[8192];
         while (true) {
@@ -180,13 +164,11 @@ final class XxHash64
         return hash.hash();
     }
 
-    public static long hash(long seed, Object base, long address, int length)
-    {
+    public static long hash(long seed, Object base, long address, int length) {
         long hash;
         if (length >= 32) {
             hash = updateBody(seed, base, address, length);
-        }
-        else {
+        } else {
             hash = seed + PRIME64_5;
         }
 
@@ -199,8 +181,7 @@ final class XxHash64
         return updateTail(hash, base, address, index, length);
     }
 
-    private static long updateTail(long hash, Object base, long address, int index, int length)
-    {
+    private static long updateTail(long hash, Object base, long address, int index, int length) {
         while (index <= length - 8) {
             hash = updateTail(hash, UNSAFE.getLong(base, address + index));
             index += 8;
@@ -221,8 +202,7 @@ final class XxHash64
         return hash;
     }
 
-    private static long updateBody(long seed, Object base, long address, int length)
-    {
+    private static long updateBody(long seed, Object base, long address, int length) {
         long v1 = seed + PRIME64_1 + PRIME64_2;
         long v2 = seed + PRIME64_2;
         long v3 = seed;
@@ -249,39 +229,33 @@ final class XxHash64
         return hash;
     }
 
-    private static long mix(long current, long value)
-    {
+    private static long mix(long current, long value) {
         return rotateLeft(current + value * PRIME64_2, 31) * PRIME64_1;
     }
 
-    private static long update(long hash, long value)
-    {
+    private static long update(long hash, long value) {
         long temp = hash ^ mix(0, value);
         return temp * PRIME64_1 + PRIME64_4;
     }
 
-    private static long updateTail(long hash, long value)
-    {
+    private static long updateTail(long hash, long value) {
         long temp = hash ^ mix(0, value);
         return rotateLeft(temp, 27) * PRIME64_1 + PRIME64_4;
     }
 
-    private static long updateTail(long hash, int value)
-    {
+    private static long updateTail(long hash, int value) {
         long unsigned = value & 0xFFFF_FFFFL;
         long temp = hash ^ (unsigned * PRIME64_1);
         return rotateLeft(temp, 23) * PRIME64_2 + PRIME64_3;
     }
 
-    private static long updateTail(long hash, byte value)
-    {
+    private static long updateTail(long hash, byte value) {
         int unsigned = value & 0xFF;
         long temp = hash ^ (unsigned * PRIME64_5);
         return rotateLeft(temp, 11) * PRIME64_1;
     }
 
-    private static long finalShuffle(long hash)
-    {
+    private static long finalShuffle(long hash) {
         hash ^= hash >>> 33;
         hash *= PRIME64_2;
         hash ^= hash >>> 29;
@@ -290,4 +264,3 @@ final class XxHash64
         return hash;
     }
 }
-

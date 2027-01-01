@@ -16,12 +16,16 @@ import com.fox.ysmu.ysmu;
 /**
  * 自定义粒子纹理加载与缓存。
  *
- * <p>从高版本游戏资产（{@link LocalAssetProvider}，复用音效那套
+ * <p>
+ * 从高版本游戏资产（{@link LocalAssetProvider}，复用音效那套
  * {@code assets/objects/<hash>} 读取机制）加载 {@code textures/particle/*.png}，
- * 解码为 GL 纹理并缓存（粒子每帧可能生成多个，绝不能每帧重新上传纹理）。</p>
+ * 解码为 GL 纹理并缓存（粒子每帧可能生成多个，绝不能每帧重新上传纹理）。
+ * </p>
  *
- * <p>只应在客户端线程调用（GL 上下文）。纹理随游戏生命周期缓存，不主动释放
- * （粒子数量有限，占用可忽略）。</p>
+ * <p>
+ * 只应在客户端线程调用（GL 上下文）。纹理随游戏生命周期缓存，不主动释放
+ * （粒子数量有限，占用可忽略）。
+ * </p>
  */
 public final class ParticleTextureManager {
 
@@ -85,9 +89,11 @@ public final class ParticleTextureManager {
     /**
      * 逐帧纹理 GL id 序列（序列粒子专用；没有序列定义时返回空数组）。
      *
-     * <p>高版本 {@code particles/<name>.json} 可以声明多张纹理，粒子类用
+     * <p>
+     * 高版本 {@code particles/<name>.json} 可以声明多张纹理，粒子类用
      * {@code setSpriteFromAge} 按年龄轮播（例如 {@code bubble_pop} 的 5 张图）。1.7.10 的
-     * {@code CustomParticleFX} 默认只会绑定一张，所以这里把整串 GL id 交出去，由粒子按 age 换帧。</p>
+     * {@code CustomParticleFX} 默认只会绑定一张，所以这里把整串 GL id 交出去，由粒子按 age 换帧。
+     * </p>
      */
     public static int[] getFrameTextureIds(String particleName) {
         String key = stripNamespaceOrSelf(particleName);
@@ -155,14 +161,12 @@ public final class ParticleTextureManager {
         for (int texId : TEXTURES.values()) {
             try {
                 TextureUtil.deleteTexture(texId);
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         }
         for (int texId : NAMED_TEXTURES.values()) {
             try {
                 TextureUtil.deleteTexture(texId);
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         }
         TEXTURES.clear();
         FAILED.clear();
@@ -176,11 +180,13 @@ public final class ParticleTextureManager {
         byte[] data = LocalAssetProvider.readParticleTextureBytes(particleName);
         if (data == null) {
             if (com.fox.ysmu.Config.DEBUG_PARTICLE) {
-                ysmu.LOG.info("[YSMU-PARTICLE] no high-version texture for '{}': "
-                    + "particles/<name>.json or textures/particle/<name>.png missing. "
-                    + "Check HighVersionGamePath / HighVersionAssetVersion / "
-                    + "HighVersionJarVersion point to a COMPLETE high-version game install "
-                    + "(with textures/particle).", particleName);
+                ysmu.LOG.info(
+                    "[YSMU-PARTICLE] no high-version texture for '{}': "
+                        + "particles/<name>.json or textures/particle/<name>.png missing. "
+                        + "Check HighVersionGamePath / HighVersionAssetVersion / "
+                        + "HighVersionJarVersion point to a COMPLETE high-version game install "
+                        + "(with textures/particle).",
+                    particleName);
             }
             return -1;
         }
@@ -200,15 +206,22 @@ public final class ParticleTextureManager {
             // 统一为 ARGB（部分 PNG 无 alpha 或为灰度，TextureUtil 需 ARGB）
             if (image.getType() != BufferedImage.TYPE_INT_ARGB) {
                 BufferedImage argb = new BufferedImage(
-                    image.getWidth(), image.getHeight(), BufferedImage.TYPE_INT_ARGB);
-                argb.getGraphics().drawImage(image, 0, 0, null);
+                    image.getWidth(),
+                    image.getHeight(),
+                    BufferedImage.TYPE_INT_ARGB);
+                argb.getGraphics()
+                    .drawImage(image, 0, 0, null);
                 image = argb;
             }
             int texId = TextureUtil.glGenTextures();
             TextureUtil.uploadTextureImage(texId, image);
             if (com.fox.ysmu.Config.DEBUG_PARTICLE) {
-                ysmu.LOG.info("[YSMU-PARTICLE] loaded custom texture '{}' -> gl{} ({}x{})",
-                    label, texId, image.getWidth(), image.getHeight());
+                ysmu.LOG.info(
+                    "[YSMU-PARTICLE] loaded custom texture '{}' -> gl{} ({}x{})",
+                    label,
+                    texId,
+                    image.getWidth(),
+                    image.getHeight());
             }
             return texId;
         } catch (Exception e) {

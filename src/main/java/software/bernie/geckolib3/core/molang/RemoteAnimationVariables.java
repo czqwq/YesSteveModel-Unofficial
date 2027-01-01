@@ -55,7 +55,10 @@ public final class RemoteAnimationVariables {
                 if (entry.getKey() == null || entry.getValue() == null) {
                     continue;
                 }
-                converted.put(normalize(entry.getKey()), entry.getValue().doubleValue());
+                converted.put(
+                    normalize(entry.getKey()),
+                    entry.getValue()
+                        .doubleValue());
             }
         }
         BY_ENTITY.put(entity.getUniqueID(), converted);

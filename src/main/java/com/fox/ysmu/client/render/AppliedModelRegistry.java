@@ -1,5 +1,6 @@
 package com.fox.ysmu.client.render;
 
+import java.lang.ref.WeakReference;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntPredicate;
@@ -9,12 +10,17 @@ import javax.annotation.Nullable;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.ModelTargetRetention;
+
+import software.bernie.geckolib3.geo.render.built.GeoModel;
+
 /**
  * The model each rendered entity is currently <b>shown with</b>: the one whose geometry and texture are on screen
  * right now, plus the texture that was bound with it.
  *
  * <h3>Why this exists (and what upstream's equivalent is)</h3>
- * <p>Upstream keeps this per entity in the entity's own resource binding: {@code EntityModelBinding#resourceHolder}
+ * <p>
+ * Upstream keeps this per entity in the entity's own resource binding: {@code EntityModelBinding#resourceHolder}
  * is the installed ("applied") render target, and a new request replaces it <b>only once it is loaded</b>
  * ({@code EntityModelBinding#synchronize:145-167} - {@code installReady} on {@code AcquireResult.Ready}, and the
  * fallback installed only {@code if (resourceHolder == null)}), while {@code CustomEntity#applyBoundResource:133-145}
@@ -26,7 +32,8 @@ import net.minecraft.util.ResourceLocation;
  * is Pending or Failed; the humanoid uses the intrinsic default only when it has <b>no</b> old lease"
  * ({@code docs/architecture/model-management/failure-and-recovery.md:36}).
  *
- * <p>This port has no per-entity binding: one {@code CustomPlayerEntity} animatable and one renderer are shared by
+ * <p>
+ * This port has no per-entity binding: one {@code CustomPlayerEntity} animatable and one renderer are shared by
  * every entity in the frame, so "what this entity is currently shown with" has nowhere to live on the render side and
  * the animatable is deliberately re-seeded from the entity on every draw (otherwise one entity would be drawn with
  * another's model - the regression {@code CustomPlayerRenderer#applyEntityModel} exists to prevent). This registry is
@@ -34,12 +41,14 @@ import net.minecraft.util.ResourceLocation;
  * the next draw of the same entity so a Pending or Failed request can keep the applied model instead of dropping to
  * the built-in default.
  *
- * <p>Keyed by the tracked entity id, like {@link com.fox.ysmu.data.NPCData} and for the same 1.7.10 reason: ids are
+ * <p>
+ * Keyed by the tracked entity id, like {@link com.fox.ysmu.data.NPCData} and for the same 1.7.10 reason: ids are
  * synced with the spawn packet, never reused, and identical on both sides, whereas a non-player entity's UUID is
  * generated per side and never synced. The backing map is concurrent because a packet thread may write the overrides
  * the render thread reads, exactly as that registry's map is.
  *
- * <p>Lifetime: per connection. {@code ClientModelManager#clearRuntimeModelCaches} drops it with the model list it
+ * <p>
+ * Lifetime: per connection. {@code ClientModelManager#clearRuntimeModelCaches} drops it with the model list it
  * describes (that is also upstream's rule - a catalog that no longer has the applied model's content releases it,
  * {@code EntityModelBinding:297-302} - and the port's clear is the whole catalog), and the disconnect cleanup drops
  * it with the entities themselves.
@@ -50,7 +59,15 @@ public final class AppliedModelRegistry {
     public record Applied(ResourceLocation mainModelId, ResourceLocation textureId) {}
 
     /** Applied records by tracked entity id, plus the timestamp of the last write (see {@link #retainAll}). */
-    private static final Map<Integer, Applied> APPLIED = new ConcurrentHashMap<>();
+    private record Installed(Applied applied, ModelTargetRetention.Binding binding,
+        WeakReference<EntityLivingBase> owner, WeakReference<GeoModel> geometry) {
+
+        boolean owns(EntityLivingBase entity) {
+            return owner == null ? entity == null : entity != null && owner.get() == entity;
+        }
+    }
+
+    private static final Map<Integer, Installed> APPLIED = new ConcurrentHashMap<>();
     private static final Map<Integer, Long> TOUCHED = new ConcurrentHashMap<>();
 
     private AppliedModelRegistry() {}
@@ -60,21 +77,20 @@ public final class AppliedModelRegistry {
      * cannot link Minecraft, so the renderer itself cannot be constructed there):
      *
      * <ul>
-     *   <li>the requested model is a ready target ({@link com.fox.ysmu.client.ClientModelManager#isModelReady}:
-     *       geometry, textures and animations installed): no - that is the frame the swap happens on;</li>
-     *   <li>the requested model is <i>Pending</i> (this connection has its payload, the target is still being
-     *       published) or <i>Failed</i> (refused), and something is applied and still ready: yes - upstream keeps the
-     *       old lease for both ({@code EntityModelBinding#synchronize:145-167}, {@code failure-and-recovery.md:36});</li>
-     *   <li>anything else - nothing applied yet, or an id this connection has no content for at all
-     *       ({@code EntityModelBinding:106-112}): no, the built-in default stands in.</li>
+     * <li>the requested model is a ready target ({@link com.fox.ysmu.client.ClientModelManager#isModelReady}:
+     * geometry, textures and animations installed): no - that is the frame the swap happens on;</li>
+     * <li>the requested model is <i>Pending</i> (this connection has its payload, the target is still being
+     * published) or <i>Failed</i> (refused), and something is applied and still ready: yes - upstream keeps the
+     * old lease for both ({@code EntityModelBinding#synchronize:145-167}, {@code failure-and-recovery.md:36});</li>
+     * <li>anything else - nothing applied yet, or an id this connection has no content for at all
+     * ({@code EntityModelBinding:106-112}): no, the built-in default stands in.</li>
      * </ul>
      *
-     * @param requestedReady whether {@code ClientModelManager.isModelReady(requestedMainId)}
+     * @param requestedReady      whether {@code ClientModelManager.isModelReady(requestedMainId)}
      * @param requestedHasContent whether {@code ClientModelManager.hasModelContent(requestedMainId)}
-     * @param appliedReady whether an applied record exists and its model is still a ready target
+     * @param appliedReady        whether an applied record exists and its model is still a ready target
      */
-    public static boolean keepsAppliedModel(boolean requestedReady, boolean requestedHasContent,
-        boolean appliedReady) {
+    public static boolean keepsAppliedModel(boolean requestedReady, boolean requestedHasContent, boolean appliedReady) {
         return !requestedReady && requestedHasContent && appliedReady;
     }
 
@@ -95,17 +111,40 @@ public final class AppliedModelRegistry {
      */
     public static void install(int entityId, @Nullable ResourceLocation mainModelId,
         @Nullable ResourceLocation textureId) {
+        install(entityId, mainModelId, textureId, null, null);
+    }
+
+    public static void install(EntityLivingBase entity, ResourceLocation mainModelId, ResourceLocation textureId,
+        GeoModel model) {
+        install(entity.getEntityId(), mainModelId, textureId, entity, model);
+    }
+
+    private static void install(int entityId, ResourceLocation mainModelId, ResourceLocation textureId,
+        EntityLivingBase owner, GeoModel model) {
         if (mainModelId == null || textureId == null) {
             return;
         }
-        Applied previous = APPLIED.get(entityId);
+        Installed installed = APPLIED.get(entityId);
+        Applied previous = installed == null ? null : installed.applied();
+        var binding = installed == null ? new ModelTargetRetention.Binding() : installed.binding();
+        binding.bindMain(mainModelId);
+        binding.recordDelivery(mainModelId);
         // Compare fields before constructing the record: the steady state is "the same model and texture as last
         // frame", and it must not allocate at all.
         if (previous == null || !previous.mainModelId()
             .equals(mainModelId)
             || !previous.textureId()
-                .equals(textureId)) {
-            APPLIED.put(entityId, new Applied(mainModelId, textureId));
+                .equals(textureId)
+            || !installed.owns(owner)
+            || installed.geometry()
+                .get() != model) {
+            APPLIED.put(
+                entityId,
+                new Installed(
+                    new Applied(mainModelId, textureId),
+                    binding,
+                    owner == null ? null : new WeakReference<>(owner),
+                    new WeakReference<>(model)));
         }
         long now = System.currentTimeMillis();
         Long lastTouched = TOUCHED.get(entityId);
@@ -128,23 +167,42 @@ public final class AppliedModelRegistry {
     /** The model {@code entityId} is currently shown with, or {@code null} when nothing has been applied yet. */
     @Nullable
     public static Applied applied(int entityId) {
-        return APPLIED.get(entityId);
+        Installed installed = APPLIED.get(entityId);
+        return installed == null ? null : installed.applied();
     }
 
     @Nullable
     public static Applied applied(@Nullable EntityLivingBase entity) {
-        return entity == null ? null : applied(entity.getEntityId());
+        if (entity == null) return null;
+        var current = APPLIED.get(entity.getEntityId());
+        if (current == null) return null;
+        return current.owner() == null || current.owner()
+            .get() == entity ? current.applied() : null;
+    }
+
+    /** A cached id may now refer to a different entity or a different generation of the same geometry. */
+    @Nullable
+    public static Applied installed(EntityLivingBase entity, GeoModel model) {
+        var current = APPLIED.get(entity.getEntityId());
+        return current != null && current.owns(entity)
+            && model != null
+            && current.geometry()
+                .get() == model ? current.applied() : null;
     }
 
     /** Forget every record, because the model list they describe is being dropped. */
     public static void clear() {
+        for (Installed installed : APPLIED.values()) installed.binding()
+            .close();
         APPLIED.clear();
         TOUCHED.clear();
     }
 
     /** Forgets one entity's record; for tests and for a caller that knows the entity is gone. */
     public static void forget(int entityId) {
-        APPLIED.remove(entityId);
+        Installed removed = APPLIED.remove(entityId);
+        if (removed != null) removed.binding()
+            .close();
         TOUCHED.remove(entityId);
     }
 
@@ -173,8 +231,7 @@ public final class AppliedModelRegistry {
                 continue;
             }
             if (!alive.test(entityId)) {
-                APPLIED.remove(entityId);
-                TOUCHED.remove(entityId);
+                forget(entityId);
                 dropped++;
             }
         }

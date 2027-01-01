@@ -58,110 +58,110 @@ public final class KeyboardCompat {
         // 就是那张表里的键名。**硬编码**而不是运行时 Keyboard.getKeyIndex(name)：一是不依赖
         // LWJGL 的类加载（专用的测试/工具环境里没有它，曾经因此静默得到一张空表），
         // 二是离线单测能直接钉住这张表。
-        put(table, 48, 11);          // 0
-        put(table, 49, 2);          // 1
-        put(table, 50, 3);          // 2
-        put(table, 51, 4);          // 3
-        put(table, 52, 5);          // 4
-        put(table, 53, 6);          // 5
-        put(table, 54, 7);          // 6
-        put(table, 55, 8);          // 7
-        put(table, 56, 9);          // 8
-        put(table, 57, 10);          // 9
-        put(table, 65, 30);          // A
-        put(table, 66, 48);          // B
-        put(table, 67, 46);          // C
-        put(table, 68, 32);          // D
-        put(table, 69, 18);          // E
-        put(table, 70, 33);          // F
-        put(table, 71, 34);          // G
-        put(table, 72, 35);          // H
-        put(table, 73, 23);          // I
-        put(table, 74, 36);          // J
-        put(table, 75, 37);          // K
-        put(table, 76, 38);          // L
-        put(table, 77, 50);          // M
-        put(table, 78, 49);          // N
-        put(table, 79, 24);          // O
-        put(table, 80, 25);          // P
-        put(table, 81, 16);          // Q
-        put(table, 82, 19);          // R
-        put(table, 83, 31);          // S
-        put(table, 84, 20);          // T
-        put(table, 85, 22);          // U
-        put(table, 86, 47);          // V
-        put(table, 87, 17);          // W
-        put(table, 88, 45);          // X
-        put(table, 89, 21);          // Y
-        put(table, 90, 44);          // Z
-        put(table, 32, 57);          // SPACE
-        put(table, 39, 40);          // APOSTROPHE
-        put(table, 44, 51);          // COMMA
-        put(table, 45, 12);          // MINUS
-        put(table, 46, 52);          // PERIOD
-        put(table, 47, 53);          // SLASH
-        put(table, 59, 39);          // SEMICOLON
-        put(table, 61, 13);          // EQUALS
-        put(table, 91, 26);          // LBRACKET
-        put(table, 92, 43);          // BACKSLASH
-        put(table, 93, 27);          // RBRACKET
-        put(table, 96, 41);          // GRAVE
-        put(table, 256, 1);         // ESCAPE
-        put(table, 257, 28);         // RETURN
-        put(table, 258, 15);         // TAB
-        put(table, 259, 14);         // BACK
-        put(table, 260, 210);         // INSERT
-        put(table, 261, 211);         // DELETE
-        put(table, 262, 205);         // RIGHT
-        put(table, 263, 203);         // LEFT
-        put(table, 264, 208);         // DOWN
-        put(table, 265, 200);         // UP
-        put(table, 266, 201);         // PRIOR
-        put(table, 267, 209);         // NEXT
-        put(table, 268, 199);         // HOME
-        put(table, 269, 207);         // END
-        put(table, 280, 58);         // CAPITAL
-        put(table, 281, 70);         // SCROLL
-        put(table, 282, 69);         // NUMLOCK
-        put(table, 283, 183);         // SYSRQ
-        put(table, 284, 197);         // PAUSE
-        put(table, 290, 59);         // F1
-        put(table, 291, 60);         // F2
-        put(table, 292, 61);         // F3
-        put(table, 293, 62);         // F4
-        put(table, 294, 63);         // F5
-        put(table, 295, 64);         // F6
-        put(table, 296, 65);         // F7
-        put(table, 297, 66);         // F8
-        put(table, 298, 67);         // F9
-        put(table, 299, 68);         // F10
-        put(table, 300, 87);         // F11
-        put(table, 301, 88);         // F12
-        put(table, 320, 82);         // NUMPAD0
-        put(table, 321, 79);         // NUMPAD1
-        put(table, 322, 80);         // NUMPAD2
-        put(table, 323, 81);         // NUMPAD3
-        put(table, 324, 75);         // NUMPAD4
-        put(table, 325, 76);         // NUMPAD5
-        put(table, 326, 77);         // NUMPAD6
-        put(table, 327, 71);         // NUMPAD7
-        put(table, 328, 72);         // NUMPAD8
-        put(table, 329, 73);         // NUMPAD9
-        put(table, 330, 83);         // DECIMAL
-        put(table, 331, 181);         // DIVIDE
-        put(table, 332, 55);         // MULTIPLY
-        put(table, 333, 74);         // SUBTRACT
-        put(table, 334, 78);         // ADD
-        put(table, 335, 156);         // NUMPADENTER
-        put(table, 340, 42);         // LSHIFT
-        put(table, 341, 29);         // LCONTROL
-        put(table, 342, 56);         // LMENU
-        put(table, 343, 219);         // LMETA
-        put(table, 344, 54);         // RSHIFT
-        put(table, 345, 157);         // RCONTROL
-        put(table, 346, 184);         // RMENU
-        put(table, 347, 220);         // RMETA
-        put(table, 348, 221);         // APPS
+        put(table, 48, 11); // 0
+        put(table, 49, 2); // 1
+        put(table, 50, 3); // 2
+        put(table, 51, 4); // 3
+        put(table, 52, 5); // 4
+        put(table, 53, 6); // 5
+        put(table, 54, 7); // 6
+        put(table, 55, 8); // 7
+        put(table, 56, 9); // 8
+        put(table, 57, 10); // 9
+        put(table, 65, 30); // A
+        put(table, 66, 48); // B
+        put(table, 67, 46); // C
+        put(table, 68, 32); // D
+        put(table, 69, 18); // E
+        put(table, 70, 33); // F
+        put(table, 71, 34); // G
+        put(table, 72, 35); // H
+        put(table, 73, 23); // I
+        put(table, 74, 36); // J
+        put(table, 75, 37); // K
+        put(table, 76, 38); // L
+        put(table, 77, 50); // M
+        put(table, 78, 49); // N
+        put(table, 79, 24); // O
+        put(table, 80, 25); // P
+        put(table, 81, 16); // Q
+        put(table, 82, 19); // R
+        put(table, 83, 31); // S
+        put(table, 84, 20); // T
+        put(table, 85, 22); // U
+        put(table, 86, 47); // V
+        put(table, 87, 17); // W
+        put(table, 88, 45); // X
+        put(table, 89, 21); // Y
+        put(table, 90, 44); // Z
+        put(table, 32, 57); // SPACE
+        put(table, 39, 40); // APOSTROPHE
+        put(table, 44, 51); // COMMA
+        put(table, 45, 12); // MINUS
+        put(table, 46, 52); // PERIOD
+        put(table, 47, 53); // SLASH
+        put(table, 59, 39); // SEMICOLON
+        put(table, 61, 13); // EQUALS
+        put(table, 91, 26); // LBRACKET
+        put(table, 92, 43); // BACKSLASH
+        put(table, 93, 27); // RBRACKET
+        put(table, 96, 41); // GRAVE
+        put(table, 256, 1); // ESCAPE
+        put(table, 257, 28); // RETURN
+        put(table, 258, 15); // TAB
+        put(table, 259, 14); // BACK
+        put(table, 260, 210); // INSERT
+        put(table, 261, 211); // DELETE
+        put(table, 262, 205); // RIGHT
+        put(table, 263, 203); // LEFT
+        put(table, 264, 208); // DOWN
+        put(table, 265, 200); // UP
+        put(table, 266, 201); // PRIOR
+        put(table, 267, 209); // NEXT
+        put(table, 268, 199); // HOME
+        put(table, 269, 207); // END
+        put(table, 280, 58); // CAPITAL
+        put(table, 281, 70); // SCROLL
+        put(table, 282, 69); // NUMLOCK
+        put(table, 283, 183); // SYSRQ
+        put(table, 284, 197); // PAUSE
+        put(table, 290, 59); // F1
+        put(table, 291, 60); // F2
+        put(table, 292, 61); // F3
+        put(table, 293, 62); // F4
+        put(table, 294, 63); // F5
+        put(table, 295, 64); // F6
+        put(table, 296, 65); // F7
+        put(table, 297, 66); // F8
+        put(table, 298, 67); // F9
+        put(table, 299, 68); // F10
+        put(table, 300, 87); // F11
+        put(table, 301, 88); // F12
+        put(table, 320, 82); // NUMPAD0
+        put(table, 321, 79); // NUMPAD1
+        put(table, 322, 80); // NUMPAD2
+        put(table, 323, 81); // NUMPAD3
+        put(table, 324, 75); // NUMPAD4
+        put(table, 325, 76); // NUMPAD5
+        put(table, 326, 77); // NUMPAD6
+        put(table, 327, 71); // NUMPAD7
+        put(table, 328, 72); // NUMPAD8
+        put(table, 329, 73); // NUMPAD9
+        put(table, 330, 83); // DECIMAL
+        put(table, 331, 181); // DIVIDE
+        put(table, 332, 55); // MULTIPLY
+        put(table, 333, 74); // SUBTRACT
+        put(table, 334, 78); // ADD
+        put(table, 335, 156); // NUMPADENTER
+        put(table, 340, 42); // LSHIFT
+        put(table, 341, 29); // LCONTROL
+        put(table, 342, 56); // LMENU
+        put(table, 343, 219); // LMETA
+        put(table, 344, 54); // RSHIFT
+        put(table, 345, 157); // RCONTROL
+        put(table, 346, 184); // RMENU
+        put(table, 347, 220); // RMETA
+        put(table, 348, 221); // APPS
         return table;
     }
 
@@ -190,8 +190,12 @@ public final class KeyboardCompat {
         if (Config.DEBUG_CONTROLLER && !Boolean.valueOf(down)
             .equals(LAST_KEY_STATE.put(glfwKeyCode, down))) {
             // 只在按下/松开翻转时打一条：用户按住某个键就能确认"到底认不认得这个键码"。
-            ysmu.LOG.info("[YSMU-KEY] ysm.keyboard({}) -> LWJGL {} ({}) = {}", glfwKeyCode, lwjglCode,
-                safeKeyName(lwjglCode), down ? 1 : 0);
+            ysmu.LOG.info(
+                "[YSMU-KEY] ysm.keyboard({}) -> LWJGL {} ({}) = {}",
+                glfwKeyCode,
+                lwjglCode,
+                safeKeyName(lwjglCode),
+                down ? 1 : 0);
         }
         return down;
     }
@@ -243,8 +247,8 @@ public final class KeyboardCompat {
 
     private static void warnUnmapped(Set<Integer> warned, int code, String which) {
         if (Config.DEBUG_CONTROLLER && warned.add(code)) {
-            ysmu.LOG.warn("[YSMU-KEY] ysm.{}: no 1.7.10 (LWJGL2) mapping for code {} — expected a GLFW code", which,
-                code);
+            ysmu.LOG
+                .warn("[YSMU-KEY] ysm.{}: no 1.7.10 (LWJGL2) mapping for code {} — expected a GLFW code", which, code);
         }
     }
 

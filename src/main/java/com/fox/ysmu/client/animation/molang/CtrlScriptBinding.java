@@ -89,7 +89,8 @@ public final class CtrlScriptBinding {
      * @param mainState   the main controller's currently selected state name, for the {@code ctrl.<state>} queries
      * @param animationId the animation file id this controller's animatable resolves to, i.e. exactly what
      *                    {@code CustomPlayerModel#getAnimationFileLocation} hands the engine
-     *                    ({@code client/model/CustomPlayerModel.java:128-133} -> {@code CustomPlayerEntity#getAnimation}
+     *                    ({@code client/model/CustomPlayerModel.java:128-133} ->
+     *                    {@code CustomPlayerEntity#getAnimation}
      *                    {@code :244-252}); {@code null} skips the check
      * @return the play state, or {@code null} when the script has no opinion ({@link #STATE_BYPASS} and anything
      *         unmapped), which is the caller's signal to fall back to the built-in predicate
@@ -97,7 +98,34 @@ public final class CtrlScriptBinding {
     @Nullable
     public static PlayState evaluate(PackFunctionScript script, MolangParser parser, EntityPlayer player,
         AnimationController<?> controller, @Nullable String mainState, @Nullable ResourceLocation animationId) {
-        CURRENT.set(new Frame(player, controller, mainState == null ? "" : mainState, animationId));
+        return evaluate(
+            script,
+            parser,
+            new Frame(player, controller, mainState == null ? "" : mainState, animationId, null));
+    }
+
+    /** ControllerActionBuiltins.java:84-120. Non-humanoid controllers own a single replacement animation player. */
+    public interface ReplacementTarget {
+
+        void setAnimation(String name, @Nullable ILoopType loop);
+
+        void setBeginningTransitionLength(double seconds);
+
+        void reset();
+
+        void indicateReload();
+    }
+
+    @Nullable
+    public static PlayState evaluateReplacement(PackFunctionScript script, MolangParser parser,
+        ReplacementTarget target) {
+        return evaluate(script, parser, new Frame(null, null, "", null, target));
+    }
+
+    @Nullable
+    private static PlayState evaluate(PackFunctionScript script, MolangParser parser, Frame frame) {
+        Frame previous = CURRENT.get();
+        CURRENT.set(frame);
         try {
             int code = (int) script.evaluate(parser);
             if (code == STATE_CONTINUE) {
@@ -111,7 +139,8 @@ public final class CtrlScriptBinding {
             }
             return null;
         } finally {
-            CURRENT.remove();
+            if (previous == null) CURRENT.remove();
+            else CURRENT.set(previous);
         }
     }
 
@@ -125,12 +154,14 @@ public final class CtrlScriptBinding {
      * built-in fallbacks ({@code software/bernie/geckolib3/file/AnimationFile.java:28-37}, kept by
      * {@code client/animation/store/AnimationStore.java}) answer for the names they serve.
      */
-    public static boolean animationFileContains(@Nullable ResourceLocation animationId, @Nullable String animationName) {
+    public static boolean animationFileContains(@Nullable ResourceLocation animationId,
+        @Nullable String animationName) {
         if (animationId == null || animationName == null || animationName.isEmpty()) {
             return false;
         }
         // Installs the model's animations on first use; going straight to the store map would report a clip as missing
-        // for a model that simply has not been drawn yet - the same reason animationExists asks through this entry point.
+        // for a model that simply has not been drawn yet - the same reason animationExists asks through this entry
+        // point.
         AnimationStore store = ClientModelManager.animationStoreFor(animationId);
         return store != null && store.get(animationName) != null;
     }
@@ -145,7 +176,8 @@ public final class CtrlScriptBinding {
      * {@code CtrlBinding.java:136-141} answers from the animatable's {@code StateTracker#getMainAnimationCache()}), so
      * it answers there too. This port keeps that cache in {@code AnimationManager.mainAnimationCache}; the frame's
      * subject is the one {@link MolangFrameContext} published. Without this fallback every {@code ctrl.walk} in an
-     * animation file reads 0, which zeroes e.g. Furina's {@code "blend_weight": "ysm.second_order('walk',ctrl.walk,...)"}
+     * animation file reads 0, which zeroes e.g. Furina's
+     * {@code "blend_weight": "ysm.second_order('walk',ctrl.walk,...)"}
      * on the walk clip - the state machine selects the walk clip and the engine then blends it in at weight 0.
      */
     private static boolean isMainState(String stateName) {
@@ -161,7 +193,9 @@ public final class CtrlScriptBinding {
         return manager != null && stateName.equals(manager.mainStateOf(player));
     }
 
-    /** Reads a string argument back out of {@link MolangStringPool}; a missing one falls back, so a script cannot throw. */
+    /**
+     * Reads a string argument back out of {@link MolangStringPool}; a missing one falls back, so a script cannot throw.
+     */
     static String stringArgument(IValue[] args, int index, String fallback) {
         if (args == null || index < 0 || index >= args.length) {
             return fallback;
@@ -185,8 +219,11 @@ public final class CtrlScriptBinding {
         @Nullable
         private final ResourceLocation animationId;
 
+        private final ReplacementTarget replacement;
+
         private Frame(EntityPlayer player, AnimationController<?> controller, String mainState,
-            @Nullable ResourceLocation animationId) {
+            @Nullable ResourceLocation animationId, @Nullable ReplacementTarget replacement) {
+            this.replacement = replacement;
             this.player = player;
             this.controller = controller;
             this.mainState = mainState;
@@ -234,12 +271,16 @@ public final class CtrlScriptBinding {
         @Override
         public double get() {
             Frame frame = CURRENT.get();
-            if (frame == null || frame.controller == null) {
+            if (frame == null || frame.controller == null && frame.replacement == null) {
                 return 0.0D;
             }
             String animation = stringArgument(this.args, 0, "");
             if (animation.isEmpty()) {
                 return 0.0D;
+            }
+            if (frame.replacement != null) {
+                frame.replacement.setAnimation(animation, loopTypeOf(args));
+                return 0;
             }
             // A script literal is global; the clip has to exist in this controller's own animation file, or the engine
             // is asked for something that is not there and the controller ends up with no animation at all.
@@ -285,7 +326,10 @@ public final class CtrlScriptBinding {
         }
     }
 
-    /** {@code ctrl.set_beginning_transition_length(seconds)}; upstream {@code functions/SetBeginningTransitionLength.java}. */
+    /**
+     * {@code ctrl.set_beginning_transition_length(seconds)}; upstream
+     * {@code functions/SetBeginningTransitionLength.java}.
+     */
     public static final class SetBeginningTransitionLengthFunction extends Function {
 
         public SetBeginningTransitionLengthFunction(IValue[] values, String name) throws Exception {
@@ -295,16 +339,21 @@ public final class CtrlScriptBinding {
         @Override
         public double get() {
             Frame frame = CURRENT.get();
-            if (frame == null || frame.controller == null || this.args == null || this.args.length < 1) {
+            if (frame == null || frame.controller == null && frame.replacement == null || this.args.length < 1) {
                 return 0.0D;
             }
             double seconds = this.args[0].get();
-            if (seconds < 0.0D) {
+            if (!(seconds >= 0.0D)) {
                 return 0.0D;
             }
             // The controller counts in ticks; a `blend_transition` in an animation_controllers file is converted the
             // same way when it overrides this (OpenYsmPlayerControllerRuntime#tryApplyController).
-            frame.controller.transitionLengthTicks = seconds * 20.0D;
+            if (frame.replacement != null) frame.replacement.setBeginningTransitionLength(seconds);
+            else if (frame.controller.transitionLengthTicks != seconds * 20.0D) {
+                // CodedAnimationController.java:172-176 keeps an equal-duration curve, otherwise uses linear.
+                frame.controller.setAuthoredCodedTransition(null);
+                frame.controller.transitionLengthTicks = seconds * 20.0D;
+            }
             return 0.0D;
         }
     }
@@ -319,11 +368,12 @@ public final class CtrlScriptBinding {
         @Override
         public double get() {
             Frame frame = CURRENT.get();
-            if (frame == null || frame.controller == null) {
+            if (frame == null || frame.controller == null && frame.replacement == null) {
                 return 0.0D;
             }
-            frame.controller.clearAnimationCache();
-            frame.controller.markNeedsReload();
+            if (frame.replacement != null) frame.replacement.reset();
+            // AnimationPlayer.java:597-604 drops both queued and current animation and returns to idle.
+            else frame.controller.resetPlayback();
             return 0.0D;
         }
     }
@@ -338,9 +388,8 @@ public final class CtrlScriptBinding {
         @Override
         public double get() {
             Frame frame = CURRENT.get();
-            if (frame != null && frame.controller != null) {
-                frame.controller.markNeedsReload();
-            }
+            if (frame != null && frame.replacement != null) frame.replacement.indicateReload();
+            else if (frame != null && frame.controller != null) frame.controller.markNeedsReload();
             return 0.0D;
         }
     }

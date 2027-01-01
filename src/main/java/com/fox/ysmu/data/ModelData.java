@@ -3,6 +3,7 @@ package com.fox.ysmu.data;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -10,6 +11,7 @@ import javax.annotation.Nullable;
 
 import com.fox.ysmu.model.format.ServerModelInfo;
 import com.fox.ysmu.model.format.Type;
+import com.fox.ysmu.model.resource.mxc.PlayerPhysics;
 import com.fox.ysmu.model.resource.pojo.RawYsmModel;
 
 import software.bernie.geckolib3.geo.raw.pojo.RawGeoModel;
@@ -79,7 +81,8 @@ public final class ModelData {
      * {@code RawYsmModelAdapter.toLegacyModelData}, and the legacy encrypted container carries it in its own
      * version-6 section ({@code EncryptTools.LINKS_MODEL_VERSION}). Upstream has the same field and draws its two
      * first entries as buttons on the information screen
-     * ({@code tmp/YesSteveModel-dev-1.20/.../client/gui/ModelInfoScreen.java:111-124}: {@code Math.min(links.size(), 2)},
+     * ({@code tmp/YesSteveModel-dev-1.20/.../client/gui/ModelInfoScreen.java:111-124}:
+     * {@code Math.min(links.size(), 2)},
      * label from a {@code home}/{@code donate} preset else the type itself, click opens the URL).
      * <p>
      * Declaration order is part of the value: "the first two links" is what the screen shows, and the folder parser
@@ -176,16 +179,27 @@ public final class ModelData {
      * reader, the three format bakers, the client bridge and the tests - keeps compiling unchanged, and a payload
      * built without the declaration simply has none, which is also what an older payload decodes to.
      *
-     * @param previewAnimation the clip the selection tile plays; {@code null} and {@code ""} both mean "declares
-     *                         none", and the tile falls back to {@code idle} exactly as upstream does
+     * @param previewAnimation       the clip the selection tile plays; {@code null} and {@code ""} both mean "declares
+     *                               none", and the tile falls back to {@code idle} exactly as upstream does
      * @param disablePreviewRotation the model's {@code disable_preview_rotation}
      */
     public ModelData(String modelId, Type type, Map<String, byte[]> geo, Map<String, byte[]> texture,
         Map<String, byte[]> animation, @Nullable Map<String, byte[]> guiImages, WheelDeclarations wheelDeclarations,
         Map<String, Map<Integer, byte[]>> components, @Nullable Map<String, String> links,
         @Nullable String previewAnimation, boolean disablePreviewRotation) {
-        this(modelId, type, geo, texture, animation, guiImages, wheelDeclarations, components, links,
-            previewAnimation, disablePreviewRotation, null);
+        this(
+            modelId,
+            type,
+            geo,
+            texture,
+            animation,
+            guiImages,
+            wheelDeclarations,
+            components,
+            links,
+            previewAnimation,
+            disablePreviewRotation,
+            null);
     }
 
     /**
@@ -204,33 +218,57 @@ public final class ModelData {
         Map<String, Map<Integer, byte[]>> components, @Nullable Map<String, String> links,
         @Nullable String previewAnimation, boolean disablePreviewRotation,
         @Nullable Map<String, Map<String, String>> languageFiles) {
+        this(
+            modelId,
+            type,
+            geo,
+            texture,
+            animation,
+            guiImages,
+            wheelDeclarations,
+            components,
+            links,
+            previewAnimation,
+            disablePreviewRotation,
+            languageFiles,
+            "");
+    }
+
+    /** The server needs the same player texture key as the geometry, even when it only writes a legacy cache. */
+    public ModelData(String modelId, Type type, Map<String, byte[]> geo, Map<String, byte[]> texture,
+        Map<String, byte[]> animation, @Nullable Map<String, byte[]> guiImages, WheelDeclarations wheelDeclarations,
+        Map<String, Map<Integer, byte[]>> components, @Nullable Map<String, String> links,
+        @Nullable String previewAnimation, boolean disablePreviewRotation,
+        @Nullable Map<String, Map<String, String>> languageFiles, String declaredDefaultTexture) {
         Map<String, Map<Integer, byte[]>> copied = new LinkedHashMap<>();
         for (Map.Entry<String, Map<Integer, byte[]>> base : components.entrySet()) {
             if (!texture.containsKey(base.getKey())) throw new IllegalArgumentException("PBR base is not a texture");
             Map<Integer, byte[]> roles = new LinkedHashMap<>();
-            for (Map.Entry<Integer, byte[]> role : base.getValue().entrySet()) {
+            for (Map.Entry<Integer, byte[]> role : base.getValue()
+                .entrySet()) {
                 if (role.getKey() != 1 && role.getKey() != 2) throw new IllegalArgumentException("Unknown PBR role");
-                roles.put(role.getKey(), role.getValue().clone());
+                roles.put(
+                    role.getKey(),
+                    role.getValue()
+                        .clone());
             }
             copied.put(base.getKey(), Collections.unmodifiableMap(roles));
         }
         this.pbrComponents = Collections.unmodifiableMap(copied);
         this.wheelDeclarations = wheelDeclarations;
-        this.links = links == null || links.isEmpty()
-            ? Collections.emptyMap()
+        this.links = links == null || links.isEmpty() ? Collections.emptyMap()
             : Collections.unmodifiableMap(new LinkedHashMap<>(links));
         this.previewAnimation = previewAnimation == null ? "" : previewAnimation;
         this.disablePreviewRotation = disablePreviewRotation;
         Map<String, Map<String, String>> copiedLanguages = new LinkedHashMap<>();
         if (languageFiles != null) {
             for (Map.Entry<String, Map<String, String>> entry : languageFiles.entrySet()) {
-                if (entry.getKey() == null || entry.getValue() == null || entry.getValue()
-                    .isEmpty()) {
+                if (entry.getKey() == null || entry.getValue() == null
+                    || entry.getValue()
+                        .isEmpty()) {
                     continue;
                 }
-                copiedLanguages.put(
-                    entry.getKey(),
-                    Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
+                copiedLanguages.put(entry.getKey(), Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
             }
         }
         this.languageFiles = Collections.unmodifiableMap(copiedLanguages);
@@ -238,10 +276,9 @@ public final class ModelData {
         this.model = geo;
         this.texture = texture;
         this.animation = animation;
-        this.guiImages = guiImages == null || guiImages.isEmpty()
-            ? Collections.emptyMap()
+        this.guiImages = guiImages == null || guiImages.isEmpty() ? Collections.emptyMap()
             : Collections.unmodifiableMap(new LinkedHashMap<>(guiImages));
-        this.info = new ServerModelInfo(playerTextureNames(), type);
+        this.info = new ServerModelInfo(playerTextureNames(), type, declaredDefaultTexture);
     }
 
     /**
@@ -263,6 +300,30 @@ public final class ModelData {
 
     public String getModelId() {
         return modelId;
+    }
+
+    /**
+     * 同一份不可变内容换一个模型 ID。评审 16 的跨轮内容投影用：载荷 map 原样共享（只读），
+     * 只重建带 ID 的包装和 PBR/语言表的防御性副本。
+     */
+    public ModelData withModelId(String otherModelId) {
+        if (otherModelId == null || otherModelId.equals(modelId)) {
+            return this;
+        }
+        return new ModelData(
+            otherModelId,
+            info.getType(),
+            model,
+            texture,
+            animation,
+            guiImages,
+            wheelDeclarations,
+            pbrComponents,
+            links,
+            previewAnimation,
+            disablePreviewRotation,
+            languageFiles,
+            info.getDeclaredDefaultTexture());
     }
 
     public Map<String, byte[]> getModel() {
@@ -332,6 +393,23 @@ public final class ModelData {
         return wheelDeclarations;
     }
 
+    // DefaultAnimationRuntime.java:108-132. The 1.7 bridge drops original function names, so keep the
+    // validated intrinsic source's borrowable subset here, separate from the serialized self declaration.
+    private transient List<String> borrowedMainRoamingFields = List.of();
+
+    public List<String> getBorrowedMainRoamingFields() {
+        return borrowedMainRoamingFields;
+    }
+
+    public void setBorrowedMainRoamingFields(List<String> fields) {
+        borrowedMainRoamingFields = List.copyOf(fields);
+    }
+
+    /** Sub-model key to the original target's animation domain. Legacy payloads may lack this declaration. */
+    public Map<String, String> getReplacementDomains() {
+        return wheelDeclarations.replacementDomains();
+    }
+
     /**
      * The model's metadata links, link type to URL, in declaration order (see the field); empty when the model
      * declares none or arrived over a channel that predates the field.
@@ -387,6 +465,16 @@ public final class ModelData {
 
     public void setBakeIdentity(String bakeIdentity) {
         this.bakeIdentity = bakeIdentity;
+    }
+
+    private transient PlayerPhysics playerPhysics;
+
+    public PlayerPhysics getPlayerPhysics() {
+        return playerPhysics;
+    }
+
+    public void setPlayerPhysics(PlayerPhysics physics) {
+        playerPhysics = physics;
     }
 
     /**

@@ -11,13 +11,17 @@ import cpw.mods.fml.common.Loader;
 /**
  * 模组可用性判定，以及"这个引用是不是来自未安装的模组"的分类。
  *
- * <p>模型里会用带命名空间的 id 引用别的模组：物品/方块标签（{@code irons_spellbooks:staff}）、
+ * <p>
+ * 模型里会用带命名空间的 id 引用别的模组：物品/方块标签（{@code irons_spellbooks:staff}）、
  * 变量（{@code ctrl.tac_hold_gun}）。这些模组在 1.7.10 上大多不存在，此时"匹配不到"是
  * <b>正确跳过</b>，不是 YSMU 的缺口 —— 与 {@code BackhandCompat} 里 HiddenOffhandItems 的
- * 处理同一原则（"条目所属 mod 未安装：该条目永远匹配不到，警告一次（正确跳过，不误伤）"）。</p>
+ * 处理同一原则（"条目所属 mod 未安装：该条目永远匹配不到，警告一次（正确跳过，不误伤）"）。
+ * </p>
  *
- * <p>区分两者很重要：把"模组不在"报成"我们没实现"会污染排查信号，让人去补一个永远用不上的映射；
- * 反过来把"我们没实现"当成"模组不在"静默掉，又会漏掉真正该做的兼容。</p>
+ * <p>
+ * 区分两者很重要：把"模组不在"报成"我们没实现"会污染排查信号，让人去补一个永远用不上的映射；
+ * 反过来把"我们没实现"当成"模组不在"静默掉，又会漏掉真正该做的兼容。
+ * </p>
  */
 public final class ModAvailability {
 
@@ -65,7 +69,9 @@ public final class ModAvailability {
     /**
      * 这个带命名空间的引用是否来自**未安装**的模组（→ 永远匹配不到，可正确跳过）。
      *
-     * <p>平台命名空间、无命名空间的写法一律返回 false（不把"我们没有"算成"模组不在"）。</p>
+     * <p>
+     * 平台命名空间、无命名空间的写法一律返回 false（不把"我们没有"算成"模组不在"）。
+     * </p>
      */
     public static boolean isUnavailable(String namespacedId) {
         String namespace = namespaceOf(namespacedId);
@@ -78,9 +84,11 @@ public final class ModAvailability {
     /**
      * 某个类在当前运行时是否存在 —— **能力探测**，用来代替版本号校验。
      *
-     * <p>可选模组的 API 会随版本增删，但"这个类/方法在不在"永远是最可靠的判据；版本号比较
+     * <p>
+     * 可选模组的 API 会随版本增删，但"这个类/方法在不在"永远是最可靠的判据；版本号比较
      * 既容易误判（同一个 mod 的不同 fork 版本号不可比），也会把"其实能用"的版本挡在外面。
-     * 探测到缺失时由调用方回退或跳过，遇到真实问题再处理 —— 不硬性限制版本。</p>
+     * 探测到缺失时由调用方回退或跳过，遇到真实问题再处理 —— 不硬性限制版本。
+     * </p>
      */
     public static boolean isClassPresent(String className) {
         if (className == null || className.isEmpty()) {

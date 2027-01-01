@@ -7,11 +7,8 @@ import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 
 /**
  * {@code bone_glow(bone, level)} - the per-bone emissive level, -1 (not emissive) or 0..15.
- * <p>
- * The port of upstream's {@code BoneRenderFunction.Glow} ({@code client/animation/molang/functions/
- * BoneRenderFunction.java:82-94}). Upstream stores -1 as {@code 0xFF} in the high byte of the packed
- * transparency+glow attribute and leaves the value at that default, so a model that never calls this is lit exactly
- * as before. The level itself is the light value the bone is drawn at.
+ * EffectBuiltins.java:28-33 and AnimatedGeoBone.java:47,225-228. Explicit -1 selects the parent
+ * light even for a ysmGlow bone whose initial level is 15.
  */
 public class BoneGlow extends Function {
 

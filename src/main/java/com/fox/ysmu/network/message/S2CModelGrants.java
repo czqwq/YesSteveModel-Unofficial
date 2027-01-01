@@ -8,6 +8,7 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import com.fox.ysmu.client.ClientModelAccess;
+import com.fox.ysmu.client.input.ServerSwitchState;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
 
@@ -20,8 +21,8 @@ import cpw.mods.fml.relauncher.SideOnly;
 import io.netty.buffer.ByteBuf;
 
 /**
- * Server to client: the two authorization facts of one player - which models are restricted and which of them this
- * player may wear - as the server's authority holds them.
+ * Server to client: the restricted and granted ids and the policy governing the use of their runtime content.
+ * SessionCollectionPublication.java:565-572 derives runtimeContentAllowed from these three facts per entry.
  * <p>
  * This is the port's single-packet reduction of upstream's session publication. Upstream sends the same information
  * in two parts: each published catalog entry carries its {@code access} (PUBLIC/AUTHORIZED,
@@ -56,11 +57,23 @@ public class S2CModelGrants implements IMessage {
     /** The granted internal model ids of the receiving player, or {@code null} when this payload could not be read. */
     private List<String> grantedIds;
 
+    private boolean strict;
+
     public S2CModelGrants() {}
 
     public S2CModelGrants(@Nullable Collection<String> restrictedIds, @Nullable Collection<String> grantedIds) {
+        this(restrictedIds, grantedIds, false);
+    }
+
+    public S2CModelGrants(@Nullable Collection<String> restrictedIds, @Nullable Collection<String> grantedIds,
+        boolean strict) {
         this.restrictedIds = copyOf(restrictedIds);
         this.grantedIds = copyOf(grantedIds);
+        this.strict = strict;
+    }
+
+    public boolean isStrict() {
+        return strict;
     }
 
     @Nullable
@@ -92,8 +105,12 @@ public class S2CModelGrants implements IMessage {
         try {
             parsedRestricted = readIds(buf);
             parsedGranted = parsedRestricted == null ? null : readIds(buf);
-            if (parsedGranted == null) {
+            int policy = buf.readableBytes() == 1 ? buf.readUnsignedByte() : -1;
+            if (parsedGranted == null || policy < 0 || policy > 1) {
                 parsedRestricted = null;
+                parsedGranted = null;
+            } else {
+                strict = policy == 1;
             }
         } catch (Exception e) {
             ysmu.LOG.warn("Ignoring malformed YSM model-grant packet", e);
@@ -119,10 +136,8 @@ public class S2CModelGrants implements IMessage {
         }
         int count = buf.readInt();
         if (count < 0 || count > buf.readableBytes()) {
-            ysmu.LOG.warn(
-                "Ignoring malformed YSM model-grant list: size={}, readableBytes={}",
-                count,
-                buf.readableBytes());
+            ysmu.LOG
+                .warn("Ignoring malformed YSM model-grant list: size={}, readableBytes={}", count, buf.readableBytes());
             return null;
         }
         List<String> parsed = new ArrayList<>(count);
@@ -139,6 +154,7 @@ public class S2CModelGrants implements IMessage {
     public void toBytes(ByteBuf buf) {
         writeIds(buf, restrictedIds);
         writeIds(buf, grantedIds);
+        buf.writeBoolean(strict);
     }
 
     private static void writeIds(ByteBuf buf, @Nullable List<String> ids) {
@@ -174,9 +190,13 @@ public class S2CModelGrants implements IMessage {
                 }
                 final List<String> restricted = message.restrictedIds;
                 final List<String> granted = message.grantedIds;
+                boolean strict = message.strict;
                 // The holder is read by the GUI and the renderer on the client thread; the handler runs on the Netty
                 // thread, so hop like the neighbouring clientbound packets do (S2CRoamingState.Handler:186-187).
-                DeferredWork.client(() -> apply(restricted, granted));
+                var connection = ctx.getClientHandler()
+                    .getNetworkManager();
+                DeferredWork.client(
+                    () -> { if (ServerSwitchState.acceptsCatalog(connection)) apply(restricted, granted, strict); });
             } catch (Exception e) {
                 ysmu.LOG.warn("Failed to apply the YSM model-grant packet", e);
             }
@@ -184,8 +204,8 @@ public class S2CModelGrants implements IMessage {
         }
 
         @SideOnly(Side.CLIENT)
-        private void apply(List<String> restricted, List<String> granted) {
-            ClientModelAccess.update(restricted, granted);
+        private void apply(List<String> restricted, List<String> granted, boolean strict) {
+            ClientModelAccess.update(restricted, granted, strict);
         }
     }
 }

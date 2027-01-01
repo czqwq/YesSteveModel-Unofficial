@@ -110,7 +110,10 @@ public final class ModelPreviewRegistry {
         return animationLengthMillis(modelId, AnimationRegister.HOVER_FADEOUT);
     }
 
-    /** Whether a name can actually be played, i.e. is neither blank nor the {@code empty} sentinel on a model without it. */
+    /**
+     * Whether a name can actually be played, i.e. is neither blank nor the {@code empty} sentinel on a model without
+     * it.
+     */
     public static boolean isPlayable(@Nullable ResourceLocation modelId, @Nullable String name) {
         if (name == null || name.isEmpty()) {
             return false;

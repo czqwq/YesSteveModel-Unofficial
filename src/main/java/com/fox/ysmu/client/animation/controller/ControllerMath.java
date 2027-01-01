@@ -1,28 +1,33 @@
 package com.fox.ysmu.client.animation.controller;
 
+import software.bernie.geckolib3.core.molang.MolangMath;
+import software.bernie.geckolib3.core.molang.MolangRandom;
+
 /**
  * The {@code math.*} bodies the two controller-expression axes must answer identically.
  *
- * <p>The port has two independent inline {@code math.*} tables - the player controller axis
+ * <p>
+ * The port has two independent inline {@code math.*} tables - the player controller axis
  * ({@code OpenYsmControllerExpressionEvaluator.mathValue}) and the projectile axis
  * ({@code ProjectileControllerRuntime.evaluateFunction}) - and ten names had drifted apart between them,
  * most of them the projectile axis carrying the completed reference port's shape instead of upstream's.
  * The two axes answering one Molang name differently is a defect on its own (AGENTS.md, "Prefer one
  * implementation to two"), so the diverging bodies live here once and <b>both</b> axes call them. The two
  * axes were rewired onto this class together; a name that reaches only one of them is named in the
- * ExecPlan note {@code .agent/phase36-axis-math-repair.md}.</p>
+ * ExecPlan note {@code .agent/phase36-axis-math-repair.md}.
+ * </p>
  *
- * <p>Every body is upstream's, from {@code tmp/YesSteveModel-dev-1.20}:
+ * <p>
+ * Every body is upstream's, from {@code tmp/YesSteveModel-dev-1.20}:
  * {@code .../geckolib3/core/molang/builtin/math/{Sqrt,Mod,Atan,ATan2,MinAngle,LerpRotate,DieRoll,DieRollInteger,Clamp,Random}.java}.
  * The reference branch ({@code tmp/YesSteveModel-Unofficial-perf-previewUI}) is where the old projectile
- * bodies came from and is <b>not</b> the authority here.</p>
+ * bodies came from and is <b>not</b> the authority here.
+ * </p>
  *
- * <p>Two substitutions and one guard are deliberate and are stated at their call sites: {@link Math#random()}
- * stands in for upstream's {@code context.entity().random()}, because this layer has no entity - the same
- * substitution the neighbouring mclib {@code Random}/{@code RandomInteger} already make; a degenerate
- * {@link #dieRollInteger} span answers its single value instead of upstream's {@code nextInt(0)}, which
- * throws {@code IllegalArgumentException} and would kill the whole expression; and the die-roll family
- * stops after {@link #MAX_ROLLS} rolls, a guard upstream does not have (see its javadoc).</p>
+ * <p>
+ * The die-roll bodies are shared with the keyframe parser through {@link MolangRandom}, including upstream's
+ * 1024-roll ceiling, long integer range, and degenerate-span result.
+ * </p>
  */
 final class ControllerMath {
 
@@ -68,8 +73,10 @@ final class ControllerMath {
      * is the shape the projectile axis used to carry (see the ExecPlan note
      * {@code .agent/phase29-projectile-axis-upstream-math.md}).
      *
-     * <p>The boundary is {@code >= 180}, not the mclib {@code classic/MinAngle.java} {@code > 180}: upstream
-     * answers {@code -180} for an input of exactly 180 and mclib leaves 180 alone.</p>
+     * <p>
+     * The boundary is {@code >= 180}, not the mclib {@code classic/MinAngle.java} {@code > 180}: upstream
+     * answers {@code -180} for an input of exactly 180 and mclib leaves 180 alone.
+     * </p>
      */
     static double minAngle(double value) {
         double angle = value % 360.0d;
@@ -94,62 +101,19 @@ final class ControllerMath {
         return com.eliotlash.mclib.utils.Interpolations.lerpYaw((float) from, (float) to, (float) factor);
     }
 
-    /**
-     * Upstream {@code .../builtin/math/DieRoll.java:15-30}: the roll count is truncated ({@code getAsInt}), the
-     * two bounds are put in order, and each roll is {@code min + nextFloat() * range} - a float sum over
-     * {@code [min, max)}. Both axes run this one body, so they cannot drift for the {@code math.roll} aliases
-     * either.
-     */
-    static double dieRoll(double count, double min, double max) {
-        int rolls = Math.min((int) count, MAX_ROLLS);
-        double low = Math.min(min, max);
-        double span = Math.abs(max - min);
-        double total = 0.0d;
-        for (int i = 0; i < rolls; i++) {
-            total += low + Math.random() * span;
-        }
-        return total;
+    /** Smoothstep hermite helper shared with the keyframe parser. */
+    static double hermiteBlend(double value) {
+        return MolangMath.hermiteBlend((float) value);
     }
 
-    /**
-     * The die-roll family's roll count is capped here. Upstream loops {@code while (i-- > 0)} with
-     * {@code i = getAsInt(getAsFloat(0))} and has <b>no</b> cap ({@code DieRoll.java:15,27} /
-     * {@code DieRollInteger.java:15,27}), so a pack that writes a wrong count loops for the whole render
-     * frame and hangs the client thread - the failure mode AGENTS.md records for the reference branch's
-     * {@code DieRoll.java:26-28}. The cap was carried by <em>both</em> axes before the axes were merged
-     * (player axis {@code OpenYsmControllerExpressionEvaluator.dieRoll}, projectile axis
-     * {@code Math.min(rolls, 100)}), so it is a port guard, not a new invention; it is kept in the one
-     * shared body so the two axes cannot disagree about it. It is the only place this class answers
-     * differently from upstream, and it only differs for a count above it.
-     */
-    private static final int MAX_ROLLS = 100;
+    /** Upstream RandomBuiltins.java:79-101, shared with the keyframe parser. */
+    static double dieRoll(double count, double min, double max) {
+        return MolangRandom.dieRoll(count, min, max);
+    }
 
-    /**
-     * Upstream {@code .../builtin/math/DieRollInteger.java:15-31}: the roll count is rounded
-     * ({@code Math.round(getAsFloat(0))}), both bounds are truncated ({@code getAsInt}), and each roll is
-     * {@code min + nextInt(range)} over {@code [min, max-1]} - the upper bound is <b>exclusive</b>. The
-     * projectile axis used to answer {@code (max - min + 1)}, i.e. {@code [min, max]}, one value wider, and
-     * its call site truncated the count before the body could round it.
-     *
-     * <p>Substitutions: {@link Math#random()} for upstream's {@code context.entity().random()} (no entity at
-     * this layer), a degenerate span ({@code min == max}) answers {@code min} instead of upstream's
-     * {@code nextInt(0)} exception, and {@link #MAX_ROLLS} caps the loop.</p>
-     */
+    /** Upstream RandomBuiltins.java:108-117, shared with the keyframe parser. */
     static double dieRollInteger(double count, double min, double max) {
-        int rolls = Math.min((int) Math.round(count), MAX_ROLLS);
-        int low = (int) min;
-        int high = (int) max;
-        if (low > high) {
-            int swap = low;
-            low = high;
-            high = swap;
-        }
-        int span = high - low;
-        double total = 0.0d;
-        for (int i = 0; i < rolls; i++) {
-            total += span <= 0 ? low : low + (int) (Math.random() * span);
-        }
-        return total;
+        return MolangRandom.dieRollInteger(count, min, max);
     }
 
     /**
@@ -169,12 +133,12 @@ final class ControllerMath {
      * {@code min + nextFloat() * (max - min)}, i.e. {@code [min, max)}, with {@code min} for a degenerate
      * span. The projectile axis used to answer the <em>first</em> argument whenever it was not below the
      * second, so a pack that wrote its bounds the other way round got a constant instead of a random value;
-     * upstream and the player axis both sort. {@link Math#random()} stands in for
-     * {@code context.entity().random()}, as in {@link #dieRoll}.
+     * upstream and the player axis both sort. {@link MolangRandom#source()} returns the active entity's generator.
      */
     static double randomRange(double first, double second) {
         double low = Math.min(first, second);
         double high = Math.max(first, second);
-        return low + Math.random() * (high - low);
+        return low + MolangRandom.source()
+            .nextFloat() * (high - low);
     }
 }

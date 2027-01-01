@@ -5,6 +5,7 @@ import software.bernie.geckolib3.molang.runtime.ExecutionContext;
 import software.bernie.geckolib3.molang.runtime.Variable;
 
 public abstract class ContextVariable<TEntity> implements Variable {
+
     protected boolean validateContext(IContext<?> context) {
         return true;
     }

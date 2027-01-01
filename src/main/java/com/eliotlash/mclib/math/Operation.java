@@ -1,7 +1,5 @@
 package com.eliotlash.mclib.math;
 
-import software.bernie.geckolib3.core.molang.MolangException;
-
 import java.util.HashSet;
 import java.util.Set;
 
@@ -43,9 +41,9 @@ public enum Operation {
         @Override
 
         public double calculate(double a, double b) {
-            // 上游：Molang 允许除以零，结果恒为 0（ExpressionEvaluatorImpl.java:50-57
-            // `if (divisor == 0) return 0;`）。旧实现是 `a / (b == 0 ? 1 : b)`，即 `5/0` 得 5。
-            return b == 0 ? 0 : a / b;
+            // Upstream ExpressionPolicy.java:21-23: pre-3 releases retain division-by-zero fallback.
+            // New releases preserve infinities and only normalize NaN to zero.
+            return divide(a, b);
         }
     },
     MOD("%", 8) {
@@ -134,6 +132,7 @@ public enum Operation {
         }
     },
     ASSIGN("=", 0) {
+
         @Override
         public double calculate(double a, double b) {
             return b;
@@ -142,7 +141,8 @@ public enum Operation {
     /**
      * Bedrock/YSM 的结构体（箭头）访问 {@code a -> b}：在 {@code a} 指出的**上下文**里求值 {@code b}。
      *
-     * <p>上游 Molang 是对对象值做 Pratt 解析：{@code BinaryExpression.Op.ARROW} 是它优先级最高的二元运算符
+     * <p>
+     * 上游 Molang 是对对象值做 Pratt 解析：{@code BinaryExpression.Op.ARROW} 是它优先级最高的二元运算符
      * （{@code tmp/YesSteveModel-dev-1.20 .../molang/parser/BinaryExpression.java:127}），求值器先算左边，再把右边
      * 放进一个**以该值为 subject 的子求值器**里跑
      * （{@code .../molang/runtime/ExpressionEvaluatorImpl.java:58-69}）。变量 wiki 记的用例正是这一支：
@@ -150,14 +150,17 @@ public enum Operation {
      * 'minecraft:flame'))} —— 右边是**关于射击者**的查询（{@code tmp/wiki/molang_misc.md:148}、
      * {@code molang_ref.md:229}：{@code ysm.projectile_owner} 返回发射该箭矢的玩家实体，可用箭头表达式查询其属性）。
      *
-     * <p>本引擎的求值器没有对象值——{@code IValue} 就是 {@code double}——所以左边只能是宿主认得的**句柄**，
+     * <p>
+     * 本引擎的求值器没有对象值——{@code IValue} 就是 {@code double}——所以左边只能是宿主认得的**句柄**，
      * 右边也只有在宿主能替换 subject 的地方才能跑。{@link MathBuilder.StructAccessHost} 就是那个宿主：由 mod 安装
      * （反向控制，与 {@code MolangParser.ysmFunctionRegistrar} 同一形状），两半都归它管。没有宿主时这个运算符
      * **无法求值**，因此解析阶段就带原因失败，而不是悄悄只answer 一侧。
      *
-     * <p>优先级取全表最高：上游 ARROW 就是最紧的二元运算符，{@code a->b+1} 必须读成 {@code (a->b)+1}。
+     * <p>
+     * 优先级取全表最高：上游 ARROW 就是最紧的二元运算符，{@code a->b+1} 必须读成 {@code (a->b)+1}。
      */
     ARROW("->", 10) {
+
         @Override
         public double calculate(double a, double b) {
             // calculate 的契约是"两个 double 进、一个 double 出"，而箭头的语义是副作用（换 subject），所以它永远
@@ -177,6 +180,7 @@ public enum Operation {
      * collapsed to a point. Precedence is below every other binary operator so the fallback applies last.
      */
     NULL_COALESCE("??", 1) {
+
         @Override
         public double calculate(double a, double b) {
             return a != 0 ? a : b;
@@ -196,11 +200,31 @@ public enum Operation {
      * {@link MathBuilder#tryTernary} before this operator is ever considered.
      */
     CONDITIONAL("?", 2) {
+
         @Override
         public double calculate(double a, double b) {
             return a != 0 ? b : 0;
         }
     };
+
+    /**
+     * Numeric options belong to the current evaluation, never to a shared parsed expression.
+     * Upstream ExpressionPolicy.java:21-23 and ModelOriginVersion.usesDivZeroFallback preserve old releases.
+     */
+    private static final ThreadLocal<Boolean> DIV_ZERO_FALLBACK = ThreadLocal.withInitial(() -> false);
+
+    public static void setDivZeroFallback(boolean fallback) {
+        DIV_ZERO_FALLBACK.set(fallback);
+    }
+
+    public static boolean usesDivZeroFallback() {
+        return DIV_ZERO_FALLBACK.get();
+    }
+
+    public static double divide(double numerator, double denominator) {
+        if (denominator == 0 && DIV_ZERO_FALLBACK.get()) return 0;
+        return asDouble(numerator / denominator);
+    }
 
     public final static Set<String> OPERATORS = new HashSet<String>();
 
@@ -234,7 +258,8 @@ public enum Operation {
      * 上游 {@code ValueConversions.asDouble(Object)}（molang/runtime/binding/ValueConversions.java:76-91）的
      * double 精度镜像：{@code NaN} 归 0，其余原样。
      *
-     * <p>上游在每个"取值边界"都做这件事——二元运算符的操作数、函数实参（{@code Function.ArgumentCollection
+     * <p>
+     * 上游在每个"取值边界"都做这件事——二元运算符的操作数、函数实参（{@code Function.ArgumentCollection
      * .getAsDouble:89-91}）、一元运算与条件（{@code asBoolean}）。本引擎的 {@code IValue} 只有 double，
      * 所以这里只保留"NaN 归 0"这一条。上游在二元运算符里用的是 {@code asFloat}（:46-61，会先窄化成 float），
      * 本仓刻意不窄化：这是移植的精度选择（{@code IValue} 就是 double），不是语义差异。

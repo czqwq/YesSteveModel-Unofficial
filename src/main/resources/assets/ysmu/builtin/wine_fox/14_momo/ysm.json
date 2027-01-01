@@ -27,6 +27,7 @@
     ]
   },
   "properties": {
+    "origin_ver": "2.6.5",
     "extra_animation": {
       "huhupeizhi": "#huhu_config",
       "找不到狐找不到狐": "藏起来~",
@@ -39,7 +40,7 @@
     "width_scale": 0.7,
     "render_layers_first": false,
     "disable_preview_rotation": false,
-    "all_cutout": false,
+    "force_culling": false,
     "extra_animation_buttons": [
       {
         "id": "huhu_config",

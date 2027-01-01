@@ -3,84 +3,85 @@ package rip.ysm.imagestream.webp.data;
 import rip.ysm.imagestream.utility.DataByteLittle;
 
 class WBit {
-   private final DataByteLittle dataReader;
-   private int bitOffset = 64;
-   private int wPos = -1;
-   private long buffer;
 
-   WBit(DataByteLittle is) {
-      this.dataReader = is;
-   }
+    private final DataByteLittle dataReader;
+    private int bitOffset = 64;
+    private int wPos = -1;
+    private long buffer;
 
-   int readBits(int bits) {
-      return this.readBits(bits, false);
-   }
+    WBit(DataByteLittle is) {
+        this.dataReader = is;
+    }
 
-   int readForward(int bits) {
-      return this.readBits(bits, true);
-   }
+    int readBits(int bits) {
+        return this.readBits(bits, false);
+    }
 
-   private int readBits(int bits, boolean isForward) {
-      long v;
-      if (bits <= 56) {
-         if (this.wPos != this.dataReader.getPosition()) {
-            this.reset();
-         }
+    int readForward(int bits) {
+        return this.readBits(bits, true);
+    }
 
-         v = this.buffer >>> this.bitOffset & (1L << bits) - 1L;
-         if (!isForward) {
-            this.bitOffset += bits;
-            if (this.bitOffset >= 8) {
-               this.refill();
+    private int readBits(int bits, boolean isForward) {
+        long v;
+        if (bits <= 56) {
+            if (this.wPos != this.dataReader.getPosition()) {
+                this.reset();
             }
-         }
-      } else {
-         long lower = this.readBits(56);
-         v = (long)this.readBits(bits - 56) << 56 | lower;
-      }
 
-      return (int)v;
-   }
+            v = this.buffer >>> this.bitOffset & (1L << bits) - 1L;
+            if (!isForward) {
+                this.bitOffset += bits;
+                if (this.bitOffset >= 8) {
+                    this.refill();
+                }
+            }
+        } else {
+            long lower = this.readBits(56);
+            v = (long) this.readBits(bits - 56) << 56 | lower;
+        }
 
-   private void refill() {
-      this.getU64();
+        return (int) v;
+    }
 
-      for (; this.bitOffset >= 8; this.bitOffset -= 8) {
-         try {
-            byte b = (byte)this.dataReader.getU8();
-            this.buffer = (long)b << 56 | this.buffer >>> 8;
-            this.wPos++;
-         } catch (Exception var2) {
-            this.dataReader.moveTo(this.wPos);
-            return;
-         }
-      }
+    private void refill() {
+        this.getU64();
 
-      this.dataReader.moveTo(this.wPos);
-   }
+        for (; this.bitOffset >= 8; this.bitOffset -= 8) {
+            try {
+                byte b = (byte) this.dataReader.getU8();
+                this.buffer = (long) b << 56 | this.buffer >>> 8;
+                this.wPos++;
+            } catch (Exception var2) {
+                this.dataReader.moveTo(this.wPos);
+                return;
+            }
+        }
 
-   private void reset() {
-      int inputStreamPosition = this.dataReader.getPosition();
+        this.dataReader.moveTo(this.wPos);
+    }
 
-      try {
-         this.buffer = this.getU64();
-         this.bitOffset = 0;
-         this.wPos = inputStreamPosition;
-         this.dataReader.moveTo(inputStreamPosition);
-      } catch (Exception var3) {
-         this.wPos = inputStreamPosition - 8;
-         this.bitOffset = 64;
-         this.refill();
-      }
-   }
+    private void reset() {
+        int inputStreamPosition = this.dataReader.getPosition();
 
-   int readBit() {
-      return this.readBits(1);
-   }
+        try {
+            this.buffer = this.getU64();
+            this.bitOffset = 0;
+            this.wPos = inputStreamPosition;
+            this.dataReader.moveTo(inputStreamPosition);
+        } catch (Exception var3) {
+            this.wPos = inputStreamPosition - 8;
+            this.bitOffset = 64;
+            this.refill();
+        }
+    }
 
-   private long getU64() {
-      int i1 = this.dataReader.getU32();
-      int i2 = this.dataReader.getU32();
-      return ((long)i2 << 32) + (i1 & 4294967295L);
-   }
+    int readBit() {
+        return this.readBits(1);
+    }
+
+    private long getU64() {
+        int i1 = this.dataReader.getU32();
+        int i2 = this.dataReader.getU32();
+        return ((long) i2 << 32) + (i1 & 4294967295L);
+    }
 }

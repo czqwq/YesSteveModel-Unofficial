@@ -21,12 +21,14 @@ import com.fox.ysmu.ysmu;
  * long as the model list that owns it.
  *
  * <h3>Why this class has to exist (and why upstream does not have it)</h3>
- * <p>Upstream's release trigger is reachability: its callers - the model-selection GUI's tiles
+ * <p>
+ * Upstream's release trigger is reachability: its callers - the model-selection GUI's tiles
  * ({@code tmp/YesSteveModel-dev-1.20/.../gui/button/CatalogModelCardState.java:49-53}), the pack covers
  * ({@code .../gui/button/PackButton.java:35}) - hold a {@code TextureHolder} as a field and replace it when the tile
  * is paged, so the old holder simply becomes unreachable.
  *
- * <p>This port's model textures have no such owner: {@code ClientModelManager.registerTexture} uploads them and
+ * <p>
+ * This port's model textures have no such owner: {@code ClientModelManager.registerTexture} uploads them and
  * nothing keeps a per-texture object at all. Worse, once the texture is in the platform's texture map it is
  * <b>strongly reachable no matter what the mod does</b> - 1.7.10's {@code TextureManager.mapTextureObjects} has no
  * removal API (see {@link TextureMapAccess}). A holder kept nowhere would therefore never become unreachable, and the
@@ -34,28 +36,30 @@ import com.fox.ysmu.ysmu;
  * the port's existing model-unload path able to drop the holder:
  *
  * <ul>
- *   <li>{@link #register} is called from {@code ClientModelManager.registerTexture} - the one place this port uploads
- *       a model's texture. It is also the call that hands the registry's id to the platform
- *       ({@code CustomTextureManager.register(texture, id)}), so the texture is published under the model's own
- *       texture id - the one {@code CustomPlayerModel.textureFor} resolves and every render site binds - rather than
- *       under a synthetic per-registration id. See {@code CustomTextureManager}'s "The registration id" section.</li>
- *   <li>{@link #clear} is called from {@code ClientModelManager}'s {@code clearRuntimeModelCaches}, i.e. the existing
- *       model-unload / reconnect path ({@code prepareModelSync}), where the whole model list those textures belong to
- *       is dropped. It releases every holder of that list immediately, which is upstream's explicit trigger
- *       ({@code CustomTextureManager.release}, upstream {@code :33-36}) - except the built-in default model's, which is
- *       not part of that list and stays registered; see {@link #clear(boolean)}.</li>
- *   <li>{@link #tick} is called from {@code ClientModelManager.tick}, the client tick, and is the same render-thread
- *       step upstream drives from its client tick (upstream {@code client/event/ClientTickEvent.java:28}).</li>
+ * <li>{@link #register} is called from {@code ClientModelManager.registerTexture} - the one place this port uploads
+ * a model's texture. It is also the call that hands the registry's id to the platform
+ * ({@code CustomTextureManager.register(texture, id)}), so the texture is published under the model's own
+ * texture id - the one {@code CustomPlayerModel.textureFor} resolves and every render site binds - rather than
+ * under a synthetic per-registration id. See {@code CustomTextureManager}'s "The registration id" section.</li>
+ * <li>{@link #clear} is called from {@code ClientModelManager}'s {@code clearRuntimeModelCaches}, i.e. the existing
+ * model-unload / reconnect path ({@code prepareModelSync}), where the whole model list those textures belong to
+ * is dropped. It releases every holder of that list immediately, which is upstream's explicit trigger
+ * ({@code CustomTextureManager.release}, upstream {@code :33-36}) - except the built-in default model's, which is
+ * not part of that list and stays registered; see {@link #clear(boolean)}.</li>
+ * <li>{@link #tick} is called from {@code ClientModelManager.tick}, the client tick, and is the same render-thread
+ * step upstream drives from its client tick (upstream {@code client/event/ClientTickEvent.java:28}).</li>
  * </ul>
  *
- * <p>Upstream's release is the <em>only</em> release policy here. The reference branch's idle policy
+ * <p>
+ * Upstream's release is the <em>only</em> release policy here. The reference branch's idle policy
  * ({@code unloadIdleTextures}, reference {@code ClientModelManager.java:1845-1896} - a 30 s idle timestamp table plus
  * {@code Config.TEXTURE_RELEASE_BYTES_ON_IDLE}) is still <b>not</b> ported: this class adds no idle timeout and no
  * heap-byte release, and the open owner decision recorded in {@code .agent/phase32-asset-eviction-subsystem.md}
  * member 3 and {@code .agent/phase40-eviction-members.md} still stands - the release half needs a restore seam that
  * lives in {@code ClientModelManager} (see {@link #enforceVramBudget} for the exact boundary).
  *
- * <p>What <em>is</em> here is the reference's <b>VRAM budget</b> ({@link Config#TEXTURE_VRAM_BUDGET_MB},
+ * <p>
+ * What <em>is</em> here is the reference's <b>VRAM budget</b> ({@link Config#TEXTURE_VRAM_BUDGET_MB},
  * {@link #enforceVramBudget}): when the uploaded footprint exceeds the budget, whole models' GPU copies are freed
  * LRU-first while their registration, platform map entry and heap bytes stay put, so the next bind re-uploads
  * directly. That half is expressible entirely inside this package (the free/re-upload pair is
@@ -65,20 +69,21 @@ import com.fox.ysmu.ysmu;
  *
  * <h3>Safety</h3>
  * <ul>
- *   <li>The holder is stored <b>here and only here</b>. Dropping it in {@link #clear} makes it unreachable, so
- *       {@code Cleaner}'s callback fires - the mechanism's own trigger - and the explicit
- *       {@link CustomTextureManager#release} in {@link #clear} is upstream's second trigger, not a replacement
- *       for it.</li>
- *   <li>{@link #clear} runs in the same call as the model-list clear
- *       ({@code ClientModelManager.clearRuntimeModelCaches}), so no render site can still be told to bind a released
- *       id: {@code CustomPlayerModel.textureFor} resolves through that same model list and falls back to the built-in
- *       default while it is empty ({@code client/model/CustomPlayerModel.java:81-92}). That fallback is why the built-in
- *       default's own textures are held back from the release rather than re-created on demand - nothing re-registers
- *       them on this path; see {@link #clear(boolean)}.</li>
- *   <li>A released texture is re-created on demand: the next model registration calls {@link #register} again, and a
- *       resource reload / re-sync re-requests the model and re-uploads every texture
- *       ({@code ClientModelManager.uploadTextures}). {@link #register} forgets the previous holder for that id, so a
- *       re-upload can never keep an old registration alive.</li>
+ * <li>Until publication the candidate also owns its bindings through {@link UploadBatch}. After commit only
+ * this registry holds them. Dropping a holder in {@link #clear} makes it unreachable, so
+ * {@code Cleaner}'s callback fires - the mechanism's own trigger - and the explicit
+ * {@link CustomTextureManager#release} in {@link #clear} is upstream's second trigger, not a replacement
+ * for it.</li>
+ * <li>{@link #clear} runs in the same call as the model-list clear
+ * ({@code ClientModelManager.clearRuntimeModelCaches}), so no render site can still be told to bind a released
+ * id: {@code CustomPlayerModel.textureFor} resolves through that same model list and falls back to the built-in
+ * default while it is empty ({@code client/model/CustomPlayerModel.java:81-92}). That fallback is why the built-in
+ * default's own textures are held back from the release rather than re-created on demand - nothing re-registers
+ * them on this path; see {@link #clear(boolean)}.</li>
+ * <li>A released texture is re-created on demand: the next model registration calls {@link #register} again, and a
+ * resource reload / re-sync re-requests the model and re-uploads every texture
+ * ({@code ClientModelManager.uploadTextures}). {@link #register} forgets the previous holder for that id, so a
+ * re-upload can never keep an old registration alive.</li>
  * </ul>
  */
 public final class ModelTextureRegistry {
@@ -111,9 +116,45 @@ public final class ModelTextureRegistry {
     private ModelTextureRegistry() {}
 
     /**
+     * ModelRenderTargetLoader.java:691-745 and HostTexturePublisher.java:27-54. A candidate owns the
+     * bindings until the target adopts them. The 1.7 uploader may span several ticks and reuses model ids,
+     * so retire only the exact registrations still owned by this candidate, including an unpublished default.
+     */
+    public static final class UploadBatch implements AutoCloseable {
+
+        private final List<TextureHolder> bindings;
+
+        public UploadBatch(int count) {
+            bindings = new ArrayList<>(count);
+        }
+
+        public void register(ResourceLocation id, OuterFileTexture texture) {
+            TextureHolder binding = ModelTextureRegistry.register(id, texture);
+            if (binding == null) throw new IllegalArgumentException("Invalid model texture binding");
+            bindings.add(binding);
+        }
+
+        /** The published target now owns the registrations through TEXTURES. */
+        public void commit() {
+            bindings.clear();
+        }
+
+        @Override
+        public void close() {
+            if (bindings.isEmpty()) return;
+            for (TextureHolder binding : bindings) {
+                Holder current = TEXTURES.get(binding.id());
+                if (current != null && current.holder == binding) release(binding.id(), current);
+            }
+            bindings.clear();
+        }
+    }
+
+    /**
      * Registers one model texture under the model's own texture {@code id}, returning its holder.
      *
-     * <p>Re-uploading an id that was already live replaces its holder, and the replaced holder is <b>dropped, not
+     * <p>
+     * Re-uploading an id that was already live replaces its holder, and the replaced holder is <b>dropped, not
      * released</b>: dropping it makes it unreachable, so the mechanism's own trigger (`Cleaner` in
      * {@link CustomTextureManager}) starts the delayed release for it, and its cleanup event carries the nonce of a
      * superseded activation - which {@link TextureRegistrationState#release} answers with {@code IGNORED}
@@ -121,7 +162,8 @@ public final class ModelTextureRegistry {
      * add nothing: the id has already been handed to the new registration, so the explicit release would no longer be
      * about the object it names, and the identity-checked {@code MinecraftHost.release} would decline it anyway.
      *
-     * <p>The id is also what the platform publishes the texture under
+     * <p>
+     * The id is also what the platform publishes the texture under
      * ({@link CustomTextureManager#register(AbstractTexture, ResourceLocation)}), because it is the id
      * {@code CustomPlayerModel.textureFor} resolves and every render site binds.
      */
@@ -148,9 +190,24 @@ public final class ModelTextureRegistry {
         // The id goes with the texture: the platform must publish this texture under the id every bind site uses
         // (the model's own texture id), not under a synthetic per-registration one - see CustomTextureManager's
         // "The registration id" section.
-        TextureHolder holder = CustomTextureManager.register(texture, id);
-        TEXTURES.put(id, new Holder(texture, holder));
-        return holder;
+        try {
+            TextureHolder holder = CustomTextureManager.register(texture, id);
+            TEXTURES.put(id, new Holder(texture, holder));
+            return holder;
+        } catch (RuntimeException | Error failure) {
+            // HostTexturePublisher.java:82-102. TextureManager.java:87-114 may throw after allocating a
+            // GL name but before installing a mapping. The batch cannot close a binding it never received.
+            try {
+                if (texture instanceof OuterFileTexture outer) {
+                    outer.forgetGpuAccounting();
+                    outer.deleteGlTexture();
+                }
+                CustomTextureManager.release(texture);
+            } catch (RuntimeException | Error cleanupFailure) {
+                if (cleanupFailure != failure) failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
     }
 
     /**
@@ -158,12 +215,14 @@ public final class ModelTextureRegistry {
      * synced - and forgets the holders. Called from the existing model-unload / reconnect path; see the class
      * javadoc. Never touches a texture outside this registry.
      *
-     * <p>The built-in default model's own textures are <b>kept</b>: it is not part of that list, its resources are
+     * <p>
+     * The built-in default model's own textures are <b>kept</b>: it is not part of that list, its resources are
      * initialized once per client session and upstream requires them to stay available for the whole session
      * ({@code ClientModelRenderTargetManager}'s {@code defaultInitialization}/{@code requireAvailable}). The reason it
      * cannot simply be released and re-uploaded like the other models is on {@link #clear(boolean)}.
      *
-     * <p>Both of upstream's triggers are used here, in the order that matters: the strong holder is dropped first, so
+     * <p>
+     * Both of upstream's triggers are used here, in the order that matters: the strong holder is dropped first, so
      * the reachability trigger is armed; then the explicit release is upstream's second, immediate trigger
      * ({@code CustomTextureManager.release}, upstream {@code :33-36}), which is what actually starts the delayed
      * release on this tick instead of waiting for a collection. A texture a {@link #register} already replaced has no
@@ -179,7 +238,8 @@ public final class ModelTextureRegistry {
      * "nothing survives" state. Production always passes {@code true}.
      *
      * <h4>Why the built-in default model's textures are pinned</h4>
-     * <p>{@code CustomPlayerModel.textureFor} answers {@code CustomPlayerModel.DEFAULT_TEXTURE} - that model's own
+     * <p>
+     * {@code CustomPlayerModel.textureFor} answers {@code CustomPlayerModel.DEFAULT_TEXTURE} - that model's own
      * texture id - for every entity whose real model this connection has not published yet, and the renderer draws the
      * built-in default's geometry in exactly that state
      * ({@code CustomPlayerRenderer#doRenderModel}, {@code CustomPlayerModel#getModel}). An id bound while the platform
@@ -189,7 +249,8 @@ public final class ModelTextureRegistry {
      * FileNotFoundException} log line. So the fallback's texture is not an ordinary model texture: it has to be
      * registered for as long as anything may ask for it.
      *
-     * <p>Releasing it here was a real defect: this method ran at every model sync while nothing re-registers the
+     * <p>
+     * Releasing it here was a real defect: this method ran at every model sync while nothing re-registers the
      * default model except {@code loadDefaultModel()} (a resource reload) or the server syncing it again, so the
      * client could end up with a fallback whose texture no longer exists. The lazy asset eviction already pins this
      * same model, and for the same reason ({@code AssetManager#tick}: "the built-in fallback model must stay
@@ -210,23 +271,7 @@ public final class ModelTextureRegistry {
                 // release started, so it stays bindable for the session.
                 continue;
             }
-            TEXTURES.remove(entry.getKey());
-            TEXTURE_LAST_USED.remove(entry.getKey());
-            // Before the release starts, and for every entry including an already-replaced one: this drops the
-            // texture's VRAM contribution and its ownership marker, and the marker is what stops the platform's
-            // old-entry lookup from re-uploading a texture that is on its way out (see
-            // OuterFileTexture#forgetGpuAccounting).
-            forgetGpuAccounting(holderEntry.owner);
-            if (holderEntry.holder == null) {
-                // Already replaced before this clear: its registration has no strong holder left, so the reachability
-                // trigger will start its delayed release on the next collection. An explicit release here would name
-                // an id that now belongs to the newer registration - the identity-checked Host#release declines it, so
-                // it would only add a no-op slot.
-                continue;
-            }
-            holderEntry.holder = null;
-            CustomTextureManager.release(holderEntry.owner);
-            count++;
+            if (release(entry.getKey(), holderEntry)) count++;
         }
         // Defensive: the counter is rebuilt from the entries that survived, so nothing this registry no longer owns
         // can keep the footprint above the budget - the guarantee the old unconditional reset provided. Rebuilding
@@ -247,11 +292,39 @@ public final class ModelTextureRegistry {
         }
     }
 
+    /** Drop this target's holder. A later registration of the same id owns a separate texture. */
+    public static void releaseTexture(ResourceLocation id) {
+        if (ClientModelManager.isDefaultModelId(id)) return;
+        Holder holder = TEXTURES.get(id);
+        if (holder != null) release(id, holder);
+    }
+
+    private static boolean release(ResourceLocation id, Holder holderEntry) {
+        if (!TEXTURES.remove(id, holderEntry)) return false;
+        TEXTURE_LAST_USED.remove(id);
+        // Before the release starts, and for every entry including an already-replaced one: this drops the
+        // texture's VRAM contribution and its ownership marker, and the marker is what stops the platform's
+        // old-entry lookup from re-uploading a texture that is on its way out (see
+        // OuterFileTexture#forgetGpuAccounting).
+        forgetGpuAccounting(holderEntry.owner);
+        if (holderEntry.holder == null) {
+            // Already replaced before this release: its registration has no strong holder left, so the reachability
+            // trigger will start its delayed release on the next collection. An explicit release here would name
+            // an id that now belongs to the newer registration - the identity-checked Host#release declines it, so
+            // it would only add a no-op slot.
+            return false;
+        }
+        holderEntry.holder = null;
+        CustomTextureManager.release(holderEntry.owner);
+        return true;
+    }
+
     /**
      * The render-thread step of the mechanism: drains cleanup events, performs due releases, and enforces the VRAM
      * budget.
      *
-     * <p>The budget check is the port's addition to this hook. The reference enforces it right after each upload
+     * <p>
+     * The budget check is the port's addition to this hook. The reference enforces it right after each upload
      * (reference {@code ClientModelManager.enforceVramBudget}, called from {@code OuterFileTexture.upload},
      * reference {@code :135}) and that call is kept here too; the tick check covers the one gap the eager port has -
      * this port's upload happens inside the platform registration, before {@link #register} has put the new entry in
@@ -267,7 +340,8 @@ public final class ModelTextureRegistry {
     /**
      * Records that {@code id} was bound just now.
      *
-     * <p>This is the port's placement of the reference's {@code touchTextureUsed} (reference
+     * <p>
+     * This is the port's placement of the reference's {@code touchTextureUsed} (reference
      * {@code ClientModelManager.java:1906-1908}). The reference calls it from {@code OuterFileTexture.upload},
      * because its upload is deferred to the first bind; this port's upload is eager (it happens while the model is
      * published), so a timestamp written there would mean "registered", not "used", and every freshly synced model
@@ -275,7 +349,8 @@ public final class ModelTextureRegistry {
      * OuterFileTexture#getGlTextureId()} is the same "this texture is in use" signal and is reached from every bind
      * on 1.7.10, including the per-bone TextureManager bypass in {@code IGeoRenderer}.
      *
-     * <p>No-op while {@link Config#TEXTURE_VRAM_BUDGET_MB} is 0, so the documented "off" value costs nothing and
+     * <p>
+     * No-op while {@link Config#TEXTURE_VRAM_BUDGET_MB} is 0, so the documented "off" value costs nothing and
      * changes no behaviour - not even a map write.
      */
     public static void touch(@Nullable ResourceLocation id) {
@@ -290,6 +365,11 @@ public final class ModelTextureRegistry {
      * upload (positive) and on a GPU free (negative). Same shape and same clamp as the reference's
      * {@code onTextureGpuBytesChanged} (reference {@code ClientModelManager.java:1915-1920}).
      */
+    /** Approximate resident VRAM of the textures this registry owns, for diagnostics/tests. */
+    public static long residentGpuBytes() {
+        return textureGpuBytes;
+    }
+
     public static void onTextureGpuBytesChanged(long delta) {
         textureGpuBytes += delta;
         if (textureGpuBytes < 0L) {
@@ -301,23 +381,26 @@ public final class ModelTextureRegistry {
      * Frees the GPU copy of whole models, least-recently-used first, until the uploaded footprint is back under the
      * budget; see {@link Config#TEXTURE_VRAM_BUDGET_MB}. 0 disables the check entirely.
      *
-     * <p>Every step is the reference's {@code enforceVramBudget} (reference {@code ClientModelManager.java:1939-2001})
+     * <p>
+     * Every step is the reference's {@code enforceVramBudget} (reference {@code ClientModelManager.java:1939-2001})
      * with the reference's thresholds, read line by line:
      * <ul>
-     *   <li>the budget is {@code MB * 1024 * 1024} and the eviction target is 75% of it - hysteresis, so the next
-     *       upload does not immediately re-trigger a sweep;</li>
-     *   <li>a model whose newest bind is within {@link #TEXTURE_PROTECT_MS} is not a candidate; a model never bound
-     *       ({@code lastUsed == 0}) always is, which is what makes "uploaded but never drawn" collectable;</li>
-     *   <li>only the <b>GPU copy</b> is freed ({@link OuterFileTexture#freeGlTexture()}). The registration, the
-     *       platform's map entry and the heap bytes all stay, so the next bind re-uploads directly - the reference's
-     *       own reason for keeping eviction away from the byte release (reference {@code :1929-1932}).</li>
+     * <li>the budget is {@code MB * 1024 * 1024} and the eviction target is 75% of it - hysteresis, so the next
+     * upload does not immediately re-trigger a sweep;</li>
+     * <li>a model whose newest bind is within {@link #TEXTURE_PROTECT_MS} is not a candidate; a model never bound
+     * ({@code lastUsed == 0}) always is, which is what makes "uploaded but never drawn" collectable;</li>
+     * <li>only the <b>GPU copy</b> is freed ({@link OuterFileTexture#freeGlTexture()}). The registration, the
+     * platform's map entry and the heap bytes all stay, so the next bind re-uploads directly - the reference's
+     * own reason for keeping eviction away from the byte release (reference {@code :1929-1932}).</li>
      * </ul>
      *
-     * <p>Deliberately absent: the reference also frees heap bytes here when
+     * <p>
+     * Deliberately absent: the reference also frees heap bytes here when
      * {@link Config#TEXTURE_RELEASE_BYTES_ON_IDLE} is on. That half is not ported - see the class javadoc and
      * {@code .agent/phase40-eviction-members.md} member 4.
      *
-     * <p>One cost this port pays that the reference does not, stated plainly: this port uploads eagerly at publish
+     * <p>
+     * One cost this port pays that the reference does not, stated plainly: this port uploads eagerly at publish
      * time, so a texture that was just registered and has not been drawn yet is a candidate (never bound = least
      * recently used). A large library therefore uploads, evicts and - for the models actually drawn - re-uploads
      * once. That is the intended shape of "bound the VRAM peak": the alternative, protecting never-drawn textures,
@@ -346,9 +429,7 @@ public final class ModelTextureRegistry {
             if (!isUploaded(entry.getValue())) {
                 continue;
             }
-            texturesByModel.computeIfAbsent(
-                ModelIdUtil.getParentModelId(entry.getKey()),
-                key -> new ArrayList<>())
+            texturesByModel.computeIfAbsent(ModelIdUtil.getParentModelId(entry.getKey()), key -> new ArrayList<>())
                 .add(entry.getKey());
         }
         List<EvictionCandidate> candidates = new ArrayList<>(texturesByModel.size());
@@ -444,6 +525,5 @@ public final class ModelTextureRegistry {
     }
 
     /** One model's eviction ordering key: the newest bind time among its uploaded textures (0 = never bound). */
-    private record EvictionCandidate(ResourceLocation modelId, long lastUsed) {
-    }
+    private record EvictionCandidate(ResourceLocation modelId, long lastUsed) {}
 }

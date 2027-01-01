@@ -4,7 +4,6 @@ import java.util.List;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
-
 import software.bernie.geckolib3.molang.runtime.ExecutionContext;
 import software.bernie.geckolib3.molang.runtime.ExpressionEvaluator;
 import software.bernie.geckolib3.molang.runtime.Function;
@@ -12,6 +11,7 @@ import software.bernie.geckolib3.molang.storage.IContextVariableStorage;
 import software.bernie.geckolib3.molang.value.IValue;
 
 public class AnimationContext implements IContextVariableStorage {
+
     private IMolangSoundManager soundManager;
     private float animTime;
     private Int2ObjectOpenHashMap<Object> variableStorage;

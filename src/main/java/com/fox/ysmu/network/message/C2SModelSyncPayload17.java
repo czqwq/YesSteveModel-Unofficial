@@ -2,6 +2,7 @@ package com.fox.ysmu.network.message;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 
+import com.fox.ysmu.network.ModelSession;
 import com.fox.ysmu.network.sync.OpenYsmModelSyncServer;
 import com.fox.ysmu.ysmu;
 
@@ -98,7 +99,7 @@ public class C2SModelSyncPayload17 implements IMessage {
             }
             try {
                 EntityPlayerMP sender = ctx.getServerHandler().playerEntity;
-                if (sender != null) {
+                if (ModelSession.active(sender)) {
                     OpenYsmModelSyncServer.handlePayload(message.sessionId, sender.getUniqueID(), message.data);
                 }
             } catch (Exception e) {

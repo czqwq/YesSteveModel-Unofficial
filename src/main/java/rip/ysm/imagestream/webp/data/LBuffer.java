@@ -1,41 +1,42 @@
 package rip.ysm.imagestream.webp.data;
 
 class LBuffer {
-   final byte[] data;
-   private int p;
 
-   LBuffer(byte[] d) {
-      this.data = d;
-   }
+    final byte[] data;
+    private int p;
 
-   int get(int x) {
-      return this.data[x] & 0xFF;
-   }
+    LBuffer(byte[] d) {
+        this.data = d;
+    }
 
-   void put(byte b) {
-      this.data[this.p++] = b;
-   }
+    int get(int x) {
+        return this.data[x] & 0xFF;
+    }
 
-   void put(byte[] b) {
-      System.arraycopy(b, 0, this.data, this.p, b.length);
-      this.p += b.length;
-   }
+    void put(byte b) {
+        this.data[this.p++] = b;
+    }
 
-   void put(int x, byte b) {
-      this.data[x] = b;
-   }
+    void put(byte[] b) {
+        System.arraycopy(b, 0, this.data, this.p, b.length);
+        this.p += b.length;
+    }
 
-   void position(int i) {
-      this.p = i;
-   }
+    void put(int x, byte b) {
+        this.data[x] = b;
+    }
 
-   int position() {
-      return this.p;
-   }
+    void position(int i) {
+        this.p = i;
+    }
 
-   void putShort(short n) {
-      int v = n & '\uffff';
-      this.data[this.p++] = (byte)(v & 0xFF);
-      this.data[this.p++] = (byte)(v >> 8 & 0xFF);
-   }
+    int position() {
+        return this.p;
+    }
+
+    void putShort(short n) {
+        int v = n & '\uffff';
+        this.data[this.p++] = (byte) (v & 0xFF);
+        this.data[this.p++] = (byte) (v >> 8 & 0xFF);
+    }
 }

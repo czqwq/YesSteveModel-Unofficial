@@ -1,11 +1,13 @@
 package com.fox.ysmu.client.gui.button;
 
-import com.fox.ysmu.client.gui.ModelSelectionTarget;
-import com.fox.ysmu.client.ClientModelManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.ResourceLocation;
 
+import com.fox.ysmu.client.ClientModelManager;
+import com.fox.ysmu.client.gui.ModelSelectionTarget;
+
 public class TextureCountButton extends FlatColorButton {
+
     /** CU-05: 与 ModelButton/StarButton 一样使用界面持有的目标，而不是本地玩家。 */
     private final ModelSelectionTarget target;
 

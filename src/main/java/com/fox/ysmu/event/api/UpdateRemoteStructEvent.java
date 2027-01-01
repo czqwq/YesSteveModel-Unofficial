@@ -2,8 +2,8 @@ package com.fox.ysmu.event.api;
 
 import net.minecraft.entity.EntityLivingBase;
 
-import it.unimi.dsi.fastutil.objects.Object2FloatOpenHashMap;
 import cpw.mods.fml.common.eventhandler.Event;
+import it.unimi.dsi.fastutil.objects.Object2FloatOpenHashMap;
 
 /**
  * Fired on the client after remote animation variables arrive from the server for an entity.

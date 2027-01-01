@@ -1,18 +1,20 @@
 package com.fox.ysmu.network.message;
 
+import net.minecraft.client.Minecraft;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.player.EntityPlayer;
+
 import com.fox.ysmu.client.gui.ModelSelectionTarget;
 import com.fox.ysmu.client.gui.PlayerModelScreen;
 import com.fox.ysmu.util.DeferredWork;
 import com.fox.ysmu.ysmu;
+
 import cpw.mods.fml.common.network.simpleimpl.IMessage;
 import cpw.mods.fml.common.network.simpleimpl.IMessageHandler;
 import cpw.mods.fml.common.network.simpleimpl.MessageContext;
 import cpw.mods.fml.relauncher.Side;
 import io.netty.buffer.ByteBuf;
-import net.minecraft.client.Minecraft;
-import net.minecraft.entity.Entity;
-import net.minecraft.entity.EntityLivingBase;
-import net.minecraft.entity.player.EntityPlayer;
 
 /**
  * Server to client: open the model selection GUI for an entity.
@@ -49,6 +51,7 @@ public class OpenModelGuiMessage implements IMessage {
     }
 
     public static class Handler implements IMessageHandler<OpenModelGuiMessage, IMessage> {
+
         @Override
         public IMessage onMessage(OpenModelGuiMessage message, MessageContext ctx) {
             // N-10: the GUI itself is opened from DeferredWork (whose drain catches Throwable); guarding here keeps
