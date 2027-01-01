@@ -91,6 +91,11 @@ public final class NativeModelCheck {
         require(NativeLoader.moduleUsable("model"), "Native decoder enabled: " + NativeLoader.status());
         Method version = NativeLoader.class.getDeclaredMethod("nVersion"); version.setAccessible(true);
         require((Integer) version.invoke(null) == NativeLoader.ABI_VERSION, "current Native ABI");
+        if (args.length > 0 && (args[0].equals("--legacy-groups") || args[0].equals("--groups"))) {
+            faceGroups(args[0].equals("--legacy-groups"));
+            System.out.println("NATIVE_GROUP_RESULT checks=" + checks + " fail=0 " + args[0]);
+            return;
+        }
         if (args.length > 0 && args[0].equals("--projection")) {
             projection();
             System.out.println("NATIVE_PROJECTION_RESULT checks="+checks+" fail=0"); return;
@@ -248,8 +253,11 @@ public final class NativeModelCheck {
                             List<BakedFace> baked=MaterialBake.bake(lc.quads,image,force);
                             float[] coefficient=MaterialFacing.coefficient(CLIP);
                             stream=NativeFaces.transform(rc,MODEL,NORMAL,CLIP,coefficient,mirror,pixels,force);
-                            q=0;float[] normal=new float[3];
+                            q=0;float[] normal=new float[3], vertices=new float[NativeFaces.VERTEX_FLOATS];
                             for(BakedFace face:baked) if(!MaterialFacing.culled(face,coefficient,mirror)) {
+                                stream.copyVertices(q,vertices);
+                                for(int j=0;j<vertices.length;j++) if(Float.floatToRawIntBits(vertices[j])!=Float.floatToRawIntBits(stream.get(q,j)))
+                                    throw new AssertionError(label+" vertex stream mismatch at "+q+"/"+j);
                                 MaterialFacing.normal(face,NORMAL,!mirror && MaterialFacing.backFace(face,coefficient),normal);
                                 for(int v=0;v<4;v++) for(int axis=0;axis<2;axis++) near(face.uv(v,axis),stream.get(q,12+v*2+axis),label+" material uv");
                                 for(int v=0;v<4;v++) for(int axis=0;axis<3;axis++) {
@@ -328,6 +336,46 @@ public final class NativeModelCheck {
                 }
             }
             System.out.println("NATIVE_FOLDER_SYNC_PASS "+name);
+        }
+    }
+
+    /** Run against an explicit old library with --legacy-groups and -PnativeModelLibrary=<path>. */
+    private static void faceGroups(boolean legacy) {
+        String source = """
+            {"format_version":"1.12.0","minecraft:geometry":[{"description":{
+            "identifier":"geometry.groups","texture_width":16,"texture_height":16},
+            "bones":[{"name":"b","cubes":[
+            {"origin":[0,0,0],"size":[2,2,2],"uv":[0,0]},
+            {"origin":[1,1,1],"size":[3,3,3],"uv":[0,0]},
+            {"origin":[2,2,2],"size":[1,1,1],"uv":[0,0]}]}]}]}
+            """;
+        long handle = NativeGeometry.bake(source.getBytes(StandardCharsets.UTF_8), 0);
+        require(handle != 0, "group fixture baked");
+        var image = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
+        for (int i = 0; i < 256; i++) image.setRGB(i % 16, i / 16, i % 5 == 0 ? 0x80FFFFFF : 0xFFFFFFFF);
+        try (var pixels = new NativeFaces.Pixels(image)) {
+            var cubes = NativeGeometryReader.readSkeleton(handle).topLevelBones.get(0).childCubes;
+            var coefficient = MaterialFacing.coefficient(CLIP);
+            for (boolean mirror : List.of(false, true)) for (boolean force : List.of(true, false)) {
+                int quads = cubes.stream().mapToInt(c -> c.nativeQuadCount).sum();
+                var stream = NativeFaces.transformGroup(cubes.get(0), cubes.size(), quads, MODEL, NORMAL, CLIP,
+                    coefficient, mirror, pixels, force);
+                require(legacy == (stream == null) && NativeFaces.groupsAvailable() != legacy, "group capability");
+                int[] actual = new int[legacy ? 0 : stream.count() * NativeFaces.STRIDE];
+                for (int i = 0; i < actual.length; i++)
+                    actual[i] = Float.floatToRawIntBits(stream.get(i / NativeFaces.STRIDE, i % NativeFaces.STRIDE));
+                int cursor = 0;
+                for (var cube : cubes) {
+                    var one = NativeFaces.transform(cube, MODEL, NORMAL, CLIP, coefficient, mirror, pixels, force);
+                    for (int i = 0; i < one.count(); i++) for (int j = 0; j < NativeFaces.STRIDE; j++) {
+                        if (!legacy) require(actual[cursor] == Float.floatToRawIntBits(one.get(i, j)), "group component");
+                        cursor++;
+                    }
+                }
+                require(cursor > 0 && (legacy || cursor == actual.length), "all single-cube faces preserved");
+            }
+        } finally {
+            NativeGeometry.release(handle);
         }
     }
 

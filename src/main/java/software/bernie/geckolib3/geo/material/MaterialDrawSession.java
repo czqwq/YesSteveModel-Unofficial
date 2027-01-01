@@ -21,10 +21,13 @@ import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.nativebridge.NativeFaces;
 
+import software.bernie.geckolib3.GeckoLib;
 import software.bernie.geckolib3.geo.IGeoRenderer;
 import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoCube;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
+import software.bernie.geckolib3.util.GeoStats;
+import software.bernie.geckolib3.util.TessellatorBufferKeep;
 
 /**
  * One uninterrupted model draw segment. Never sorts across layers, callbacks or nested render invocations.
@@ -79,6 +82,28 @@ public final class MaterialDrawSession {
     private static MaterialDrawSession active;
 
     private MaterialDrawSession previous;
+    private PackedDrawProvider provider;
+
+    /** Optional host writer for the already sorted faces. The engine owns all GL state boundaries. */
+    public interface PackedDrawProvider {
+
+        PackedDraw beginPackedDraw(Tessellator builder);
+    }
+
+    public interface PackedDraw {
+
+        boolean beginRun();
+
+        boolean hasRoom();
+
+        void quad(float[] vertices, float red, float green, float blue, float alpha);
+
+        void flush();
+    }
+
+    public void setPackedDrawProvider(PackedDrawProvider provider) {
+        this.provider = provider;
+    }
 
     /**
      * Whether this segment classifies faces at all; see the class javadoc. Set from the render type the caller chose,
@@ -227,6 +252,63 @@ public final class MaterialDrawSession {
         this.lit = lit;
     }
 
+    /**
+     * render_impl.inc:29-87. Only MatrixStack.beginCube's identity branch shares the bone matrices.
+     * Keep each run homogeneous so its faces need no extra per-cube metadata after culling.
+     */
+    public int collectGroup(List<GeoCube> cubes, int start, Matrix4f model, Matrix3f normal, float r, float g, float b,
+        float a) {
+        GeoCube first = cubes.get(start);
+        if (first.nativeGeometry == 0L || !NativeFaces.groupsAvailable() || !classified()) return 0;
+        int length = 0;
+        int quads = 0;
+        boolean flat = IGeoRenderer.isFlatCube(first);
+        while (length < NativeFaces.MAX_GROUP && start + length < cubes.size()) {
+            GeoCube cube = cubes.get(start + length);
+            if (cube.nativeGeometry != first.nativeGeometry || cube.nativeCubeIndex != first.nativeCubeIndex + length
+                || cube.mesh
+                || cube.rotation.x != 0
+                || cube.rotation.y != 0
+                || cube.rotation.z != 0
+                || IGeoRenderer.isFlatCube(cube) != flat) break;
+            quads += cube.nativeQuadCount;
+            length++;
+        }
+        if (length < 2) return 0;
+        NativeFaces.Pixels pixels = ((MaterialSource) source).nativeMaterial();
+        if (pixels == null) return 0;
+        clip.mul(outerClip, model);
+        MaterialFacing.coefficient(clip, coefficient);
+        boolean mirrored = outerMirrored != MaterialFacing.mirrored(model);
+        NativeFaces.Stream stream = NativeFaces
+            .transformGroup(first, length, quads, model, normal, clip, coefficient, mirrored, pixels, forceCulling);
+        if (stream == null) return 0;
+        if (GeckoLib.geoStatsEnabled) {
+            for (int i = 0; i < length; i++) GeoStats.noteCube(
+                cubes.get(start + i)
+                    .quadSlots() * 4);
+        }
+        collectStream(stream, flat, r, g, b, a);
+        return length;
+    }
+
+    private void collectStream(NativeFaces.Stream stream, boolean flat, float r, float g, float b, float a) {
+        for (int i = 0; i < stream.count(); i++) {
+            boolean translucentFace = !forceCutoutMaterial && stream.get(i, 24) != 0;
+            Face slot = obtain(translucentFace);
+            slot.texture = texture;
+            slot.index = collected++;
+            slot.r = r;
+            slot.g = g;
+            slot.b = b;
+            slot.a = translucentFace ? a : opaqueAlpha;
+            slot.captureLighting(lit);
+            slot.flat = flat;
+            if (translucentFace) slot.depth = stream.get(i, 23);
+            stream.copyVertices(i, slot.vertices);
+        }
+    }
+
     public boolean collect(GeoCube cube, Matrix4f model, Matrix3f normalMatrix, float r, float g, float b, float a) {
         if (!enabled) {
             return false;
@@ -241,28 +323,13 @@ public final class MaterialDrawSession {
         // handedness of the outer transform: the port mirrors in the outer one (the biped arm and the paper doll;
         // see MaterialFacing#mirrored), a pack can mirror a bone with a negative scale.
         boolean mirrored = outerMirrored != MaterialFacing.mirrored(model);
-        boolean flat = !cube.mesh && (cube.size.x == 0 || cube.size.y == 0 || cube.size.z == 0);
+        boolean flat = IGeoRenderer.isFlatCube(cube);
         if (cube.nativeGeometry != 0L) {
             NativeFaces.Pixels pixels = material.nativeMaterial();
             if (pixels == null) return false;
             NativeFaces.Stream stream = NativeFaces
                 .transform(cube, model, normalMatrix, clip, coefficient, mirrored, pixels, forceCulling);
-            for (int i = 0; i < stream.count(); i++) {
-                boolean translucentFace = !forceCutoutMaterial && stream.get(i, 24) != 0;
-                Face slot = obtain(translucentFace);
-                slot.texture = texture;
-                slot.index = collected++;
-                slot.r = r;
-                slot.g = g;
-                slot.b = b;
-                slot.a = translucentFace ? a : opaqueAlpha;
-                slot.captureLighting(lit);
-                slot.flat = flat;
-                slot.depth = stream.get(i, 23);
-                for (int v = 0; v < 12; v++) slot.position[v] = stream.get(i, v);
-                for (int v = 0; v < 8; v++) slot.uv[v] = stream.get(i, 12 + v);
-                for (int v = 0; v < 3; v++) slot.normal[v] = stream.get(i, 20 + v);
-            }
+            collectStream(stream, flat, r, g, b, a);
             return true;
         }
         List<BakedFace> baked = material.materialFaces(cube, forceCulling);
@@ -278,8 +345,8 @@ public final class MaterialDrawSession {
             boolean translucentFace = !forceCutoutMaterial && face.partition.translucent;
             Face slot = obtain(translucentFace);
             for (int v = 0; v < 4; v++) {
-                slot.uv[v * 2] = face.uv(v, 0);
-                slot.uv[v * 2 + 1] = face.uv(v, 1);
+                slot.vertices[12 + v * 2] = face.uv(v, 0);
+                slot.vertices[12 + v * 2 + 1] = face.uv(v, 1);
             }
             slot.texture = texture;
             slot.index = collected++;
@@ -292,12 +359,12 @@ public final class MaterialDrawSession {
             if (translucentFace) {
                 slot.depth = MaterialFacing.depth(face, clip);
             }
-            MaterialFacing.normal(face, normalMatrix, back, slot.normal);
+            MaterialFacing.normal(face, normalMatrix, back, slot.vertices, 20);
             float x0 = face.position(0, 0), y0 = face.position(0, 1), z0 = face.position(0, 2);
             float x1 = face.position(1, 0), y1 = face.position(1, 1), z1 = face.position(1, 2);
             float x2 = face.position(2, 0), y2 = face.position(2, 1), z2 = face.position(2, 2);
             float x3 = face.position(3, 0), y3 = face.position(3, 1), z3 = face.position(3, 2);
-            float[] position = slot.position;
+            float[] position = slot.vertices;
             position[0] = model.m00 * x0 + model.m01 * y0 + model.m02 * z0 + model.m03;
             position[1] = model.m10 * x0 + model.m11 * y0 + model.m12 * z0 + model.m13;
             position[2] = model.m20 * x0 + model.m21 * y0 + model.m22 * z0 + model.m23;
@@ -352,16 +419,16 @@ public final class MaterialDrawSession {
         // culling state therefore stays off for the whole segment.
         GlStateManager.disableCull();
         try {
+            PackedDraw packed = previous == null && provider != null ? provider.beginPackedDraw(builder) : null;
             if (opaqueCount > 0) {
-                drawFaces(builder, opaque, opaqueCount, false);
+                drawFaces(builder, opaque, opaqueCount, false, packed);
             }
             if (translucentCount > 0) {
                 if (translucentCount > 1) {
                     Arrays.sort(translucent, 0, translucentCount, TRANSLUCENT_ORDER);
                 }
-                drawFaces(builder, translucent, translucentCount, true);
+                drawFaces(builder, translucent, translucentCount, true, packed);
             }
-            IGeoRenderer.flushBatch(builder);
         } finally {
             opaqueCount = 0;
             translucentCount = 0;
@@ -394,11 +461,11 @@ public final class MaterialDrawSession {
     }
 
     /** Draws one partition group in array order (the translucent group was sorted by the caller). */
-    private void drawFaces(Tessellator builder, Face[] group, int count, boolean translucentGroup) {
+    private void drawFaces(Tessellator builder, Face[] group, int count, boolean translucentGroup, PackedDraw packed) {
         int currentTexture = Integer.MIN_VALUE;
         boolean currentLit = false;
         boolean currentFlat = false;
-        boolean currentTranslucent = false;
+        int batchFaces = 0;
         for (int i = 0; i < count; i++) {
             Face face = group[i];
             // GL state is sampled when the batch is drawn, so anything that affects the draw must be flushed first.
@@ -407,13 +474,16 @@ public final class MaterialDrawSession {
                 || currentLit != face.lit
                 || OpenGlHelper.lastBrightnessX != face.lightX
                 || OpenGlHelper.lastBrightnessY != face.lightY
-                || currentFlat != face.flat
-                || currentTranslucent != translucentGroup) {
-                IGeoRenderer.flushBatch(builder);
+                || currentFlat != face.flat) {
+                if (i != 0) {
+                    if (packed != null) packed.flush();
+                    else IGeoRenderer.flushBatch(builder);
+                }
+                batchFaces = 0;
                 if (i == 0 || currentTexture != face.texture) {
                     GlStateManager.bindTexture(face.texture);
                 }
-                if (i == 0 || currentTranslucent != translucentGroup) {
+                if (i == 0) {
                     if (translucentGroup) {
                         GlStateManager.enableBlend();
                         GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
@@ -443,17 +513,35 @@ public final class MaterialDrawSession {
                 currentTexture = face.texture;
                 currentLit = face.lit;
                 currentFlat = face.flat;
-                currentTranslucent = translucentGroup;
+                if (packed != null && !packed.beginRun()) packed = null;
             }
-            IGeoRenderer.flushBatchIfNearlyFull(builder);
+            if (packed != null) {
+                if (!packed.hasRoom()) {
+                    packed.flush();
+                    if (!packed.beginRun()) packed = null;
+                }
+                if (packed != null) {
+                    packed.quad(face.vertices, face.r, face.g, face.b, face.a);
+                    continue;
+                }
+            }
+            // render_impl.inc:29-35,65-87 writes a bounded partition. Here each uninterrupted run starts
+            // empty and emits only quads. Probe the actual host index periodically, retaining shader hooks.
+            if (TessellatorBufferKeep.shouldProbe(batchFaces) && TessellatorBufferKeep.nearlyFull(builder)) {
+                IGeoRenderer.flushBatch(builder);
+                batchFaces = 0;
+            }
+            batchFaces++;
             builder.setColorRGBA_F(face.r, face.g, face.b, face.a);
-            builder.setNormal(face.normal[0], face.normal[1], face.normal[2]);
-            float[] position = face.position;
-            builder.addVertexWithUV(position[0], position[1], position[2], face.uv[0], face.uv[1]);
-            builder.addVertexWithUV(position[3], position[4], position[5], face.uv[2], face.uv[3]);
-            builder.addVertexWithUV(position[6], position[7], position[8], face.uv[4], face.uv[5]);
-            builder.addVertexWithUV(position[9], position[10], position[11], face.uv[6], face.uv[7]);
+            float[] v = face.vertices;
+            builder.setNormal(v[20], v[21], v[22]);
+            builder.addVertexWithUV(v[0], v[1], v[2], v[12], v[13]);
+            builder.addVertexWithUV(v[3], v[4], v[5], v[14], v[15]);
+            builder.addVertexWithUV(v[6], v[7], v[8], v[16], v[17]);
+            builder.addVertexWithUV(v[9], v[10], v[11], v[18], v[19]);
         }
+        if (packed != null) packed.flush();
+        else IGeoRenderer.flushBatch(builder);
     }
 
     public void close(Tessellator builder) {
@@ -476,6 +564,7 @@ public final class MaterialDrawSession {
         forceCutoutMaterial = false;
         opaqueAlpha = 1.0F;
         fallback = null;
+        provider = null;
         source = null;
         texture = 0;
         baseBinding = -1;
@@ -492,9 +581,7 @@ public final class MaterialDrawSession {
 
     private static final class Face {
 
-        final float[] position = new float[12];
-        final float[] normal = new float[3];
-        final float[] uv = new float[8];
+        final float[] vertices = new float[NativeFaces.VERTEX_FLOATS];
         int texture;
         int index;
         float depth;

@@ -1,6 +1,7 @@
 package software.bernie.geckolib3.core.processor;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -188,7 +189,7 @@ public class AnimationProcessor<T extends IAnimatable> {
         // Keeps track of which bones have had animations applied to them, and
         // eventually sets the ones that don't have an animation to their default values
         currentRegistration.consumers.add(manager);
-        HashMap<String, DirtyTracker> modelTracker = createNewDirtyTracker();
+        TrackerSlot slot = acquireTrackerSlot();
 
         boolean completed = false;
         try {
@@ -197,10 +198,8 @@ public class AnimationProcessor<T extends IAnimatable> {
                 && player.firesHumanoidHooks()
                 && event.getRenderContext() == RenderContext.NONE)
                 DebugAnimationScreen.before(player.getPlayer(), manager.playerSession(player.getMainModel()), parser);
-            updateBoneSnapshots(manager.getBoneSnapshotCollection());
-            HashMap<String, Pair<IBone, BoneSnapshot>> boneSnapshots = manager.getBoneSnapshotCollection();
-            // YSMU: 与本 tick 的 DirtyTracker 表同一个复用槽位（见 pointDataGroupForThisTick）。
-            HashMap<String, PointData> pointDataGroup = pointDataGroupForThisTick();
+            var boneSnapshots = manager.getBoneSnapshotCollection();
+            slot.bind(currentRegistration, boneSnapshots);
             for (AnimationController<T> controller : manager.getAnimationControllers()
                 .values()) {
                 if (reloadAnimations) {
@@ -224,15 +223,6 @@ public class AnimationProcessor<T extends IAnimatable> {
                 for (int i = 0, size = activeQueues.size(); i < size; i++) {
                     BoneAnimationQueue boneAnimation = activeQueues.get(i);
                     IBone bone = boneAnimation.bone;
-                    // 骨名一次取出：下面 boneSnapshots / pointDataGroup / modelTracker 三张表都用它。
-                    // 旧的写法每个 (骨骼 × 控制器 × tick) 要 getName() 四次、哈希四次。
-                    String boneName = bone.getName();
-                    BoneSnapshot snapshot = boneSnapshots.get(boneName)
-                        .getRight();
-                    BoneSnapshot initialSnapshot = bone.getInitialSnapshot();
-                    // computeIfAbsent 一次查找拿到 PointData；旧写法 putIfAbsent + get 是两次。
-                    PointData pointData = pointDataGroup.computeIfAbsent(boneName, k -> new PointData());
-
                     AnimationPoint rXPoint = boneAnimation.rotationXQueue.poll();
                     AnimationPoint rYPoint = boneAnimation.rotationYQueue.poll();
                     AnimationPoint rZPoint = boneAnimation.rotationZQueue.poll();
@@ -246,7 +236,7 @@ public class AnimationProcessor<T extends IAnimatable> {
                     AnimationPoint sZPoint = boneAnimation.scaleZQueue.poll();
 
                     // If there's any rotation points for this bone
-                    DirtyTracker dirtyTracker = modelTracker.get(boneName);
+                    BoneWork dirtyTracker = slot.trackers.get(bone.getName());
                     if (dirtyTracker == null) {
                         if (rXPoint != null) rXPoint.recycle();
                         if (rYPoint != null) rYPoint.recycle();
@@ -259,7 +249,10 @@ public class AnimationProcessor<T extends IAnimatable> {
                         if (sZPoint != null) sZPoint.recycle();
                         continue;
                     }
+                    BoneSnapshot snapshot = dirtyTracker.snapshot;
                     if (rXPoint != null && rYPoint != null && rZPoint != null) {
+                        PointData pointData = dirtyTracker.rotation;
+                        BoneSnapshot initialSnapshot = bone.getInitialSnapshot();
                         float valueX = MathUtil
                             .lerpValues(rXPoint, controller.easingType, controller.customEasingMethod)
                             * controller.rotationWeight();
@@ -342,22 +335,21 @@ public class AnimationProcessor<T extends IAnimatable> {
             this.reloadAnimations = false;
 
             double resetTickLength = manager.getResetSpeed();
-            for (Map.Entry<String, DirtyTracker> tracker : modelTracker.entrySet()) {
-                IBone model = tracker.getValue().model;
+            for (BoneWork tracker : slot.ordered) {
+                IBone model = tracker.model;
                 BoneSnapshot initialSnapshot = model.getInitialSnapshot();
-                BoneSnapshot saveSnapshot = boneSnapshots.get(tracker.getKey())
-                    .getRight();
+                BoneSnapshot saveSnapshot = tracker.snapshot;
                 if (saveSnapshot == null) {
                     if (crashWhenCantFindBone) {
                         throw new RuntimeException(
-                            "Could not find save snapshot for bone: " + tracker.getValue().model.getName()
+                            "Could not find save snapshot for bone: " + tracker.model.getName()
                                 + ". Please don't add bones that are used in an animation at runtime.");
                     } else {
                         continue;
                     }
                 }
 
-                if (!tracker.getValue().hasRotationChanged) {
+                if (!tracker.hasRotationChanged) {
                     if (saveSnapshot.isCurrentlyRunningRotationAnimation) {
                         // Match upstream's lastRotationUpdateTime. The fade starts when this channel stops receiving
                         // keyframes, not at animation time zero. YSM dev/1.20 AnimationProcessor.java:172-187.
@@ -384,7 +376,7 @@ public class AnimationProcessor<T extends IAnimatable> {
                         saveSnapshot.rotationValueZ = model.getRotationZ();
                     }
                 }
-                if (!tracker.getValue().hasPositionChanged) {
+                if (!tracker.hasPositionChanged) {
                     if (saveSnapshot.isCurrentlyRunningPositionAnimation) {
                         // Match upstream's lastPositionUpdateTime. The fade starts when this channel stops receiving
                         // keyframes, not at animation time zero.
@@ -419,7 +411,7 @@ public class AnimationProcessor<T extends IAnimatable> {
                         saveSnapshot.positionOffsetZ = model.getPositionZ();
                     }
                 }
-                if (!tracker.getValue().hasScaleChanged) {
+                if (!tracker.hasScaleChanged) {
                     if (saveSnapshot.isCurrentlyRunningScaleAnimation) {
                         saveSnapshot.mostRecentResetScaleTick = (float) seekTime;
                         saveSnapshot.isCurrentlyRunningScaleAnimation = false;
@@ -448,7 +440,9 @@ public class AnimationProcessor<T extends IAnimatable> {
             manager.isFirstTick = false;
             completed = true;
         } finally {
-            releaseDirtyTracker();
+            // Snapshots belong to the current entity and can reference a different geometry.
+            for (BoneWork tracker : slot.ordered) tracker.snapshot = null;
+            trackerDepth--;
             // A failed evaluation must remain retryable even at the same entity/time.
             if (!completed) {
                 animatedEntities.remove(uniqueID);
@@ -474,21 +468,57 @@ public class AnimationProcessor<T extends IAnimatable> {
         return additive ? previous + value : value;
     }
 
-    /** Active calls only; inactive scratch is owned by ModelRegistration. Render-thread confined. */
-    private TrackerSlot[] activeSlots = new TrackerSlot[4];
+    // Upstream AnimationProcessor.java:107-126 keeps the blend accumulator on the same entry as
+    // the snapshot. Our renderer shares a registration across entities, so bind only for this call.
     private int trackerDepth;
+
+    private static final class BoneWork extends DirtyTracker {
+
+        final PointData rotation = new PointData();
+        BoneSnapshot snapshot;
+
+        BoneWork(IBone bone) {
+            super(false, false, false, bone);
+        }
+    }
 
     private static final class TrackerSlot {
 
-        private final HashMap<String, DirtyTracker> trackers = new HashMap<>();
+        private final HashMap<String, BoneWork> trackers = new HashMap<>();
+        private BoneWork[] ordered = new BoneWork[0];
         private long builtRevision = -1;
-        private HashMap<String, PointData> pointData;
+
+        void bind(ModelRegistration registration, HashMap<String, Pair<IBone, BoneSnapshot>> snapshots) {
+            if (builtRevision != registration.revision) {
+                // Virtual bones can be registered after the first tick. Preserve the old reset order.
+                trackers.clear();
+                for (IBone bone : registration.bones) trackers.put(bone.getName(), new BoneWork(bone));
+                ordered = trackers.values()
+                    .toArray(new BoneWork[0]);
+                builtRevision = registration.revision;
+            }
+            for (BoneWork tracker : ordered) {
+                tracker.hasRotationChanged = false;
+                tracker.hasPositionChanged = false;
+                tracker.hasScaleChanged = false;
+                tracker.rotation.reset();
+                String name = tracker.model.getName();
+                var pair = snapshots.get(name);
+                if (pair == null) {
+                    // Duplicate names use the first bind pose, but the last bone for controller writes.
+                    IBone first = registration.byNameFirst.get(name);
+                    pair = Pair.of(first, new BoneSnapshot(first.getInitialSnapshot()));
+                    snapshots.put(name, pair);
+                }
+                tracker.snapshot = pair.getRight();
+            }
+        }
     }
 
     private TrackerSlot acquireTrackerSlot() {
         TrackerSlot[] slots = currentRegistration.trackerSlots;
         if (trackerDepth >= slots.length) {
-            slots = java.util.Arrays.copyOf(slots, trackerDepth * 2 + 1);
+            slots = Arrays.copyOf(slots, trackerDepth * 2 + 1);
             currentRegistration.trackerSlots = slots;
         }
         TrackerSlot slot = slots[trackerDepth];
@@ -496,83 +526,8 @@ public class AnimationProcessor<T extends IAnimatable> {
             slot = new TrackerSlot();
             slots[trackerDepth] = slot;
         }
-        if (trackerDepth == activeSlots.length) {
-            activeSlots = java.util.Arrays.copyOf(activeSlots, trackerDepth * 2);
-        }
-        activeSlots[trackerDepth++] = slot;
+        trackerDepth++;
         return slot;
-    }
-
-    HashMap<String, DirtyTracker> createNewDirtyTracker() {
-        TrackerSlot slot = acquireTrackerSlot();
-        HashMap<String, DirtyTracker> tracker = slot.trackers;
-        if (slot.builtRevision != currentRegistration.revision) {
-            // Registration identity alone is insufficient: virtual bones may arrive after the first tick.
-            tracker.clear();
-            for (IBone bone : modelRendererList) {
-                tracker.put(bone.getName(), new DirtyTracker(false, false, false, bone));
-            }
-            if (slot.pointData != null) {
-                slot.pointData.clear();
-            }
-            slot.builtRevision = currentRegistration.revision;
-            return tracker;
-        }
-        // 同一个模型的第二次及以后：键和 DirtyTracker 对象都留着，只复位三个标记。
-        for (DirtyTracker tracked : tracker.values()) {
-            tracked.hasRotationChanged = false;
-            tracked.hasPositionChanged = false;
-            tracked.hasScaleChanged = false;
-        }
-        return tracker;
-    }
-
-    /**
-     * 本 tick 的 PointData 表，复用 {@link #createNewDirtyTracker()} 刚刚取到的那一层
-     * 槽位（所以必须在它之后、{@link #releaseDirtyTracker()} 之前调用）。
-     *
-     * <p>
-     * 旧实现每 tick {@code new HashMap<>(capacityForBones(n))} + 每骨骼
-     * {@code computeIfAbsent(…, k -> new PointData())}：堆快照里 493,170 个 PointData
-     * 与 268,149 个 HashMap$Node[] 里的一部分就是它。PointData 携带的只是"本 tick 各控制器
-     * 累加出来的旋转分量"，所以键集与对象都能跨 tick 留着，只把分量清零 ——
-     * {@code parallel} 族的旋转是**相加**的，必须从 0 开始，不能沿用上一 tick 的值。
-     */
-    HashMap<String, PointData> pointDataGroupForThisTick() {
-        TrackerSlot slot = activeSlots[trackerDepth - 1];
-        if (slot.pointData == null) {
-            slot.pointData = new HashMap<>(capacityForBones(modelRendererList.size()));
-        }
-        // 槽位是按模型索引的，键集天然只属于这个模型；把上一 tick 的累加值清零即可。
-        HashMap<String, PointData> group = slot.pointData;
-        for (PointData pointData : group.values()) {
-            pointData.reset();
-        }
-        return group;
-    }
-
-    /** 见 {@link #createNewDirtyTracker()}：一层 tick 结束，弹出这一层的槽位。 */
-    void releaseDirtyTracker() {
-        if (trackerDepth > 0) {
-            activeSlots[--trackerDepth] = null;
-        }
-    }
-
-    /** 让 {@code n} 个键一次装进 HashMap 而不触发 resize 的初始容量。 */
-    private static int capacityForBones(int n) {
-        return Math.max(16, (int) (n / 0.75F) + 1);
-    }
-
-    void updateBoneSnapshots(HashMap<String, Pair<IBone, BoneSnapshot>> boneSnapshotCollection) {
-        for (IBone bone : modelRendererList) {
-            // 一次查找替代旧的 containsKey + put 两次（骨骼数 × tick）。
-            // 这里不能用 computeIfAbsent：它的 lambda 捕获了 bone，于是**每骨骼每 tick**
-            // 都会分配一个 lambda 实例（堆快照里 765,772 个 AnimationProcessor$$Lambda）。
-            String name = bone.getName();
-            if (boneSnapshotCollection.get(name) == null) {
-                boneSnapshotCollection.put(name, Pair.of(bone, new BoneSnapshot(bone.getInitialSnapshot())));
-            }
-        }
     }
 
     /**

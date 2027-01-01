@@ -53,7 +53,7 @@ import net.minecraft.client.renderer.Tessellator;
  * <b>做法</b>：反过来 —— <b>让容量永远不超过 0x20000</b>，缩回分支就永远不进：
  * </p>
  * <ol>
- * <li>我们自己的批次在塞满之前先 flush：每渲染一个面前 {@link #nearlyFull(Tessellator)}
+ * <li>我们自己的批次在塞满之前先 flush：按面或按连续的面组 {@link #nearlyFull(Tessellator)}
  * 查一次，快满就 draw + {@code startDrawing}（见
  * {@code IGeoRenderer.flushBatchIfNearlyFull}），批次用量控制在
  * {@code 0x20000 - 0x2000} 以内；容量只会在第一次从 0x10000 长到 0x20000 一次；</li>
@@ -74,6 +74,16 @@ public final class TessellatorBufferKeep {
      * = 192 int）。留余量是为了"检查之后又塞进一个 cube"不会把用量顶过门槛。
      */
     public static final int BATCH_RESERVE = 0x2000;
+
+    /**
+     * Only for consecutive quads starting with an empty batch. Tessellator.java:390-431 writes
+     * 4 * 8 ints per quad. Probe after 1, 65, ... 3841 quads so the strict > threshold is
+     * observed at the same face as before. Even 64 quads of 24-int shader vertices plus the
+     * host's 32-int growth guard fit within BATCH_RESERVE. Other emitters still check each face.
+     */
+    public static boolean shouldProbe(int batchFaces) {
+        return (batchFaces & 63) == 1;
+    }
 
     private static Field rawBufferSizeField;
     private static Field rawBufferIndexField;

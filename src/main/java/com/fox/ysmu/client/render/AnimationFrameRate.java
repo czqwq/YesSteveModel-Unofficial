@@ -5,6 +5,8 @@ import net.minecraft.entity.player.EntityPlayer;
 
 import org.lwjgl.opengl.Display;
 
+import com.fox.ysmu.client.compat.AngelicaCompat;
+
 /**
  * EntityAnimation.java:125-157,318-349. Animation time is local to an installation. A draw, a
  * pending update and a consumed tick are distinct, even if several render passes share that time.
@@ -25,8 +27,11 @@ public final class AnimationFrameRate {
     public static void updateRefreshRate() {
         // Minecraft 1.7 constructs a width/height-only DisplayMode for a window. The desktop
         // mode carries the monitor frequency in that case, just as getWindow() does upstream.
-        var mode = Display.isFullscreen() ? Display.getDisplayMode() : Display.getDesktopDisplayMode();
-        int frequency = mode.getFrequency();
+        int frequency = AngelicaCompat.refreshRate();
+        if (frequency <= 0) {
+            var mode = Display.isFullscreen() ? Display.getDisplayMode() : Display.getDesktopDisplayMode();
+            frequency = mode.getFrequency();
+        }
         refreshRate = frequency > 0 ? frequency : 60;
     }
 

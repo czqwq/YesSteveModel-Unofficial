@@ -22,8 +22,6 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayer;
@@ -1026,18 +1024,27 @@ public final class OpenYsmPlayerControllerRuntime {
      * @return 路由结果；{@code null} 表示这个名字不是池控制器
      */
     static NamedParallelRoute routeNamedParallel(ResourceLocation animationId, String geckoControllerName) {
-        String[] pool = parseNamedParallelPoolController(geckoControllerName);
-        if (pool == null) {
-            return null;
-        }
-        String family = pool[0];
-        int index = Integer.parseInt(pool[1]);
+        return routeNamedParallel(animationId, geckoControllerName, true);
+    }
+
+    private static NamedParallelRoute routeNamedParallel(ResourceLocation animationId, String name,
+        boolean resolveController) {
+        if (name == null) return null;
+        int offset = name.startsWith("player.") ? "player.".length() : 0;
+        String family;
+        if (name.startsWith("parallel_extra_", offset)) family = "parallel";
+        else if (name.startsWith("pre_parallel_extra_", offset)) family = "pre_parallel";
+        else if (name.startsWith("fp.arm.parallel_extra_", offset)) family = "fp.arm.parallel";
+        else return null;
+        int index = poolIndex(name, offset + family.length() + "_extra_".length());
+        if (index < 0) return null;
         List<String> slots = OpenYsmAnimationControllerRegistry.namedParallelSlots(animationId, family);
-        String slot = index < slots.size() ? slots.get(index) : null;
-        String controlSlot = slot == null ? null : family + "_" + slot;
-        String controllerKey = slot == null ? null
-            : OpenYsmAnimationControllerRegistry.resolveParallelSlotKey(animationId, family, slot);
-        return new NamedParallelRoute(controlSlot, controllerKey);
+        if (index >= slots.size()) return NamedParallelRoute.UNASSIGNED;
+        String slot = slots.get(index);
+        String controllerKey = resolveController
+            ? OpenYsmAnimationControllerRegistry.resolveParallelSlotKey(animationId, family, slot)
+            : null;
+        return new NamedParallelRoute(family + "_" + slot, controllerKey);
     }
 
     /**
@@ -1049,13 +1056,31 @@ public final class OpenYsmPlayerControllerRuntime {
      *
      * @return 槽位名；不是池控制器、或该模型没有这么多具名槽位时返回 {@code null}
      */
-    public static String namedParallelControlSlot(ResourceLocation animationId, String geckoControllerName) {
-        NamedParallelRoute route = routeNamedParallel(animationId, geckoControllerName);
+    public static String namedParallelControlSlot(ResourceLocation animationId, String name) {
+        NamedParallelRoute route = routeNamedParallel(animationId, name, false);
         return route == null ? null : route.controlSlot;
+    }
+
+    // ParallelControllerDiscovery.java:37-79 and MultiControllerDiscovery.java:29-50 bind the
+    // names at discovery. Our reserved controllers need the current model's list on each call,
+    // but no Matcher, group strings or JSON controller resolution to look up a script slot.
+    private static int poolIndex(String name, int start) {
+        int end = name.length() - "_controller".length();
+        if (start >= end || !name.endsWith("_controller")) return -1;
+        int index = 0;
+        for (int i = start; i < end; i++) {
+            int digit = name.charAt(i) - '0';
+            if (digit < 0 || digit > 9) return -1;
+            if (index > (Integer.MAX_VALUE - digit) / 10) return -1;
+            index = index * 10 + digit;
+        }
+        return index;
     }
 
     /** 一个具名并行池控制器的路由结果。 */
     static final class NamedParallelRoute {
+
+        private static final NamedParallelRoute UNASSIGNED = new NamedParallelRoute(null, null);
 
         final String controlSlot;
         final String controllerKey;
@@ -1066,38 +1091,14 @@ public final class OpenYsmPlayerControllerRuntime {
         }
     }
 
-    /** 具名并行槽位的备用池控制器名：{@code (player.)?<族>_extra_<序号>_controller}。 */
-    private static final Pattern PARALLEL_EXTRA_CONTROLLER = Pattern
-        .compile("^(?:player\\.)?(pre_parallel|parallel|fp\\.arm\\.parallel)_extra_(\\d+)_controller$");
-
-    /**
-     * 从 GeckoLib 控制器名里解析出备用池槽位 {族名, 序号字符串}；不是池控制器返回 null。
-     * <p>
-     * 池名也带 {@code pre_parallel_} / {@code parallel_} 前缀，所以必须先认出它，
-     * 否则会掉进 {@link #getParallelIndex} 的数字槽位解析（对 {@code extra_0} 抛
-     * NumberFormatException 后返回 -1，什么都不匹配）。
-     */
-    static String[] parseNamedParallelPoolController(String geckoControllerName) {
-        if (geckoControllerName == null) {
-            return null;
-        }
-        Matcher matcher = PARALLEL_EXTRA_CONTROLLER.matcher(geckoControllerName);
-        if (!matcher.matches()) {
-            return null;
-        }
-        return new String[] { matcher.group(1), matcher.group(2) };
+    /** 槽位后缀控制器的共享备用池控制器名：{@code openysm_slot_extra_<序号>_controller}。 */
+    private static int slotExtraIndex(String name) {
+        String prefix = ControllerUtils.SLOT_EXTRA_CONTROLLER_PREFIX;
+        return name != null && name.startsWith(prefix) ? poolIndex(name, prefix.length()) : -1;
     }
 
-    /** 槽位后缀控制器的共享备用池控制器名：{@code openysm_slot_extra_<序号>_controller}。 */
-    private static final Pattern SLOT_EXTRA_CONTROLLER = Pattern
-        .compile("^" + Pattern.quote(ControllerUtils.SLOT_EXTRA_CONTROLLER_PREFIX) + "(\\d+)_controller$");
-
-    /** 名字是不是槽位后缀备用池控制器。谓词路径每帧都问，所以先用廉价的 startsWith 挡掉绝大多数。 */
     public static boolean isSlotExtraController(String geckoControllerName) {
-        return geckoControllerName != null
-            && geckoControllerName.startsWith(ControllerUtils.SLOT_EXTRA_CONTROLLER_PREFIX)
-            && SLOT_EXTRA_CONTROLLER.matcher(geckoControllerName)
-                .matches();
+        return slotExtraIndex(geckoControllerName) >= 0;
     }
 
     /**
@@ -1114,14 +1115,8 @@ public final class OpenYsmPlayerControllerRuntime {
      */
     public static OpenYsmAnimationControllerRegistry.SlotExtra routeSlotExtra(ResourceLocation animationId,
         String geckoControllerName) {
-        if (animationId == null || geckoControllerName == null) {
-            return null;
-        }
-        Matcher matcher = SLOT_EXTRA_CONTROLLER.matcher(geckoControllerName);
-        if (!matcher.matches()) {
-            return null;
-        }
-        int index = Integer.parseInt(matcher.group(1));
+        int index = slotExtraIndex(geckoControllerName);
+        if (animationId == null || index < 0) return null;
         List<OpenYsmAnimationControllerRegistry.SlotExtra> entries = OpenYsmAnimationControllerRegistry
             .slotExtraControllers(animationId);
         return index < entries.size() ? entries.get(index) : null;

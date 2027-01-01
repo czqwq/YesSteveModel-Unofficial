@@ -1,7 +1,7 @@
 package com.fox.ysmu.client.render;
 
 import java.util.ArrayDeque;
-import java.util.Arrays;
+import java.util.List;
 
 import javax.annotation.Nullable;
 
@@ -51,10 +51,9 @@ public final class ModelPoseSnapshot {
     private static final ArrayDeque<ModelPoseSnapshot> POOL = new ArrayDeque<>();
 
     /** Bones captured, in pre-order; references are dropped again by {@link #restore()}. */
-    private GeoBone[] bones = new GeoBone[0];
+    private List<GeoBone> bones;
     /** Captured transforms, {@link #STRIDE} floats per bone; grown with {@link #bones}. */
     private float[] pose = new float[0];
-    private int count;
 
     private ModelPoseSnapshot() {}
 
@@ -77,44 +76,35 @@ public final class ModelPoseSnapshot {
         if (snapshot == null) {
             snapshot = new ModelPoseSnapshot();
         }
-        int index = 0;
-        for (GeoBone bone : model.topLevelBones) {
-            index = snapshot.collect(bone, index);
-        }
-        snapshot.count = index;
+        snapshot.captureBones(model.sortedBones());
         return snapshot;
     }
 
-    /** Appends {@code bone} and its subtree to the arrays, growing them when the model has more bones than before. */
-    private int collect(GeoBone bone, int index) {
-        if (index == this.bones.length) {
-            this.bones = Arrays.copyOf(this.bones, Math.max(16, index * 2));
-            this.pose = Arrays.copyOf(this.pose, this.bones.length * STRIDE);
+    private void captureBones(List<GeoBone> order) {
+        bones = order;
+        int size = order.size();
+        if (pose.length < size * STRIDE) pose = new float[size * STRIDE];
+        for (int index = 0; index < size; index++) {
+            GeoBone bone = order.get(index);
+            int value = index * STRIDE;
+            this.pose[value] = bone.getPositionX();
+            this.pose[value + 1] = bone.getPositionY();
+            this.pose[value + 2] = bone.getPositionZ();
+            this.pose[value + 3] = bone.getRotationX();
+            this.pose[value + 4] = bone.getRotationY();
+            this.pose[value + 5] = bone.getRotationZ();
+            this.pose[value + 6] = bone.getScaleX();
+            this.pose[value + 7] = bone.getScaleY();
+            this.pose[value + 8] = bone.getScaleZ();
+            this.pose[value + 9] = bone.getPivotX();
+            this.pose[value + 10] = bone.getPivotY();
+            this.pose[value + 11] = bone.getPivotZ();
+            this.pose[value + 12] = bone.getRenderColor();
+            this.pose[value + 13] = bone.getRenderTransparency();
+            this.pose[value + 14] = bone.getRenderGlow();
+            this.pose[value + 15] = (bone.isHidden() ? 1 : 0) | (bone.childBonesAreHiddenToo() ? 2 : 0)
+                | (bone.cubesAreHidden() ? 4 : 0);
         }
-        this.bones[index] = bone;
-        int value = index * STRIDE;
-        this.pose[value] = bone.getPositionX();
-        this.pose[value + 1] = bone.getPositionY();
-        this.pose[value + 2] = bone.getPositionZ();
-        this.pose[value + 3] = bone.getRotationX();
-        this.pose[value + 4] = bone.getRotationY();
-        this.pose[value + 5] = bone.getRotationZ();
-        this.pose[value + 6] = bone.getScaleX();
-        this.pose[value + 7] = bone.getScaleY();
-        this.pose[value + 8] = bone.getScaleZ();
-        this.pose[value + 9] = bone.getPivotX();
-        this.pose[value + 10] = bone.getPivotY();
-        this.pose[value + 11] = bone.getPivotZ();
-        this.pose[value + 12] = bone.getRenderColor();
-        this.pose[value + 13] = bone.getRenderTransparency();
-        this.pose[value + 14] = bone.getRenderGlow();
-        this.pose[value + 15] = (bone.isHidden() ? 1 : 0) | (bone.childBonesAreHiddenToo() ? 2 : 0)
-            | (bone.cubesAreHidden() ? 4 : 0);
-        index++;
-        for (GeoBone child : bone.childBones) {
-            index = collect(child, index);
-        }
-        return index;
     }
 
     /**
@@ -130,15 +120,13 @@ public final class ModelPoseSnapshot {
 
     /** Replay a published pose after another draw has used the same geometry. */
     public void apply() {
-        int n = this.count;
-        if (n == 0) {
-            return;
-        }
-        GeoBone[] bones = this.bones;
+        List<GeoBone> bones = this.bones;
+        if (bones == null) return;
+        int n = bones.size();
         float[] pose = this.pose;
         int value = 0;
         for (int i = 0; i < n; i++) {
-            GeoBone bone = bones[i];
+            GeoBone bone = bones.get(i);
             bone.setPositionX(pose[value++]);
             bone.setPositionY(pose[value++]);
             bone.setPositionZ(pose[value++]);
@@ -162,11 +150,9 @@ public final class ModelPoseSnapshot {
     }
 
     public void release() {
-        int n = count;
-        if (n == 0) return;
-        count = 0;
+        if (bones == null) return;
         // The pooled instance must not pin the geometry it was taken from.
-        Arrays.fill(bones, 0, n, null);
+        bones = null;
         if (POOL.size() < MAX_POOLED) {
             POOL.push(this);
         }

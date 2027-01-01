@@ -556,22 +556,10 @@ public final class AnimationManager {
      * 池控制器的谓词每帧先查脚本，查到的槽位名是 null，脚本阶段直接跳过。
      */
     @Nullable
-    static String controlSlotFor(AnimationEvent<CustomPlayerEntity> event) {
-        if (event == null || event.getController() == null) {
-            return null;
-        }
-        String name = event.getController()
-            .getName();
+    private static String controlSlotFor(String name, ResourceLocation animId) {
         String slot = controlSlotName(name);
-        if (slot != null) {
-            return slot;
-        }
-        // Upstream event programs are compiled independently of the optional legacy script interpreter.
-        CustomPlayerEntity animatable = event.getAnimatable();
-        ResourceLocation animId = animatable == null ? null : animatable.getAnimation();
-        if (animId == null || !PackUserFunctions.hasBoundEvents()
-            && (!Config.MOLANG_CONTROL_SCRIPTS || !MolangScriptRegistry.hasScripts(animId))) return null;
-        if (OpenYsmPlayerControllerRuntime.isSlotExtraController(name)) {
+        if (slot != null || animId == null) return slot;
+        if (name.startsWith(ControllerUtils.SLOT_EXTRA_CONTROLLER_PREFIX)) {
             return OpenYsmPlayerControllerRuntime.slotExtraControlSlot(animId, name);
         }
         return OpenYsmPlayerControllerRuntime.namedParallelControlSlot(animId, name);
@@ -586,16 +574,9 @@ public final class AnimationManager {
      * </p>
      */
     @Nullable
-    static PlayState applyControlScript(AnimationEvent<CustomPlayerEntity> event, @Nullable String slot) {
-        if (!Config.MOLANG_CONTROL_SCRIPTS || event == null || slot == null || event.getAnimatable() == null) {
-            return null;
-        }
+    private static PlayState applyControlScript(AnimationEvent<CustomPlayerEntity> event, String slot,
+        ResourceLocation animId) {
         CustomPlayerEntity animatable = event.getAnimatable();
-        ResourceLocation animId = animatable.getAnimation();
-        if (animId == null || !MolangScriptRegistry.hasScripts(animId)) {
-            // 绝大多数模型没有任何 .molang 脚本：一次 map 查询就退出，不做后面的动画表查询。
-            return null;
-        }
         // The model's own clips plus the built-in default's through the store's fallback - the same set the merged file
         // held, asked through the store the rest of the animation path now reads (see
         // AnimationManager#ensureAnimationStore).
@@ -858,17 +839,19 @@ public final class AnimationManager {
         if (controllerName == null) return fallback.apply(event);
         boolean arm = controllerName.startsWith(ControllerUtils.FP_ARM_CATEGORY + ".");
         boolean hooks = PackUserFunctions.hasBoundEvents();
-        if (!hooks
-            && (arm || !Config.MOLANG_CONTROL_SCRIPTS || !MolangScriptRegistry.hasScripts(getAnimationId(event))))
-            return fallback.apply(event);
-        String slot = controlSlotFor(event);
+        boolean legacyEnabled = !arm && Config.MOLANG_CONTROL_SCRIPTS;
+        if (!hooks && !legacyEnabled) return fallback.apply(event);
+        ResourceLocation animId = getAnimationId(event);
+        boolean legacyScripts = legacyEnabled && animId != null && MolangScriptRegistry.hasScripts(animId);
+        if (!hooks && !legacyScripts) return fallback.apply(event);
+        String slot = controlSlotFor(controllerName, animId);
         // An unassigned pool controller has no upstream event name. Its synthetic name must never be dispatched.
         if (slot == null) return fallback.apply(event);
         PackFunctionScript script = hooks ? PackUserFunctions.scriptForController(arm ? slot : "player." + slot) : null;
         if (script == null) {
             // Only use the compatibility interpreter when no compiled hook was selected.
             // CodedAnimationController.java:70-78 delegates bypass directly to the predicate.
-            PlayState legacy = arm ? null : applyControlScript(event, slot);
+            PlayState legacy = legacyScripts ? applyControlScript(event, slot, animId) : null;
             return legacy == null ? fallback.apply(event) : legacy;
         }
         PlayState scripted = CtrlScriptBinding.evaluate(
@@ -881,7 +864,7 @@ public final class AnimationManager {
             // (CustomPlayerModel#getAnimationFileLocation -> CustomPlayerEntity#getAnimation). `ctrl.set_animation`
             // carries only a name, so without this the script path cannot tell a clip the model declares from one it
             // does not - see CtrlScriptBinding.SetAnimationFunction.
-            getAnimationId(event));
+            animId);
         return scripted == null ? fallback.apply(event) : scripted;
     }
 

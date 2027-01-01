@@ -20,7 +20,6 @@ import javax.lang.model.SourceVersion;
 import javax.lang.model.element.AnnotationMirror;
 import javax.lang.model.element.AnnotationValue;
 import javax.lang.model.element.Element;
-import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
@@ -65,7 +64,8 @@ public final class UnifiedDeclarationProcessor extends AbstractProcessor {
 
     @Override
     public SourceVersion getSupportedSourceVersion() {
-        return SourceVersion.RELEASE_17;
+        // Upstream UnifiedDeclarationProcessor.java:32-33. Resolve on javac 17+ without a Java 8 field reference.
+        return SourceVersion.valueOf("RELEASE_17");
     }
 
     @Override
@@ -343,17 +343,21 @@ public final class UnifiedDeclarationProcessor extends AbstractProcessor {
                 element = new Value("FLOAT", "float", "", null, List.of());
             } else if (DeclarationSchema.isBuiltinStringCarrier(binary(type))) {
                 kind = "STRING";
-            } else if (type.getKind() == ElementKind.RECORD) {
-                kind = "RECORD";
-                if (!type.getTypeParameters()
-                    .isEmpty()) throw invalid("generic record is forbidden");
-                for (var f : type.getRecordComponents()) fields.add(
-                    new Field(
-                        recordField(
-                            f.getSimpleName()
-                                .toString()),
-                        value(f.asType(), known, active, depth + 1, false)));
-            }
+            } else if (type.getKind()
+                .name()
+                .equals("RECORD")) {
+                    kind = "RECORD";
+                    if (!type.getTypeParameters()
+                        .isEmpty()) throw invalid("generic record is forbidden");
+                    // Upstream UnifiedDeclarationProcessor.java:230-236. Keep header order, but use only Element
+                    // methods so javac emits no cast to the Java 16 RecordComponentElement in the base JAR.
+                    for (Element f : type.getRecordComponents()) fields.add(
+                        new Field(
+                            recordField(
+                                f.getSimpleName()
+                                    .toString()),
+                            value(f.asType(), known, active, depth + 1, false)));
+                }
             if ((kind.equals("RECORD") || kind.equals("LIST")) && !name.startsWith("java.")
                 && processingEnv.getElementUtils()
                     .getTypeElement(name) != null

@@ -45,6 +45,25 @@ public class GeoModel implements Serializable {
     public transient long nativeHandle = 0L;
     public transient PlayerPhysics.Prepared playerPhysics;
 
+    // GeoModelState.java:54-61,78-85. The baked tree is complete at publication. Keep the
+    // render order on that geometry, including distinct bones with the same name.
+    private transient volatile List<GeoBone> sortedBones;
+
+    public List<GeoBone> sortedBones() {
+        List<GeoBone> order = sortedBones;
+        if (order == null) {
+            var bones = new ArrayList<GeoBone>();
+            for (GeoBone root : topLevelBones) appendBones(root, bones);
+            sortedBones = order = Collections.unmodifiableList(bones);
+        }
+        return order;
+    }
+
+    private static void appendBones(GeoBone bone, List<GeoBone> order) {
+        order.add(bone);
+        for (GeoBone child : bone.childBones) appendBones(child, order);
+    }
+
     /**
      * Lazily built locator-group index, keyed by group base name (see {@link #locatorGroup(String)}).
      * <p>

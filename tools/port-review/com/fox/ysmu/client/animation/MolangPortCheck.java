@@ -126,6 +126,8 @@ public final class MolangPortCheck {
         check(parser.parseExpression("query.cape_flap_amount()").get() == 0.625, "cape function");
         check(RenderControllerCheck.evaluate("q.cape_flap_amount()") == 0.625, "cape controller");
         check(RenderControllerCheck.evaluate("q.cape_flap_amount") == 0.625, "cape controller variable");
+        parser.setValue("Q.Cape_Flap_Amount", 0.25);
+        check(parser.parseExpression("query.cape_flap_amount").get() == 0.25, "mixed case alias updates canonical key");
         parser.setValue("query.cape_flap_amount", () -> 0);
     }
 

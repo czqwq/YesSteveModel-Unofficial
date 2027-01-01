@@ -54,6 +54,7 @@ import software.bernie.geckolib3.core.processor.IBone;
 import software.bernie.geckolib3.core.snapshot.BoneSnapshot;
 import software.bernie.geckolib3.core.util.MathUtil;
 import software.bernie.geckolib3.geo.render.built.GeoBone;
+import software.bernie.geckolib3.util.TessellatorBufferKeep;
 
 /** Drives real concurrent engine players; also runs unchanged against the captured pre-edit class. */
 public final class EnginePerformanceCheck {
@@ -68,6 +69,9 @@ public final class EnginePerformanceCheck {
         playbackChecks();
         hybridHandoff();
         processorQueueOrder();
+        processorSnapshotOwnership();
+        batchCapacity();
+        processorBenchmark();
         try (Fixture fixture = new Fixture()) {
             rotationParity(fixture.controller);
             channelParity(fixture.controller);
@@ -467,6 +471,89 @@ public final class EnginePerformanceCheck {
                         "concurrent child positions and scales reach the bone");
                 }
             }
+            f.entity.factory.dispose(1);
+        }
+    }
+
+    private static void processorSnapshotOwnership() {
+        try (Fixture f = new Fixture()) {
+            var processor = new AnimationProcessor<Entity>(f.model);
+            GeoBone first = new GeoBone(), last = new GeoBone(), late = new GeoBone();
+            first.name = last.name = "duplicate";
+            late.name = "late";
+            processor.registerModelRenderer(first);
+            processor.registerModelRenderer(last);
+            var one = f.entity.factory.getOrCreateAnimationData(1);
+            var two = f.entity.factory.getOrCreateAnimationData(2);
+            processor.tickAnimation(f.entity, 1, 1, f.event, f.parser, true);
+            var original = one.getBoneSnapshotCollection().get(first.name);
+            check(original.getLeft() == first && processor.getBoneByNameMap().get(first.name) == last,
+                "duplicate names retain first snapshot and last controller bone");
+            processor.registerModelRenderer(late);
+            processor.tickAnimation(f.entity, 2, 2, f.event, f.parser, true);
+            check(two.getBoneSnapshotCollection().containsKey(late.name)
+                && two.getBoneSnapshotCollection().get(first.name).getRight() != original.getRight(),
+                "new bone and separate entity snapshot on shared geometry");
+            one.clearSnapshotCache();
+            processor.tickAnimation(f.entity, 1, 3, f.event, f.parser, true);
+            check(one.getBoneSnapshotCollection().get(first.name).getRight() != original.getRight()
+                && one.getBoneSnapshotCollection().containsKey(late.name), "rebind after snapshot reset");
+            f.entity.factory.dispose(1);
+            f.entity.factory.dispose(2);
+        }
+    }
+
+    private static void batchCapacity() {
+        for (int stride : new int[] { 8, 14, 18, 24 }) {
+            int faces = 0, probes = 0;
+            for (int i = 0; i < 16000; i++) {
+                int index = faces * 4 * stride;
+                if (TessellatorBufferKeep.shouldProbe(faces)) {
+                    probes++;
+                    if (TessellatorBufferKeep.nearlyFull(index)) {
+                        faces = 0;
+                        index = 0;
+                    }
+                }
+                if (stride == 8 && TessellatorBufferKeep.nearlyFull(index))
+                    throw new AssertionError("vanilla flush was delayed");
+                if (index + 4 * stride + 32 >= TessellatorBufferKeep.SHRINK_THRESHOLD)
+                    throw new AssertionError("growth guard reached at stride " + stride);
+                faces++;
+            }
+            check(probes < 280, "bounded capacity probes, stride " + stride);
+        }
+    }
+
+    /** Exercise the full processor including idle bones and the per-frame Molang bindings. */
+    private static void processorBenchmark() {
+        try (Fixture f = new Fixture()) {
+            var processor = new AnimationProcessor<Entity>(f.model);
+            for (IBone bone : f.bones.values()) processor.registerModelRenderer(bone);
+            for (int i = 0; i < 416; i++) {
+                GeoBone bone = new GeoBone();
+                bone.name = "idle" + i;
+                processor.registerModelRenderer(bone);
+            }
+            var data = f.entity.factory.getOrCreateAnimationData(1);
+            data.addAnimationController(f.controller);
+            for (int i = 0; i < 48; i++)
+                data.addAnimationController(new AnimationController<>(f.entity, "empty" + i, 0, e -> PlayState.STOP));
+            long[] times = new long[7];
+            int frame = 0;
+            for (int trial = -3; trial < times.length; trial++) {
+                long start = System.nanoTime();
+                for (int i = 0; i < 1000; i++) {
+                    f.event.animationTick = ++frame;
+                    processor.tickAnimation(f.entity, 1, frame, f.event, f.parser, true);
+                }
+                if (trial >= 0) times[trial] = System.nanoTime() - start;
+            }
+            Arrays.sort(times);
+            System.out.printf(Locale.ROOT, "PROCESSOR_BENCH bones=512 active=96 stopped=48 us_frame=%.3f%n",
+                times[3] / 1e6);
+            check(data.getBoneSnapshotCollection().size() == 512 && f.controller.getActiveBoneAnimationQueues().size() == 96,
+                "benchmark processed complete pose");
             f.entity.factory.dispose(1);
         }
     }

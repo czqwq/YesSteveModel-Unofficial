@@ -92,7 +92,8 @@ public final class ExtensionCompatibilityProcessor extends AbstractProcessor {
 
     @Override
     public SourceVersion getSupportedSourceVersion() {
-        return SourceVersion.RELEASE_17;
+        // Upstream ExtensionCompatibilityProcessor.java:85-86. The compiler host supplies the Java 17 enum.
+        return SourceVersion.valueOf("RELEASE_17");
     }
 
     @Override
@@ -480,9 +481,12 @@ public final class ExtensionCompatibilityProcessor extends AbstractProcessor {
         public void finished(TaskEvent event) {
             if (event.getKind() == TaskEvent.Kind.GENERATE) {
                 captureGeneratedClass(event);
-            } else if (event.getKind() == TaskEvent.Kind.COMPILATION) {
-                finishCompilation();
-            }
+            } else if (event.getKind()
+                .name()
+                .equals("COMPILATION")) {
+                    // Upstream ExtensionCompatibilityProcessor.java:406-411. Java 8 has no COMPILATION field.
+                    finishCompilation();
+                }
         }
     }
 }

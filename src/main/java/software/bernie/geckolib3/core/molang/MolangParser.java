@@ -275,8 +275,11 @@ public class MolangParser extends MathBuilder {
     }
 
     @Override
-
     protected LazyVariable getVariable(String name) {
+        // register() and newVariable() only publish canonical keys (MolangNames.java:29-35).
+        // Per-frame query bindings already use those spellings. Aliases and mixed case miss here.
+        LazyVariable known = VARIABLES.get(name);
+        if (known != null) return known;
         name = normalizeVariableName(name);
         return VARIABLES.computeIfAbsent(name, MolangParser::newVariable);
     }

@@ -1,5 +1,8 @@
 package com.fox.ysmu.client.compat;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
@@ -40,6 +43,50 @@ public final class AngelicaCompat {
     private static boolean offhandProbeWarningLogged;
 
     private AngelicaCompat() {}
+
+    // Independent of Iris. Angelica 2.2.46 RenderBackend.java:131-147,181-183 caches
+    // the window monitor period used by FramePacer. Older installations use LWJGL.
+    private static final class Refresh {
+
+        static MethodHandle query = resolve();
+
+        private static MethodHandle resolve() {
+            try {
+                String prefix = "com.gtnewhorizons.angelica.glsm.backend.";
+                Class<?> backend = Class.forName(prefix + "RenderBackend");
+                var lookup = MethodHandles.publicLookup();
+                var period = lookup.findVirtual(backend, "refreshPeriodNanos", MethodType.methodType(long.class));
+                var hz = lookup.findStatic(backend, "hzFromPeriod", MethodType.methodType(int.class, long.class));
+                Object active = Class.forName(prefix + "BackendManager")
+                    .getField("RENDER_BACKEND")
+                    .get(null);
+                return active == null ? null : MethodHandles.filterReturnValue(period.bindTo(active), hz);
+            } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
+                return null;
+            }
+        }
+    }
+
+    public static int refreshRate() {
+        MethodHandle query = Refresh.query;
+        if (query == null) return 0;
+        try {
+            return (int) query.invokeExact();
+        } catch (Throwable failure) {
+            if (failure instanceof Error error && !(failure instanceof LinkageError)) throw error;
+            Refresh.query = null;
+            return 0;
+        }
+    }
+
+    // Unknown shader state must not opt into an alternative submission path.
+    static boolean unshaded() throws ReflectiveOperationException {
+        init();
+        return irisApi != null && isShaderPackInUse != null
+            && shadowPass != null
+            && Boolean.FALSE.equals(isShaderPackInUse.invoke(irisApi))
+            && Boolean.FALSE.equals(shadowPass.invoke(irisApi));
+    }
 
     /**
      * 是否正处于 Angelica/Iris 的 solid hand pass 里（{@code HandRenderer.renderSolid} 调用

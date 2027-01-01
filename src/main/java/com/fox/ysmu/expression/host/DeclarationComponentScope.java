@@ -295,6 +295,8 @@ public final class DeclarationComponentScope implements ComponentScope {
         return new ComponentLifecycleException(declaration, phase, cause);
     }
 
+    // Upstream DeclarationComponentScope.java:227-229. Thread.stop can still raise ThreadDeath on Java 8.
+    @SuppressWarnings("removal")
     private static boolean fatal(Throwable failure) {
         return failure instanceof VirtualMachineError || failure instanceof ThreadDeath;
     }

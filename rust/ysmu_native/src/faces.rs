@@ -353,13 +353,57 @@ pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeFaces_emitNative<'a>
     output: JByteBuffer<'a>,
     _owner: JObject<'a>,
 ) -> jint {
-    jni_util::guard(&mut env, -1, |env| {
+    emit_range(
+        &mut env, handle, index, 1, texture, force, mirrored, matrices, output,
+    )
+}
+
+// render_impl.inc:29-87. Only contiguous, same-transform cube groups use the optional
+// entry. The existing per-face stream and the original JNI entry are unchanged.
+#[no_mangle]
+pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeFaces_emitGroupNative<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    handle: jlong,
+    first: jint,
+    length: jint,
+    texture: jlong,
+    force: jboolean,
+    mirrored: jboolean,
+    matrices: JFloatArray<'a>,
+    output: JByteBuffer<'a>,
+    _owner: JObject<'a>,
+) -> jint {
+    emit_range(
+        &mut env, handle, first, length, texture, force, mirrored, matrices, output,
+    )
+}
+
+const MAX_GROUP: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
+fn emit_range<'a>(
+    env: &mut JNIEnv<'a>,
+    handle: jlong,
+    first: jint,
+    length: jint,
+    texture: jlong,
+    force: jboolean,
+    mirrored: jboolean,
+    matrices: JFloatArray<'a>,
+    output: JByteBuffer<'a>,
+) -> jint {
+    jni_util::guard(env, -1, |env| {
+        if first < 0 || !(1..=MAX_GROUP as jint).contains(&length) {
+            return Err("invalid cube group".into());
+        }
         let geometry = registry()
             .get(handle as u64)
             .ok_or("released face geometry")?;
-        let cube = geometry
+        let first = first as usize;
+        let cubes = geometry
             .cubes
-            .get(index as usize)
+            .get(first..first + length as usize)
             .ok_or("invalid cube index")?;
         if env.get_array_length(&matrices).map_err(|e| e.to_string())? != 45 {
             return Err("invalid face matrices".into());
@@ -370,7 +414,7 @@ pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeFaces_emitNative<'a>
         let capacity = env
             .get_direct_buffer_capacity(&output)
             .map_err(|e| e.to_string())?;
-        if capacity < cube.quads.len() * STRIDE * 4 {
+        if cubes.iter().map(|c| c.quads.len()).sum::<usize>() > capacity / (STRIDE * 4) {
             return Err("face buffer too small".into());
         }
         let ptr = env
@@ -379,30 +423,47 @@ pub extern "system" fn Java_com_fox_ysmu_nativebridge_NativeFaces_emitNative<'a>
         let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, capacity) };
         let classified = texture != 0;
         let mut count = 0;
-        let mut emit = |f: &Face| {
-            let mut out = [0.0; STRIDE];
-            if transform(cube, f, &m, classified, mirrored != 0, &mut out) {
-                for (i, v) in out.iter().enumerate() {
-                    let start = (count * STRIDE + i) * 4;
-                    bytes[start..start + 4].copy_from_slice(&v.to_ne_bytes());
+        // Acquire all hot cache entries together. Drop the lock before transforming or
+        // baking any misses. Arc ownership keeps a concurrent release safe.
+        let mut hot: [Option<Arc<Vec<Face>>>; MAX_GROUP] = std::array::from_fn(|_| None);
+        if classified && length > 1 {
+            let cache = materials()
+                .lock()
+                .map_err(|_| "material registry poisoned")?;
+            for (offset, slot) in hot[..cubes.len()].iter_mut().enumerate() {
+                let key = (handle as u64, texture as u64, first + offset, force != 0);
+                *slot = cache.faces.get(&key).cloned();
+            }
+        }
+        for (offset, cube) in cubes.iter().enumerate() {
+            let mut emit = |f: &Face| {
+                let mut out = [0.0; STRIDE];
+                if transform(cube, f, &m, classified, mirrored != 0, &mut out) {
+                    for (i, v) in out.iter().enumerate() {
+                        let start = (count * STRIDE + i) * 4;
+                        bytes[start..start + 4].copy_from_slice(&v.to_ne_bytes());
+                    }
+                    count += 1;
                 }
-                count += 1;
-            }
-        };
-        if classified {
-            let faces = cached(
-                handle as u64,
-                texture as u64,
-                index as usize,
-                force != 0,
-                cube,
-            )?;
-            for f in faces.iter() {
-                emit(f);
-            }
-        } else {
-            for (i, q) in cube.quads.iter().enumerate() {
-                emit(&face(cube, i, q.uvs, 1, false));
+            };
+            if classified {
+                let faces = match hot[offset].take() {
+                    Some(faces) => faces,
+                    None => cached(
+                        handle as u64,
+                        texture as u64,
+                        first + offset,
+                        force != 0,
+                        cube,
+                    )?,
+                };
+                for f in faces.iter() {
+                    emit(f);
+                }
+            } else {
+                for (i, q) in cube.quads.iter().enumerate() {
+                    emit(&face(cube, i, q.uvs, 1, false));
+                }
             }
         }
         Ok(count as jint)

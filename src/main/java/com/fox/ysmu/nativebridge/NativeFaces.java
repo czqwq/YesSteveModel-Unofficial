@@ -26,6 +26,10 @@ import software.bernie.geckolib3.geo.render.built.GeoCube;
 public final class NativeFaces {
 
     public static final int STRIDE = 25;
+    public static final int MAX_GROUP = 64;
+    private static volatile boolean groupsAvailable = true;
+    /** Position (4 x 3), UV (4 x 2) and normal (3), followed in the stream by depth and partition. */
+    public static final int VERTEX_FLOATS = 23;
     private static final Cleaner CLEANER = Cleaner.create();
     private static final ThreadLocal<Stream> STREAM = ThreadLocal.withInitial(Stream::new);
 
@@ -86,14 +90,68 @@ public final class NativeFaces {
         public float get(int face, int component) {
             return floats.get(face * STRIDE + component);
         }
+
+        /** Copy the vertex payload before the next cube reuses the direct buffer. */
+        public void copyVertices(int face, float[] target) {
+            floats.position(face * STRIDE);
+            floats.get(target, 0, VERTEX_FLOATS);
+        }
     }
 
     public static Stream transform(GeoCube cube, Matrix4f model, Matrix3f normal, Matrix4f clip, float[] coefficient,
         boolean mirrored, Pixels texture, boolean forceCulling) {
+        Stream stream = prepare(cube.nativeQuadCount, model, normal, clip, coefficient);
+        stream.count = emitNative(
+            cube.nativeGeometry,
+            cube.nativeCubeIndex,
+            texture == null ? 0 : texture.handle(),
+            forceCulling,
+            mirrored,
+            stream.matrices,
+            stream.bytes,
+            texture);
+        if (stream.count < 0 || stream.count > cube.nativeQuadCount)
+            throw new IllegalStateException("Native face stream count is invalid");
+        return stream;
+    }
+
+    public static boolean groupsAvailable() {
+        return groupsAvailable;
+    }
+
+    /** Null leaves the whole range unconsumed. Old ABI-compatible DLLs only export emitNative. */
+    public static Stream transformGroup(GeoCube first, int length, int quads, Matrix4f model, Matrix3f normal,
+        Matrix4f clip, float[] coefficient, boolean mirrored, Pixels texture, boolean forceCulling) {
+        if (!groupsAvailable || length < 2 || length > MAX_GROUP || texture == null) return null;
+        Stream stream = prepare(quads, model, normal, clip, coefficient);
+        try {
+            stream.count = emitGroupNative(
+                first.nativeGeometry,
+                first.nativeCubeIndex,
+                length,
+                texture.handle(),
+                forceCulling,
+                mirrored,
+                stream.matrices,
+                stream.bytes,
+                texture);
+            if (stream.count < 0 || stream.count > quads)
+                throw new IllegalStateException("Native group face count is invalid");
+            return stream;
+        } catch (UnsatisfiedLinkError legacy) {
+            groupsAvailable = false;
+        } catch (RuntimeException | LinkageError failure) {
+            groupsAvailable = false;
+            NativeLoader.onModuleFailure("faceGroups", failure);
+        }
+        return null;
+    }
+
+    private static Stream prepare(int quads, Matrix4f model, Matrix3f normal, Matrix4f clip, float[] coefficient) {
         Stream stream = STREAM.get();
-        int needed = Math.multiplyExact(cube.nativeQuadCount, STRIDE * 4);
+        int needed = Math.multiplyExact(quads, STRIDE * 4);
         if (stream.bytes.capacity() < needed) {
-            stream.bytes = ByteBuffer.allocateDirect(needed)
+            stream.bytes = ByteBuffer.allocateDirect(Math.max(needed, Math.min(64 * 1024, stream.bytes.capacity() * 2)))
                 .order(ByteOrder.nativeOrder());
             stream.floats = stream.bytes.asFloatBuffer();
         }
@@ -127,17 +185,6 @@ public final class NativeFaces {
             m[40] = clip.m33;
             System.arraycopy(coefficient, 0, m, 41, 4);
         }
-        stream.count = emitNative(
-            cube.nativeGeometry,
-            cube.nativeCubeIndex,
-            texture == null ? 0 : texture.handle(),
-            forceCulling,
-            mirrored,
-            m,
-            stream.bytes,
-            texture);
-        if (stream.count < 0 || stream.count > cube.nativeQuadCount)
-            throw new IllegalStateException("Native face stream count is invalid");
         return stream;
     }
 
@@ -251,6 +298,9 @@ public final class NativeFaces {
     // The JNI argument roots the alpha-data owner for the synchronous borrow (NativeObject.java:11-15).
     private static native int emitNative(long geometry, int cube, long texture, boolean forceCulling, boolean mirrored,
         float[] matrices, ByteBuffer output, Pixels owner);
+
+    private static native int emitGroupNative(long geometry, int first, int length, long texture, boolean forceCulling,
+        boolean mirrored, float[] matrices, ByteBuffer output, Pixels owner);
 
     private static native boolean samplesNative(long geometry, long texture, Pixels owner);
 }

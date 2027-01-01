@@ -395,6 +395,17 @@ public final class PlayerControllerCheck {
                 .equals("fp.arm.parallel_arm"), "arm route uses shared definitions");
             var route = OpenYsmPlayerControllerRuntime.routeNamedParallel(ARM, ARM_EXTRA);
             check("fp.arm.parallel_arm".equals(route.controllerKey), "first arm route");
+            check("parallel_10".equals(OpenYsmPlayerControllerRuntime.namedParallelControlSlot(MAIN,
+                "player.parallel_extra_00_controller")), "qualified pool with leading zero");
+            check(OpenYsmPlayerControllerRuntime.routeNamedParallel(MAIN, "parallel_extra_7_controller") != null
+                && OpenYsmPlayerControllerRuntime.namedParallelControlSlot(MAIN, "parallel_extra_7_controller") == null,
+                "unused parallel pool does not fall through to numbered slots");
+            for (String invalid : List.of("", "-1", "x", "1_2", "1 ", "１")) {
+                check(OpenYsmPlayerControllerRuntime.routeNamedParallel(MAIN, "parallel_extra_" + invalid
+                    + "_controller") == null, "reject malformed named index");
+                check(!OpenYsmPlayerControllerRuntime.isSlotExtraController("openysm_slot_extra_" + invalid
+                    + "_controller"), "reject malformed suffix index");
+            }
             String script = OpenYsmPlayerControllerRuntime.namedParallelControlSlot(ARM,
                 "fp.arm.parallel_extra_1_controller");
             check("fp.arm.parallel_script".equals(script) && PackUserFunctions.scriptForController(script) != null,
@@ -411,6 +422,8 @@ public final class PlayerControllerCheck {
             order(armData, "fp.arm.parallel_7", ARM_EXTRA, "fp.arm.parallel_extra_1_controller", "fp.arm.armor_feet");
             PackUserFunctions.register(MODEL, Map.of());
             OpenYsmAnimationControllerRegistry.prepareControllerOrder(MAIN, bodyData, body);
+            check(OpenYsmPlayerControllerRuntime.namedParallelControlSlot(ARM, "fp.arm.parallel_extra_1_controller")
+                == null, "script-only arm route cleared on reload");
             check(!OpenYsmPlayerControllerRuntime.resolveControllers(set, MAIN, slotExtraControllerName(1)).isEmpty(),
                 "removed script invalidates an empty cached route");
             order(bodyData, OPENYSM_PRE_MAIN_CONTROLLER, slotExtraControllerName(1), MAIN_CONTROLLER,

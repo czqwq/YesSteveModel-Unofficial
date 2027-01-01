@@ -131,6 +131,7 @@ public final class PhysicsHistoryCheck {
         check(!PlayerPhysicsSession.runRequired(false, true, false), "client disabled consumer");
         check(PlayerPhysicsSession.runRequired(false, false, false), "ordinary consumer");
         animationFrameRate();
+        nestedSnapshots();
         retainedPoses();
         completedWorldPose();
         System.out.println("PHYSICS_LOD_RESULT pass=" + passed + " fail=0");
@@ -168,6 +169,35 @@ public final class PhysicsHistoryCheck {
         local.ticked();
         check(!local.request(10.11F, false, 0, 100), "local capped at display rate");
         check(local.request(10.21F, false, 0, 100), "unrendered local still uses display rate");
+    }
+
+    private static void nestedSnapshots() {
+        var model = new GeoModel();
+        var root = new GeoBone();
+        var child = new GeoBone();
+        var sibling = new GeoBone();
+        root.name = child.name = sibling.name = "same";
+        root.childBones.add(child);
+        model.topLevelBones.add(root);
+        model.topLevelBones.add(sibling);
+        var order = model.sortedBones();
+        check(order == model.sortedBones() && order.size() == 3 && order.get(0) == root
+            && order.get(1) == child && order.get(2) == sibling, "model-owned pre-order includes duplicates");
+        root.setPositionX(2);
+        child.setPivotZ(7);
+        sibling.setHidden(true, true);
+        var world = ModelPoseSnapshot.capture(model);
+        root.setPositionX(4);
+        child.setPivotZ(8);
+        sibling.setHidden(false, false);
+        var hud = ModelPoseSnapshot.capture(model);
+        world.apply();
+        check(root.getPositionX() == 2 && child.getPivotZ() == 7 && sibling.isHidden(), "independent WORLD values");
+        hud.restore();
+        check(root.getPositionX() == 4 && child.getPivotZ() == 8 && !sibling.isHidden(), "nested snapshot restore");
+        world.restore();
+        ModelPoseSnapshot.capture(new GeoModel()).restore();
+        check(root.getPositionX() == 2 && child.getPivotZ() == 7 && sibling.isHidden(), "empty snapshot after reuse");
     }
 
     private static void retainedPoses() {

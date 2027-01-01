@@ -52,3 +52,5 @@ Windows x86_64 的独立物理库包含设备分级入口 `nClassifyDevice`，�
 | 69 导出，`c3b3bade…` | 原生 | 原生 | 原生 | 216 |
 
 使用 `nativeBlake3Check` 检查当前库，旧版分别追加 `--args="--legacy <旧库绝对路径>"` 和 `--args="--previous-segments <过渡库绝对路径>"`。独立 JVM 读取实际加载的库并报告 SHA-256。三项可选符号各自回退。原有整数组压缩入口和帧格式保持不变。本机 Rust 单测 107 项通过，两个计时辅助项按原设置忽略。Java 25 下 `nativeParity` 通过 52 项，失败、待查和跳过均为零。其他五个平台仍使用原预分发库。
+
+Windows x86_64 的 `ysmu_native.dll` 新增可选的 `NativeFaces.emitGroupNative`，保留原有 69 个导出、ABI 3 和每面 25 个 float 的布局。其余五个平台继续使用逐 Cube 入口。用 `nativeModelCheck --args=--groups` 验证批量输出，用 `nativeModelCheck --args=--legacy-groups -PnativeModelLibrary=<旧库路径>` 单独验证回退。

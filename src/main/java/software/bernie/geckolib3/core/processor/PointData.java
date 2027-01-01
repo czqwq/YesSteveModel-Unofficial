@@ -6,7 +6,7 @@ public class PointData {
     public float rotationValueY;
     public float rotationValueZ;
 
-    /** 本 tick 的分量清零（表跨 tick 复用，见 AnimationProcessor#pointDataGroupForThisTick）。 */
+    /** Reset the rotation accumulator before blending a new pose. */
     public void reset() {
         this.rotationValueX = 0f;
         this.rotationValueY = 0f;

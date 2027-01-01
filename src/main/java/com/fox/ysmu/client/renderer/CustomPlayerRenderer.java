@@ -6,6 +6,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.scoreboard.Score;
@@ -24,6 +25,7 @@ import com.fox.ysmu.client.ClientPerfTimeline.DrawnKind;
 import com.fox.ysmu.client.ModelTargetRetention;
 import com.fox.ysmu.client.VanillaPlayerSkin;
 import com.fox.ysmu.client.compat.AngelicaCompat;
+import com.fox.ysmu.client.compat.AngelicaPackedDraw;
 import com.fox.ysmu.client.debug.ModelDebugCapture;
 import com.fox.ysmu.client.entity.CustomFirstPersonArmEntity;
 import com.fox.ysmu.client.entity.CustomPlayerEntity;
@@ -49,10 +51,18 @@ import software.bernie.geckolib3.core.molang.MolangPhysicsRuntime;
 import software.bernie.geckolib3.geo.GeoReplacedEntityRenderer;
 import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.YsmRenderType;
+import software.bernie.geckolib3.geo.material.MaterialDrawSession;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
 import software.bernie.geckolib3.resource.GeckoLibCache;
 
-public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayerEntity> {
+public class CustomPlayerRenderer extends GeoReplacedEntityRenderer<CustomPlayerEntity>
+    implements MaterialDrawSession.PackedDrawProvider {
+
+    @Override
+    public MaterialDrawSession.PackedDraw beginPackedDraw(Tessellator builder) {
+        RenderContext context = currentPreviewContext();
+        return context != null && context.paperDoll() ? AngelicaPackedDraw.begin(builder) : null;
+    }
 
     private GeoModel geoModel;
     private final Set<ResourceLocation> warnedMissingModels = ConcurrentHashMap.newKeySet();

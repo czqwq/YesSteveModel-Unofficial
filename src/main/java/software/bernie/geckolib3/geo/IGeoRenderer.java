@@ -131,6 +131,8 @@ public interface IGeoRenderer<T> {
                 tess.startDrawing(GL11.GL_QUADS);// , DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
                 MaterialDrawSession session = MaterialDrawSession.begin(model, type, alpha);
                 try {
+                    if (this instanceof MaterialDrawSession.PackedDrawProvider provider)
+                        session.setPackedDrawProvider(provider);
                     // M4: the Rust emitter replaces the per-vertex Java loops only when every model-level
                     // condition holds (native geometry handle, no face-classifying material session, no
                     // texture override in this pose, no tessellator translation). The walk itself still
@@ -465,7 +467,20 @@ public interface IGeoRenderer<T> {
     default void renderBoneCubes(Tessellator builder, GeoBone bone, float red, float green, float blue, float alpha) {
         MaterialDrawSession session = MaterialDrawSession.active();
         if (session != null && session.classified()) {
-            for (GeoCube cube : bone.childCubes) renderCube(builder, cube, red, green, blue, alpha);
+            var cubes = bone.childCubes;
+            for (int i = 0; i < cubes.size();) {
+                int consumed = i + 1 < cubes.size() ? session.collectGroup(
+                    cubes,
+                    i,
+                    MATRIX_STACK.getModelMatrix(),
+                    MATRIX_STACK.getNormalMatrix(),
+                    red,
+                    green,
+                    blue,
+                    alpha) : 0;
+                if (consumed == 0) renderCube(builder, cubes.get(i++), red, green, blue, alpha);
+                else i += consumed;
+            }
             return;
         }
         if (session != null) session.drain(builder);

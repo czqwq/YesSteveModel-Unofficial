@@ -1,6 +1,5 @@
 package com.fox.ysmu.client.render;
 
-import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Set;
 
@@ -42,14 +41,11 @@ public final class PhysicsBonePose {
         bones = new GeoBone[names.size()];
         attributes = new float[14 * bones.length];
         changed = new int[dynamicCount];
-        var pending = new ArrayDeque<>(model.topLevelBones);
         int index = 0;
-        while (!pending.isEmpty()) {
-            GeoBone bone = pending.removeFirst();
+        for (GeoBone bone : model.sortedBones()) {
             if (index >= bones.length || !names.get(index)
                 .equals(bone.getName())) throw new IllegalArgumentException("Physics render order differs at " + index);
             bones[index++] = bone;
-            for (int i = bone.childBones.size() - 1; i >= 0; --i) pending.addFirst(bone.childBones.get(i));
         }
         if (index != bones.length) throw new IllegalArgumentException("Incomplete physics render tree");
     }

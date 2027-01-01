@@ -112,6 +112,10 @@ public final class MaterialFacing {
      * face was pure garbage.
      */
     public static void normal(BakedFace face, Matrix3f inverseTranspose, boolean backFace, float[] out) {
+        normal(face, inverseTranspose, backFace, out, 0);
+    }
+
+    static void normal(BakedFace face, Matrix3f inverseTranspose, boolean backFace, float[] out, int offset) {
         float nx = face.normal(0), ny = face.normal(1), nz = face.normal(2);
         float x = inverseTranspose.m00 * nx + inverseTranspose.m01 * ny + inverseTranspose.m02 * nz;
         float y = inverseTranspose.m10 * nx + inverseTranspose.m11 * ny + inverseTranspose.m12 * nz;
@@ -132,9 +136,9 @@ public final class MaterialFacing {
             y = -y;
             z = -z;
         }
-        out[0] = x;
-        out[1] = y;
-        out[2] = z;
+        out[offset] = x;
+        out[offset + 1] = y;
+        out[offset + 2] = z;
     }
 
     public static float depth(BakedFace face, Matrix4f clip) {
