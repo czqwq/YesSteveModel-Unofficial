@@ -6,8 +6,14 @@ public record RenderContext(boolean level, boolean irisShadow, boolean firstPers
 
     public RenderContext(boolean firstPersonMod, boolean inventory, boolean paperDoll, boolean immutable,
         boolean irisShadow) {
-        this(!firstPersonMod && !inventory && !paperDoll && !irisShadow, irisShadow, firstPersonMod,
-            inventory, paperDoll, false, immutable);
+        this(
+            !firstPersonMod && !inventory && !paperDoll && !irisShadow,
+            irisShadow,
+            firstPersonMod,
+            inventory,
+            paperDoll,
+            false,
+            immutable);
     }
 
     public RenderContext(boolean firstPersonMod, boolean inventory, boolean paperDoll, boolean immutable) {

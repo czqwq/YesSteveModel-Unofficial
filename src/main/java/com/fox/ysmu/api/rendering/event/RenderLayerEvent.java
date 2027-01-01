@@ -65,8 +65,21 @@ public final class RenderLayerEvent extends Event implements AutoCloseable {
     public RenderLayerEvent(EntityLivingBase target, GeoModel model, float limbSwing, float limbSwingAmount,
         float partialTicks, float ageInTicks, float netHeadYaw, float headPitch, float width, float height,
         YsmRenderType type, boolean renderLayersFirst, RenderContext ctx) {
-        this(target, model, limbSwing, limbSwingAmount, partialTicks, ageInTicks, netHeadYaw, headPitch,
-            width, height, type, renderLayersFirst, ctx, null);
+        this(
+            target,
+            model,
+            limbSwing,
+            limbSwingAmount,
+            partialTicks,
+            ageInTicks,
+            netHeadYaw,
+            headPitch,
+            width,
+            height,
+            type,
+            renderLayersFirst,
+            ctx,
+            null);
     }
 
     public RenderLayerEvent(EntityLivingBase target, GeoModel model, float limbSwing, float limbSwingAmount,

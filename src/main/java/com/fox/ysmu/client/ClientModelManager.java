@@ -663,7 +663,8 @@ public class ClientModelManager {
             return true;
         }
         ResourceLocation id = new ResourceLocation(ysmu.MODID, BUILT_IN_DEFAULT_MODEL);
-        return GEOMETRY_REQUESTED.containsKey(id) && PENDING_GEOMETRY.containsKey(id) && !GEOMETRY_FAILED.containsKey(id);
+        return GEOMETRY_REQUESTED.containsKey(id) && PENDING_GEOMETRY.containsKey(id)
+            && !GEOMETRY_FAILED.containsKey(id);
     }
 
     /**
@@ -2713,7 +2714,10 @@ public class ClientModelManager {
                 "YSM client cannot draw model {}: its main geometry could not be built; it is quarantined",
                 built.modelId);
             discardBuiltGeometry(built.geometry);
-            markGeometryFailed(built.modelId, built.data, built.generation,
+            markGeometryFailed(
+                built.modelId,
+                built.data,
+                built.generation,
                 new IllegalStateException("Missing main geometry for " + built.modelId));
             built.close();
             return;
@@ -2843,7 +2847,9 @@ public class ClientModelManager {
                     ysmu.LOG.warn(
                         "YSM client cannot draw model {}: one of its textures could not be uploaded; it is quarantined",
                         built.modelId);
-                    refuseGeometry(built.modelId, new IllegalStateException("Texture upload failed for " + built.modelId));
+                    refuseGeometry(
+                        built.modelId,
+                        new IllegalStateException("Texture upload failed for " + built.modelId));
                 } else {
                     // A replacement payload or a disconnect owns the id now. Its geometry and parked
                     // payload are independent of the retired candidate.
@@ -3163,7 +3169,10 @@ public class ClientModelManager {
     /** Rejects the currently installed identity after its Molang execution failed, if it is still the same content. */
     public static RuntimeModelFailureResult failRuntimeModel(ResourceLocation modelId, String expectedIdentity,
         long expectedRegistrationEpoch) {
-        return failRuntimeModel(modelId, expectedIdentity, expectedRegistrationEpoch,
+        return failRuntimeModel(
+            modelId,
+            expectedIdentity,
+            expectedRegistrationEpoch,
             new IllegalStateException("Runtime failure for " + modelId));
     }
 
@@ -5568,8 +5577,10 @@ public class ClientModelManager {
                         CATALOG_RELOAD_FAILED.remove(modelId);
                         published = true;
                     } else {
-                        CATALOG_RELOAD_FAILED.put(modelId, failure != null ? failure
-                            : new IllegalStateException("Cannot reload catalog content for " + modelId));
+                        CATALOG_RELOAD_FAILED.put(
+                            modelId,
+                            failure != null ? failure
+                                : new IllegalStateException("Cannot reload catalog content for " + modelId));
                     }
                 }
                 // remove(key, value) keeps a newer round's marker for the same id intact.

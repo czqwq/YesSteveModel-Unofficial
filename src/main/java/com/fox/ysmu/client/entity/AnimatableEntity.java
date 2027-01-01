@@ -13,7 +13,6 @@ import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.animation.controller.OpenYsmAnimationControllerRegistry;
 import com.fox.ysmu.client.animation.store.AnimationResolution;
 import com.fox.ysmu.client.animation.store.AnimationStore;
-import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.expression.host.ComponentLifecycleException;
 import com.fox.ysmu.expression.host.DeclarationComponentScope;
 import com.fox.ysmu.expression.host.ExpressionHost;
@@ -23,6 +22,7 @@ import com.fox.ysmu.expression.host.SubjectSampleAccess;
 import com.fox.ysmu.expression.host.builtin.PositionComponent;
 import com.fox.ysmu.model.catalog.ModelId;
 import com.fox.ysmu.model.resource.client.ModelRenderTarget;
+import com.fox.ysmu.util.ModelIdUtil;
 import com.fox.ysmu.ysmu;
 
 import software.bernie.geckolib3.core.builder.Animation;
@@ -249,7 +249,8 @@ public final class AnimatableEntity<E extends Entity> {
                     failure.modelId(),
                     failure.modelHash()
                         .toString(),
-                    failure.registrationEpoch(), failure);
+                    failure.registrationEpoch(),
+                    failure);
             if (result == ClientModelManager.RuntimeModelFailureResult.STALE) return;
             ysmu.LOG.error(
                 "Molang extension {} failed for model {} ({}){}",

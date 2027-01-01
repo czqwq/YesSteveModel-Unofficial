@@ -41,9 +41,9 @@ import com.google.gson.JsonParser;
 
 import software.bernie.geckolib3.core.builder.Animation;
 import software.bernie.geckolib3.core.builder.controller.AnimationControllerData;
-import software.bernie.geckolib3.core.molang.MolangStringPool;
 import software.bernie.geckolib3.core.controller.BlendTransition;
 import software.bernie.geckolib3.core.manager.AnimationData;
+import software.bernie.geckolib3.core.molang.MolangStringPool;
 
 public final class OpenYsmAnimationControllerRegistry {
 
@@ -152,11 +152,20 @@ public final class OpenYsmAnimationControllerRegistry {
             for (var entry : state.animations)
                 animations.add(new AnimationControllerData.Entry(entry.animationName, entry.condition));
             var transitions = new ArrayList<AnimationControllerData.Transition>();
-            for (var step : state.transitions)
-                transitions.add(new AnimationControllerData.Transition(
-                    MolangStringPool.intern(step.targetState), step.condition));
-            states.put(id, new AnimationControllerData.State(state.name, id, animations, transitions,
-                state.soundEffects, state.onEntry, state.onExit, state.blendTransition, state.blendViaShortestPath));
+            for (var step : state.transitions) transitions
+                .add(new AnimationControllerData.Transition(MolangStringPool.intern(step.targetState), step.condition));
+            states.put(
+                id,
+                new AnimationControllerData.State(
+                    state.name,
+                    id,
+                    animations,
+                    transitions,
+                    state.soundEffects,
+                    state.onEntry,
+                    state.onExit,
+                    state.blendTransition,
+                    state.blendViaShortestPath));
         }
         return new AnimationControllerData(MolangStringPool.intern(controller.initialState), states);
     }

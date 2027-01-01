@@ -14,10 +14,10 @@ import org.joml.Matrix4f;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
 import software.bernie.geckolib3.geo.PhysicsRenderRoot;
 import software.bernie.geckolib3.geo.RenderContext;
-import software.bernie.geckolib3.model.provider.data.EntityModelData;
 import software.bernie.geckolib3.geo.RiderPose;
 import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoLocator;
+import software.bernie.geckolib3.model.provider.data.EntityModelData;
 
 /**
  * Draw-scoped portion of YSM 9f11443 geckolib3/geo/GeoRenderData.java:7-12,30-41.
@@ -49,8 +49,8 @@ public final class GeoRenderData {
         this.physicsSample = predicate == null ? null : predicate.physicsSample();
         this.physicsRoot = predicate != null && ctx.observesWorldPhysics() ? predicate.physicsRoot() : null;
         var extra = predicate == null ? null : predicate.getExtraData();
-        this.animationData = extra != null && !extra.isEmpty() && extra.get(0) instanceof EntityModelData data
-            ? data : null;
+        this.animationData = extra != null && !extra.isEmpty() && extra.get(0) instanceof EntityModelData data ? data
+            : null;
         this.modelState = new GeoModelState(draw, type != null && type.isBlend());
         this.texture = type == null ? null : type.getTexture();
         this.renderLayersFirst = renderLayersFirst;

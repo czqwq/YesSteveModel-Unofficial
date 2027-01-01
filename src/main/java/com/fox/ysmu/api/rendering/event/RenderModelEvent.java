@@ -12,8 +12,8 @@ import com.fox.ysmu.api.rendering.YsmAnimationClip;
 
 import cpw.mods.fml.common.eventhandler.Cancelable;
 import cpw.mods.fml.common.eventhandler.Event;
-import software.bernie.geckolib3.core.util.Color;
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
+import software.bernie.geckolib3.core.util.Color;
 import software.bernie.geckolib3.geo.RenderContext;
 import software.bernie.geckolib3.geo.YsmRenderType;
 import software.bernie.geckolib3.geo.render.built.GeoModel;
@@ -52,7 +52,8 @@ public final class RenderModelEvent extends Event implements AutoCloseable {
     }
 
     public RenderModelEvent(EntityLivingBase target, GeoModel model, YsmRenderType renderType, float partialTicks,
-        float width, float height, int color, boolean renderLayersFirst, RenderContext ctx, AnimationEvent<?> predicate) {
+        float width, float height, int color, boolean renderLayersFirst, RenderContext ctx,
+        AnimationEvent<?> predicate) {
         this.target = target;
         this.color = color;
         this.model = model;

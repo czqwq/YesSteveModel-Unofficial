@@ -678,7 +678,8 @@ public final class RenderUtil {
                     partialTicks == 1F ? Minecraft.getMinecraft().timer.renderPartialTicks : partialTicks,
                     false,
                     Collections.emptyList(),
-                    (int) entity.getFactory().getOrCreateAnimationData(entity.hashCode()).tick,
+                    (int) entity.getFactory()
+                        .getOrCreateAnimationData(entity.hashCode()).tick,
                     partialTicks);
                 // The pass this frame belongs to, attached to the event the way the engine's own renderer attaches
                 // it to the events it builds (CustomPlayerRenderer#buildAnimationEvent). The bracket the caller

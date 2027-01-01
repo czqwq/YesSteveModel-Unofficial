@@ -77,11 +77,20 @@ public final class EntityModelRenderApi {
     }
 
     public enum InstallationRelation {
-        UNBOUND, MATCHING, RETAINED, DEFAULT_SUBSTITUTE
+        UNBOUND,
+        MATCHING,
+        RETAINED,
+        DEFAULT_SUBSTITUTE
     }
 
     public enum BlockReason {
-        NONE, UNASSIGNED, RESTRICTED, WAITING, FAILED, MISSING_PART, STALE_RESULT
+        NONE,
+        UNASSIGNED,
+        RESTRICTED,
+        WAITING,
+        FAILED,
+        MISSING_PART,
+        STALE_RESULT
     }
 
     /** YSM EntityModelBinding.java:713-733. Compare actual installed geometry and resolved texture. */
@@ -91,18 +100,24 @@ public final class EntityModelRenderApi {
         var requested = CustomPlayerRenderer.requestedModel(entity);
         if (requested == null) return InstallationRelation.UNBOUND;
         var model = ModelIdUtil.getModelIdFromMainId(requested);
-        var texture = CustomPlayerModel.resolveTexture(model, ClientModelManager.MODELS.get(model),
-            CustomPlayerRenderer.requestedTexture(entity), ClientModelManager.DECLARED_DEFAULT_TEXTURES.get(model));
+        var texture = CustomPlayerModel.resolveTexture(
+            model,
+            ClientModelManager.MODELS.get(model),
+            CustomPlayerRenderer.requestedTexture(entity),
+            ClientModelManager.DECLARED_DEFAULT_TEXTURES.get(model));
         return relation(applied, requested, texture, CustomPlayerModel.DEFAULT_MAIN_MODEL);
     }
 
     static InstallationRelation relation(AppliedModelRegistry.Applied applied, ResourceLocation requested,
         ResourceLocation texture, ResourceLocation intrinsic) {
         if (applied == null) return InstallationRelation.UNBOUND;
-        if (applied.mainModelId().equals(requested) && applied.textureId().equals(texture))
+        if (applied.mainModelId()
+            .equals(requested)
+            && applied.textureId()
+                .equals(texture))
             return InstallationRelation.MATCHING;
-        return applied.mainModelId().equals(intrinsic) ? InstallationRelation.DEFAULT_SUBSTITUTE
-            : InstallationRelation.RETAINED;
+        return applied.mainModelId()
+            .equals(intrinsic) ? InstallationRelation.DEFAULT_SUBSTITUTE : InstallationRelation.RETAINED;
     }
 
     public static boolean hasInstalledModel(EntityLivingBase entity) {
@@ -131,15 +146,22 @@ public final class EntityModelRenderApi {
         if (current == null) return null;
         var main = current.mainModelId();
         if (!ClientModelManager.isModelReady(main)
-            && !(main.equals(CustomPlayerModel.DEFAULT_MAIN_MODEL) && ClientModelManager.isFallbackAvailable())) return null;
-        return AppliedModelRegistry.installed(entity, GeckoLibCache.getInstance().getGeoModels().get(main));
+            && !(main.equals(CustomPlayerModel.DEFAULT_MAIN_MODEL) && ClientModelManager.isFallbackAvailable()))
+            return null;
+        return AppliedModelRegistry.installed(
+            entity,
+            GeckoLibCache.getInstance()
+                .getGeoModels()
+                .get(main));
     }
 
     private static boolean active(Entity entity) {
         var mc = Minecraft.getMinecraft();
         if (mc == null) return false;
         if (!mc.func_152345_ab()) throw new IllegalStateException("Model queries require the client thread");
-        return entity != null && !entity.isDead && mc.theWorld != null && entity.worldObj == mc.theWorld
+        return entity != null && !entity.isDead
+            && mc.theWorld != null
+            && entity.worldObj == mc.theWorld
             && (entity == mc.thePlayer || mc.theWorld.getEntityByID(entity.getEntityId()) == entity);
     }
 
@@ -163,8 +185,8 @@ public final class EntityModelRenderApi {
     @Nullable
     public static Throwable modelLoadFailure(EntityLivingBase entity) {
         if (!isAssigned(entity)) return null;
-        return ClientModelManager.modelLoadFailure(
-            ModelIdUtil.getModelIdFromMainId(CustomPlayerRenderer.requestedModel(entity)));
+        return ClientModelManager
+            .modelLoadFailure(ModelIdUtil.getModelIdFromMainId(CustomPlayerRenderer.requestedModel(entity)));
     }
 
     public static BlockReason getSelectionBlockReason(EntityLivingBase entity) {
@@ -199,8 +221,12 @@ public final class EntityModelRenderApi {
 
     /** EntityRenderOutputs.java:116-129. This port lends the result only during the event. */
     public static boolean canConsume(EntityLivingBase entity, GeoRenderData data, RenderContext context) {
-        return data != null && data.owner == entity && data.installation != null && data.ctx.equals(context)
-            && data.modelState.isValid() && canPrepare(entity, context) && data.installation == installed(entity);
+        return data != null && data.owner == entity
+            && data.installation != null
+            && data.ctx.equals(context)
+            && data.modelState.isValid()
+            && canPrepare(entity, context)
+            && data.installation == installed(entity);
     }
 
     public static BlockReason getConsumptionBlockReason(EntityLivingBase entity, GeoRenderData data,

@@ -493,7 +493,13 @@ public final class PlayerPhysicsSession {
         boolean interpolating = target != null && target.pending(player, partial);
         if (eligible && (history.processed != frame || history.held && !interpolating)) {
             var captured = root(player, source, partial, seated);
-            Root root = new Root(captured.x(), captured.y(), captured.z(), captured.qx(), captured.qy(), captured.qz(),
+            Root root = new Root(
+                captured.x(),
+                captured.y(),
+                captured.z(),
+                captured.qx(),
+                captured.qy(),
+                captured.qz(),
                 captured.qw());
             double ticks = player.worldObj.getTotalWorldTime() + (double) partial;
             boolean skip = source == Source.WORLD && mode == Mode.REUSE_ONLY;
@@ -694,6 +700,14 @@ public final class PlayerPhysicsSession {
             lerp(player.lastTickPosX, player.posX, partial) + local.m30(),
             lerp(player.lastTickPosY, player.posY, partial) + local.m31(),
             lerp(player.lastTickPosZ, player.posZ, partial) + local.m32(),
-            dx, dy, dz, q.x, q.y, q.z, q.w, seat, draw);
+            dx,
+            dy,
+            dz,
+            q.x,
+            q.y,
+            q.z,
+            q.w,
+            seat,
+            draw);
     }
 }

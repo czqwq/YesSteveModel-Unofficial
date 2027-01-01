@@ -134,9 +134,17 @@ public final class AppliedModelRegistry {
         if (previous == null || !previous.mainModelId()
             .equals(mainModelId)
             || !previous.textureId()
-                .equals(textureId) || !installed.owns(owner) || installed.geometry().get() != model) {
-            APPLIED.put(entityId, new Installed(new Applied(mainModelId, textureId), binding,
-                owner == null ? null : new WeakReference<>(owner), new WeakReference<>(model)));
+                .equals(textureId)
+            || !installed.owns(owner)
+            || installed.geometry()
+                .get() != model) {
+            APPLIED.put(
+                entityId,
+                new Installed(
+                    new Applied(mainModelId, textureId),
+                    binding,
+                    owner == null ? null : new WeakReference<>(owner),
+                    new WeakReference<>(model)));
         }
         long now = System.currentTimeMillis();
         Long lastTouched = TOUCHED.get(entityId);
@@ -168,7 +176,8 @@ public final class AppliedModelRegistry {
         if (entity == null) return null;
         var current = APPLIED.get(entity.getEntityId());
         if (current == null) return null;
-        return current.owner() == null || current.owner().get() == entity ? current.applied() : null;
+        return current.owner() == null || current.owner()
+            .get() == entity ? current.applied() : null;
     }
 
     /** A cached id may now refer to a different entity or a different generation of the same geometry. */
@@ -176,8 +185,9 @@ public final class AppliedModelRegistry {
     public static Applied installed(EntityLivingBase entity, GeoModel model) {
         var current = APPLIED.get(entity.getEntityId());
         return current != null && current.owns(entity)
-            && model != null && current.geometry().get() == model
-            ? current.applied() : null;
+            && model != null
+            && current.geometry()
+                .get() == model ? current.applied() : null;
     }
 
     /** Forget every record, because the model list they describe is being dropped. */

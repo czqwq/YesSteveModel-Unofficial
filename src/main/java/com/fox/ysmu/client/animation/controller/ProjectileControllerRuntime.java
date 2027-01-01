@@ -17,7 +17,6 @@ import net.minecraft.util.ResourceLocation;
 import org.apache.commons.lang3.StringUtils;
 
 import com.fox.ysmu.api.rendering.BonePoseView;
-import com.fox.ysmu.client.render.WorldPose;
 import com.fox.ysmu.client.ClientModelManager;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.AnimationEntry;
 import com.fox.ysmu.client.animation.controller.OpenYsmControllerDefinitions.Controller;
@@ -34,6 +33,7 @@ import com.fox.ysmu.client.animation.store.AnimationStore;
 import com.fox.ysmu.client.audio.MolangSoundContext;
 import com.fox.ysmu.client.audio.MolangSoundPlayback;
 import com.fox.ysmu.client.gui.overlay.DebugAnimationScreen;
+import com.fox.ysmu.client.render.WorldPose;
 import com.fox.ysmu.client.renderer.ReplacementPose;
 import com.fox.ysmu.expression.host.ModelSoundId;
 import com.fox.ysmu.expression.host.MolangExecutionFailures;
@@ -216,9 +216,14 @@ public final class ProjectileControllerRuntime {
     /** EntityRenderOutputs.java:50-62. Both replacement renderers use the submodel id as their store key. */
     public static BonePoseView previousModelState(Entity entity) {
         var session = SESSIONS.get(entity.getEntityId());
-        if (session == null || session.entity != entity || session.worldPose == null || entity.isDead
-            || session.store == null || session.store.isClosed()) return null;
-        var current = GeckoLibCache.getInstance().getGeoModels().get(session.animId);
+        if (session == null || session.entity != entity
+            || session.worldPose == null
+            || entity.isDead
+            || session.store == null
+            || session.store.isClosed()) return null;
+        var current = GeckoLibCache.getInstance()
+            .getGeoModels()
+            .get(session.animId);
         return session.worldPose.matches(current) ? session.worldPose.borrow() : null;
     }
 
@@ -270,7 +275,8 @@ public final class ProjectileControllerRuntime {
 
         public void applyPose(GeoModel model) {
             session.history.apply(model, session.store, poses, age);
-            if (session.entity == null || !MolangFrameContext.getRenderContext().isWorldBody()) return;
+            if (session.entity == null || !MolangFrameContext.getRenderContext()
+                .isWorldBody()) return;
             if (session.worldPose == null || !session.worldPose.matches(model)) {
                 if (session.worldPose != null) session.worldPose.invalidate();
                 session.worldPose = new WorldPose(model);

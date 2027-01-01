@@ -12,7 +12,6 @@ import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 
 import com.fox.ysmu.api.rendering.Bone;
-
 import com.fox.ysmu.client.render.AppliedModelRegistry;
 
 import software.bernie.geckolib3.core.event.predicate.AnimationEvent;
@@ -105,7 +104,17 @@ final class DrawBones implements AutoCloseable {
     GeoRenderData renderData(float partialTicks) {
         checkOpen();
         if (renderData == null) {
-            renderData = new GeoRenderData(this, width, height, partialTicks, type, renderLayersFirst, ctx, target, installation, predicate);
+            renderData = new GeoRenderData(
+                this,
+                width,
+                height,
+                partialTicks,
+                type,
+                renderLayersFirst,
+                ctx,
+                target,
+                installation,
+                predicate);
         }
         return renderData;
     }
